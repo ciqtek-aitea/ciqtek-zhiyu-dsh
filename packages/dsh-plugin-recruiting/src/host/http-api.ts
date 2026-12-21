@@ -433,6 +433,7 @@ export function mapErrorToResponse(err: unknown): HttpResponseLike {
     code === 'ACCOUNT_SLOT_LIMIT_EXCEEDED' ||
     code === 'INVALID_ACCOUNT_SLOT_ID' ||
     code === 'INVALID_SLOT_KEY' ||
+    code === 'SLOT_KEY_ACCOUNT_MISMATCH' ||
     code === 'CANNOT_REMOVE_DEFAULT_ACCOUNT_SLOT' ||
     code === 'STALE_LOCK_REASON_REQUIRED' ||
     code === 'RECONCILE_REASON_REQUIRED' ||
@@ -472,6 +473,11 @@ export function mapErrorToResponse(err: unknown): HttpResponseLike {
     code === 'FIFTYONEJOB_LOGIN_REQUIRED' ||
     code === 'FIFTYONEJOB_LOGIN_IDENTITY_UNVERIFIED' ||
     code === 'POST_CLEAR_COOLDOWN_ACTIVE' ||
+    code === 'COLLISION_DIAGNOSTICS_CORRUPT' ||
+    code === 'COLLISION_DIAGNOSTICS_LOCK_BUSY' ||
+    code === 'COLLISION_DIAGNOSTICS_AMBIGUOUS_STATE_DIR' ||
+    code === 'INVALID_ACCOUNT_STATE_BINDING' ||
+    code === 'AMBIGUOUS_ACCOUNT_STATE_BINDING' ||
     code === 'TARGET_PROMPT_EXISTS_CONFIRM_REQUIRED'
   ) {
     return jsonError(
@@ -1594,8 +1600,26 @@ export function createRecruitingHttpRouter(
           const disabledRes = rejectIfPlatformDisabled(platform)
           if (disabledRes) return disabledRes
           const parsed = channelAcknowledgeCollisionBodySchema.parse(req.body ?? {})
-          const slotKey = parsed.slotKey?.trim() || query.slotKey?.trim() || undefined
-          const accountId = parsed.accountId?.trim() || query.accountId?.trim() || undefined
+          const bodySlotKey = parsed.slotKey?.trim() || ''
+          const querySlotKey = query.slotKey?.trim() || ''
+          if (bodySlotKey && querySlotKey && bodySlotKey !== querySlotKey) {
+            return jsonError(
+              400,
+              'INVALID_SLOT_KEY',
+              `请求体 slotKey (${bodySlotKey}) 与查询参数 slotKey (${querySlotKey}) 不一致。`
+            )
+          }
+          const bodyAccountId = parsed.accountId?.trim() || ''
+          const queryAccountId = query.accountId?.trim() || ''
+          if (bodyAccountId && queryAccountId && bodyAccountId !== queryAccountId) {
+            return jsonError(
+              400,
+              'SLOT_KEY_ACCOUNT_MISMATCH',
+              `请求体 accountId (${bodyAccountId}) 与查询参数 accountId (${queryAccountId}) 不一致。`
+            )
+          }
+          const slotKey = bodySlotKey || querySlotKey || undefined
+          const accountId = bodyAccountId || queryAccountId || undefined
           const result = await coordinator.acknowledgeCollisionWarning(platform, {
             accountId,
             slotKey

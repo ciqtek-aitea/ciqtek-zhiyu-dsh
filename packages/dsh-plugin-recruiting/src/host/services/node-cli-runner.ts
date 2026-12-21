@@ -528,6 +528,7 @@ export interface CliErrorMeta {
   isSafetyCooldown?: boolean | null
   postClearCooldownMs?: number | null
   postClearCooldownUntil?: string | null
+  remainingMs?: number | null
   scope?: string | null
   status?: string | null
   retryPolicy?: string | null
@@ -545,6 +546,7 @@ export interface CliErrorMeta {
   receiptOutcome?: string | null
   field?: string | null
   unsupportedFields?: string[] | null
+  unknownFields?: string[] | null
   allowedFields?: string[] | null
   missingFields?: string[] | null
   collisionWarning?: {
@@ -554,6 +556,15 @@ export interface CliErrorMeta {
     message?: string | null
   } | null
   stopCategory?: string | null
+  observedStopHash?: string | null
+  previousStopHash?: string | null
+  stopEscalated?: boolean | null
+  eventId?: string | null
+  taskId?: string | null
+  exportState?: string | null
+  accepted?: boolean | null
+  attempts?: number | null
+  lastState?: string | null
 }
 
 /**
@@ -1906,13 +1917,20 @@ export function extractErrorFields(payload: Record<string, unknown> | null): {
   }
 
   const fieldName = sanitizeCliShortToken(pickRaw('field'), 64)
-  const unsupportedFields = sanitizeFieldNameList(
-    pickRaw('unsupportedFields') ?? pickRaw('unknownFields'),
-    20
-  )
+  const unsupportedFields = sanitizeFieldNameList(pickRaw('unsupportedFields'), 20)
+  const unknownFields = sanitizeFieldNameList(pickRaw('unknownFields'), 20)
   const allowedFields = sanitizeFieldNameList(pickRaw('allowedFields'), 40)
   const missingFields = sanitizeFieldNameList(pickRaw('missingFields'), 20)
   const stopCategory = sanitizeCliShortToken(pickRaw('stopCategory'), 48)
+  const observedStopHash = sanitizeCliShortToken(pickRaw('observedStopHash'), 96)
+  const previousStopHash = sanitizeCliShortToken(pickRaw('previousStopHash'), 96)
+  const stopEscalated = typeof pickRaw('stopEscalated') === 'boolean' ? (pickRaw('stopEscalated') as boolean) : null
+  const eventId = sanitizeCliShortToken(pickRaw('eventId'), 96)
+  const taskId = sanitizeCliShortToken(pickRaw('taskId'), 128)
+  const exportState = sanitizeCliShortToken(pickRaw('exportState'), 48)
+  const accepted = typeof pickRaw('accepted') === 'boolean' ? (pickRaw('accepted') as boolean) : null
+  const attempts = sanitizeCliNonNegativeInt(pickRaw('attempts'))
+  const lastState = sanitizeCliShortToken(pickRaw('lastState'), 48)
   const rawCollision = pickRaw('collisionWarning')
   const collisionWarning = (() => {
     if (typeof rawCollision === 'string' && rawCollision.trim()) {
@@ -1988,6 +2006,9 @@ export function extractErrorFields(payload: Record<string, unknown> | null): {
   if (unsupportedFields && unsupportedFields.length > 0) {
     errorMeta.unsupportedFields = unsupportedFields
   }
+  if (unknownFields && unknownFields.length > 0) {
+    errorMeta.unknownFields = unknownFields
+  }
   if (allowedFields && allowedFields.length > 0) {
     errorMeta.allowedFields = allowedFields
   }
@@ -2000,6 +2021,15 @@ export function extractErrorFields(payload: Record<string, unknown> | null): {
   if (stopCategory !== null) {
     errorMeta.stopCategory = stopCategory
   }
+  if (observedStopHash !== null) errorMeta.observedStopHash = observedStopHash
+  if (previousStopHash !== null) errorMeta.previousStopHash = previousStopHash
+  if (stopEscalated !== null) errorMeta.stopEscalated = stopEscalated
+  if (eventId !== null) errorMeta.eventId = eventId
+  if (taskId !== null) errorMeta.taskId = taskId
+  if (exportState !== null) errorMeta.exportState = exportState
+  if (accepted !== null) errorMeta.accepted = accepted
+  if (attempts !== null) errorMeta.attempts = attempts
+  if (lastState !== null) errorMeta.lastState = lastState
 
   return {
     code,
@@ -2565,11 +2595,31 @@ export function classifyLiepinSignal(
     payload?.data && typeof payload.data === 'object' && !Array.isArray(payload.data)
       ? (payload.data as Record<string, unknown>)
       : null
+  const payloadErrorDetails =
+    payload?.error &&
+    typeof payload.error === 'object' &&
+    !Array.isArray(payload.error) &&
+    (payload.error as Record<string, unknown>).details &&
+    typeof (payload.error as Record<string, unknown>).details === 'object' &&
+    !Array.isArray((payload.error as Record<string, unknown>).details)
+      ? ((payload.error as Record<string, unknown>).details as Record<string, unknown>)
+      : null
+  const upstreamErrorCategory =
+    typeof payloadErrorDetails?.category === 'string'
+      ? payloadErrorDetails.category.trim().toLowerCase()
+      : ''
+  const upstreamAuthFailure = payloadErrorDetails?.authFailure === true
+  const upstreamNonAuthFailure =
+    payloadErrorDetails?.nonAuthFailure === true ||
+    upstreamErrorCategory === 'partial_read_incomplete'
   const isPayloadDataFailed =
     payloadDataObj?.ok === false ||
     payloadCode === 'READ_INCOMPLETE' ||
+    payloadCode === 'RESUME_READ_EMPTY' ||
     payloadCode === 'RESUME_READ_INCOMPLETE' ||
-    payloadCode === 'BOSS_RESUME_EMPTY'
+    payloadCode === 'BOSS_RESUME_EMPTY' ||
+    upstreamErrorCategory === 'resume_read_empty' ||
+    upstreamNonAuthFailure
   const resumeValidity =
     isSingleResumeSubcommand && payloadDataObj
       ? inspectSingleResumePayloadValidity(resolvedPlatform, payloadDataObj)
@@ -2584,18 +2634,22 @@ export function classifyLiepinSignal(
         (exitCode === 0 && payload?.ok === true && !payloadDataObj)
     )
   const hasExplicitAuthPattern = AUTH_LOST_PATTERNS.some((re) => re.test(inspectText))
+  const isExplicitUpstreamResumeEmpty =
+    payloadCode === 'RESUME_READ_EMPTY' || upstreamErrorCategory === 'resume_read_empty'
   if (
-    isSingleResumeSubcommand &&
+    (isExplicitUpstreamResumeEmpty ||
+      (isSingleResumeSubcommand &&
+        (isEmptySingleResume ||
+          payloadDataObj?.ok === false ||
+          (exitCode === 2 &&
+            (payload?.status === 'partial' ||
+              payloadCode === 'RESULT_INCOMPLETE' ||
+              payloadCode === 'READ_INCOMPLETE' ||
+              payloadCode === 'RESUME_READ_INCOMPLETE')) ||
+          ((payload?.status === 'partial' || payloadCode === 'READ_INCOMPLETE') &&
+            payload?.ok !== true)))) &&
     !hasExplicitAuthPattern &&
-    (isEmptySingleResume ||
-      payloadDataObj?.ok === false ||
-      (exitCode === 2 &&
-        (payload?.status === 'partial' ||
-          payloadCode === 'RESULT_INCOMPLETE' ||
-          payloadCode === 'READ_INCOMPLETE' ||
-          payloadCode === 'RESUME_READ_INCOMPLETE')) ||
-      ((payload?.status === 'partial' || payloadCode === 'READ_INCOMPLETE') &&
-        payload?.ok !== true))
+    !upstreamAuthFailure
   ) {
     const resolvedResumeErrCode =
       payloadCode && payloadCode !== 'RESULT_INCOMPLETE'
@@ -2620,9 +2674,13 @@ export function classifyLiepinSignal(
   const isPartialReadSuccess =
     exitCode === 2 &&
     !isSingleResumeSubcommand &&
+    !upstreamAuthFailure &&
     (!normSubcommand || PAGINATED_PARTIAL_OK_SUBCOMMANDS.has(normSubcommand)) &&
     !isPayloadDataFailed &&
-    (payload?.status === 'partial' || payloadCode === 'RESULT_INCOMPLETE') &&
+    (payload?.status === 'partial' ||
+      payloadCode === 'RESULT_INCOMPLETE' ||
+      payloadCode === 'INBOX_INCOMPLETE' ||
+      upstreamErrorCategory === 'paginated_truncation') &&
     payload?.data !== null &&
     payload?.data !== undefined
   if (isPartialReadSuccess) {
@@ -2642,8 +2700,10 @@ export function classifyLiepinSignal(
   // while explicitly flagging non-auth incomplete reads so negative self-heal is blocked!
   const isNonAuthReadIncomplete =
     !hasExplicitAuthPattern &&
+    !upstreamAuthFailure &&
     !isSingleResumeSubcommand &&
     (payloadCode === 'READ_INCOMPLETE' ||
+      upstreamNonAuthFailure ||
       (exitCode === 2 &&
         (payload?.status === 'partial' || payloadDataObj?.ok === false) &&
         payloadDataObj !== null))
@@ -4439,6 +4499,11 @@ export class NodeCliRunner {
   private readonly isPidAlive: (pid: number) => boolean
   private readonly sleepFn: (ms: number) => Promise<void>
   private beforeExecuteSlotHook?: (
+    platform: PlatformId,
+    slotKey: ChannelSlotKey,
+    subcommand: string
+  ) => Promise<void> | void
+  private beforeSpawnSlotHook?: (
     platform: PlatformId,
     slotKey: ChannelSlotKey,
     subcommand: string
@@ -8201,6 +8266,12 @@ export class NodeCliRunner {
     hook?: (platform: PlatformId, slotKey: ChannelSlotKey, subcommand: string) => Promise<void> | void
   ): void {
     this.beforeExecuteSlotHook = hook
+  }
+
+  setBeforeSpawnSlotHook(
+    hook?: (platform: PlatformId, slotKey: ChannelSlotKey, subcommand: string) => Promise<void> | void
+  ): void {
+    this.beforeSpawnSlotHook = hook
   }
 
   isAutoMarkReadEnabled(): boolean {
@@ -13446,6 +13517,17 @@ export class NodeCliRunner {
           : budget.maxTimeoutMs
       const effectiveGracefulKillMs = options.gracefulKillMs ?? this.gracefulKillMs
 
+      // Item #540 P0-3: Final pre-spawn cooldown/clearing gate right before executor invocation
+      // after all async prep (auto-heal, pacing, CLI path resolution) so queued/retried commands
+      // can NEVER enter the CLI subprocess during clearing or post-clear cooldown.
+      if (!isClearHoldCommand) {
+        if (this.beforeSpawnSlotHook) {
+          await this.beforeSpawnSlotHook(platform, slotKey, cliSubcommand)
+        } else if (this.beforeExecuteSlotHook) {
+          await this.beforeExecuteSlotHook(platform, slotKey, cliSubcommand)
+        }
+      }
+
       this.activeCliCounts.set(platform, (this.activeCliCounts.get(platform) ?? 0) + 1)
       this.lastCliActivityAt.set(platform, Date.now())
       try {
@@ -13483,6 +13565,9 @@ export class NodeCliRunner {
         if (errorMeta?.unsupportedFields && errorMeta.unsupportedFields.length > 0) {
           allowlistedErrorDetails.unsupportedFields = errorMeta.unsupportedFields
         }
+        if (errorMeta?.unknownFields && errorMeta.unknownFields.length > 0) {
+          allowlistedErrorDetails.unknownFields = errorMeta.unknownFields
+        }
         if (errorMeta?.allowedFields && errorMeta.allowedFields.length > 0) {
           allowlistedErrorDetails.allowedFields = errorMeta.allowedFields
         }
@@ -13494,6 +13579,33 @@ export class NodeCliRunner {
         }
         if (errorMeta?.stopCategory) {
           allowlistedErrorDetails.stopCategory = errorMeta.stopCategory
+        }
+        if (errorMeta?.observedStopHash) {
+          allowlistedErrorDetails.observedStopHash = errorMeta.observedStopHash
+        }
+        if (errorMeta?.previousStopHash) {
+          allowlistedErrorDetails.previousStopHash = errorMeta.previousStopHash
+        }
+        if (typeof errorMeta?.stopEscalated === 'boolean') {
+          allowlistedErrorDetails.stopEscalated = errorMeta.stopEscalated
+        }
+        if (errorMeta?.eventId) {
+          allowlistedErrorDetails.eventId = errorMeta.eventId
+        }
+        if (errorMeta?.taskId) {
+          allowlistedErrorDetails.taskId = errorMeta.taskId
+        }
+        if (errorMeta?.exportState) {
+          allowlistedErrorDetails.exportState = errorMeta.exportState
+        }
+        if (typeof errorMeta?.accepted === 'boolean') {
+          allowlistedErrorDetails.accepted = errorMeta.accepted
+        }
+        if (typeof errorMeta?.attempts === 'number') {
+          allowlistedErrorDetails.attempts = errorMeta.attempts
+        }
+        if (errorMeta?.lastState) {
+          allowlistedErrorDetails.lastState = errorMeta.lastState
         }
         const hasAllowlistedDetails = Object.keys(allowlistedErrorDetails).length > 0
         const hasPayloadData = payload?.data !== undefined && payload?.data !== null

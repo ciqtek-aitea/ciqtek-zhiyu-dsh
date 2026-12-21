@@ -311,20 +311,28 @@ export function analyzeHistoryMessagesForReconcile(
   const explicitComplete =
     data.complete === true || data.historyComplete === true
   const historyComplete = !explicitIncomplete && explicitComplete && rawMessages.length > 0
-  const negativeSelfHealAllowed = historyComplete && options.negativeSelfHealAllowed !== false
+  const negativeSelfHealAllowed =
+    historyComplete &&
+    data.negativeSelfHealAllowed !== false &&
+    options.negativeSelfHealAllowed !== false
   let pendingResumeAcceptState: 'valid' | 'invalid' | 'insufficient_evidence' | undefined
 
   const aliases = new Set<string>()
   const inspectedMsgIds: string[] = []
-  let latestMsgTimeMs: number | null = null
-  let latestMsgId: string | null = null
+  let latestMsgTimeMs: number | null = parseTimeMs(data.latestMessageTs)
+  let latestMsgId: string | null = readStr(data, ['latestMessageId'])
   let lastMessageSenderType: 'CANDIDATE' | 'STAFF' | 'SYSTEM' | null = null
   let lastMsgSenderRankTs = -1
   const upstreamAttachments =
     (Array.isArray(data.attachments) && data.attachments) ||
     (Array.isArray(respData?.attachments) && respData.attachments) ||
     []
-  let hasPendingAttachment = upstreamAttachments.length > 0
+  let hasPendingAttachment =
+    upstreamAttachments.length > 0 ||
+    data.hasAttachmentEvidence === true ||
+    data.hasPendingAttachment === true ||
+    upstreamStateObj?.hasAttachmentEvidence === true ||
+    upstreamStateObj?.hasPendingAttachment === true
   let pendingResumeAccept = false
   let hasUnansweredQuestion = false
   let needsHrDecision = false

@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
-import { randomUUID } from 'node:crypto'
+import { createHash } from 'node:crypto'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import { z } from 'zod'
@@ -2236,10 +2236,20 @@ export function createRecruitingToolRegistry(
     if (cur <= 1) zhilianReservedQuotaByAccount.delete(task.accountScope)
     else zhilianReservedQuotaByAccount.set(task.accountScope, cur - 1)
   }
-  const extractExportTaskId = (data: unknown): string | null => {
+  const extractExportTaskId = (
+    data: unknown,
+    errorMeta?: { taskId?: string | null } | null
+  ): string | null => {
+    if (typeof errorMeta?.taskId === 'string' && errorMeta.taskId.trim()) {
+      return errorMeta.taskId.trim()
+    }
     const obj = asPlainObject(data)
     if (!obj) return null
-    const nested = asPlainObject(obj.task) ?? asPlainObject(obj.data) ?? asPlainObject(obj.exportTask)
+    const nested =
+      asPlainObject(obj.details) ??
+      asPlainObject(obj.task) ??
+      asPlainObject(obj.data) ??
+      asPlainObject(obj.exportTask)
     const raw =
       obj.taskId ??
       obj.exportTaskId ??
@@ -2501,8 +2511,12 @@ export function createRecruitingToolRegistry(
     // P0-06: Atomically reserve BOTH the task lock AND a provisional quota slot SYNCHRONOUSLY
     // BEFORE the first `await` so concurrent callers cannot double-enter or burst past dailyCap!
     const taskAbort = new AbortController()
+    const deterministicExportRequestId = `zl_exp_${createHash('sha256')
+      .update(`${accountScope}|${uid}|${String(params.jobKeyHint ?? '')}|${String(params.resumeNumberHint ?? '')}`)
+      .digest('hex')
+      .slice(0, 16)}`
     const taskState: ZhilianOnlineExportTaskState = {
-      requestId: `zl_exp_${randomUUID()}`,
+      requestId: deterministicExportRequestId,
       taskId: null,
       status: 'pending',
       accountScope,
@@ -2706,23 +2720,37 @@ export function createRecruitingToolRegistry(
 
       taskState.jobNumber = jobNumber
       taskState.resumeNumber = resumeNumber
+      taskState.requestId = `zl_exp_${createHash('sha256')
+        .update(`${accountScope}|${canonicalUid}|${jobNumber}|${resumeNumber}`)
+        .digest('hex')
+        .slice(0, 16)}`
       taskState.updatedAtMs = Date.now()
 
       const settleExportResponse = async (
         exportRes: CliExecutionResult<Record<string, unknown>>
       ): Promise<ZhilianAutoExportResult> => {
-        const returnedTaskId = extractExportTaskId(exportRes.data)
+        const returnedTaskId = extractExportTaskId(exportRes.data, exportRes.errorMeta)
         if (returnedTaskId) {
           taskState.taskId = returnedTaskId
         }
         const exportedFile = exportRes.ok ? extractExportedOnlineResumeFile(exportRes.data) : null
         if (!exportRes.ok || !exportedFile) {
           const errCode = exportRes.errorCode ?? 'ONLINE_EXPORT_FAILED'
+          const errDetailsObj = asPlainObject(asPlainObject(exportRes.data)?.details)
+          const acceptedFlag =
+            exportRes.errorMeta?.accepted === true || errDetailsObj?.accepted === true
+          const exportStateStr = String(
+            exportRes.errorMeta?.exportState ??
+              errDetailsObj?.exportState ??
+              asPlainObject(exportRes.data)?.status ??
+              ''
+          )
           const isPendingOrAcceptedOnServer = Boolean(
             returnedTaskId &&
-              /PENDING|ACCEPTED|IN_PROGRESS|TIMEOUT/i.test(
-                `${errCode} ${String(asPlainObject(exportRes.data)?.status ?? '')}`
-              )
+              (acceptedFlag ||
+                /PENDING|ACCEPTED|POLLING|IN_PROGRESS|RUNNING|TIMEOUT|UNAVAILABLE/i.test(
+                  `${errCode} ${exportStateStr}`
+                ))
           )
           if (isPendingOrAcceptedOnServer) {
             taskState.status = 'accepted'

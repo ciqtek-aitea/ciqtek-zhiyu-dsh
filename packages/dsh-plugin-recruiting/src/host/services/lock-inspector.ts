@@ -315,6 +315,7 @@ function redactSegment(segment: string): string {
 function isValidLockFilename(name: string): boolean {
   if (!name.endsWith('.lock')) return false
   if (name.endsWith('.reclaim.lock')) return false
+  if (name === 'account-diagnostics.lock') return false
   return true
 }
 
@@ -550,7 +551,9 @@ export const PLATFORM_STATE_AUXILIARY_FILENAMES = Object.freeze(
   new Set([
     'safety-state.json',
     'account-diagnostics.json',
+    'account-diagnostics.lock',
     'account-state-bindings.json',
+    'post-clear-cooldown.json',
     'safety-budget.json',
     'zhilian-safety-budget.json',
     'error-circuit.json'
@@ -1564,7 +1567,10 @@ function is401KickRecord(obj: Record<string, unknown>): boolean {
 }
 
 const MAX_COLLISION_TIMESTAMP_MS = 8_640_000_000_000_000
+const MAX_CLOCK_SKEW_MS = 5 * 60_000
+const LEGACY_STOP_OVERLAP_WINDOW_MS = 10 * 60_000
 const SHA256_HEX64_RE = /^[0-9a-f]{64}$/
+const SAFE_EVENT_ID_RE = /^[a-zA-Z0-9._:@/-]{1,128}$/
 
 function parseCollisionTimestampMs(raw: unknown): number | null {
   if (
@@ -1596,36 +1602,210 @@ function normalizeSafeSha256(value: unknown): string | null {
   return SHA256_HEX64_RE.test(trimmed) ? trimmed : null
 }
 
+function normalizeSafeEventId(value: unknown): string | null {
+  if (typeof value !== 'string') return null
+  const trimmed = value.trim()
+  return SAFE_EVENT_ID_RE.test(trimmed) ? trimmed : null
+}
+
+function extractNestedDetails(obj: Record<string, unknown>): Record<string, unknown> | null {
+  return obj.details && typeof obj.details === 'object' && !Array.isArray(obj.details)
+    ? (obj.details as Record<string, unknown>)
+    : null
+}
+
 function extractSessionFileSha256(obj: Record<string, unknown>): string | null {
   const direct = normalizeSafeSha256(obj.sessionFileSha256)
   if (direct) return direct
-  const details =
-    obj.details && typeof obj.details === 'object' && !Array.isArray(obj.details)
-      ? (obj.details as Record<string, unknown>)
-      : null
+  const details = extractNestedDetails(obj)
   return details ? normalizeSafeSha256(details.sessionFileSha256) : null
 }
 
+function extractCredentialFingerprint(obj: Record<string, unknown>): string | null {
+  const direct = normalizeSafeSha256(obj.credentialFingerprint)
+  if (direct) return direct
+  const details = extractNestedDetails(obj)
+  return details ? normalizeSafeSha256(details.credentialFingerprint) : null
+}
+
+function extractEventId(obj: Record<string, unknown>): string | null {
+  const direct = normalizeSafeEventId(obj.eventId)
+  if (direct) return direct
+  const details = extractNestedDetails(obj)
+  return details ? normalizeSafeEventId(details.eventId) : null
+}
+
+/**
+ * Extracts the actual occurrence timestamp of a stop/kick record.
+ * Strictly prioritizes `observedAt -> at -> stoppedAt -> createdAt -> occurredAt -> timestamp -> updatedAt`
+ * and NEVER lets `archivedAt` (or archive file mtime when `archivedAt` is present) overwrite an earlier occurrence time.
+ */
 function parseTimestampMsFromStopRecord(
   obj: Record<string, unknown>,
   fallbackMtimeMs?: number
 ): number | null {
   const candidates = [
-    obj.occurredAt,
+    obj.observedAt,
+    obj.at,
     obj.stoppedAt,
     obj.createdAt,
-    obj.at,
+    obj.occurredAt,
     obj.timestamp,
-    obj.updatedAt,
-    obj.archivedAt
+    obj.updatedAt
   ]
   for (const raw of candidates) {
     const parsed = parseCollisionTimestampMs(raw)
     if (parsed !== null) return parsed
   }
+  // Never fall back to archive file mtime when `archivedAt` indicates this is an archive missing occurrence time
+  if (obj.archivedAt !== undefined && obj.archivedAt !== null && String(obj.archivedAt).trim() !== '') {
+    return null
+  }
   return typeof fallbackMtimeMs === 'number' && Number.isFinite(fallbackMtimeMs)
     ? fallbackMtimeMs
     : null
+}
+
+interface Normalized401CollisionRecord {
+  source: 'diagnostics' | 'stop'
+  tsMs: number
+  lastSeenAtMs: number
+  eventId: string | null
+  credentialFingerprint: string | null
+  sessionFileSha256: string | null
+}
+
+interface Merged401CollisionEvent {
+  firstMs: number
+  lastMs: number
+  eventIds: Set<string>
+  credentialKeys: Set<string>
+  sessionKeys: Set<string>
+  fromDiagnostics: boolean
+}
+
+function mergeCollision401Records(
+  records: readonly Normalized401CollisionRecord[],
+  lastVerifiedOnlineMs: number | null
+): Merged401CollisionEvent[] {
+  const events: Merged401CollisionEvent[] = []
+
+  // Process diagnostics records before stop archives so legacy unkeyed stop archives
+  // can fold cleanly into overlapping modern diagnostics events.
+  const ordered = [
+    ...records.filter((r) => r.source === 'diagnostics'),
+    ...records.filter((r) => r.source === 'stop')
+  ]
+
+  for (const rec of ordered) {
+    const bucket =
+      lastVerifiedOnlineMs !== null
+        ? rec.tsMs <= lastVerifiedOnlineMs
+          ? 'pre'
+          : 'post'
+        : 'default'
+    const credentialKey = rec.credentialFingerprint ? `${rec.credentialFingerprint}@${bucket}` : null
+    const sessionKey = rec.sessionFileSha256 ? `${rec.sessionFileSha256}@${bucket}` : null
+
+    const isUnkeyedStop = rec.source === 'stop' && !rec.eventId && !credentialKey && !sessionKey
+    const matchingIndices: number[] = []
+    if (isUnkeyedStop) {
+      // Legacy unkeyed stop archive folds into AT MOST ONE closest overlapping diagnostics event
+      // and must NEVER transitively collapse distinct keyed diagnostics events together.
+      let bestIdx = -1
+      let bestDist = Infinity
+      for (let i = 0; i < events.length; i += 1) {
+        const ev = events[i]
+        if (
+          ev.fromDiagnostics &&
+          rec.tsMs >= ev.firstMs - LEGACY_STOP_OVERLAP_WINDOW_MS &&
+          rec.tsMs <= ev.lastMs + LEGACY_STOP_OVERLAP_WINDOW_MS
+        ) {
+          const dist = Math.min(Math.abs(rec.tsMs - ev.firstMs), Math.abs(rec.tsMs - ev.lastMs))
+          if (dist < bestDist) {
+            bestDist = dist
+            bestIdx = i
+          }
+        }
+      }
+      if (bestIdx >= 0) {
+        matchingIndices.push(bestIdx)
+      }
+    } else {
+      for (let i = 0; i < events.length; i += 1) {
+        const ev = events[i]
+        let matched = false
+
+        if (rec.eventId && ev.eventIds.size > 0) {
+          // When both sides carry explicit eventIds, NEVER merge distinct eventIds
+          matched = ev.eventIds.has(rec.eventId)
+        } else if (rec.eventId && ev.eventIds.size === 0) {
+          if (credentialKey && ev.credentialKeys.has(credentialKey)) {
+            matched = true
+          } else if (
+            sessionKey &&
+            ev.sessionKeys.has(sessionKey) &&
+            (!credentialKey || ev.credentialKeys.size === 0)
+          ) {
+            matched = true
+          }
+        } else if (!rec.eventId) {
+          if (credentialKey && ev.credentialKeys.has(credentialKey)) {
+            matched = true
+          } else if (
+            sessionKey &&
+            ev.sessionKeys.has(sessionKey) &&
+            (!credentialKey || ev.credentialKeys.size === 0)
+          ) {
+            matched = true
+          }
+        }
+
+        if (matched) {
+          matchingIndices.push(i)
+        }
+      }
+    }
+
+    if (matchingIndices.length === 0) {
+      const created: Merged401CollisionEvent = {
+        firstMs: rec.tsMs,
+        lastMs: Math.max(rec.tsMs, rec.lastSeenAtMs),
+        eventIds: new Set(rec.eventId ? [rec.eventId] : []),
+        credentialKeys: new Set(credentialKey ? [credentialKey] : []),
+        sessionKeys: new Set(sessionKey ? [sessionKey] : []),
+        fromDiagnostics: rec.source === 'diagnostics'
+      }
+      events.push(created)
+    } else {
+      const primary = events[matchingIndices[0]]
+      primary.firstMs = Math.min(primary.firstMs, rec.tsMs)
+      primary.lastMs = Math.max(primary.lastMs, rec.lastSeenAtMs, rec.tsMs)
+      if (rec.eventId) primary.eventIds.add(rec.eventId)
+      if (credentialKey) primary.credentialKeys.add(credentialKey)
+      if (sessionKey) primary.sessionKeys.add(sessionKey)
+      if (rec.source === 'diagnostics') primary.fromDiagnostics = true
+
+      // Fold any additional transitively matched events in reverse index order
+      for (let k = matchingIndices.length - 1; k >= 1; k -= 1) {
+        const secondary = events[matchingIndices[k]]
+        // Never transitively merge two events carrying different explicit eventIds
+        if (primary.eventIds.size > 0 && secondary.eventIds.size > 0) {
+          const sharesEventId = [...secondary.eventIds].some((id) => primary.eventIds.has(id))
+          if (!sharesEventId) continue
+        }
+        primary.firstMs = Math.min(primary.firstMs, secondary.firstMs)
+        primary.lastMs = Math.max(primary.lastMs, secondary.lastMs)
+        for (const id of secondary.eventIds) primary.eventIds.add(id)
+        for (const ck of secondary.credentialKeys) primary.credentialKeys.add(ck)
+        for (const sk of secondary.sessionKeys) primary.sessionKeys.add(sk)
+        if (secondary.fromDiagnostics) primary.fromDiagnostics = true
+        events.splice(matchingIndices[k], 1)
+      }
+    }
+  }
+
+  return events
 }
 
 function parseFutureIsoMs(raw: unknown, nowMs: number): { iso: string; ms: number } | null {
@@ -1663,10 +1843,13 @@ export async function inspectZhilianHealthSignals(
   )
   const windowMs = Math.max(60_000, options.windowMs ?? COLLISION_401_WINDOW_MS)
 
+  const maxAllowedTsMs = nowMs + MAX_CLOCK_SKEW_MS
+
   // Read `account-diagnostics.json` FIRST so `collisionAcknowledgedAt` establishes the
   // effective sliding-window cutoff before scanning `platform-stop.json`, `resolved-stops/*.json`, and `kicks401`.
   let diagObj: Record<string, unknown> | null = null
   let ackMs = 0
+  let lastVerifiedOnlineMs: number | null = null
   const diagnosticsFile = path.join(slotDir, 'account-diagnostics.json')
   try {
     const dStat = await fs.lstat(diagnosticsFile)
@@ -1674,8 +1857,15 @@ export async function inspectZhilianHealthSignals(
       diagObj = await readJsonSafe(diagnosticsFile)
       if (diagObj && diagObj.collisionAcknowledgedAt !== undefined) {
         const parsedAck = parseCollisionTimestampMs(diagObj.collisionAcknowledgedAt)
-        if (parsedAck !== null) {
+        // Reject abnormal future acknowledgment timestamps beyond clock skew ceiling
+        if (parsedAck !== null && parsedAck <= maxAllowedTsMs) {
           ackMs = parsedAck
+        }
+      }
+      if (diagObj && diagObj.lastVerifiedOnlineAt !== undefined) {
+        const parsedVerified = parseCollisionTimestampMs(diagObj.lastVerifiedOnlineAt)
+        if (parsedVerified !== null && parsedVerified <= maxAllowedTsMs) {
+          lastVerifiedOnlineMs = parsedVerified
         }
       }
     }
@@ -1684,10 +1874,8 @@ export async function inspectZhilianHealthSignals(
   }
 
   const effectiveWindowStart = Math.max(nowMs - windowMs, ackMs || 0)
-  const maxAllowedTsMs = nowMs + 5 * 60_000
 
-  const seenStopSessionHashes = new Set<string>()
-  let stopUnkeyed401Count = 0
+  const collectedRecords: Normalized401CollisionRecord[] = []
   let latest401Ms: number | null = null
   let explicitCollisionDetected = false
 
@@ -1703,12 +1891,19 @@ export async function inspectZhilianHealthSignals(
         explicitCollisionDetected = true
       }
       if (is401KickRecord(obj)) {
-        const sessionHash = extractSessionFileSha256(obj)
-        if (sessionHash) {
-          seenStopSessionHashes.add(sessionHash)
-        } else {
-          stopUnkeyed401Count += 1
-        }
+        const parsedLastSeen = parseCollisionTimestampMs(obj.lastSeenAt)
+        const lastSeenAtMs =
+          parsedLastSeen !== null && parsedLastSeen <= maxAllowedTsMs
+            ? Math.max(tsMs, parsedLastSeen)
+            : tsMs
+        collectedRecords.push({
+          source: 'stop',
+          tsMs,
+          lastSeenAtMs,
+          eventId: extractEventId(obj),
+          credentialFingerprint: extractCredentialFingerprint(obj),
+          sessionFileSha256: extractSessionFileSha256(obj)
+        })
         if (latest401Ms === null || tsMs > latest401Ms) {
           latest401Ms = tsMs
         }
@@ -1733,9 +1928,7 @@ export async function inspectZhilianHealthSignals(
     // Missing resolved-stops dir is normal
   }
 
-  // Inspect Track 1's `account-diagnostics.json` (`kicks401` deduped by `sessionFileSha256` + `accountHistory`)
-  const seenDiagSessionHashes = new Set<string>()
-  let diagUnkeyed401Count = 0
+  // Inspect Track 1's `account-diagnostics.json` (`kicks401` + `accountHistory`)
   let multiAccountCollision: ZhilianMultiAccountCollisionSignal | null = null
   if (diagObj) {
     if (Array.isArray(diagObj.kicks401)) {
@@ -1744,12 +1937,19 @@ export async function inspectZhilianHealthSignals(
         const kickRec = rawKick as Record<string, unknown>
         const tsMs = parseTimestampMsFromStopRecord(kickRec)
         if (tsMs === null || tsMs <= effectiveWindowStart || tsMs > maxAllowedTsMs) continue
-        const sessionHash = extractSessionFileSha256(kickRec)
-        if (sessionHash) {
-          seenDiagSessionHashes.add(sessionHash)
-        } else {
-          diagUnkeyed401Count += 1
-        }
+        const parsedLastSeen = parseCollisionTimestampMs(kickRec.lastSeenAt)
+        const lastSeenAtMs =
+          parsedLastSeen !== null && parsedLastSeen <= maxAllowedTsMs
+            ? Math.max(tsMs, parsedLastSeen)
+            : tsMs
+        collectedRecords.push({
+          source: 'diagnostics',
+          tsMs,
+          lastSeenAtMs,
+          eventId: extractEventId(kickRec),
+          credentialFingerprint: extractCredentialFingerprint(kickRec),
+          sessionFileSha256: extractSessionFileSha256(kickRec)
+        })
         if (latest401Ms === null || tsMs > latest401Ms) {
           latest401Ms = tsMs
         }
@@ -1777,9 +1977,8 @@ export async function inspectZhilianHealthSignals(
     }
   }
 
-  const stopKicks24h = seenStopSessionHashes.size + stopUnkeyed401Count
-  const diagnosticsKicks24h = seenDiagSessionHashes.size + diagUnkeyed401Count
-  const collision401Count24h = Math.max(stopKicks24h, diagnosticsKicks24h)
+  const mergedEvents = mergeCollision401Records(collectedRecords, lastVerifiedOnlineMs)
+  const collision401Count24h = mergedEvents.length
 
   const multiDeviceCollision: ZhilianMultiDeviceCollisionSignal | null =
     explicitCollisionDetected || collision401Count24h >= threshold

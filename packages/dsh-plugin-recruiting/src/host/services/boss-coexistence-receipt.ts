@@ -37,7 +37,9 @@ export interface BossCoexistenceReceiptEvaluation {
   allowSend: boolean
   allowMarkRead: boolean
   liveSlotVerified: boolean
+  liveSlotSelfTested: boolean
   preserveExisting: boolean
+  preserveOriginal: boolean
   missingFields: string[]
 }
 
@@ -157,12 +159,23 @@ export async function computeBossChatMqttProtocolHash(
   }
 }
 
-function isNonEmptyStr(value: unknown): boolean {
-  return typeof value === 'string' && value.trim().length > 0
+function isNonEmptyTokenString(value: unknown): boolean {
+  if (typeof value !== 'string') return false
+  const trimmed = value.trim()
+  if (!trimmed) return false
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const code = trimmed.charCodeAt(i)
+    if (code <= 0x20 || code === 0x7f) return false
+  }
+  return true
+}
+
+function isValidIsoTimestamp(value: unknown): boolean {
+  return typeof value === 'string' && value.trim().length > 0 && Number.isFinite(Date.parse(value.trim()))
 }
 
 /**
- * Shared strict validation contract aligned 1:1 with upstream `packages/boss/scripts/bridge.mjs:readChatCoexistenceReceipt`.
+ * Shared strict validation contract aligned 1:1 with upstream `packages/boss/scripts/bridge.mjs:validateChatCoexistenceReceipt`.
  * Strictly separates "preserve existing receipt on disk" from "allow send / allow markRead / liveSlotVerified".
  */
 export function evaluateBossCoexistenceReceipt(
@@ -176,35 +189,39 @@ export function evaluateBossCoexistenceReceipt(
       allowSend: false,
       allowMarkRead: false,
       liveSlotVerified: false,
+      liveSlotSelfTested: false,
       preserveExisting: false,
+      preserveOriginal: false,
       missingFields: ['root_object']
     }
   }
   const fileUserId = String(data.userId ?? '').trim()
   const fileSha = String(data.protocolSourceSha256 ?? '').trim()
-  const verificationKind =
-    typeof data.verificationKind === 'string' ? data.verificationKind.trim() : ''
+  const rawKind = data.verificationKind
+  const verificationKind = typeof rawKind === 'string' ? rawKind.trim() : ''
+  const verifiedAtOk = isValidIsoTimestamp(data.verifiedAt)
 
-  // Honest baseline allowlist receipt — matches bridge.mjs:100-121 EXACTLY
+  // Honest baseline allowlist receipt — matches Track 1 bridge.mjs:133-168 1:1
   if (verificationKind === 'dsh_protocol_baseline_allowlist') {
     const missing: string[] = []
     if (!isValidNumericBossUserId(fileUserId) || fileUserId !== userId) missing.push('userId')
     if (fileSha !== protocolSourceSha256) missing.push('protocolSourceSha256')
+    if (data.liveSlotSelfTested === true) missing.push('contradictory_live_slot_flag')
+    if (data.protocolBaselineAllowed !== true) missing.push('protocolBaselineAllowed')
     if (data.dshSingleLaneIsolated !== true) missing.push('dshSingleLaneIsolated')
-    if (!isNonEmptyStr(data.baselineVerifiedRequestId)) missing.push('baselineVerifiedRequestId')
+    if (!isNonEmptyTokenString(data.baselineVerifiedRequestId)) missing.push('baselineVerifiedRequestId')
     if (data.platformStopAbsent !== true) missing.push('platformStopAbsent')
     if (data.accountLockAbsent !== true) missing.push('accountLockAbsent')
-    if (!isNonEmptyStr(data.verifiedAt)) missing.push('verifiedAt')
-    if (!isNonEmptyStr(data.requestId)) missing.push('requestId')
-    if (data.postWhoamiOk !== true) missing.push('postWhoamiOk')
-    if (data.protocolBaselineAllowed !== true) missing.push('protocolBaselineAllowed')
+    if (!verifiedAtOk) missing.push('verifiedAt')
     if (missing.length === 0) {
       return {
         kind: 'dsh_protocol_baseline_allowlist',
         allowSend: true,
         allowMarkRead: true,
         liveSlotVerified: false,
+        liveSlotSelfTested: false,
         preserveExisting: true,
+        preserveOriginal: true,
         missingFields: []
       }
     }
@@ -213,52 +230,87 @@ export function evaluateBossCoexistenceReceipt(
       allowSend: false,
       allowMarkRead: false,
       liveSlotVerified: false,
+      liveSlotSelfTested: false,
       preserveExisting: true,
+      preserveOriginal: true,
       missingFields: missing
     }
   }
 
+  // Unsupported verificationKind fails closed while preserving original file on disk!
+  if (rawKind !== undefined && verificationKind !== 'live_slot_verified') {
+    return {
+      kind: 'invalid',
+      allowSend: false,
+      allowMarkRead: false,
+      liveSlotVerified: false,
+      liveSlotSelfTested: false,
+      preserveExisting: true,
+      preserveOriginal: true,
+      missingFields: ['unsupported_verification_kind']
+    }
+  }
+
   // Genuine live-slot-verified receipt (explicit `live_slot_verified` or legacy pre-530 live receipt)
-  // Matches bridge.mjs:122-136 EXACTLY — NEVER blindly trusts `verificationKind === 'live_slot_verified'`!
+  // Matches Track 1 bridge.mjs:170-200 1:1
+  if (data.liveSlotSelfTested === false) {
+    return {
+      kind: 'incomplete',
+      allowSend: false,
+      allowMarkRead: false,
+      liveSlotVerified: false,
+      liveSlotSelfTested: false,
+      preserveExisting: true,
+      preserveOriginal: true,
+      missingFields: ['contradictory_live_slot_flag']
+    }
+  }
+
   const missingSend: string[] = []
   const missingMarkRead: string[] = []
   const idMatch = isValidNumericBossUserId(fileUserId) && fileUserId === userId
   const shaMatch = fileSha === protocolSourceSha256
   if (!idMatch) missingSend.push('userId')
   if (!shaMatch) missingSend.push('protocolSourceSha256')
+  if (data.platformStopAbsent !== true) missingSend.push('platformStopAbsent')
+  if (data.accountLockAbsent !== true) missingSend.push('accountLockAbsent')
+  if (!verifiedAtOk) missingSend.push('verifiedAt')
+  const baseEvidenceOk =
+    idMatch && shaMatch && data.platformStopAbsent === true && data.accountLockAbsent === true && verifiedAtOk
+
   if (data.verified !== true) missingSend.push('verified')
-  if (!isNonEmptyStr(data.requestId)) missingSend.push('requestId')
+  if (!isNonEmptyTokenString(data.requestId)) missingSend.push('requestId')
   if (data.effectConfirmed !== true) missingSend.push('effectConfirmed')
   if (data.historyConfirmed !== true) missingSend.push('historyConfirmed')
   if (data.postWhoamiOk !== true) missingSend.push('postWhoamiOk')
-  if (data.platformStopAbsent !== true) missingSend.push('platformStopAbsent')
-  if (data.accountLockAbsent !== true) missingSend.push('accountLockAbsent')
-  if (!isNonEmptyStr(data.verifiedAt)) missingSend.push('verifiedAt')
 
   if (data.markReadVerified !== true) missingMarkRead.push('markReadVerified')
-  if (!isNonEmptyStr(data.markReadRequestId)) missingMarkRead.push('markReadRequestId')
+  if (!isNonEmptyTokenString(data.markReadRequestId)) missingMarkRead.push('markReadRequestId')
   if (data.markReadBusinessOk !== true) missingMarkRead.push('markReadBusinessOk')
 
-  const sendVerified = missingSend.length === 0
-  const markReadVerified = idMatch && shaMatch && missingMarkRead.length === 0
+  const sendVerified = baseEvidenceOk && missingSend.length === 0
+  const markReadVerified = baseEvidenceOk && missingMarkRead.length === 0
   if (sendVerified && markReadVerified) {
     return {
       kind: 'live_slot_verified',
       allowSend: true,
       allowMarkRead: true,
       liveSlotVerified: true,
+      liveSlotSelfTested: true,
       preserveExisting: true,
+      preserveOriginal: true,
       missingFields: []
     }
   }
 
-  // Preserve any existing partial/unknown receipt on disk for audit instead of silently clobbering it
   return {
     kind: 'incomplete',
     allowSend: sendVerified,
     allowMarkRead: markReadVerified,
-    liveSlotVerified: false,
+    liveSlotVerified: sendVerified,
+    liveSlotSelfTested: sendVerified,
     preserveExisting: true,
+    preserveOriginal: true,
     missingFields: [...missingSend, ...missingMarkRead]
   }
 }

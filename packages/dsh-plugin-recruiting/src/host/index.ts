@@ -216,6 +216,8 @@ export interface CreateRecruitingHostPluginOptions {
   disconnectPartitionConnections?: (partition: string) => Promise<void | boolean> | void | boolean
   /** Optional injectable sleep for deterministic unit tests. */
   sleep?: (ms: number) => Promise<void>
+  /** Optional injectable clock for deterministic cooldown/timestamp unit tests. */
+  now?: () => number
   /** Optional overrides for BeisenMavensPhoneService (custom stateDir/session/fetch/clock in tests). */
   beisenMavensPhoneOptions?: Partial<BeisenMavensPhoneServiceOptions>
   /** Optional overrides for BeisenPhonePreflightService (e.g. custom cache path / clock in tests). */
@@ -312,6 +314,7 @@ export function createRecruitingHostPlugin(
     isPlatformDisabled: (platform) => configStore.isPlatformDisabledSync(platform),
     getDisabledPlatforms: () => configStore.getDisabledPlatformsSync(),
     autoMarkRead: options.autoMarkRead,
+    now: options.now,
     executor: options.cliExecutor
   })
 
@@ -329,6 +332,7 @@ export function createRecruitingHostPlugin(
     postClearCooldownRangeMs: options.postClearCooldownRangeMs,
     disconnectPartitionConnections: options.disconnectPartitionConnections,
     sleep: options.sleep,
+    now: options.now,
     isPlatformDisabled: (platform) => configStore.isPlatformDisabledSync(platform),
     getDisabledPlatforms: () => configStore.getDisabledPlatformsSync(),
     isPidAlive: options.isPidAlive,
@@ -345,9 +349,12 @@ export function createRecruitingHostPlugin(
   coordinator.setProtocolClientFactory((slot) =>
     createPlatformProtocolClient(cliRunner, slot.platform, slot)
   )
-  // Item #290: Enforce 5~10s handover cooldown & 15~30s post-clear risk cooldown before any CLI packet
+  // Item #290 / #540: Enforce 5~10s handover cooldown & 15~30s post-clear risk cooldown before any CLI packet
   cliRunner.setBeforeExecuteSlotHook((_platform, slotKey) =>
     coordinator.waitForSlotExecutionReady(slotKey)
+  )
+  cliRunner.setBeforeSpawnSlotHook((_platform, slotKey) =>
+    coordinator.assertSlotReadyBeforeSpawn(slotKey)
   )
 
   const cliRuntimeManager = new CliRuntimeManager({

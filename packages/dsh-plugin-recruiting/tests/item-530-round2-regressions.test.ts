@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -382,6 +382,7 @@ describe('Item #530 Round 2 Counterexample Regressions (P0-01..P0-11, P1-01..P1-
         { historyComplete: true }
       ).status
     ).toBe('insufficient_evidence')
+    // Vector 3a: Valid offer followed by aid=41 settlement with missing sender -> insufficient_evidence (1:1 Track 1 chat-events.mjs)
     expect(
       evaluateBossPendingResumeAccept(
         [
@@ -401,23 +402,54 @@ describe('Item #530 Round 2 Counterexample Regressions (P0-01..P0-11, P1-01..P1-
               }
             }
           },
-          // Agree action with missing sender -> MUST conservatively remain valid!
-          { body: { text: '已同意接收附件简历' } }
+          { body: { action: { aid: 41 }, text: '已同意接收附件简历' } }
         ],
         { candidateUid: 'u1', historyComplete: true }
-      ).status
-    ).toBe('valid')
+      )
+    ).toMatchObject({
+      status: 'insufficient_evidence',
+      reason: 'ambiguous_settlement_sender'
+    })
+    // Vector 3b: Plain non-action text without aid=41 leaves offer valid
     expect(
       evaluateBossPendingResumeAccept(
         [
           {
             from: { uid: 'u1' },
-            body: { dialog: { type: 2, text: '附件简历已过期', buttons: [] } }
+            body: {
+              dialog: {
+                type: 2,
+                text: '附件简历请求，是否同意？',
+                buttons: [
+                  { text: '拒绝', url: 'zp://action?aid=42' },
+                  {
+                    text: '同意',
+                    url: 'zp://action?type=sendaction&uid=u1&aid=41&extends=%7B%22resumeId%22%3A%22res_1%22%7D'
+                  }
+                ]
+              }
+            }
+          },
+          { body: { text: '好的稍等' } }
+        ],
+        { candidateUid: 'u1', historyComplete: true }
+      ).status
+    ).toBe('valid')
+    // Vector 4: dialog.type === 2 with explicit resume hint & empty buttons: [] -> insufficient_evidence (missing_dialog_buttons)
+    expect(
+      evaluateBossPendingResumeAccept(
+        [
+          {
+            from: { uid: 'u1' },
+            body: { dialog: { type: 2, text: '对方想发送附件简历，是否同意？', buttons: [] } }
           }
         ],
         { historyComplete: true }
-      ).status
-    ).toBe('invalid')
+      )
+    ).toMatchObject({
+      status: 'insufficient_evidence',
+      reason: 'missing_dialog_buttons'
+    })
 
     // Message-level projection: 2 messages + 1 valid offer -> ONLY matched message gets pendingResumeAccept=true
     const twoMsgs = [
@@ -1785,5 +1817,292 @@ describe('Item #530 Round 2 Counterexample Regressions (P0-01..P0-11, P1-01..P1-
     const parsed = JSON.parse(out.trim()) as { staticViteImport: boolean; hasChildLauncher: boolean }
     expect(parsed.staticViteImport).toBe(false)
     expect(parsed.hasChildLauncher).toBe(true)
+  })
+
+  // =========================================================================
+  // Phase 3C-2: Real Dual-Repo E2E Contract Parity with Bundled vendor@ee12009311ae
+  // =========================================================================
+  it('R2-20 (Phase 3C-2): verifies 1:1 dual-repo E2E contract parity against bundled vendor/recruiting-skills@ee12009311ae', async () => {
+    const manifest = JSON.parse(
+      await fs.readFile(path.join(BUNDLED_SKILLS_ROOT, 'cli-bundle-manifest.json'), 'utf8')
+    ) as { commitSha?: string }
+    expect(manifest.commitSha).toBe('ee12009311ae')
+
+    // 1. P0-03 & P1-01: 5-vector 1:1 parity between bundled chat-events.mjs and plugin evaluateBossPendingResumeAccept
+    const chatEventsMod = (await import(
+      pathToFileURL(
+        path.join(
+          BUNDLED_SKILLS_ROOT,
+          'packages',
+          'boss',
+          'protocol',
+          'scripts',
+          'boss',
+          'domain',
+          'chat-events.mjs'
+        )
+      ).href
+    )) as {
+      classifyPendingResumeAccept: (
+        messages: unknown[],
+        candidateUid: string,
+        opts?: { historyComplete?: boolean }
+      ) => { status: string; reason: string }
+    }
+    const validOfferMsg = {
+      mid: 'm_offer_1',
+      from: { uid: 'u1' },
+      body: {
+        dialog: {
+          type: 2,
+          text: '对方想发送附件简历，您是否同意？',
+          buttons: [
+            { text: '拒绝', url: 'bosszp://action?aid=42' },
+            {
+              text: '同意',
+              url: 'bosszp://action?type=sendaction&uid=u1&aid=41&extends=%7B%22resumeId%22%3A%22res_e2e_1%22%7D'
+            }
+          ]
+        }
+      }
+    }
+    const fiveVectors: Array<{ name: string; msgs: unknown[] }> = [
+      { name: 'v1_empty', msgs: [] },
+      { name: 'v2_missing_struct', msgs: [{ from: { uid: 'u1' }, body: { dialog: { type: 2 } } }] },
+      {
+        name: 'v3_ambiguous_settlement',
+        msgs: [validOfferMsg, { body: { action: { aid: 41 } } }]
+      },
+      {
+        name: 'v4_empty_buttons_with_resume_hint',
+        msgs: [
+          {
+            from: { uid: 'u1' },
+            body: { dialog: { type: 2, text: '对方想发送附件简历，是否同意？', buttons: [] } }
+          }
+        ]
+      },
+      {
+        name: 'v5_valid_mixed_with_wechat',
+        msgs: [
+          { from: { uid: 'u1' }, body: { dialog: { type: 1, text: '对方想交换微信，是否同意？' } } },
+          validOfferMsg
+        ]
+      }
+    ]
+    for (const vec of fiveVectors) {
+      const upstreamVerdict = chatEventsMod.classifyPendingResumeAccept(vec.msgs, 'u1', {
+        historyComplete: true
+      })
+      const pluginVerdict = evaluateBossPendingResumeAccept(vec.msgs, {
+        candidateUid: 'u1',
+        historyComplete: true
+      })
+      expect(pluginVerdict.status, vec.name).toBe(upstreamVerdict.status)
+      expect(pluginVerdict.reason, vec.name).toBe(upstreamVerdict.reason)
+    }
+
+    // 2. P1-07: 1:1 parity between bundled bridge.mjs#validateChatCoexistenceReceipt and plugin evaluateBossCoexistenceReceipt
+    const bridgeMod = (await import(
+      pathToFileURL(path.join(BUNDLED_SKILLS_ROOT, 'packages', 'boss', 'scripts', 'bridge.mjs')).href
+    )) as {
+      validateChatCoexistenceReceipt: (
+        data: unknown,
+        expectedSha: string
+      ) => {
+        valid: boolean
+        allowSend: boolean
+        allowMarkRead: boolean
+        liveSlotVerified: boolean
+        liveSlotSelfTested: boolean
+        preserveOriginal: boolean
+      }
+    }
+    const hashRes = await computeBossChatMqttProtocolHash(BUNDLED_SKILLS_ROOT)
+    expect(hashRes.ok).toBe(true)
+    const sha = hashRes.ok ? hashRes.sha256 : ''
+    const receiptSamples = [
+      {
+        name: 'valid_baseline',
+        doc: {
+          userId: '88881111',
+          protocolSourceSha256: sha,
+          verificationKind: 'dsh_protocol_baseline_allowlist',
+          protocolBaselineAllowed: true,
+          dshSingleLaneIsolated: true,
+          liveSlotSelfTested: false,
+          baselineVerifiedRequestId: 'boss-coex-verify-1796781355528-2513c053',
+          platformStopAbsent: true,
+          accountLockAbsent: true,
+          verifiedAt: '2026-12-21T10:00:00.000Z'
+        }
+      },
+      {
+        name: 'contradictory_baseline_self_tested',
+        doc: {
+          userId: '88881111',
+          protocolSourceSha256: sha,
+          verificationKind: 'dsh_protocol_baseline_allowlist',
+          protocolBaselineAllowed: true,
+          dshSingleLaneIsolated: true,
+          liveSlotSelfTested: true,
+          baselineVerifiedRequestId: 'boss-coex-verify-1796781355528-2513c053',
+          platformStopAbsent: true,
+          accountLockAbsent: true,
+          verifiedAt: '2026-12-21T10:00:00.000Z'
+        }
+      },
+      {
+        name: 'unsupported_kind',
+        doc: {
+          userId: '88881111',
+          protocolSourceSha256: sha,
+          verificationKind: 'fabricated_kind',
+          platformStopAbsent: true,
+          accountLockAbsent: true,
+          verifiedAt: '2026-12-21T10:00:00.000Z'
+        }
+      },
+      {
+        name: 'valid_live_slot',
+        doc: {
+          userId: '88881111',
+          protocolSourceSha256: sha,
+          verificationKind: 'live_slot_verified',
+          verified: true,
+          requestId: 'req-live-1',
+          effectConfirmed: true,
+          historyConfirmed: true,
+          postWhoamiOk: true,
+          markReadVerified: true,
+          markReadRequestId: 'req-mr-1',
+          markReadBusinessOk: true,
+          platformStopAbsent: true,
+          accountLockAbsent: true,
+          verifiedAt: '2026-12-21T10:00:00.000Z'
+        }
+      }
+    ]
+    for (const sample of receiptSamples) {
+      const up = bridgeMod.validateChatCoexistenceReceipt(sample.doc, sha)
+      const pl = evaluateBossCoexistenceReceipt(sample.doc, '88881111', sha)
+      expect(pl.allowSend, sample.name).toBe(up.allowSend)
+      expect(pl.allowMarkRead, sample.name).toBe(up.allowMarkRead)
+      expect(pl.liveSlotVerified, sample.name).toBe(up.liveSlotVerified)
+      expect(pl.liveSlotSelfTested, sample.name).toBe(up.liveSlotSelfTested)
+      expect(pl.preserveOriginal, sample.name).toBe(up.preserveOriginal)
+    }
+
+    // 3. P1-11: Bundled BOSS search-cursor pool shrinkage (30 -> 3 hard exhausted => nextPage=null)
+    const cursorMod = (await import(
+      pathToFileURL(
+        path.join(BUNDLED_SKILLS_ROOT, 'packages', 'boss', 'scripts', 'search-cursor.mjs')
+      ).href
+    )) as {
+      updateSearchCursor: (opts: {
+        dataRoot: string
+        accountId: string
+        channel: string
+        jobId: string
+        pagination: Record<string, unknown>
+      }) => Promise<{
+        exhausted: boolean
+        hasMore: boolean
+        nextPage: number | null
+        highWaterPage: number
+      } | null>
+    }
+    const cursorDir = await makeTempDir('r2-20-cursor-')
+    await cursorMod.updateSearchCursor({
+      dataRoot: cursorDir,
+      accountId: 'acc_r2_20',
+      channel: 'recommend',
+      jobId: 'job_r2_20',
+      pagination: { startPage: 1, endPage: 30, pagesScanned: 30, hasMore: true, exhausted: false }
+    })
+    const shrunk = await cursorMod.updateSearchCursor({
+      dataRoot: cursorDir,
+      accountId: 'acc_r2_20',
+      channel: 'recommend',
+      jobId: 'job_r2_20',
+      pagination: { startPage: 1, endPage: 3, pagesScanned: 3, hasMore: false, exhausted: true }
+    })
+    expect(shrunk?.exhausted).toBe(true)
+    expect(shrunk?.hasMore).toBe(false)
+    expect(shrunk?.nextPage).toBeNull()
+    expect(shrunk?.highWaterPage).toBe(30)
+
+    // 4. P0-06 & P1-10 & P0-10 & P1-02: Real bundled online-export + envelope error details through NodeCliRunner
+    const onlineExportMod = (await import(
+      pathToFileURL(
+        path.join(BUNDLED_SKILLS_ROOT, 'packages', 'zhilian', 'scripts', 'online-export.mjs')
+      ).href
+    )) as {
+      normalizeExportInput: (input: Record<string, unknown>) => Record<string, unknown>
+    }
+    expect(() =>
+      onlineExportMod.normalizeExportInput({ jobNumber: 'CC123', resumeNumber: '1228726535' })
+    ).toThrow(/INVALID_ARGUMENT|数字|resumeNumber/i)
+
+    const dir = await makeTempDir('r2-20-envelope-')
+    const runner = new NodeCliRunner({
+      recruitingSkillsPath: BUNDLED_SKILLS_ROOT,
+      hrWorkspace: dir,
+      executor: async ({ args }) => {
+        if (args.includes('export-online-resume')) {
+          return {
+            exitCode: 1,
+            stdout: JSON.stringify({
+              ok: false,
+              status: 'failed',
+              data: null,
+              error: {
+                code: 'ZHILIAN_ONLINE_EXPORT_TIMEOUT',
+                message: 'Export poll timed out',
+                details: { taskId: 'task_up_999', exportState: 'accepted', accepted: true, attempts: 12 }
+              }
+            }),
+            stderr: ''
+          }
+        }
+        return {
+          exitCode: 1,
+          stdout: JSON.stringify({
+            ok: false,
+            status: 'failed',
+            data: null,
+            error: {
+              code: 'UNKNOWN_INPUT_FIELD',
+              message: 'Unknown input fields: bogusKey',
+              details: { unknownFields: ['bogusKey'], allowedFields: ['keyword', 'pageNo', 'pageSize'] }
+            }
+          }),
+          stderr: ''
+        }
+      }
+    })
+    const unknownRes = await runner.runChannelCommand('zhilian', ['search'])
+    expect(unknownRes.ok).toBe(false)
+    expect(unknownRes.errorCode).toBe('UNKNOWN_INPUT_FIELD')
+    expect(unknownRes.signal.isAuthLost).toBe(false)
+    expect((unknownRes.data as { details?: Record<string, unknown> })?.details).toMatchObject({
+      unknownFields: ['bogusKey'],
+      allowedFields: ['keyword', 'pageNo', 'pageSize']
+    })
+    const timeoutRes = await runner.exportZhilianOnlineResume({
+      jobNumber: 'CC836842350J40906785110',
+      resumeNumber: 'kxvQ7IuDBSmI1234567890abcdefghij',
+      requestId: 'zl_exp_e2e_1'
+    })
+    expect(timeoutRes.ok).toBe(false)
+    expect(timeoutRes.errorMeta?.taskId).toBe('task_up_999')
+    expect(timeoutRes.errorMeta?.accepted).toBe(true)
+    expect(timeoutRes.errorMeta?.exportState).toBe('accepted')
+    expect((timeoutRes.data as { details?: Record<string, unknown> })?.details).toMatchObject({
+      taskId: 'task_up_999',
+      exportState: 'accepted',
+      accepted: true,
+      attempts: 12
+    })
   })
 })

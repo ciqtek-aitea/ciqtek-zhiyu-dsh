@@ -15,7 +15,13 @@ export type BossPendingResumeAcceptReason =
   | 'non_resume_exchange_dialog'
   | 'no_resume_accept_dialog'
   | 'history_incomplete'
+  | 'empty_history'
   | 'missing_dialog_structure'
+  | 'missing_dialog_buttons'
+  | 'ambiguous_settlement_sender'
+  | 'malformed_dialog_button'
+  | 'missing_offer_uid'
+  | 'ambiguous_dialog_buttons'
 
 export type BossNonResumeExchangeKind = 'wechat_exchange' | 'contact_exchange' | null
 
@@ -28,6 +34,11 @@ export interface BossPendingResumeAcceptOffer {
   resumeName: string
   mid: string
   acceptType: number
+  matchedMessageId?: string | null
+  matchedMid?: string | null
+  matchedMessageTs?: string | number | null
+  matchedApplyId?: string | null
+  matchedMessageIndex?: number | null
 }
 
 export interface BossPendingResumeAcceptEvaluation {
@@ -36,6 +47,8 @@ export interface BossPendingResumeAcceptEvaluation {
   reason: BossPendingResumeAcceptReason
   nonResumeExchangeKind: BossNonResumeExchangeKind
   matchedMessageIndex: number | null
+  hasAttachmentEvidence?: boolean
+  hasPendingAttachment?: boolean
 }
 
 function asRec(v: unknown): Record<string, unknown> | null {
@@ -115,6 +128,22 @@ export function extractStrictBossResumeAcceptOfferFromMessage(
     const resumeId = asStr(action.extends.resumeId)
     if (!resumeId) continue
     if (cleanExpected && action.uid && action.uid !== cleanExpected) continue
+    const offerMid = asStr(m.mid ?? m.msgId ?? m.messageId ?? m.id)
+    const rawTs = m.time ?? m.timestamp ?? m.ts ?? m.createTime ?? m.sendTime ?? null
+    const matchedMessageTs =
+      typeof rawTs === 'number' && Number.isFinite(rawTs)
+        ? rawTs
+        : typeof rawTs === 'string' && rawTs.trim()
+          ? rawTs.trim()
+          : null
+    const matchedApplyId =
+      asStr(
+        action.extends.applyId ??
+          action.extends.apply_id ??
+          m.applyId ??
+          body?.applyId ??
+          dialog.applyId
+      ) || null
     return {
       securityId: asStr(m.securityId),
       uid: action.uid,
@@ -122,8 +151,12 @@ export function extractStrictBossResumeAcceptOfferFromMessage(
       resumeId,
       annexType: asStr(action.extends.annexType),
       resumeName: asStr(action.extends.resumeName),
-      mid: asStr(m.mid ?? m.msgId ?? m.messageId),
-      acceptType: 3
+      mid: offerMid,
+      acceptType: 3,
+      matchedMessageId: offerMid || null,
+      matchedMid: offerMid || null,
+      matchedMessageTs,
+      matchedApplyId
     }
   }
   return null
@@ -148,6 +181,12 @@ export function readUpstreamPendingResumeAcceptState(
     return null
   }
   const offerRec = asRec(stateObj.offer)
+  const offerMatchedIdx =
+    typeof offerRec?.matchedMessageIndex === 'number' &&
+    Number.isInteger(offerRec.matchedMessageIndex) &&
+    offerRec.matchedMessageIndex >= 0
+      ? offerRec.matchedMessageIndex
+      : null
   const offer: BossPendingResumeAcceptOffer | null =
     statusRaw === 'valid' && offerRec && asStr(offerRec.resumeId)
       ? {
@@ -157,8 +196,17 @@ export function readUpstreamPendingResumeAcceptState(
           resumeId: asStr(offerRec.resumeId),
           annexType: asStr(offerRec.annexType),
           resumeName: asStr(offerRec.resumeName),
-          mid: asStr(offerRec.mid),
-          acceptType: Number.isFinite(Number(offerRec.acceptType)) ? Number(offerRec.acceptType) : 3
+          mid: asStr(offerRec.mid ?? offerRec.matchedMid ?? offerRec.matchedMessageId),
+          acceptType: Number.isFinite(Number(offerRec.acceptType)) ? Number(offerRec.acceptType) : 3,
+          matchedMessageId: asStr(offerRec.matchedMessageId ?? offerRec.mid) || null,
+          matchedMid: asStr(offerRec.matchedMid ?? offerRec.mid) || null,
+          matchedMessageTs:
+            typeof offerRec.matchedMessageTs === 'number' ||
+            typeof offerRec.matchedMessageTs === 'string'
+              ? offerRec.matchedMessageTs
+              : null,
+          matchedApplyId: asStr(offerRec.matchedApplyId) || null,
+          matchedMessageIndex: offerMatchedIdx
         }
       : null
   const reasonRaw = asStr(stateObj.reason) as BossPendingResumeAcceptReason
@@ -168,7 +216,13 @@ export function readUpstreamPendingResumeAcceptState(
     'non_resume_exchange_dialog',
     'no_resume_accept_dialog',
     'history_incomplete',
-    'missing_dialog_structure'
+    'empty_history',
+    'missing_dialog_structure',
+    'missing_dialog_buttons',
+    'ambiguous_settlement_sender',
+    'malformed_dialog_button',
+    'missing_offer_uid',
+    'ambiguous_dialog_buttons'
   ])
   const exchangeRaw = asStr(stateObj.nonResumeExchangeKind)
   const nonResumeExchangeKind: BossNonResumeExchangeKind =
@@ -184,7 +238,13 @@ export function readUpstreamPendingResumeAcceptState(
           ? 'history_incomplete'
           : 'no_resume_accept_dialog',
     nonResumeExchangeKind,
-    matchedMessageIndex: null
+    matchedMessageIndex: offerMatchedIdx,
+    ...(typeof stateObj.hasAttachmentEvidence === 'boolean'
+      ? { hasAttachmentEvidence: stateObj.hasAttachmentEvidence }
+      : {}),
+    ...(typeof stateObj.hasPendingAttachment === 'boolean'
+      ? { hasPendingAttachment: stateObj.hasPendingAttachment }
+      : {})
   }
 }
 
@@ -278,7 +338,7 @@ export function evaluateBossPendingResumeAccept(
     return {
       status: 'insufficient_evidence',
       offer: null,
-      reason: 'history_incomplete',
+      reason: 'empty_history',
       nonResumeExchangeKind: null,
       matchedMessageIndex: null
     }
@@ -287,6 +347,8 @@ export function evaluateBossPendingResumeAccept(
   let detectedExchangeKind: BossNonResumeExchangeKind = null
   let sawSettledOffer = false
   let sawAmbiguousUnstructuredResumeDialog = false
+  let missingStructureReason: BossPendingResumeAcceptReason = 'missing_dialog_structure'
+  const resumeDialogHintRe = /附件简历|发送.{0,6}简历|接受简历|简历.{0,6}同意/
 
   for (let index = messages.length - 1; index >= 0; index -= 1) {
     const raw = messages[index]
@@ -302,29 +364,44 @@ export function evaluateBossPendingResumeAccept(
     const offer = extractStrictBossResumeAcceptOfferFromMessage(m, expectedUid)
     if (offer) {
       const peerUid = expectedUid || offer.uid
-      const settled = messages.slice(index + 1).some((laterRaw) => {
+      let settled = false
+      let ambiguousSettlement = false
+      for (const laterRaw of messages.slice(index + 1)) {
         const later = asRec(laterRaw)
-        if (!later) return false
-        const laterFrom = asRec(later.from)
-        const sender = asStr(laterFrom?.uid ?? later.fromUid)
-        if (!sender) return false
+        if (!later) continue
         const laterBody = asRec(later.body)
         const laterAction = asRec(laterBody?.action)
-        if (Number(laterAction?.aid) !== 41) return false
-        if (peerUid && sender !== peerUid) return true
-        if (ownUid && sender === ownUid) return true
-        return false
-      })
+        const laterAid = Number(laterAction?.aid ?? laterBody?.aid)
+        if (laterAid !== 41) continue
+        const laterFrom = asRec(later.from)
+        const sender = asStr(laterFrom?.uid ?? later.fromUid)
+        if (!sender) {
+          ambiguousSettlement = true
+        } else if ((peerUid && sender !== peerUid) || (ownUid && sender === ownUid)) {
+          settled = true
+        }
+      }
       if (settled) {
         sawSettledOffer = true
         continue
       }
+      if (ambiguousSettlement) {
+        return {
+          status: 'insufficient_evidence',
+          offer: null,
+          reason: 'ambiguous_settlement_sender',
+          nonResumeExchangeKind: null,
+          matchedMessageIndex: null,
+          hasPendingAttachment: true
+        }
+      }
       return {
         status: 'valid',
-        offer,
+        offer: { ...offer, matchedMessageIndex: index },
         reason: 'valid_resume_offer',
         nonResumeExchangeKind: null,
-        matchedMessageIndex: index
+        matchedMessageIndex: index,
+        hasPendingAttachment: true
       }
     }
 
@@ -333,11 +410,15 @@ export function evaluateBossPendingResumeAccept(
       if (exchangeKind && !detectedExchangeKind) {
         detectedExchangeKind = exchangeKind
       }
-      // If a message has a dialog.type === 2 without a `buttons` array at all (whether text is
-      // missing or mentions resume), structural button evidence is missing -> `insufficient_evidence`.
-      // Note: explicit empty `buttons: []` IS an array and represents a non-actionable dialog (`invalid`).
-      if (dialog && !Array.isArray(dialog.buttons) && Number(dialog.type) === 2 && !exchangeKind) {
-        sawAmbiguousUnstructuredResumeDialog = true
+      if (dialog && Number(dialog.type) === 2 && !exchangeKind) {
+        if (!Array.isArray(dialog.buttons)) {
+          sawAmbiguousUnstructuredResumeDialog = true
+          missingStructureReason = 'missing_dialog_structure'
+        } else if (dialog.buttons.length === 0 && (!dialogText || resumeDialogHintRe.test(dialogText))) {
+          // Track 1 (ee12009) 1:1 alignment: dialog.type === 2 with explicit resume hint & buttons: [] -> insufficient_evidence!
+          sawAmbiguousUnstructuredResumeDialog = true
+          missingStructureReason = dialogText ? 'missing_dialog_buttons' : 'missing_dialog_structure'
+        }
       }
     }
   }
@@ -346,7 +427,7 @@ export function evaluateBossPendingResumeAccept(
     return {
       status: 'insufficient_evidence',
       offer: null,
-      reason: 'missing_dialog_structure',
+      reason: missingStructureReason,
       nonResumeExchangeKind: detectedExchangeKind,
       matchedMessageIndex: null
     }
@@ -387,13 +468,23 @@ function findExactOfferMessageIndex(
   expectedUid: string
 ): number | null {
   if (!Array.isArray(messages) || messages.length === 0) return null
+  if (
+    typeof offer.matchedMessageIndex === 'number' &&
+    Number.isInteger(offer.matchedMessageIndex) &&
+    offer.matchedMessageIndex >= 0 &&
+    offer.matchedMessageIndex < messages.length
+  ) {
+    return offer.matchedMessageIndex
+  }
+  const targetMid = offer.matchedMid || offer.matchedMessageId || offer.mid
   const midMatches: number[] = []
   const resumeIdMatches: number[] = []
   for (let idx = messages.length - 1; idx >= 0; idx -= 1) {
     const raw = messages[idx]
     const extracted = extractStrictBossResumeAcceptOfferFromMessage(raw, expectedUid)
     if (!extracted) continue
-    if (offer.mid && extracted.mid && extracted.mid === offer.mid) {
+    const extMid = extracted.matchedMid || extracted.matchedMessageId || extracted.mid
+    if (targetMid && extMid && extMid === targetMid) {
       midMatches.push(idx)
       continue
     }

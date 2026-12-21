@@ -1,46 +1,46 @@
-# Item #530 全项目系统性根治 7 台国仪 HR Mac 串行热挂与回滚清单（Gate 3 Release Checklist · Round 2 升级版）
+# Item #530 全项目系统性根治 7 台国仪 HR Mac 串行热挂与回滚清单（Gate 3 Release Checklist · Phase 3C-2 终版签核）
 
 > **关联文档**：
 > - Gate 1+2 合稿方案：[item-530-project-wide-systemic-optimization-spec.md](item-530-project-wide-systemic-optimization-spec.md)
 > - Gate 3 验证报告：[item-530-verification-report.md](item-530-verification-report.md)
 >
-> **阶段标识（诚实锁定）**：
-> - 本文档当前锁定 **`ciqtek-zhiyu-dsh` Phase 3C-1（Round 2 全部插件侧 P0/P1/P2 修复 + Item #540 基线合入）** 的完整 `dist/` 整树产物（`426` 文件 / `107` JS）、4 份非猎聘通用手册及离线演练实测数据；
-> - `vendor/recruiting-skills/` 当前仍保留 Phase 3B 快照（`f53adcd18595`，`cli-bundle-manifest.json` 实测 `408 B`），待 **Track 1（`recruiting-skills` Round 2 + Item #540 上游 `22ae8356`）合包进入 Phase 3C-2** 并重跑 `bundle-recruiting-cli.mjs` 后，须在本表 §1 刷新 `vendor/` 整树摘要与单文件哈希、补绿 `T-540-08` 并通过 GPT-6.3-Astra Round 2 复审后方可签核上线！
+> **双仓终版合流锁定（Phase 3C-2 完整闭环）**：
+> - `ciqtek-zhiyu-dsh`：分支 `zhupeng0812-pixel/item-530-systemic-opt`（基于 `6d985a3adea5`，已完整合入 Item #540 Round 1 `f460f181` + Round 2 `3227b4d0` 与 Item #530 Round 2 全部 13 P0 / 12 P1 / P2 修复及 1:1 Track 1 契约对齐）；
+> - `recruiting-skills`：分支 `zhupeng0812-pixel/item-530-rs` @ 锁定合流提交 **`ee12009311ae1ea4bc013f6ef95a15c5ee7f989f`**（含 Item #530 Round 2 `f9d05f06` + Item #540 Round 2 `aa1bbfad`），已通过离线 `scripts/bundle-recruiting-cli.mjs`（Node `v24.14.1`）刷新 `packages/dsh-plugin-recruiting/vendor/recruiting-skills/`，**`packages/liepin/`（62/62）与 `packages/51job/`（45/45）双向逐文件比对严格 `0 bytes` 差异**，并通过 Node `v24.14.1` 与 DSH 内置 Node `v24.22.3` 4/4 平台 `--help` 及真实双仓 E2E 集成验证！
 >
 > **发布边界硬红线（全员严格遵守）**：
-> - **整树发布产物范围**：每台机同步完整的插件 `dist/` 整树（`426` 文件，严禁仅传 4 个入口文件！）、完整的 `packages/boss/` 整树（`100` 文件）与 `packages/zhilian/` 整树（`136` 文件）+ 匹配 `cli-bundle-manifest.json`（若该机实际 CLI `activePath` 指向 `<hrWorkspace>/.workbench/cli-runtime/recruiting-skills`，则 **必须同步覆盖 `vendor` 与生效的 `cli-runtime` 两个目录**；若指向自定义或环境变量路径则停机确认归属，严禁盲盖！），以及经核验生效路径后的 4 份非猎聘通用手册（`AGENTS.md` 受控合并、`zp-dispatch-playbook/SKILL.md`、`boss-cli-manual/SKILL.md`、`zhilian-cli-manual/SKILL.md`）；
+> - **整树发布产物范围**：每台机同步完整的插件 `dist/` 整树（`426` 文件 / `107` JS / `13,966,770 B`，严禁仅传 4 个入口文件！）、完整的 `packages/boss/` 整树（`100` 文件，其中 `6` 处相对基线变更）与 `packages/zhilian/` 整树（`136` 文件，其中 `10` 处相对基线变更）+ 匹配 `cli-bundle-manifest.json`（`408 B`, `commitSha: ee12009311ae`）（若该机实际 CLI `activePath` 指向 `<hrWorkspace>/.workbench/cli-runtime/recruiting-skills`，则 **必须同步覆盖 `vendor` 与生效的 `cli-runtime` 两个目录**；若指向自定义或环境变量路径则停机确认归属，严禁盲盖！），以及经核验生效路径后的 4 份非猎聘通用手册（`AGENTS.md` 受控合并、`zp-dispatch-playbook/SKILL.md`、`boss-cli-manual/SKILL.md`、`zhilian-cli-manual/SKILL.md`）；
 > - **ZERO 猎聘 / 51job 捆绑 CLI 变更**：目标机 `vendor` 及活跃 `cli-runtime` 下的 `packages/liepin/`（`62` 文件）与 `packages/51job/`（`45` 文件）严格 **`0 bytes`** 不触碰（双向整树内容摘要 + 文件数 + 权限前后必完全一致）；
 > - **ZERO `schedule.json` / `bots.json` / `job-prompts.json` 变更**：全车队 7/7 机器的 `$HOME/.dsh/storages/schedule.json`（含老板本机 BOSS 30 分钟定时、传感 7 条活跃猎聘定时）、`$HOME/.dsh/cache/bots/bots.json`（含活 `sessionId`、CAS Key、供应链 4 专属 Bot 人设与人工自定义 Bot 名）与 `job-prompts.json` 严格 **`0 bytes`** 不动；
-> - **ZERO 传感 / 供应链 / 北森 / 提成策略触碰**：传感 `com.ciqtek.ac-keepawake` & `liepin-ledger.sqlite`、供应链 `boss:slot-2` `rev=3` 畅聊卡策略 & `default` 历史 `2026-12-09` 实测共存收据、`@xs`（`59/59` 且 `commission-isolation.ts` 与 `commission-runtime.ts` `0` 字节 diff）、提成服 `47.111.167.219` 全部严格 **`0 bytes`** 触碰；
+> - **ZERO 传感 / 供应链 / 北森 / 提成策略触碰**：传感 `com.ciqtek.ac-keepawake` & `liepin-ledger.sqlite`、供应链 `boss:slot-2` `rev=3` 畅聊卡策略 & `default` 历史 `2026-12-09` 实测共存收据、`@xs`（`59/59` 且 `commission-isolation.ts` 与 `commission-runtime.ts` 与 `guard-policy.ts` `0` 字节 diff）、提成服 `47.111.167.219` 全部严格 **`0 bytes`** 触碰；
 > - **ZERO 引力波节点触碰**：本次灰度**严禁触碰**任何外部引力波节点（`yinlibo-neo` / `yinlibo-air` / `yinlibo-ylb`）；
 > - **ZERO 移动端与网关触碰**：`apps/mobile/`、`patches/`、`services/relay-gateway/`、`services/dingtalk-bridge/` 严格 `0 bytes` diff，无需重建 DMG；
 > - **ZERO `/tmp`、ZERO `zhiyu-jump`、ZERO `kill -9` 强杀 CLI/宿主**：全程公司直连内网 SSH 串行推进，所有暂存与备份均放在 `$HOME/.dsh/` 私有 `0700` 目录，必须先停止接新任务、等待在途任务与活跃 CLI 自然排空、正常优雅退出 DSH Desktop 并二次确认无残留进程后方可切换。
 
 ---
 
-## 1. Gate 3 签核基线与整树产物指纹（Node `v24.14.1`）
+## 1. Gate 3 签核基线与整树产物指纹（Node `v24.14.1` + DSH Node `v24.22.3`）
 
 > 整树目录内容摘要口径（与独立审核复核口径 1:1 一致）：递归遍历目录内全部条目，按相对路径 UTF-8 Unicode 码位升序排列，逐项拼接 `UTF-8(relPath) + 0x00 + raw32(SHA-256(fileBytes | symlinkTarget))` 后取整体 SHA-256；另核对文件总数与执行权限位，双向覆盖新增、删除与符号链接。
 
-### 1.1 整树目录签核摘要（Phase 3C-1 Checkpoint）
+### 1.1 整树目录签核摘要（Phase 3C-2 终版制品）
 
-| 目录（相对仓库根） | 文件总数 | JS/MJS 数 | 总字节数 | 整树目录内容摘要（SHA-256） | 签核状态 |
-| :--- | ---: | ---: | ---: | :--- | :---: |
-| `packages/dsh-plugin-recruiting/dist/` | `426` | `107` | `13,834,568` | `68b54d6ed1945cc6c68c21e5bd44e2224da26775d760f5e4f4936086311a6060` | Phase 3C-1 已锁定 |
-| `packages/dsh-plugin-recruiting/vendor/recruiting-skills/packages/boss/` | `100` | `79` | `3,370,550` | `803ddc6f502993f2140e0ce715161b70f566fe99bb73aa7dd24162cd97fb7a8e` | 待 Phase 3C-2 重打包刷新 |
-| `packages/dsh-plugin-recruiting/vendor/recruiting-skills/packages/zhilian/` | `136` | `64` | `1,459,218` | `0738149654b250d0e02588840fc180aed9deae65196a92ce4b1ff9df1f5b42eb` | 待 Phase 3C-2 重打包刷新 |
-| `packages/dsh-plugin-recruiting/vendor/recruiting-skills/packages/liepin/` | `62` | `42` | `584,578` | `84b9acbaa849b98d33dfebbddf9bcb019072ac6afb02dba953a274c4782be2bf` | **红线锁定（0 bytes 不可变）** |
-| `packages/dsh-plugin-recruiting/vendor/recruiting-skills/packages/51job/` | `45` | `29` | `401,253` | `882aac4332c1b83f19d0f5380677938bd7a69142523505a270c0ffaade99ddf8` | **红线锁定（0 bytes 不可变）** |
-| `packages/dsh-plugin-recruiting/vendor/recruiting-skills/packages/recruiting-core/` | `20` | `18` | `226,036` | `8bcf73cbbb6df3213a666efc28e964a714824af2dc7d0c356d5cea4049e98fec` | 辅助核验基线 |
-| `packages/dsh-plugin-recruiting/vendor/recruiting-skills/packages/auth/` | `15` | `14` | `122,796` | `9fd21bf732bf498f8f7010a0339b8ca71a4c894382c21cde2331a6d087ff3ac6` | 辅助核验基线 |
-| `packages/dsh-plugin-recruiting/vendor/recruiting-skills/packages/zhiyu/` | `6` | `4` | `31,916` | `e20893649e7f710b70b6fc3096251ef6fb81dcc7d7d1ae7dc4dc4c8bfe4a09e7` | 辅助核验基线 |
+| 目录（相对仓库根） | 文件总数 | JS/MJS 数 | 总字节数 | 相对基线变更文件数 | 整树目录内容摘要（SHA-256） | 签核状态 |
+| :--- | ---: | ---: | ---: | ---: | :--- | :---: |
+| `packages/dsh-plugin-recruiting/dist/` | `426` | `107` | `13,966,770` | 整树构建 | `1fa3675428d648ee8459e8c2b8a2070b818bacfb0bed688c059c28a6c68d0feb` | **Phase 3C-2 终版锁定** |
+| `packages/dsh-plugin-recruiting/vendor/recruiting-skills/packages/boss/` | `100` | `79` | `3,399,751` | `6` | `5c3f778595e44f7d2dcefd4598f858c06266c3a6a531e34b6a310d13c00031d6` | **Phase 3C-2 终版锁定（`@ee12009311ae`）** |
+| `packages/dsh-plugin-recruiting/vendor/recruiting-skills/packages/zhilian/` | `136` | `64` | `1,523,516` | `10` | `ff0483df4f8dd13aeab8f8c2a2e5efda526f03c3bcb6db40f00b30f6f0cd27c0` | **Phase 3C-2 终版锁定（`@ee12009311ae`）** |
+| `packages/dsh-plugin-recruiting/vendor/recruiting-skills/packages/liepin/` | `62` | `42` | `584,578` | **`0`** | `84b9acbaa849b98d33dfebbddf9bcb019072ac6afb02dba953a274c4782be2bf` | **红线锁定（0 bytes 不可变）** |
+| `packages/dsh-plugin-recruiting/vendor/recruiting-skills/packages/51job/` | `45` | `29` | `401,253` | **`0`** | `882aac4332c1b83f19d0f5380677938bd7a69142523505a270c0ffaade99ddf8` | **红线锁定（0 bytes 不可变）** |
+| `packages/dsh-plugin-recruiting/vendor/recruiting-skills/packages/recruiting-core/` | `20` | `18` | `226,036` | `0` | `8bcf73cbbb6df3213a666efc28e964a714824af2dc7d0c356d5cea4049e98fec` | 0 bytes 变化 |
+| `packages/dsh-plugin-recruiting/vendor/recruiting-skills/packages/auth/` | `15` | `14` | `122,796` | `0` | `9fd21bf732bf498f8f7010a0339b8ca71a4c894382c21cde2331a6d087ff3ac6` | 0 bytes 变化 |
+| `packages/dsh-plugin-recruiting/vendor/recruiting-skills/packages/zhiyu/` | `6` | `4` | `31,916` | `0` | `e20893649e7f710b70b6fc3096251ef6fb81dcc7d7d1ae7dc4dc4c8bfe4a09e7` | 0 bytes 变化 |
 
-### 1.2 核心入口、Manifest 与 4 份非猎聘通用手册 SHA-256（由产物实测生成）
+### 1.2 核心入口、Manifest 与 4 份非猎聘通用手册 SHA-256（由最终构建输出脚本实测生成）
 
 | 锁定项 | 精确字节数 | 完整 SHA-256 |
 | :--- | ---: | :--- |
-| `packages/dsh-plugin-recruiting/dist/client.js` | `1,148,820` | `4128d8fbbf7a559bd5097b528077053ff28d51407d045a5dee05988010e98968` |
+| `packages/dsh-plugin-recruiting/dist/client.js` | `1,151,271` | `bedfa88280d76d10aad83f88f0c0f5e594d598997b4e5cc99956caa1b3e4b12d` |
 | `packages/dsh-plugin-recruiting/dist/host/dsh-plugin.js` | `649,855` | `5ce8dfd51ba6ce5cb1bc3f952356dda8ee0007959b1a52017a26e029b1725f5c` |
 | `packages/dsh-plugin-recruiting/dist/index.js` | `161` | `06f5853b708a4fad29a1d8d0529f04265c1c7b9d1b2ec705e7250dfde191ad5f` |
 | `packages/dsh-plugin-recruiting/dist/recruiting.css` | `155,160` | `a6fc4bb6f0a7e5c54c149eb7b8dd28fb31c1ad65302ea52899ef0ab32655c60b` |
@@ -48,25 +48,24 @@
 | `presets/skills/zp-dispatch-playbook/SKILL.md` | `31,727` | `158ead1dbe14d20471885b36477a6c3a61aa484121ce29a3dea25cfc6844ba94` |
 | `presets/skills/boss-cli-manual/SKILL.md` | `23,664` | `33b6ac21bd6a39cd2cab4b69ccca886ca7373df4f7757bfb97b3df0cc88c2813` |
 | `presets/skills/zhilian-cli-manual/SKILL.md` | `26,036` | `740e5cb70bce03dd3b223ea424ebb1eabb304a96d07312c731e53978ffc7422f` |
-| `packages/dsh-plugin-recruiting/vendor/recruiting-skills/cli-bundle-manifest.json` | **`408`** | `8b2cf2f1e353573dfa34c2d68252e05d68e745c6cef175c622bdc986ee33ffab`（Phase 3C-2 重打包后更新） |
+| `packages/dsh-plugin-recruiting/vendor/recruiting-skills/cli-bundle-manifest.json` | **`408`** | `3c50e2ad96f884f6d2deffb7c40d9f637e9decf5538e6b44f1e9385ae1fc48cb`（`commitSha: ee12009311ae`） |
 
-> 完整 21 项单文件明细分列见 [item-530-verification-report.md §5](item-530-verification-report.md)；打包阶段另需由可信发布脚本导出全部 `dist/` 426 文件与 `boss`/`zhilian` 全文件逐行 `SHA256SUMS` 供目标机双向校验（禁止只校验 4 个入口文件或 12 个差异文件）。
+> 完整 `16` 个上游差异运行文件（`boss` 6 个 + `zhilian` 10 个）64 位 SHA-256 明细见 [item-530-verification-report.md §5.2](item-530-verification-report.md)；打包阶段另需由可信发布脚本导出全部 `dist/` 426 文件与 `boss`/`zhilian` 全文件逐行 `SHA256SUMS` 供目标机双向校验（严禁只校验 4 个入口文件或 16 个差异文件）。
 
 ### 1.3 Gate 3 签核前置门禁 Checklist
 
-- [ ] **Phase 3C-2 完成上游 Track 1 Round 2 + Item #540 `22ae8356` 离线重打包进 `vendor/recruiting-skills/`**，刷新 §1.1–§1.2 整树摘要，`T-540-08` 与全量 Vitest `120/120` 文件全绿。
+- [x] **Phase 3C-2 双仓合流与全量门禁 100% 全绿**：`recruiting-skills@ee12009311ae`（`1545/1545` + DSH Node `26/26`）离线打包进 `vendor/`；`ciqtek-zhiyu-dsh` 构建 `0 err` · Lint `0 warn` · Vitest **`120/120` 文件 `811/811` 用例**（含 `T-530-01..24`、`R2-01..20`、`T-540-01..17`）· 超时 **`9/9`** · `beisen-offer` **`7/7`** · 裸跑 `eval` **`168/168`**（宿主机 4 平台 `session.json` 0 变动）· `security-audit` **`0 findings`** · 21 主仓 + 4 上游零触碰 **`0 bytes`**。
 - [ ] **GPT-6.3-Astra（`effort=max`）Round 2 独立双仓交叉复审通过**（无 P0/P1 阻断项）。
 - [ ] **Owner 正式书面批准 Gate 3 双仓线性推送与 7/7 国仪 HR Mac 串行热挂**（未获书面批准严禁 `git push`、严禁触碰任何 HR 主机）。
-- [ ] **复核 21 项主仓 + 4 项上游零触碰路径 `0 bytes` diff**，且 `vendor/packages/{liepin,51job}` 整树摘要前后一致。
 - [ ] **确认本机历史污染会话（P0-11 修复前遗留）已由授权流程单独恢复**（严禁用上线新版本替代登录态恢复）。
 
 ---
 
 ## 2. Step A — 双仓线性推送（仅获复审 + Owner 书面批准后执行）
 
-1. **`recruiting-skills`**：确认 Round 2 最终分支线性基于上游目标基线，以 `--ff-only` 合并并推送（严禁 `--force`）；
+1. **`recruiting-skills`**：确认 `zhupeng0812-pixel/item-530-rs`（`ee12009311ae1ea4bc013f6ef95a15c5ee7f989f`）线性基于目标基线，以 `--ff-only` 合并并推送（严禁 `--force`）；
 2. **`ciqtek-zhiyu-dsh`**：确认 `zhupeng0812-pixel/item-530-systemic-opt` 线性基于 `main`（`6d985a3adea5`），以 `--ff-only` 合并并推送（严禁 `--force`）；
-3. **注意**：`.gitignore` 排除 `dist/` 与 `vendor/`，Git 推送**不会**携带构建产物与离线 CLI 包；热挂必须使用经 §1 整树签核后的同一份离线构建制品包。
+3. **注意**：`.gitignore` 排除 `dist/` 与 `vendor/`，Git 推送**不会**携带构建产物与离线 CLI 包；热挂必须使用经 §1 整树签核后的同一份离线构建制品包（重打若改变 `manifest.json` 时间戳，须重新签核整树摘要后再发车）。
 
 ---
 
@@ -74,17 +73,17 @@
 
 > **传输与操作铁律**：
 > - 全程 **公司直连局域网 SSH** 严格串行推进（**ZERO `zhiyu-jump`、ZERO `/tmp` 暂存、严禁并发重启、严禁 `kill -9` 强杀 CLI/宿主**）；
-> - **上一台全部静止前移、切换、重启与上线后全维度验活全绿后，方可推进下一台**；任一渠道异常、零触碰漂移、主副号错配或真实告警丢失立即停在当前机并按 §4 回滚；
+> - **上一台全部静止前移、切换、重启与上线后 8 项全维度验活全绿后，方可推进下一台**；任一渠道异常、零触碰漂移、主副号错配或真实告警丢失立即停在当前机并按 §4 回滚；
 > - **绝不触碰引力波节点与提成服 `47.111.167.219`**。
 
 ### 3.1 串行灰度顺序与单机专项验收项（6+1 = 7 台国仪 HR Mac）
 
 | 顺序 | 主机标识 / 使用人 | 分组与 `disabledPlatforms` | 公司直连局域网地址 | 单机重点验收项与红线保护 |
 | :---: | :--- | :--- | :--- | :--- |
-| **1** | **Owner Local Mac**（金丝雀） | **Group A**（`[]`） | Local workstation | 先确认历史本机智联会话已按授权恢复；锁定实际 CLI `activePath` 与整树摘要；BOSS 30m 定时（`schedule.json` 0-byte）不变；观察旧游标跨过第 3 页、无重复投递/假结轮、正常登录恢复 0 幽灵告警、真实模型工具声明与 `@xs 59/59`；观察 1–2 个完整定时周期及 24h 同口径工作量对照无异常再推进下一台 |
+| **1** | **Owner Local Mac**（金丝雀） | **Group A**（`[]`） | Local workstation | 先确认历史本机智联会话已按授权恢复；锁定实际 CLI `activePath` 与整树摘要；BOSS 30m 定时（`schedule.json` 0-byte）不变；观察旧游标跨过第 3 页、无重复投递/假结轮、正常登录恢复 0 幽灵告警、智联 401 碰撞去重与零网络消警正常、真实模型工具声明与 `@xs 59/59`；观察 1–2 个完整定时周期及 24h 同口径工作量对照无异常再推进下一台 |
 | **2** | **陈锦 Neo** | **Group B**（`["liepin","51job"]`） | `ai001@172.16.198.214` | 确认 `["liepin","51job"]` 生效；`schedule.json`/`bots.json`/`科技早报` 与自定义 Bot 名 0-byte 保留；面板实测同时清晰展示 Bot 名与当前真实账号（含窄窗布局）；独立轮次计时 & 卡片三账 + `localOffset` 续取 |
 | **3** | **宗莹 Neo** | **Group B**（`["liepin","51job"]`） | `ciqtek-002@172.16.197.111` | 配置 0-byte；离线脱敏夹具验证 BOSS 微信/联系方式零误判 `pending_accept`（6 条件齐备方自愈，真实附件与 `hyperLinkType=1` 100% 保护）；定时简报与真实受阻工单通道互不吞没 |
-| **4** | **韦笑兰 Neo-2** | **Group B**（`["liepin","51job"]`） | `weixiaolan@172.16.197.208` | 活 `sessionId` & `schedule.json` 0-byte；智联标已读严格使用可靠数字聊天 UID（无可靠身份跳过并记 `missing_reliable_chat_uid`）；IM PDF 导出优先 32 位 `resumeNumber` 与原子防重；`@xs 59/59` |
+| **4** | **韦笑兰 Neo-2** | **Group B**（`["liepin","51job"]`） | `weixiaolan@172.16.197.208` | 活 `sessionId` & `schedule.json` 0-byte；智联标已读严格使用可靠数字聊天 UID（无可靠身份跳过并记 `missing_reliable_chat_uid`）；IM PDF 导出优先 32 位 `resumeNumber` 与确定性 `requestId` + `--task-id` 防重；`@xs 59/59` |
 | **5** | **传感 Neo** | **Group A**（`[]`） | `chuangan@172.16.196.226` | **传感最高红线**：纳入 `vendor` 与活跃 `cli-runtime` 下 `packages/liepin/`、`liepin-cli-manual`、7 条猎聘定时与目标会话、`liepin-ledger.sqlite`、`com.ciqtek.ac-keepawake` 前后静止窗口基线；验证 `@liepin` 保留全部 `8/8` 猎聘旧工具、`30/59` 总集，兼容旧手册上报与自动切题 0 误伤（不向生产发模拟消息） |
 | **6** | **蔡梦晴·供应链 Neo** | **Group B 多账号**（`["liepin","51job"]`） | `weixiaolan@172.16.196.74` | **多账号全量收口**：逐一核对 `@boss`/`@zhilian`/`@boss-mengqing`/`@zhilian-mengqing` 与 `default`/`slot-2` 实际绑定（绝不靠前缀推定）；主副号并发计时/游标/告警代次/PDF 导出/已读完全隔离；4 专属 Bot 人设、`boss:slot-2` `rev=3` 策略与 `default` 历史 `2026-12-09` 实测共存收据 0-byte 保留（绝不以基线收据覆写实测收据） |
 | **7** | **无锡 `wuxi-mac`**（新增） | **Group B**（`["liepin","51job"]`） | 内网直连地址与账号于上线前只读盘点锁定 | **新增节点全基线建档**：先执行 §3.2 只读盘点记录真实 profile 路径、CLI `activePath`/`source`/realpath、Bot 列表、工作区 `AGENTS.md` 与 `disabledPlatforms: ["liepin","51job"]`；确认 `@xs 59/59`、`liepin`/`51job` 0-byte 禁用及 4 平台离线 `--help` 与实际工具声明后验收结案 |
@@ -114,7 +113,7 @@
    - 使用唯一目录 `BACKUP_DIR="$HOME/.dsh/backups/pre-item530-$(date -u +%Y%m%dT%H%M%SZ)-$$"`（绝不复用固定日期目录，杜绝重复执行导致嵌套 `dist/dist` 或覆盖首个健康基线）；
    - 备份前为每个目标项写入 `rollback-manifest.json`（含 `dest`、`kind: dir|file`、`existed: true|false`、`backupPath`、`beforeDigest`），对原先不存在的文件显式记 `existed: false`，确保回滚时能精准删除新引入文件而不残留脏状态。
 3. **私有 staging 完整校验 + 原子目录替换 + 任一步失败反向自动恢复**：
-   - 私有 staging 目录 `${PLUGIN_DIR}/.stage_item530_$$`（`0700`）必须包含：完整 `dist/`（`426` 文件）、完整 `packages/boss/`（`100` 文件）、完整 `packages/zhilian/`（`136` 文件）、匹配 `cli-bundle-manifest.json`、受控合并后的 `AGENTS.md` 与已核验目标路径的非猎聘技能文件；
+   - 私有 staging 目录 `${PLUGIN_DIR}/.stage_item530_$$`（`0700`）必须包含：完整 `dist/`（`426` 文件）、完整 `packages/boss/`（`100` 文件）、完整 `packages/zhilian/`（`136` 文件）、匹配 `cli-bundle-manifest.json`（`408 B`）、受控合并后的 `AGENTS.md` 与已核验目标路径的非猎聘技能文件；
    - **所有整树摘要校验 + 备份落盘全部成功后**，才进入逐项原子切换（目录先复制到同文件系统 `*.new_stage` 再 `rename` 互换，旧目录重命名为 `*.old_stage` 保留至整轮校验通过再清理）；
    - **任一步骤失败立即中止**，按 `rollback-manifest.json` 已提交栈**逆序自动恢复**（`existed: true` 项用原备份原子切回，`existed: false` 项删除并清理空父目录），确认回切后所有整树摘要恢复到切换前基线。
 4. **干净启动 DSH Desktop**：
@@ -129,7 +128,7 @@
 | 1 | 新宿主实例与插件可导入 | 确认新 DSH Desktop PID 与新 `serverInstanceId`；用 DSH 内置 Node 执行 `import('<plugin>/dist/index.js')` 返回导出 `createRecruitingHostPlugin` 且退出码 `0` |
 | 2 | 整树双向校验（含 `cli-runtime`） | 插件 `dist/`（`426` 文件）及 `vendor`（+ 活跃 `cli-runtime`）下的 `packages/boss`、`packages/zhilian`、`cli-bundle-manifest.json` 与 §1 整树摘要 100% 一致；无残留 `*.old_stage` / 嵌套 `dist/dist` |
 | 3 | 零触碰基线逐字节复验 | 双向整树摘要核对 `packages/liepin`（`62` 文件）、`packages/51job`（`45` 文件）、`schedule.json`、`bots.json`、`job-prompts.json`、传感/供应链专项基线 100% 与静止窗口 `.before` 摘要一致 |
-| 4 | 实际生效 CLI 路径与 4/4 `--help` | 经宿主只读诊断接口回读 `activePath`、`realpath` 与 manifest SHA；直接对**实际 `activePath`** 跑 4/4 平台 `--help`（退出码 `0`）且 `recruit-zhilian whoami --help` 包含 `--probe-session-stop` |
+| 4 | 实际生效 CLI 路径与 4/4 `--help` | 经宿主只读诊断接口回读 `activePath`、`realpath` 与 manifest SHA；直接对**实际 `activePath`** 跑 4/4 平台 `--help`（退出码 `0`），确认 `recruit-zhilian whoami --help` 含 `--probe-session-stop`、`export-online-resume --help` 含 `--task-id` |
 | 5 | 真实模型可见工具声明与 `@xs` 隔离 | 回读宿主真实工具注册结果：`@xs` 严格 `59/59` `tools.deny`、`@boss` `23/59`、`@zhilian` `22/59`、Group A `@liepin` `30/59`（含 `8/8` 猎聘旧工具）、`@zp` `51/59` |
 | 6 | 面板账号/Bot 分栏与受控手册 | 核验面板展示 `botDisplayName` 与 `activeAccountName` 独立分栏（离线显示「未确认」）；核对受控合并后 `<hrWorkspace>/AGENTS.md` 保留本地定制与已展开 CLI 路径 |
 | 7 | DSH Core & Bridge 存活 | `curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:7878` 返回 `401` 且诊断接口 `GET /api/recruiting/health` 正常响应 |
@@ -139,23 +138,23 @@
 
 ## 4. 离线切换与回滚演练实测及生产回滚预案（P0-13，撤销未实测 `<15 秒无损` 承诺）
 
-### 4.1 离线全流程切换与回滚实测结果（Node `v24.14.1`，可控非 `/tmp` 隔离暂存目录，演练毕已彻底清理）
+### 4.1 离线全流程切换与回滚实测结果（Node `v24.14.1`，基于最终 Phase 3C-2 `dist/` + `vendor@ee12009311ae`，可控非 `/tmp` 隔离暂存目录，演练毕已彻底清理）
 
 在独立模拟 HR 宿主目录（预置旧版 `dist/` 含独有文件 `old-only.js`、同时存在 `vendor` 与活跃 `.workbench/cli-runtime/recruiting-skills`、含自定义规则与已展开 `CLI_ROOT` 的渲染态 `AGENTS.md`、升级前不存在的 `zhilian-cli-manual` 目录以及 `default` 历史 `2026-12-09` `live_slot_verified` 共存收据）上实测 4 组完整场景：
 
 | 演练场景 | 实测耗时 | 关键校验项（全部 100% PASS） |
 | :--- | ---: | :--- |
-| **场景 1 · 中途第 9 步失败自动反向回滚** | 自动回滚 **`110.9 ms`** | `dist/`、`vendor/boss`、`cli-runtime/boss`、`AGENTS.md` 逐字节恢复到升级前摘要；原缺失的 `zhilian-cli-manual` 保持不存在；`liepin`/`51job`/历史实测收据 `0 bytes` 变化 |
-| **场景 2 · 静止态完整原子切换 + 上线后验活** | 原子切换 **`211.2 ms`**<br>验活 **`295.0 ms`** | `dist/` `426` 文件整树摘要精确匹配；`old-only.js` 干净移除且无嵌套 `dist/dist`；`vendor` 与 `cli-runtime` 两处 `boss`/`zhilian` 同步一致；`liepin`/`51job` `0 bytes` 不动；`AGENTS.md` 保留本地定制与已展开 `CLI_ROOT`；真实 `dist/index.js` ESM 导入成功 + 4/4 平台离线 `--help` 全过 |
-| **场景 3 · 重复执行幂等性（第 2 次切换）** | 原子切换 **`298.6 ms`** | 生成独立时间戳备份目录（3 份互不覆盖）；无嵌套 `dist/dist`；`dist/` 整树摘要保持精确一致 |
-| **场景 4 · 静止态全量文件回滚 + 回滚后验活** | **静止后文件切回 `105.3 ms`**<br>回滚后导入验活 **`24.5 ms`** | `dist/`（含 `old-only.js`）、`vendor`、`cli-runtime`、`AGENTS.md` 全部精确恢复；原缺失的 `zhilian-cli-manual` 目录被彻底删净；`liepin`/`51job`/实测收据 `0 bytes` 不动；旧版 `dist/index.js` 导入恢复成功 |
+| **场景 1 · 中途第 9 步失败自动反向回滚** | 自动回滚 **`127.9 ms`** | `dist/`、`vendor/boss`、`cli-runtime/boss`、`AGENTS.md` 逐字节恢复到升级前摘要；原缺失的 `zhilian-cli-manual` 保持不存在；`liepin`/`51job`/历史实测收据 `0 bytes` 变化 |
+| **场景 2 · 静止态完整原子切换 + 上线后验活** | 原子切换 **`308.2 ms`**<br>验活 **`433.0 ms`** | `dist/` `426` 文件整树摘要精确匹配；`old-only.js` 干净移除且无嵌套 `dist/dist`；`vendor` 与 `cli-runtime` 两处 `boss`/`zhilian` 同步一致；`liepin`/`51job` `0 bytes` 不动；`AGENTS.md` 保留本地定制与已展开 `CLI_ROOT`；真实 `dist/index.js` ESM 导入成功 + 4/4 平台离线 `--help` 全过 |
+| **场景 3 · 重复执行幂等性（第 2 次切换）** | 原子切换 **`389.8 ms`** | 生成独立时间戳备份目录（3 份互不覆盖）；无嵌套 `dist/dist`；`dist/` 整树摘要保持精确一致 |
+| **场景 4 · 静止态全量文件回滚 + 回滚后验活** | **静止后文件切回 `131.1 ms`**<br>回滚后导入验活 **`34.8 ms`** | `dist/`（含 `old-only.js`）、`vendor`、`cli-runtime`、`AGENTS.md` 全部精确恢复；原缺失的 `zhilian-cli-manual` 目录被彻底删净；`liepin`/`51job`/实测收据 `0 bytes` 不动；旧版 `dist/index.js` 导入恢复成功 |
 
 ### 4.2 严格分口径耗时说明（正式撤销旧版未实测的 `< 15 秒无损` 承诺）
 
-- **口径 A · 静止后纯文件切回耗时**：离线实测为 **`105.3 ms`**（覆盖 `dist/` 426 文件 + `vendor` + 活跃 `cli-runtime` + `AGENTS.md` + 技能目录，本地同盘操作 `< 1 秒`）。
+- **口径 A · 静止后纯文件切回耗时**：离线实测为 **`131.1 ms`**（覆盖 `dist/` 426 文件 + `vendor` + 活跃 `cli-runtime` + `AGENTS.md` + 技能目录，本地同盘操作 `< 1 秒`）。
 - **口径 B · 生产端到端全量恢复耗时（停接新任务 + 等在途任务自然排空 + 优雅退出宿主 + 文件切回 + 干净重启 DSH Desktop + 上线后 8 项验活）**：受当时是否有活跃寻聘 CLI（`0–60s` 自然排空）及 Electron 宿主冷启（`10–25s`）主导，典型合计 **`20–90 秒`**，**绝不对外承诺 `< 15 秒无损`**！
 - **业务状态不可盲回滚原则**：
-  - 增量兼容数据结构（`deliveryId`、`statusVersion`、`serverInstanceId`、`currentPage`/`highWaterPage`）回滚旧版 JS 无需清库；
+  - 增量兼容数据结构（`deliveryId`、`statusVersion`、`serverInstanceId`、`currentPage`/`highWaterPage`、`post-clear-cooldown`、`account-diagnostics.json`）回滚旧版 JS 无需清库；
   - 但上线期间**已经发生真实变更的业务状态**（如已自愈清除的待办、已写入的新收据、已执行的外发动作或仍在途的导出任务）**不能靠替换 JS 文件自动回退**，须按审计日志与状态文件单独核对并做定向恢复，严禁整库覆盖或盲目重发。
   - 若需回滚至旧版 `bridge.mjs` 且副号仅存在 `dsh_protocol_baseline_allowlist` 收据（不含伪造的 `liveSlotVerified`），回滚后需重新完成一次副号人工同步/验活，切勿覆盖主号既有 `live_slot_verified` 历史实测收据。
 

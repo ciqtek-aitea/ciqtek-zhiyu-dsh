@@ -54,7 +54,9 @@ import {
   isChannelLockedStatus,
   isSilentAutoSyncError,
   isTransportAutoSyncError,
+  mergeSlotStatusMapMonotonic,
   resolveChannelInitialUrl,
+  shouldAcceptIncomingSlotStatus,
   shouldAutoRedirectWebviewToLogin,
   shouldTriggerAutoSync,
   type AutoSyncAttemptOutcome,
@@ -711,7 +713,17 @@ export function ChannelBrowserTab({
   >({})
   const [syncingSlotKey, setSyncingSlotKey] = useState<ChannelSlotKey | null>(null)
   const [modeSwitching, setModeSwitching] = useState(false)
-  const [actionError, setActionError] = useState<string | null>(null)
+  const [actionErrorBySlot, setActionErrorBySlot] = useState<
+    Partial<Record<ChannelSlotKey, string | null>>
+  >({})
+  const setSlotActionError = useCallback(
+    (slotKey: ChannelSlotKey, message: string | null) => {
+      setActionErrorBySlot((prev) =>
+        prev[slotKey] === message ? prev : { ...prev, [slotKey]: message }
+      )
+    },
+    []
+  )
   const [autoSyncHints, setAutoSyncHints] = useState<Partial<Record<ChannelSlotKey, string | null>>>(
     {}
   )
@@ -808,6 +820,34 @@ export function ChannelBrowserTab({
   const getStatusKey = (st: ChannelSessionStatus): ChannelSlotKey =>
     st.slotKey ?? makeChannelSlotKey(st.platform, st.slotId ?? DEFAULT_ACCOUNT_SLOT_ID)
 
+  const applyIncomingSlotStatuses = useCallback(
+    (
+      entries: ReadonlyArray<readonly [ChannelSlotKey, ChannelSessionStatus]>,
+      options?: { pruneMissing?: boolean; notify?: boolean }
+    ) => {
+      const syncMerged = mergeSlotStatusMapMonotonic(slotStatusMapRef.current, entries, {
+        pruneMissing: options?.pruneMissing
+      })
+      if (syncMerged.changed) {
+        slotStatusMapRef.current = syncMerged.nextMap
+      }
+      setSlotStatusMap((prev) => {
+        const merged = mergeSlotStatusMapMonotonic(prev, entries, {
+          pruneMissing: options?.pruneMissing
+        })
+        if (!merged.changed) return prev
+        slotStatusMapRef.current = merged.nextMap
+        return merged.nextMap
+      })
+      if (options?.notify && syncMerged.accepted.length > 0) {
+        for (const st of syncMerged.accepted) {
+          onChannelStatusChangedRef.current?.(st)
+        }
+      }
+    },
+    []
+  )
+
   const refreshChannels = useCallback(async () => {
     try {
       const [channelsRes, accountsRes] = await Promise.all([
@@ -832,26 +872,31 @@ export function ChannelBrowserTab({
           ? channelsRes.slotStatuses
           : channelsRes.statuses
       for (const s of statusList) {
-        nextMap[getStatusKey(s)] = s
+        const key = getStatusKey(s)
+        if (shouldAcceptIncomingSlotStatus(nextMap[key], s)) {
+          nextMap[key] = s
+        }
       }
       if (accountsRes?.byPlatform) {
         setSlotsByPlatform(accountsRes.byPlatform)
         for (const view of accountsRes.slots ?? []) {
-          nextMap[view.slotKey] = view.status
+          if (shouldAcceptIncomingSlotStatus(nextMap[view.slotKey], view.status)) {
+            nextMap[view.slotKey] = view.status
+          }
         }
       }
-      setSlotStatusMap(nextMap)
+      const incomingEntries = Object.entries(nextMap) as Array<[ChannelSlotKey, ChannelSessionStatus]>
+      applyIncomingSlotStatuses(incomingEntries, { pruneMissing: true })
     } catch {
       // Non-fatal in preview mode
     } finally {
       setStatusLoaded(true)
     }
-  }, [apiClient, singlePlatform])
+  }, [apiClient, applyIncomingSlotStatuses, singlePlatform])
 
   const handleSelectPlatform = (platform: PlatformId) => {
     if (singlePlatform) return
     setSelectedPlatform(platform)
-    setActionError(null)
     setAddingAccount(false)
     setRenamingSlotKey(null)
     void refreshChannels()
@@ -904,11 +949,10 @@ export function ChannelBrowserTab({
               ? parsed.statuses
               : null
         if (incomingStatuses) {
-          const nextMap: Partial<Record<ChannelSlotKey, ChannelSessionStatus>> = {}
-          for (const st of incomingStatuses) {
-            nextMap[getStatusKey(st)] = st
-          }
-          setSlotStatusMap((prev) => ({ ...prev, ...nextMap }))
+          const incomingEntries: Array<[ChannelSlotKey, ChannelSessionStatus]> = incomingStatuses.map(
+            (st) => [getStatusKey(st), st]
+          )
+          applyIncomingSlotStatuses(incomingEntries)
           setStatusLoaded(true)
         }
       } catch {
@@ -922,8 +966,7 @@ export function ChannelBrowserTab({
         const st = JSON.parse(String(event.data || '{}')) as ChannelSessionStatus
         if (!st?.platform) return
         const key = getStatusKey(st)
-        setSlotStatusMap((prev) => ({ ...prev, [key]: st }))
-        onChannelStatusChangedRef.current?.(st)
+        applyIncomingSlotStatuses([[key, st]], { notify: true })
       } catch {
         // Ignore malformed SSE status event
       }
@@ -946,7 +989,7 @@ export function ChannelBrowserTab({
       es.removeEventListener('status', onStatus as EventListener)
       es.close()
     }
-  }, [apiClient, refreshChannels, singlePlatform])
+  }, [apiClient, applyIncomingSlotStatuses, refreshChannels, singlePlatform])
 
   // Pause non-essential 1s fallback polling while inactive
   useEffect(() => {
@@ -1106,7 +1149,7 @@ export function ChannelBrowserTab({
       const partition = st?.partition || buildChannelSlotPartition(platform, accountId)
 
       if (mode === 'manual') {
-        setActionError(null)
+        setSlotActionError(slotKey, null)
       }
 
       syncingSetRef.current.add(slotKey)
@@ -1124,7 +1167,7 @@ export function ChannelBrowserTab({
           accountId !== DEFAULT_ACCOUNT_SLOT_ID
             ? await apiClient.syncChannelSnapshot(platform, snapshot, accountId, syncOpts)
             : await apiClient.syncChannelSnapshot(platform, snapshot, undefined, syncOpts)
-        setSlotStatusMap((prev) => ({ ...prev, [slotKey]: nextStatus }))
+        applyIncomingSlotStatuses([[slotKey, nextStatus]], { notify: true })
         const transportWarn =
           nextStatus.workspaceWarning && isTransportAutoSyncError(nextStatus.workspaceWarning)
             ? nextStatus.workspaceWarning
@@ -1136,8 +1179,7 @@ export function ChannelBrowserTab({
         } else {
           setAutoSyncHints((prev) => ({ ...prev, [slotKey]: null }))
         }
-        setActionError(null)
-        onChannelStatusChangedRef.current?.(nextStatus)
+        setSlotActionError(slotKey, null)
         if (transportWarn) {
           return 'cooldown'
         }
@@ -1148,7 +1190,7 @@ export function ChannelBrowserTab({
         const errCode = (err as { code?: string })?.code
         const message = (err as Error)?.message || `单向同步${descriptor.label}登录态失败`
         if (mode === 'manual' || errCode === 'DUPLICATE_PLATFORM_ACCOUNT') {
-          setActionError(message)
+          setSlotActionError(slotKey, message)
         } else if (isSilentAutoSyncError(err)) {
           setAutoSyncHints((prev) => ({ ...prev, [slotKey]: null }))
         } else {
@@ -1160,7 +1202,7 @@ export function ChannelBrowserTab({
         setSyncingSlotKey((curr) => (curr === slotKey ? null : curr))
       }
     },
-    [apiClient, browserBridge, descriptors]
+    [apiClient, applyIncomingSlotStatuses, browserBridge, descriptors, setSlotActionError]
   )
 
   const handleAutoSyncForSlot = useCallback(
@@ -1195,6 +1237,8 @@ export function ChannelBrowserTab({
   const activeSlot =
     activePlatformSlots.find((s) => s.accountId === activeAccountId) ?? activePlatformSlots[0]
   const activeSlotKey = activeSlot.slotKey
+  const actionError = actionErrorBySlot[activeSlotKey] ?? null
+  const setActionError = (message: string | null) => setSlotActionError(activeSlotKey, message)
   const activeSlotDisplayName = resolveSlotDisplayName(activeSlot, slotStatusMap[activeSlotKey])
   const activeStatus = slotStatusMap[activeSlotKey] ?? activeSlot.status
   const activeIsAiLocked = isSlotLocked(activeStatus)
@@ -1206,7 +1250,8 @@ export function ChannelBrowserTab({
     activePlatform,
     activeStatus,
     activeSyncing,
-    activeAutoSyncHint
+    activeAutoSyncHint,
+    nowMs
   )
   const hasMultipleSlotsOnActivePlatform = activePlatformSlots.length > 1
   const canManageAccounts = Boolean(apiClient.createChannelAccount)
@@ -1553,50 +1598,52 @@ export function ChannelBrowserTab({
         descriptors.find((d) => d.platform === platform) ?? DEFAULT_CHANNEL_REGISTRY[0]
       const slotKey = makeChannelSlotKey(platform, accountId)
       setModeSwitching(true)
-      setActionError(null)
+      setSlotActionError(slotKey, null)
       try {
         const reason = `HR 点击立即人工接管，已暂停 AI 工具并解锁${descriptor.label}浏览器`
         const nextStatus =
           accountId !== DEFAULT_ACCOUNT_SLOT_ID
             ? await apiClient.switchChannelMode(platform, 'human_gui', reason, accountId)
             : await apiClient.switchChannelMode(platform, 'human_gui', reason)
-        setSlotStatusMap((prev) => ({ ...prev, [slotKey]: nextStatus }))
-        onChannelStatusChangedRef.current?.(nextStatus)
+        applyIncomingSlotStatuses([[slotKey, nextStatus]], { notify: true })
       } catch (err) {
-        setActionError((err as Error).message || '立即人工接管失败')
+        setSlotActionError(slotKey, (err as Error).message || '立即人工接管失败')
       } finally {
         setModeSwitching(false)
       }
     },
-    [apiClient, descriptors, modeSwitching]
+    [apiClient, applyIncomingSlotStatuses, descriptors, modeSwitching, setSlotActionError]
   )
 
   const handleHandOverToAi = async () => {
     if (modeSwitching) return
+    const targetPlatform = activePlatform
+    const targetSlotKey = activeSlotKey
+    const targetAccountId = activeAccountId
+    const targetPartition = activeSlot.partition
+    const targetAllowedDomains = activeDescriptor.allowedDomains
+    const targetLabel = activeDescriptor.label
     setModeSwitching(true)
-    setActionError(null)
+    setSlotActionError(targetSlotKey, null)
     try {
       if (browserBridge?.readSessionSnapshot) {
-        const lease = leasesRef.current[activeSlotKey] || activeSlot.partition
-        const snapshot = await browserBridge.readSessionSnapshot(
-          lease,
-          activeDescriptor.allowedDomains
-        )
-        if (activeAccountId !== DEFAULT_ACCOUNT_SLOT_ID) {
-          await apiClient.syncChannelSnapshot(activePlatform, snapshot, activeAccountId)
+        const lease = leasesRef.current[targetSlotKey] || targetPartition
+        const snapshot = await browserBridge.readSessionSnapshot(lease, targetAllowedDomains)
+        if (targetAccountId !== DEFAULT_ACCOUNT_SLOT_ID) {
+          await apiClient.syncChannelSnapshot(targetPlatform, snapshot, targetAccountId)
         } else {
-          await apiClient.syncChannelSnapshot(activePlatform, snapshot)
+          await apiClient.syncChannelSnapshot(targetPlatform, snapshot)
         }
       }
       const nextStatus =
-        activeAccountId !== DEFAULT_ACCOUNT_SLOT_ID
-          ? await apiClient.switchChannelMode(activePlatform, 'ai_running', undefined, activeAccountId)
-          : await apiClient.switchChannelMode(activePlatform, 'ai_running')
-      setSlotStatusMap((prev) => ({ ...prev, [activeSlotKey]: nextStatus }))
-      onChannelStatusChanged?.(nextStatus)
+        targetAccountId !== DEFAULT_ACCOUNT_SLOT_ID
+          ? await apiClient.switchChannelMode(targetPlatform, 'ai_running', undefined, targetAccountId)
+          : await apiClient.switchChannelMode(targetPlatform, 'ai_running')
+      applyIncomingSlotStatuses([[targetSlotKey, nextStatus]], { notify: true })
     } catch (err) {
-      setActionError(
-        (err as Error).message || `交由 AI 托管失败，请确认${activeDescriptor.label}已扫码登录`
+      setSlotActionError(
+        targetSlotKey,
+        (err as Error).message || `交由 AI 托管失败，请确认${targetLabel}已扫码登录`
       )
     } finally {
       setModeSwitching(false)
@@ -1605,29 +1652,34 @@ export function ChannelBrowserTab({
 
   const handleReleaseHumanTakeover = async () => {
     if (modeSwitching) return
+    const targetPlatform = activePlatform
+    const targetSlotKey = activeSlotKey
+    const targetAccountId = activeAccountId
     setModeSwitching(true)
-    setActionError(null)
+    setSlotActionError(targetSlotKey, null)
     try {
       const nextStatus =
-        activeAccountId !== DEFAULT_ACCOUNT_SLOT_ID
+        targetAccountId !== DEFAULT_ACCOUNT_SLOT_ID
           ? await apiClient.switchChannelMode(
-              activePlatform,
+              targetPlatform,
               'release_human_takeover',
               undefined,
-              activeAccountId
+              targetAccountId
             )
-          : await apiClient.switchChannelMode(activePlatform, 'release_human_takeover')
-      setSlotStatusMap((prev) => ({ ...prev, [activeSlotKey]: nextStatus }))
-      onChannelStatusChanged?.(nextStatus)
+          : await apiClient.switchChannelMode(targetPlatform, 'release_human_takeover')
+      applyIncomingSlotStatuses([[targetSlotKey, nextStatus]], { notify: true })
     } catch (err) {
-      setActionError((err as Error).message || '恢复 AI 可用失败')
+      setSlotActionError(targetSlotKey, (err as Error).message || '恢复 AI 可用失败')
     } finally {
       setModeSwitching(false)
     }
   }
 
   const [clearingStop, setClearingStop] = useState(false)
-  const [acknowledgingCollision, setAcknowledgingCollision] = useState(false)
+  const [acknowledgingCollisionBySlot, setAcknowledgingCollisionBySlot] = useState<
+    Partial<Record<ChannelSlotKey, boolean>>
+  >({})
+  const acknowledgingCollision = Boolean(acknowledgingCollisionBySlot[activeSlotKey])
   const [riskUnlockConfirmedBySlot, setRiskUnlockConfirmedBySlot] = useState<
     Record<string, boolean>
   >({})
@@ -1648,11 +1700,14 @@ export function ChannelBrowserTab({
     reason?: string
   }) => {
     if (reconcilingLock || modeSwitching || !apiClient.reconcileStaleLock) return
+    const targetPlatform = activePlatform
+    const targetSlotKey = activeSlotKey
+    const targetAccountId = activeAccountId
     setReconcilingLock(true)
-    setActionError(null)
+    setSlotActionError(targetSlotKey, null)
     try {
-      const res = await apiClient.reconcileStaleLock(activePlatform, {
-        ...(activeAccountId !== DEFAULT_ACCOUNT_SLOT_ID ? { accountId: activeAccountId } : {}),
+      const res = await apiClient.reconcileStaleLock(targetPlatform, {
+        ...(targetAccountId !== DEFAULT_ACCOUNT_SLOT_ID ? { accountId: targetAccountId } : {}),
         ...(confirmOptions?.requestId ? { requestId: confirmOptions.requestId } : {}),
         ...(confirmOptions?.requestIds && confirmOptions.requestIds.length > 0
           ? { requestIds: confirmOptions.requestIds }
@@ -1663,24 +1718,23 @@ export function ChannelBrowserTab({
           : {}),
         ...(confirmOptions?.reason ? { reason: confirmOptions.reason } : {})
       })
-      setSlotStatusMap((prev) => ({ ...prev, [activeSlotKey]: res.status }))
-      onChannelStatusChanged?.(res.status)
+      applyIncomingSlotStatuses([[targetSlotKey, res.status]], { notify: true })
       setLockReconcileHints((prev) => ({
         ...prev,
-        [activeSlotKey]: res.message
+        [targetSlotKey]: res.message
       }))
       setLockReconcileResults((prev) => ({
         ...prev,
-        [activeSlotKey]: res.cleared ? null : res
+        [targetSlotKey]: res.cleared ? null : res
       }))
       if (res.cleared || (res.settledRequestIds && res.settledRequestIds.length > 0)) {
         setAbandonHistoricalConfirmedBySlot((prev) => ({
           ...prev,
-          [activeSlotKey]: false
+          [targetSlotKey]: false
         }))
       }
     } catch (err) {
-      setActionError((err as Error).message || '核对残留写锁失败，请稍后重试')
+      setSlotActionError(targetSlotKey, (err as Error).message || '核对残留写锁失败，请稍后重试')
     } finally {
       setReconcilingLock(false)
     }
@@ -1688,19 +1742,23 @@ export function ChannelBrowserTab({
 
   const handleOneClickSafeRecovery = async () => {
     if (reconcilingLock || modeSwitching || !apiClient.reconcileStaleLock) return
+    const targetPlatform = activePlatform
+    const targetSlotKey = activeSlotKey
+    const targetAccountId = activeAccountId
+    const targetLabel = activeDescriptor.label
     const wasLockIntervention =
       activeStatus?.state === 'intervention_required' &&
       !isRiskHoldBannerStatus(activeStatus) &&
       !isAuthExpiredChannelStatus(activeStatus)
     setReconcilingLock(true)
-    setActionError(null)
+    setSlotActionError(targetSlotKey, null)
     try {
       const accountOpt =
-        activeAccountId !== DEFAULT_ACCOUNT_SLOT_ID ? { accountId: activeAccountId } : {}
-      let finalRes = await apiClient.reconcileStaleLock(activePlatform, accountOpt)
+        targetAccountId !== DEFAULT_ACCOUNT_SLOT_ID ? { accountId: targetAccountId } : {}
+      let finalRes = await apiClient.reconcileStaleLock(targetPlatform, accountOpt)
       const followup = resolveOneClickSafeRecoveryFollowup(finalRes)
       if (followup) {
-        finalRes = await apiClient.reconcileStaleLock(activePlatform, {
+        finalRes = await apiClient.reconcileStaleLock(targetPlatform, {
           ...accountOpt,
           ...followup
         })
@@ -1709,96 +1767,112 @@ export function ChannelBrowserTab({
       let nextStatus = finalRes.status
       if (finalRes.cleared && wasLockIntervention) {
         const resumed = await (
-          activeAccountId !== DEFAULT_ACCOUNT_SLOT_ID
-            ? apiClient.switchChannelMode(activePlatform, 'ai_running', undefined, activeAccountId)
-            : apiClient.switchChannelMode(activePlatform, 'ai_running')
+          targetAccountId !== DEFAULT_ACCOUNT_SLOT_ID
+            ? apiClient.switchChannelMode(targetPlatform, 'ai_running', undefined, targetAccountId)
+            : apiClient.switchChannelMode(targetPlatform, 'ai_running')
         ).catch(() => null)
         if (resumed) nextStatus = resumed
       }
 
-      setSlotStatusMap((prev) => ({ ...prev, [activeSlotKey]: nextStatus }))
-      onChannelStatusChanged?.(nextStatus)
-      setOneClickRecoveryConfirmBySlot((prev) => ({ ...prev, [activeSlotKey]: false }))
+      applyIncomingSlotStatuses([[targetSlotKey, nextStatus]], { notify: true })
+      setOneClickRecoveryConfirmBySlot((prev) => ({ ...prev, [targetSlotKey]: false }))
       setLockReconcileHints((prev) => ({
         ...prev,
-        [activeSlotKey]: finalRes.cleared
-          ? `${activeDescriptor.label}已安全归档未确认记录（绝不重发），自动寻聘已恢复。`
+        [targetSlotKey]: finalRes.cleared
+          ? `${targetLabel}已安全归档未确认记录（绝不重发），自动寻聘已恢复。`
           : finalRes.message
       }))
       setLockReconcileResults((prev) => ({
         ...prev,
-        [activeSlotKey]: finalRes.cleared ? null : finalRes
+        [targetSlotKey]: finalRes.cleared ? null : finalRes
       }))
       if (finalRes.cleared || (finalRes.settledRequestIds && finalRes.settledRequestIds.length > 0)) {
         setAbandonHistoricalConfirmedBySlot((prev) => ({
           ...prev,
-          [activeSlotKey]: false
+          [targetSlotKey]: false
         }))
       }
     } catch (err) {
-      setActionError((err as Error).message || '一键安全恢复失败，请稍后重试')
+      setSlotActionError(targetSlotKey, (err as Error).message || '一键安全恢复失败，请稍后重试')
     } finally {
       setReconcilingLock(false)
     }
   }
 
   const handleAcknowledgeCollision = async () => {
-    if (acknowledgingCollision || modeSwitching || !apiClient.acknowledgeChannelCollision) return
-    setAcknowledgingCollision(true)
-    setActionError(null)
+    const targetPlatform = activePlatform
+    const targetSlotKey = activeSlotKey
+    const targetAccountId = activeAccountId
+    if (
+      acknowledgingCollisionBySlot[targetSlotKey] ||
+      modeSwitching ||
+      !apiClient.acknowledgeChannelCollision
+    ) {
+      return
+    }
+    setAcknowledgingCollisionBySlot((prev) => ({ ...prev, [targetSlotKey]: true }))
+    setSlotActionError(targetSlotKey, null)
     try {
-      const res = await apiClient.acknowledgeChannelCollision(activePlatform, {
-        slotKey: activeSlotKey,
-        ...(activeAccountId !== DEFAULT_ACCOUNT_SLOT_ID ? { accountId: activeAccountId } : {})
+      const res = await apiClient.acknowledgeChannelCollision(targetPlatform, {
+        slotKey: targetSlotKey,
+        ...(targetAccountId !== DEFAULT_ACCOUNT_SLOT_ID ? { accountId: targetAccountId } : {})
       })
-      setSlotStatusMap((prev) => ({ ...prev, [activeSlotKey]: res.status }))
-      onChannelStatusChanged?.(res.status)
+      applyIncomingSlotStatuses([[targetSlotKey, res.status]], { notify: true })
     } catch (err) {
-      setActionError((err as Error).message || '消除碰撞预警失败，请稍后重试')
+      setSlotActionError(targetSlotKey, (err as Error).message || '消除碰撞预警失败，请稍后重试')
     } finally {
-      setAcknowledgingCollision(false)
+      setAcknowledgingCollisionBySlot((prev) => ({ ...prev, [targetSlotKey]: false }))
     }
   }
 
   const handleClearPlatformStop = async () => {
     if (clearingStop || modeSwitching) return
+    const targetPlatform = activePlatform
+    const targetSlotKey = activeSlotKey
+    const targetAccountId = activeAccountId
+    const targetPartition = activeSlot.partition
+    const targetAllowedDomains = activeDescriptor.allowedDomains
     const isRiskHold = isRiskHoldBannerStatus(activeStatus)
-    if (isRiskHold && !riskUnlockConfirmedBySlot[activeSlotKey]) {
-      setActionError('请先勾选确认您已在独立浏览器或官方 App 核验账号状态并等待冷却期。')
+    if (isRiskHold && !riskUnlockConfirmedBySlot[targetSlotKey]) {
+      setSlotActionError(
+        targetSlotKey,
+        '请先勾选确认您已在独立浏览器或官方 App 核验账号状态并等待冷却期。'
+      )
       return
     }
     setClearingStop(true)
-    setActionError(null)
+    setSlotActionError(targetSlotKey, null)
     try {
       let snapshot: BrowserSessionSnapshot | undefined
       if (browserBridge?.readSessionSnapshot) {
         try {
-          const lease = leasesRef.current[activeSlotKey] || activeSlot.partition
-          snapshot = await browserBridge.readSessionSnapshot(lease, activeDescriptor.allowedDomains)
+          const lease = leasesRef.current[targetSlotKey] || targetPartition
+          snapshot = await browserBridge.readSessionSnapshot(lease, targetAllowedDomains)
         } catch {
           snapshot = undefined
         }
       }
       if (apiClient.clearChannelStop) {
-        const res = await apiClient.clearChannelStop(activePlatform, {
+        const res = await apiClient.clearChannelStop(targetPlatform, {
           confirmVerified: true,
           snapshot,
-          ...(activeAccountId !== DEFAULT_ACCOUNT_SLOT_ID ? { accountId: activeAccountId } : {})
+          ...(targetAccountId !== DEFAULT_ACCOUNT_SLOT_ID ? { accountId: targetAccountId } : {})
         })
-        setSlotStatusMap((prev) => ({ ...prev, [activeSlotKey]: res.status }))
-        setAutoSyncHints((prev) => ({ ...prev, [activeSlotKey]: null }))
-        setRiskUnlockConfirmedBySlot((prev) => ({ ...prev, [activeSlotKey]: false }))
-        onChannelStatusChanged?.(res.status)
+        applyIncomingSlotStatuses([[targetSlotKey, res.status]], { notify: true })
+        setAutoSyncHints((prev) => ({ ...prev, [targetSlotKey]: null }))
+        setRiskUnlockConfirmedBySlot((prev) => ({ ...prev, [targetSlotKey]: false }))
       } else if (snapshot) {
         const nextStatus =
-          activeAccountId !== DEFAULT_ACCOUNT_SLOT_ID
-            ? await apiClient.syncChannelSnapshot(activePlatform, snapshot, activeAccountId)
-            : await apiClient.syncChannelSnapshot(activePlatform, snapshot)
-        setSlotStatusMap((prev) => ({ ...prev, [activeSlotKey]: nextStatus }))
-        onChannelStatusChanged?.(nextStatus)
+          targetAccountId !== DEFAULT_ACCOUNT_SLOT_ID
+            ? await apiClient.syncChannelSnapshot(targetPlatform, snapshot, targetAccountId)
+            : await apiClient.syncChannelSnapshot(targetPlatform, snapshot)
+        applyIncomingSlotStatuses([[targetSlotKey, nextStatus]], { notify: true })
       }
     } catch (err) {
-      setActionError((err as Error).message || '解除平台安全暂停失败，请确认官网账号状态后重试')
+      setSlotActionError(
+        targetSlotKey,
+        (err as Error).message || '解除平台安全暂停失败，请确认官网账号状态后重试'
+      )
     } finally {
       setClearingStop(false)
     }
@@ -1806,23 +1880,28 @@ export function ChannelBrowserTab({
 
   const handleResumeAfterIntervention = async () => {
     if (modeSwitching) return
+    const targetPlatform = activePlatform
+    const targetSlotKey = activeSlotKey
+    const targetAccountId = activeAccountId
+    const targetPartition = activeSlot.partition
+    const targetAllowedDomains = activeDescriptor.allowedDomains
     const isRiskIntervention =
       isRiskHoldBannerStatus(activeStatus) && !isAuthExpiredChannelStatus(activeStatus)
-    if (isRiskIntervention && !riskUnlockConfirmedBySlot[activeSlotKey]) {
-      setActionError('请先勾选确认您已在独立浏览器或官方 App 完成安全核验并等待冷却期。')
+    if (isRiskIntervention && !riskUnlockConfirmedBySlot[targetSlotKey]) {
+      setSlotActionError(
+        targetSlotKey,
+        '请先勾选确认您已在独立浏览器或官方 App 完成安全核验并等待冷却期。'
+      )
       return
     }
     setModeSwitching(true)
-    setActionError(null)
+    setSlotActionError(targetSlotKey, null)
     try {
       let snapshot: BrowserSessionSnapshot | undefined
       if (browserBridge?.readSessionSnapshot) {
         try {
-          const lease = leasesRef.current[activeSlotKey] || activeSlot.partition
-          snapshot = await browserBridge.readSessionSnapshot(
-            lease,
-            activeDescriptor.allowedDomains
-          )
+          const lease = leasesRef.current[targetSlotKey] || targetPartition
+          snapshot = await browserBridge.readSessionSnapshot(lease, targetAllowedDomains)
         } catch {
           snapshot = undefined
         }
@@ -1830,14 +1909,13 @@ export function ChannelBrowserTab({
       // Item #290 P1-2: For risk interventions (LIEPIN_REJECTED / LIEPIN_RISK_BLOCKED / etc.),
       // clear the hold/stop ONLY and enter the 15~30s post-clear cooldown without slamming `whoami` or immediately entering AI mode!
       if (isRiskIntervention && apiClient.clearChannelStop) {
-        const cleared = await apiClient.clearChannelStop(activePlatform, {
+        const cleared = await apiClient.clearChannelStop(targetPlatform, {
           confirmVerified: true,
           snapshot,
-          ...(activeAccountId !== DEFAULT_ACCOUNT_SLOT_ID ? { accountId: activeAccountId } : {})
+          ...(targetAccountId !== DEFAULT_ACCOUNT_SLOT_ID ? { accountId: targetAccountId } : {})
         })
-        setSlotStatusMap((prev) => ({ ...prev, [activeSlotKey]: cleared.status }))
-        setRiskUnlockConfirmedBySlot((prev) => ({ ...prev, [activeSlotKey]: false }))
-        onChannelStatusChanged?.(cleared.status)
+        applyIncomingSlotStatuses([[targetSlotKey, cleared.status]], { notify: true })
+        setRiskUnlockConfirmedBySlot((prev) => ({ ...prev, [targetSlotKey]: false }))
         return
       }
       const isStopPause =
@@ -1846,31 +1924,33 @@ export function ChannelBrowserTab({
           activeStatus?.interventionCode || ''
         )
       if (isStopPause && apiClient.clearChannelStop) {
-        await apiClient.clearChannelStop(activePlatform, {
+        await apiClient.clearChannelStop(targetPlatform, {
           confirmVerified: true,
           snapshot,
-          ...(activeAccountId !== DEFAULT_ACCOUNT_SLOT_ID ? { accountId: activeAccountId } : {})
+          ...(targetAccountId !== DEFAULT_ACCOUNT_SLOT_ID ? { accountId: targetAccountId } : {})
         })
       } else if (snapshot) {
-        if (activeAccountId !== DEFAULT_ACCOUNT_SLOT_ID) {
-          await apiClient.syncChannelSnapshot(activePlatform, snapshot, activeAccountId)
+        if (targetAccountId !== DEFAULT_ACCOUNT_SLOT_ID) {
+          await apiClient.syncChannelSnapshot(targetPlatform, snapshot, targetAccountId)
         } else {
-          await apiClient.syncChannelSnapshot(activePlatform, snapshot)
+          await apiClient.syncChannelSnapshot(targetPlatform, snapshot)
         }
       }
       const nextStatus =
-        activeAccountId !== DEFAULT_ACCOUNT_SLOT_ID
+        targetAccountId !== DEFAULT_ACCOUNT_SLOT_ID
           ? await apiClient.switchChannelMode(
-              activePlatform,
+              targetPlatform,
               'resume_after_intervention',
               undefined,
-              activeAccountId
+              targetAccountId
             )
-          : await apiClient.switchChannelMode(activePlatform, 'resume_after_intervention')
-      setSlotStatusMap((prev) => ({ ...prev, [activeSlotKey]: nextStatus }))
-      onChannelStatusChanged?.(nextStatus)
+          : await apiClient.switchChannelMode(targetPlatform, 'resume_after_intervention')
+      applyIncomingSlotStatuses([[targetSlotKey, nextStatus]], { notify: true })
     } catch (err) {
-      setActionError((err as Error).message || '恢复 AI 托管失败，请确认已完成安全验证或重登')
+      setSlotActionError(
+        targetSlotKey,
+        (err as Error).message || '恢复 AI 托管失败，请确认已完成安全验证或重登'
+      )
     } finally {
       setModeSwitching(false)
     }

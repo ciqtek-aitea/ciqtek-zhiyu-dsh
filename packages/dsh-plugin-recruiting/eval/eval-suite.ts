@@ -118,7 +118,8 @@ async function runE01(): Promise<EvalCaseResult> {
     })
     const coordinator = new ChannelSessionCoordinator({
       sleep: async () => undefined,
-      liepinSessionPath: path.join(ws, 'liepin.json')
+      liepinSessionPath: path.join(ws, 'liepin.json'),
+      platformStateRoot: path.join(ws, 'state')
     })
     const registry = createRecruitingToolRegistry({ cliRunner, coordinator, configStore })
 
@@ -214,7 +215,8 @@ async function runE02(): Promise<EvalCaseResult> {
     })
     const coordinator = new ChannelSessionCoordinator({
       sleep: async () => undefined,
-      liepinSessionPath: path.join(ws, 'liepin.json')
+      liepinSessionPath: path.join(ws, 'liepin.json'),
+      platformStateRoot: path.join(ws, 'state')
     })
     const registry = createRecruitingToolRegistry({ cliRunner, coordinator, configStore })
 
@@ -447,6 +449,7 @@ async function runE03(): Promise<EvalCaseResult> {
     const coordinator = new ChannelSessionCoordinator({
       sleep: async () => undefined,
       liepinSessionPath: sessionPath,
+      platformStateRoot: path.join(ws, 'state'),
       hrWorkspace: ws,
       officialViewController: {
         setOfficialViewLocked: (_platform, locked) => lockTransitions.push(locked),
@@ -549,7 +552,8 @@ async function runE04(): Promise<EvalCaseResult> {
     })
     const coordinator = new ChannelSessionCoordinator({
       sleep: async () => undefined,
-      liepinSessionPath: path.join(ws, 'liepin.json')
+      liepinSessionPath: path.join(ws, 'liepin.json'),
+      platformStateRoot: path.join(ws, 'state')
     })
     const registry = createRecruitingToolRegistry({ cliRunner, coordinator, configStore })
 
@@ -630,6 +634,7 @@ async function runE05(): Promise<EvalCaseResult> {
     const coordinator = new ChannelSessionCoordinator({
       sleep: async () => undefined,
       liepinSessionPath: path.join(ws, 'liepin.json'),
+      platformStateRoot: path.join(ws, 'state'),
       protocolClients: {
         liepin: cliRunner
       }
@@ -835,6 +840,7 @@ async function runE06(): Promise<EvalCaseResult> {
     const coordinator = new ChannelSessionCoordinator({
       sleep: async () => undefined,
       liepinSessionPath: path.join(ws, 'sessions', 'liepin.json'),
+      platformStateRoot: path.join(ws, 'state'),
       hrWorkspace: ws,
       officialViewController: {
         setOfficialViewLocked: (_p, locked) => {
@@ -1433,6 +1439,7 @@ async function runE10(): Promise<EvalCaseResult> {
     const coordinator = new ChannelSessionCoordinator({
       sleep: async () => undefined,
       liepinSessionPath: path.join(ws, 'sessions', 'liepin.json'),
+      platformStateRoot: path.join(ws, 'state'),
       hrWorkspace: ws,
       protocolClients: { liepin: cliRunner }
     })
