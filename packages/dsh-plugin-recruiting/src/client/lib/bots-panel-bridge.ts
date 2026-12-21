@@ -61,13 +61,21 @@ export const BOTS_CALIBRATION_TILE_ATTR = 'data-dsh-bots-recruiting-calibration-
 
 /**
  * Monotonic version guard preventing stale out-of-order HTTP poll responses
- * from overwriting a newer SSE / recovery channel status (e.g. overwriting green back to red).
+ * from overwriting a newer SSE / recovery channel status (e.g. overwriting green back to red),
+ * while resetting cleanly whenever `serverInstanceId` changes across host restarts (P1-06).
  */
 export function shouldAcceptSlotStatus(
   prev: ChannelSessionStatus | undefined,
   incoming: ChannelSessionStatus
 ): boolean {
   if (!prev) return true
+  if (
+    prev.serverInstanceId &&
+    incoming.serverInstanceId &&
+    prev.serverInstanceId !== incoming.serverInstanceId
+  ) {
+    return true
+  }
   if (typeof prev.statusVersion === 'number' && typeof incoming.statusVersion === 'number') {
     return incoming.statusVersion >= prev.statusVersion
   }
@@ -78,6 +86,163 @@ export function shouldAcceptSlotStatus(
       return incomingMs >= prevMs
     }
   }
+  return true
+}
+
+export interface ChannelSlotCacheState {
+  serverInstanceId: string | null
+  lastSnapshotSeq: number
+  statusesByPlatform: Map<PlatformId, Map<string, ChannelSessionStatus>>
+  deletedSlotKeys: Set<string>
+  /** Server instance IDs superseded by a host restart — stale events/responses from these are rejected! */
+  retiredServerInstanceIds: Set<string>
+}
+
+export function createChannelSlotCacheState(): ChannelSlotCacheState {
+  return {
+    serverInstanceId: null,
+    lastSnapshotSeq: 0,
+    statusesByPlatform: new Map<PlatformId, Map<string, ChannelSessionStatus>>(),
+    deletedSlotKeys: new Set<string>(),
+    retiredServerInstanceIds: new Set<string>()
+  }
+}
+
+/**
+ * Authoritatively reconciles a full `GET /api/recruiting/channels` snapshot against client cache:
+ * - Detects host restarts via `serverInstanceId` and rebuilds from scratch (avoiding stuck statusVersion).
+ * - Rejects out-of-order older `snapshotSeq` responses within the same server instance.
+ * - Prunes deleted slots so removed secondary accounts never leave stale red dots behind.
+ */
+export function applyChannelsSnapshotToCache(
+  cache: ChannelSlotCacheState,
+  snapshot: {
+    list: readonly ChannelSessionStatus[]
+    serverInstanceId?: string
+    snapshotSeq?: number
+  }
+): { applied: boolean; touchedPlatforms: PlatformId[] } {
+  const incomingInstance =
+    typeof snapshot.serverInstanceId === 'string' && snapshot.serverInstanceId.trim()
+      ? snapshot.serverInstanceId.trim()
+      : snapshot.list.find((s) => typeof s.serverInstanceId === 'string' && s.serverInstanceId.trim())
+          ?.serverInstanceId ?? null
+  const incomingSeq =
+    typeof snapshot.snapshotSeq === 'number' && Number.isFinite(snapshot.snapshotSeq)
+      ? snapshot.snapshotSeq
+      : null
+
+  if (incomingInstance && cache.retiredServerInstanceIds.has(incomingInstance)) {
+    return { applied: false, touchedPlatforms: [] }
+  }
+  const isNewInstance = Boolean(
+    incomingInstance && cache.serverInstanceId && incomingInstance !== cache.serverInstanceId
+  )
+  if (isNewInstance) {
+    if (cache.serverInstanceId) {
+      cache.retiredServerInstanceIds.add(cache.serverInstanceId)
+    }
+    cache.serverInstanceId = incomingInstance
+    cache.lastSnapshotSeq = incomingSeq ?? 0
+    cache.statusesByPlatform.clear()
+    cache.deletedSlotKeys.clear()
+  } else {
+    if (incomingInstance && !cache.serverInstanceId) {
+      cache.serverInstanceId = incomingInstance
+    }
+    if (incomingSeq !== null) {
+      if (incomingSeq < cache.lastSnapshotSeq) {
+        return { applied: false, touchedPlatforms: [] }
+      }
+      cache.lastSnapshotSeq = incomingSeq
+    }
+  }
+
+  const prevPlatforms = new Set<PlatformId>(cache.statusesByPlatform.keys())
+  const nextByPlatform = new Map<PlatformId, Map<string, ChannelSessionStatus>>()
+  const presentKeys = new Set<string>()
+
+  for (const st of snapshot.list) {
+    const slotId = st.slotId ?? 'default'
+    const compositeKey = `${st.platform}:${slotId}`
+    presentKeys.add(compositeKey)
+    cache.deletedSlotKeys.delete(compositeKey)
+
+    let nextPlat = nextByPlatform.get(st.platform)
+    if (!nextPlat) {
+      nextPlat = new Map<string, ChannelSessionStatus>()
+      nextByPlatform.set(st.platform, nextPlat)
+    }
+    const prevSt = isNewInstance
+      ? undefined
+      : cache.statusesByPlatform.get(st.platform)?.get(slotId)
+    if (prevSt && !shouldAcceptSlotStatus(prevSt, st)) {
+      nextPlat.set(slotId, prevSt)
+    } else {
+      nextPlat.set(slotId, st)
+    }
+  }
+
+  // Record any previously-known slots absent from this authoritative full snapshot as deleted
+  for (const [plat, oldMap] of cache.statusesByPlatform.entries()) {
+    for (const slotId of oldMap.keys()) {
+      const compositeKey = `${plat}:${slotId}`
+      if (!presentKeys.has(compositeKey)) {
+        cache.deletedSlotKeys.add(compositeKey)
+      }
+    }
+  }
+
+  cache.statusesByPlatform.clear()
+  for (const [plat, perPlat] of nextByPlatform.entries()) {
+    cache.statusesByPlatform.set(plat, perPlat)
+    prevPlatforms.add(plat)
+  }
+
+  return { applied: true, touchedPlatforms: [...prevPlatforms] }
+}
+
+/**
+ * Applies an incremental SSE channel status update to the client slot cache, honoring
+ * `serverInstanceId` resets, monotonic `statusVersion`, and deleted-slot tombstones.
+ */
+export function applyChannelStatusEventToCache(
+  cache: ChannelSlotCacheState,
+  st: ChannelSessionStatus
+): boolean {
+  const incomingInstance =
+    typeof st.serverInstanceId === 'string' && st.serverInstanceId.trim()
+      ? st.serverInstanceId.trim()
+      : null
+  if (incomingInstance && cache.retiredServerInstanceIds.has(incomingInstance)) {
+    return false
+  }
+  if (incomingInstance && cache.serverInstanceId && incomingInstance !== cache.serverInstanceId) {
+    cache.retiredServerInstanceIds.add(cache.serverInstanceId)
+    cache.serverInstanceId = incomingInstance
+    cache.lastSnapshotSeq = 0
+    cache.statusesByPlatform.clear()
+    cache.deletedSlotKeys.clear()
+  } else if (incomingInstance && !cache.serverInstanceId) {
+    cache.serverInstanceId = incomingInstance
+  }
+
+  const slotId = st.slotId ?? 'default'
+  const compositeKey = `${st.platform}:${slotId}`
+  if (cache.deletedSlotKeys.has(compositeKey)) {
+    return false
+  }
+
+  let perPlat = cache.statusesByPlatform.get(st.platform)
+  if (!perPlat) {
+    perPlat = new Map<string, ChannelSessionStatus>()
+    cache.statusesByPlatform.set(st.platform, perPlat)
+  }
+  const prevSt = perPlat.get(slotId)
+  if (!shouldAcceptSlotStatus(prevSt, st)) {
+    return false
+  }
+  perPlat.set(slotId, st)
   return true
 }
 export const BOTS_CALIBRATION_PANE_ATTR = 'data-dsh-bots-recruiting-calibration-pane'
@@ -1328,7 +1493,8 @@ export function installBotsPanelCalibrationBridge(
   let zhiyuAuthenticated: boolean | null = null
   let disabledPlatformsList: PlatformId[] = []
   const channelTones = new Map<PlatformId, PlatformDotTone>()
-  const channelSlotStatuses = new Map<PlatformId, Map<string, ChannelSessionStatus>>()
+  const channelSlotCache = createChannelSlotCacheState()
+  const channelSlotStatuses = channelSlotCache.statusesByPlatform
   let pollTimer: ReturnType<typeof setInterval> | null = null
   let sseSource: EventSource | null = null
 
@@ -2824,33 +2990,30 @@ export function installBotsPanelCalibrationBridge(
               Array.isArray(res.slotStatuses) && res.slotStatuses.length > 0
                 ? res.slotStatuses
                 : (res.statuses ?? [])
-            const grouped = new Map<PlatformId, Map<string, ChannelSessionStatus>>()
-            for (const st of list) {
-              let perPlat = grouped.get(st.platform)
-              if (!perPlat) {
-                const existingPlat = channelSlotStatuses.get(st.platform)
-                perPlat = existingPlat ? new Map<string, ChannelSessionStatus>(existingPlat) : new Map<string, ChannelSessionStatus>()
-                grouped.set(st.platform, perPlat)
+            const appliedRes = applyChannelsSnapshotToCache(channelSlotCache, {
+              list,
+              serverInstanceId: res.serverInstanceId,
+              snapshotSeq: res.snapshotSeq
+            })
+            if (appliedRes.applied) {
+              const unresolvedBlockers = [...activeBlockers.values()].filter((b) => !b.resolvedAt)
+              for (const plat of appliedRes.touchedPlatforms) {
+                const perPlat = channelSlotStatuses.get(plat)
+                if (!perPlat || perPlat.size === 0) {
+                  channelTones.delete(plat)
+                } else {
+                  channelTones.set(
+                    plat,
+                    resolveAggregatedPlatformDotTone(
+                      [...perPlat.values()],
+                      unresolvedBlockers.filter((b) => b.platform === plat)
+                    )
+                  )
+                }
               }
-              const slotId = st.slotId ?? 'default'
-              const prevSt = perPlat.get(slotId)
-              if (shouldAcceptSlotStatus(prevSt, st)) {
-                perPlat.set(slotId, st)
-              }
+              guideLoggedInPlatformCount = computeLoggedInPlatformCountFromCache()
+              guideReadinessLoaded = true
             }
-            const unresolvedBlockers = [...activeBlockers.values()].filter((b) => !b.resolvedAt)
-            for (const [plat, perPlat] of grouped.entries()) {
-              channelSlotStatuses.set(plat, perPlat)
-              channelTones.set(
-                plat,
-                resolveAggregatedPlatformDotTone(
-                  [...perPlat.values()],
-                  unresolvedBlockers.filter((b) => b.platform === plat)
-                )
-              )
-            }
-            guideLoggedInPlatformCount = computeLoggedInPlatformCountFromCache()
-            guideReadinessLoaded = true
           })
           .catch(() => undefined)
       )
@@ -3630,23 +3793,19 @@ export function installBotsPanelCalibrationBridge(
           renderBadgeAndDots()
         },
         onChannelStatusChanged: (st) => {
-          let perPlat = channelSlotStatuses.get(st.platform)
-          if (!perPlat) {
-            perPlat = new Map<string, ChannelSessionStatus>()
-            channelSlotStatuses.set(st.platform, perPlat)
-          }
-          const slotId = st.slotId ?? 'default'
-          const prevSt = perPlat.get(slotId)
-          if (!shouldAcceptSlotStatus(prevSt, st)) {
+          if (!applyChannelStatusEventToCache(channelSlotCache, st)) {
             return
           }
-          perPlat.set(slotId, st)
+          const perPlat = channelSlotStatuses.get(st.platform)
           const unresolvedForPlatform = [...activeBlockers.values()].filter(
             (b) => !b.resolvedAt && b.platform === st.platform
           )
           channelTones.set(
             st.platform,
-            resolveAggregatedPlatformDotTone([...perPlat.values()], unresolvedForPlatform)
+            resolveAggregatedPlatformDotTone(
+              perPlat ? [...perPlat.values()] : [st],
+              unresolvedForPlatform
+            )
           )
           guideLoggedInPlatformCount = computeLoggedInPlatformCountFromCache()
           guideReadinessLoaded = true

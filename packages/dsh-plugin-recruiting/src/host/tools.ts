@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
+import { randomUUID } from 'node:crypto'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import { z } from 'zod'
@@ -133,6 +134,7 @@ import {
 } from './services/job-prompt-store.js'
 import {
   buildOutboundMessagePolicyBlockedCliResult,
+  inspectSingleResumePayloadValidity,
   loadOptionalZhilianJobRoleKeyMap,
   sanitizeZhilianSearchKeyword,
   type CliExecutionResult,
@@ -244,6 +246,8 @@ export interface RecruitingToolsDependencies {
   calibrationManageService?: CalibrationManageService
   zhiyuQueryService?: ZhiyuQueryService
   beisenMavensPhoneService?: BeisenMavensPhoneService
+  /** Optional override for Zhilian online PDF export soft timeout (default 45s; test hook). */
+  onlineExportSoftTimeoutMs?: number
 }
 
 const optionalAccountField = z.string().trim().min(1).max(80).optional()
@@ -600,6 +604,20 @@ export interface ChannelAccountsToolResult {
     syncedJobCount: number
   }>
   count: number
+  activeSchedules?: Array<{
+    scheduleId: string
+    title: string
+    kind: string
+    status: string
+    botId: string | null
+    botHandle: string | null
+    platform: PlatformId | null
+    accountId?: string | null
+    sessionId: string | null
+    nextScheduledAt?: string | null
+    lastDeliveredAt: string | null
+    promptPreview?: string | null
+  }>
 }
 
 export const channelAccountsInputSchema = z
@@ -699,6 +717,8 @@ export const channelRecommendInputSchema = z.object({
   startPage: z.number().int().min(1).max(1000).optional(),
   pageNo: z.number().int().min(0).max(1000).optional(),
   resume: z.boolean().optional(),
+  /** Zero-based local batch offset to evaluate remaining unshown fresh cards without another network call. */
+  localOffset: z.number().int().min(0).max(5000).optional(),
   input: optionalJsonObjectField,
   extraInput: optionalJsonObjectField
 })
@@ -715,6 +735,8 @@ export const channelSearchInputSchema = z
     startPage: z.number().int().min(1).max(1000).optional(),
     pageNo: z.number().int().min(0).max(1000).optional(),
     resume: z.boolean().optional(),
+    /** Zero-based local batch offset to evaluate remaining unshown fresh cards without another network call. */
+    localOffset: z.number().int().min(0).max(5000).optional(),
     schemaOnly: z.boolean().optional()
   })
   .refine(
@@ -1015,10 +1037,13 @@ export interface JobPromptGetToolResult {
   count: number
   totalConfiguredCount?: number
   availableJobs?: Array<{
+    jobKey: string
     jobId: string
     jobTitle: string
     platform: JobPromptPlatform
     accountId?: string
+    version?: number
+    calibrationStatus?: string
   }>
   effectivePlatform?: JobPromptPlatform
   resolvedAccountId?: string
@@ -2172,24 +2197,97 @@ export function createRecruitingToolRegistry(
     zhiyuQueryService
   } = deps
 
-  // Item #251 + Item #332: Zhilian official PDF export state (strictly on-demand / candidate-replied / download;
-  // NEVER auto-triggered on cold greet; daily cap lowered to 15/day and persisted to disk so DSH restarts never reset it)
-  const ZHILIAN_EXPORT_PENDING_TTL_MS = 5 * 60 * 1000
-  const zhilianInFlightExports = new Map<string, Promise<void>>()
-  const zhilianExportPendingByKey = new Map<
-    string,
-    {
-      state: 'in_flight' | 'accepted_pending_fetch'
-      updatedAtMs: number
-      jobNumber: string
-      resumeNumber: string
-    }
-  >()
+  // Item #251 + Item #332 + Item #530 P0-06: Zhilian official PDF export state machine
+  // - Atomically reserves per-(accountScope, canonicalUid) lock & quota slot BEFORE any async call
+  // - Tracks unified requestId, taskId, AbortController, and background late-arrival settlement
+  // - NEVER drops late-arriving PDF or duplicates export creation after 45s soft timeout (even >301s later)
+  // - Only allows re-creating a fresh export task after a definitive failure (`status === 'failed'`)
+  const effectiveOnlineExportSoftTimeoutMs =
+    typeof deps.onlineExportSoftTimeoutMs === 'number' &&
+    Number.isFinite(deps.onlineExportSoftTimeoutMs) &&
+    deps.onlineExportSoftTimeoutMs > 0
+      ? deps.onlineExportSoftTimeoutMs
+      : POST_DOWNLOAD_HYDRATION_TIMEOUT_MS
+  interface ZhilianOnlineExportTaskState {
+    requestId: string
+    taskId: string | null
+    status: 'pending' | 'accepted' | 'completed' | 'failed'
+    accountScope: string
+    canonicalUid: string
+    jobNumber: string
+    resumeNumber: string
+    quotaReserved: boolean
+    quotaCommitted: boolean
+    dispatched: boolean
+    createdAtMs: number
+    updatedAtMs: number
+    abortController: AbortController
+    inFlightPromise: Promise<void> | null
+    sha256?: string | null
+    containsContactInfo?: boolean | null
+    lastErrorCode?: string | null
+  }
+  const zhilianExportTasksByKey = new Map<string, ZhilianOnlineExportTaskState>()
+  const zhilianReservedQuotaByAccount = new Map<string, number>()
+  const releaseReservedExportQuota = (task: ZhilianOnlineExportTaskState): void => {
+    if (!task.quotaReserved) return
+    task.quotaReserved = false
+    const cur = zhilianReservedQuotaByAccount.get(task.accountScope) ?? 0
+    if (cur <= 1) zhilianReservedQuotaByAccount.delete(task.accountScope)
+    else zhilianReservedQuotaByAccount.set(task.accountScope, cur - 1)
+  }
+  const extractExportTaskId = (data: unknown): string | null => {
+    const obj = asPlainObject(data)
+    if (!obj) return null
+    const nested = asPlainObject(obj.task) ?? asPlainObject(obj.data) ?? asPlainObject(obj.exportTask)
+    const raw =
+      obj.taskId ??
+      obj.exportTaskId ??
+      nested?.taskId ??
+      nested?.exportTaskId ??
+      null
+    if (typeof raw === 'string' && raw.trim()) return raw.trim()
+    if (typeof raw === 'number' && Number.isFinite(raw)) return String(raw)
+    return null
+  }
   const isValidZhilianResumeNumber = (value: unknown): string | undefined => {
     if (typeof value !== 'string') return undefined
     const trimmed = value.trim()
     if (!trimmed || /^\d+$/.test(trimmed)) return undefined
     return trimmed
+  }
+  // P0-08: Bounded in-memory local sourcing batch cache enabling zero-network `localOffset`
+  // continuation over unshown fresh cards from the latest fetched page (e.g. 147 fresh -> 7 shown -> 140 unshown).
+  interface CachedSourcingBatch {
+    rawData: Record<string, unknown>
+    streamKey: string
+    plannedStreams?: string[]
+    savedAtMs: number
+  }
+  const MAX_SOURCING_BATCH_CACHE = 40
+  const sourcingBatchCache = new Map<string, CachedSourcingBatch>()
+  const setCachedSourcingBatch = (cacheKey: string, entry: CachedSourcingBatch): void => {
+    if (sourcingBatchCache.has(cacheKey)) {
+      sourcingBatchCache.delete(cacheKey)
+    }
+    sourcingBatchCache.set(cacheKey, entry)
+    while (sourcingBatchCache.size > MAX_SOURCING_BATCH_CACHE) {
+      const oldest = sourcingBatchCache.keys().next().value
+      if (!oldest) break
+      sourcingBatchCache.delete(oldest)
+    }
+  }
+  const withFreshCardsCompatAlias = <T extends Record<string, unknown>>(
+    payload: T,
+    freshCards: unknown
+  ): T => {
+    Object.defineProperty(payload, 'freshCards', {
+      value: freshCards,
+      enumerable: false,
+      configurable: true,
+      writable: true
+    })
+    return payload
   }
   const recordRoundEvent = (
     platform: PlatformId,
@@ -2221,6 +2319,9 @@ export function createRecruitingToolRegistry(
     attempted: boolean
     ok: boolean
     format: 'pdf'
+    status?: 'pending' | 'accepted' | 'completed' | 'failed' | 'skipped'
+    requestId?: string | null
+    taskId?: string | null
     sha256?: string | null
     containsContactInfo?: boolean | null
     skippedReason?: string
@@ -2242,15 +2343,28 @@ export function createRecruitingToolRegistry(
     resumeNumberHint?: string | null
     resumeLanguageHint?: string | number | null
     enterScene?: 'RECOMMEND_TAB' | 'IM_SESSION'
+    preferLiveRoute?: boolean
   }): Promise<ZhilianAutoExportResult> => {
     const { uid, resolved, displayLabel } = params
     if (typeof cliRunner.exportZhilianOnlineResume !== 'function') {
-      return { attempted: false, ok: false, format: 'pdf', skippedReason: 'cli_runner_unsupported' }
+      return {
+        attempted: false,
+        ok: false,
+        format: 'pdf',
+        status: 'skipped',
+        skippedReason: 'cli_runner_unsupported'
+      }
     }
 
     const dailyCap = resolveZhilianAutoExportDailyCap()
     if (dailyCap <= 0) {
-      return { attempted: false, ok: false, format: 'pdf', skippedReason: 'daily_auto_cap_disabled' }
+      return {
+        attempted: false,
+        ok: false,
+        format: 'pdf',
+        status: 'skipped',
+        skippedReason: 'daily_auto_cap_disabled'
+      }
     }
 
     const slotStatus = coordinator.getStatus(resolved.slot.slotKey)
@@ -2263,151 +2377,427 @@ export function createRecruitingToolRegistry(
         attempted: false,
         ok: false,
         format: 'pdf',
+        status: 'skipped',
         skippedReason: 'account_paused_or_intervention'
       }
     }
 
-    const effectivePool = talentPoolStore ?? new TalentPoolStore({ configStore })
-    const currentDetail = await effectivePool
-      .getTalentPoolCandidate(uid, 'zhilian')
-      .catch(() => null)
-    const canonicalUid = currentDetail?.profile.uid ?? uid
-
-    const existingExport = currentDetail?.profile.onlineResumeExport
-    if (
-      existingExport?.kind === 'platform_online_export' &&
-      existingExport.verified === true &&
-      existingExport.format === 'pdf'
-    ) {
-      return {
-        attempted: false,
-        ok: true,
-        format: 'pdf',
-        sha256: existingExport.sha256,
-        containsContactInfo: existingExport.containsContactInfo ?? null,
-        skippedReason: 'already_exported'
-      }
-    }
-
     const accountScope = resolved.accountId || 'default'
-    const currentDailyCount = await zhilianExportQuotaStore.getCount(accountScope)
-    if (currentDailyCount >= dailyCap) {
-      return {
-        attempted: false,
-        ok: false,
-        format: 'pdf',
-        skippedReason: 'daily_auto_cap_reached'
+    const prelimKey = `${accountScope}::${uid}`
+    const existingPrelim = zhilianExportTasksByKey.get(prelimKey)
+    if (existingPrelim) {
+      if (existingPrelim.status === 'completed') {
+        return {
+          attempted: false,
+          ok: true,
+          format: 'pdf',
+          status: 'completed',
+          requestId: existingPrelim.requestId,
+          taskId: existingPrelim.taskId,
+          sha256: existingPrelim.sha256 ?? null,
+          containsContactInfo: existingPrelim.containsContactInfo ?? null,
+          skippedReason: 'already_exported'
+        }
+      }
+      if (existingPrelim.status === 'pending' || existingPrelim.status === 'accepted') {
+        // If we have an accepted server taskId and no active in-flight poll, try fetching existing taskId
+        // without creating a duplicate export task!
+        if (
+          existingPrelim.status === 'accepted' &&
+          existingPrelim.taskId &&
+          !existingPrelim.inFlightPromise
+        ) {
+          const candidateWorkspaceDir = resolved.slot.workspaceDir || configStore.getHrWorkspace()
+          const runFetchExisting = () =>
+            cliRunner.exportZhilianOnlineResume({
+              jobNumber: existingPrelim.jobNumber,
+              resumeNumber: existingPrelim.resumeNumber,
+              resumeLanguage: params.resumeLanguageHint ?? '1',
+              enterScene: params.enterScene ?? 'RECOMMEND_TAB',
+              format: 'pdf',
+              requestId: existingPrelim.requestId,
+              taskId: existingPrelim.taskId,
+              workspaceDir: candidateWorkspaceDir
+            })
+          const fetchPromise =
+            typeof cliRunner.runWithAccountSlot === 'function'
+              ? cliRunner.runWithAccountSlot(resolved.slot, runFetchExisting)
+              : runFetchExisting()
+          try {
+            const fetchRes = await withSoftTimeout(
+              fetchPromise,
+              effectiveOnlineExportSoftTimeoutMs,
+              'ZHILIAN_ONLINE_EXPORT'
+            )
+            const exportedFile = fetchRes.ok ? extractExportedOnlineResumeFile(fetchRes.data) : null
+            if (fetchRes.ok && exportedFile) {
+              const effectivePool = talentPoolStore ?? new TalentPoolStore({ configStore })
+              const detailForSave = await effectivePool
+                .getTalentPoolCandidate(existingPrelim.canonicalUid, 'zhilian', accountScope)
+                .catch(() => null)
+              const resolvedExportPath = path.isAbsolute(exportedFile.localPath)
+                ? exportedFile.localPath
+                : path.resolve(candidateWorkspaceDir, exportedFile.localPath)
+              const extractedProbe = await extractLocalAttachmentText({
+                filePath: resolvedExportPath,
+                filename: exportedFile.filename ?? path.basename(resolvedExportPath),
+                mimeType: 'application/pdf',
+                maxChars: 16_000
+              }).catch(() => null)
+              const containsContactInfo = detectContactPresenceInText(extractedProbe?.text)
+              const latestResumeSha =
+                detailForSave?.originalResume?.responseSha256 ??
+                detailForSave?.profile.originalResumeSha256 ??
+                null
+              const savedExport = await effectivePool.archiveOnlineResumeExport({
+                platform: 'zhilian',
+                uid: existingPrelim.canonicalUid,
+                localPath: resolvedExportPath,
+                format: 'pdf',
+                source: 'zhilian_official_save_local',
+                filename: exportedFile.filename ?? path.basename(resolvedExportPath),
+                sourceResumeSha256: latestResumeSha,
+                containsContactInfo,
+                accountId: resolved.accountId,
+                accountLabel: displayLabel
+              })
+              if (!existingPrelim.quotaCommitted) {
+                await zhilianExportQuotaStore.increment(accountScope)
+                existingPrelim.quotaCommitted = true
+              }
+              releaseReservedExportQuota(existingPrelim)
+              existingPrelim.status = 'completed'
+              existingPrelim.updatedAtMs = Date.now()
+              existingPrelim.sha256 = savedExport.onlineResumeExport.sha256
+              existingPrelim.containsContactInfo =
+                savedExport.onlineResumeExport.containsContactInfo ?? null
+              captureBatchStore?.notifyExternalChange('zhilian')
+              return {
+                attempted: true,
+                ok: true,
+                format: 'pdf',
+                status: 'completed',
+                requestId: existingPrelim.requestId,
+                taskId: existingPrelim.taskId,
+                sha256: existingPrelim.sha256,
+                containsContactInfo: existingPrelim.containsContactInfo
+              }
+            }
+          } catch {
+            // Keep accepted state intact so we never create a duplicate export task
+          }
+        }
+        return {
+          attempted: false,
+          ok: false,
+          format: 'pdf',
+          status: existingPrelim.status,
+          requestId: existingPrelim.requestId,
+          taskId: existingPrelim.taskId
+        }
       }
     }
 
-    const flightKey = `${accountScope}::${canonicalUid}`
-    const existingPending = zhilianExportPendingByKey.get(flightKey)
-    if (
-      zhilianInFlightExports.has(flightKey) ||
-      (existingPending && Date.now() - existingPending.updatedAtMs < ZHILIAN_EXPORT_PENDING_TTL_MS)
-    ) {
-      return {
-        attempted: false,
-        ok: existingPending?.state === 'accepted_pending_fetch' ? false : true,
-        format: 'pdf',
-        skippedReason:
-          existingPending?.state === 'accepted_pending_fetch'
-            ? 'accepted_pending_fetch'
-            : 'already_in_flight'
-      }
-    }
-
-    const rawInp = params.rawInput ?? {}
-    const candObj = asPlainObject(rawInp.candidate)
-    const origVo = asPlainObject(currentDetail?.originalResume?.resumeDetailVo)
-    const origReqBody = asPlainObject(asPlainObject(origVo?.request)?.body)
-    const origRespData = asPlainObject(asPlainObject(origVo?.response)?.data)
-    const origRespCand = asPlainObject(origRespData?.candidate)
-    const origRespJob = asPlainObject(origRespData?.job)
-    const origRespResume = asPlainObject(origRespData?.resume)
-    const zlMeta = currentDetail?.profile.contactMeta?.zhilian
-    const candidateWorkspaceDir = resolved.slot.workspaceDir || configStore.getHrWorkspace()
-
-    let jobNumber =
-      readRawNonCompositeJobId(
-        params.jobKeyHint,
-        readFirstNonEmptyString(rawInp, ['jobNumber', 'jobId']),
-        readFirstNonEmptyString(candObj, ['jobNumber', 'jobId']),
-        readFirstNonEmptyString(origReqBody, ['jobNumber']),
-        readFirstNonEmptyString(origRespCand, ['jobNumber']),
-        readFirstNonEmptyString(origRespJob, ['jobNumber']),
-        zlMeta?.jobNumber,
-        currentDetail?.originalResume?.jobId,
-        currentDetail?.profile.contactMeta?.jobId,
-        currentDetail?.profile.latestJobKey
-      ) ?? undefined
-    let resumeNumber =
-      isValidZhilianResumeNumber(readFirstNonEmptyString(origReqBody, ['resumeNumber'])) ||
-      isValidZhilianResumeNumber(readFirstNonEmptyString(origRespResume, ['resumeNumber', 'number'])) ||
-      isValidZhilianResumeNumber(params.resumeNumberHint) ||
-      isValidZhilianResumeNumber(readFirstNonEmptyString(rawInp, ['resumeNumber'])) ||
-      isValidZhilianResumeNumber(readFirstNonEmptyString(candObj, ['resumeNumber'])) ||
-      isValidZhilianResumeNumber(zlMeta?.resumeNumber) ||
-      isValidZhilianResumeNumber(currentDetail?.originalResume?.resumeId) ||
-      isValidZhilianResumeNumber(currentDetail?.profile.resumeId) ||
-      isValidZhilianResumeNumber(currentDetail?.profile.candidateRef) ||
-      undefined
-    const rawLang =
-      params.resumeLanguageHint ??
-      rawInp.resumeLanguage ??
-      rawInp.language ??
-      candObj?.resumeLanguage ??
-      origReqBody?.resumeLanguage ??
-      origRespResume?.language ??
-      '1'
-    let resumeLanguage: string | number =
-      typeof rawLang === 'number' || (typeof rawLang === 'string' && rawLang.trim()) ? rawLang : '1'
-
-    if ((!jobNumber || !resumeNumber) && typeof cliRunner.lookupZhilianResumeRouteHint === 'function') {
-      const cached = await cliRunner
-        .lookupZhilianResumeRouteHint({
-          hints: [
-            canonicalUid,
-            uid,
-            params.resumeNumberHint,
-            zlMeta?.resumeNumber,
-            zlMeta?.userId,
-            currentDetail?.profile.candidateRef,
-            currentDetail?.profile.resumeId
-          ],
-          workspaceDir: candidateWorkspaceDir
-        })
-        .catch(() => null)
-      if (!jobNumber && cached?.jobNumber) jobNumber = cached.jobNumber
-      if (!resumeNumber) {
-        const cachedValidRn = isValidZhilianResumeNumber(cached?.resumeNumber)
-        if (cachedValidRn) resumeNumber = cachedValidRn
-      }
-      if (cached?.resumeLanguage) resumeLanguage = cached.resumeLanguage
-    }
-
-    if (!jobNumber || !resumeNumber) {
-      return {
-        attempted: false,
-        ok: false,
-        format: 'pdf',
-        skippedReason: 'missing_route_for_online_export'
-      }
-    }
-
-    let releaseFlight!: () => void
-    const flightPromise = new Promise<void>((resolve) => {
-      releaseFlight = resolve
-    })
-    zhilianInFlightExports.set(flightKey, flightPromise)
-    zhilianExportPendingByKey.set(flightKey, {
-      state: 'in_flight',
+    // P0-06: Atomically reserve BOTH the task lock AND a provisional quota slot SYNCHRONOUSLY
+    // BEFORE the first `await` so concurrent callers cannot double-enter or burst past dailyCap!
+    const taskAbort = new AbortController()
+    const taskState: ZhilianOnlineExportTaskState = {
+      requestId: `zl_exp_${randomUUID()}`,
+      taskId: null,
+      status: 'pending',
+      accountScope,
+      canonicalUid: uid,
+      jobNumber: '',
+      resumeNumber: '',
+      quotaReserved: true,
+      quotaCommitted: false,
+      dispatched: false,
+      createdAtMs: Date.now(),
       updatedAtMs: Date.now(),
-      jobNumber,
-      resumeNumber
-    })
-    let timedOutPending = false
+      abortController: taskAbort,
+      inFlightPromise: null
+    }
+    zhilianExportTasksByKey.set(prelimKey, taskState)
+    const reservedCountBefore = zhilianReservedQuotaByAccount.get(accountScope) ?? 0
+    zhilianReservedQuotaByAccount.set(accountScope, reservedCountBefore + 1)
+
+    const markTaskDefinitiveFailure = (errorCode: string, deleteEntry = false) => {
+      taskState.status = 'failed'
+      taskState.lastErrorCode = errorCode
+      taskState.updatedAtMs = Date.now()
+      releaseReservedExportQuota(taskState)
+      if (deleteEntry) {
+        if (zhilianExportTasksByKey.get(prelimKey) === taskState) {
+          zhilianExportTasksByKey.delete(prelimKey)
+        }
+        const canonicalKey = `${accountScope}::${taskState.canonicalUid}`
+        if (zhilianExportTasksByKey.get(canonicalKey) === taskState) {
+          zhilianExportTasksByKey.delete(canonicalKey)
+        }
+      }
+    }
+
+    let flightKey = prelimKey
     try {
+      const effectivePool = talentPoolStore ?? new TalentPoolStore({ configStore })
+      const currentDetail = await effectivePool
+        .getTalentPoolCandidate(uid, 'zhilian', accountScope)
+        .catch(() => null)
+      const canonicalUid = currentDetail?.profile.uid ?? uid
+      taskState.canonicalUid = canonicalUid
+      flightKey = `${accountScope}::${canonicalUid}`
+
+      if (flightKey !== prelimKey) {
+        const existingCanonical = zhilianExportTasksByKey.get(flightKey)
+        if (
+          existingCanonical &&
+          existingCanonical !== taskState &&
+          (existingCanonical.status === 'pending' ||
+            existingCanonical.status === 'accepted' ||
+            existingCanonical.status === 'completed')
+        ) {
+          markTaskDefinitiveFailure('DEDUP_CANONICAL_TASK', true)
+          return {
+            attempted: false,
+            ok: existingCanonical.status === 'completed',
+            format: 'pdf',
+            status: existingCanonical.status,
+            requestId: existingCanonical.requestId,
+            taskId: existingCanonical.taskId,
+            ...(existingCanonical.status === 'completed'
+              ? {
+                  sha256: existingCanonical.sha256 ?? null,
+                  containsContactInfo: existingCanonical.containsContactInfo ?? null,
+                  skippedReason: 'already_exported'
+                }
+              : {})
+          }
+        }
+        zhilianExportTasksByKey.set(flightKey, taskState)
+      }
+
+      const existingExport = currentDetail?.profile.onlineResumeExport
+      if (
+        existingExport?.kind === 'platform_online_export' &&
+        existingExport.verified === true &&
+        existingExport.format === 'pdf'
+      ) {
+        taskState.status = 'completed'
+        taskState.sha256 = existingExport.sha256
+        taskState.containsContactInfo = existingExport.containsContactInfo ?? null
+        releaseReservedExportQuota(taskState)
+        return {
+          attempted: false,
+          ok: true,
+          format: 'pdf',
+          status: 'completed',
+          sha256: existingExport.sha256,
+          containsContactInfo: existingExport.containsContactInfo ?? null,
+          skippedReason: 'already_exported'
+        }
+      }
+
+      const persistedDailyCount = await zhilianExportQuotaStore.getCount(accountScope)
+      // Include ALL other in-flight reservations (`reservedCountBefore`) so concurrent multi-candidate calls respect dailyCap!
+      if (persistedDailyCount + reservedCountBefore >= dailyCap) {
+        markTaskDefinitiveFailure('DAILY_AUTO_CAP_REACHED', true)
+        return {
+          attempted: false,
+          ok: false,
+          format: 'pdf',
+          status: 'skipped',
+          skippedReason: 'daily_auto_cap_reached'
+        }
+      }
+
+      const rawInp = params.rawInput ?? {}
+      const candObj = asPlainObject(rawInp.candidate)
+      const origVo = asPlainObject(currentDetail?.originalResume?.resumeDetailVo)
+      const origReqBody = asPlainObject(asPlainObject(origVo?.request)?.body)
+      const origRespData = asPlainObject(asPlainObject(origVo?.response)?.data)
+      const origRespCand = asPlainObject(origRespData?.candidate)
+      const origRespJob = asPlainObject(origRespData?.job)
+      const origRespResume = asPlainObject(origRespData?.resume)
+      const zlMeta = currentDetail?.profile.contactMeta?.zhilian
+      const candidateWorkspaceDir = resolved.slot.workspaceDir || configStore.getHrWorkspace()
+
+      let jobNumber =
+        readRawNonCompositeJobId(
+          params.jobKeyHint,
+          readFirstNonEmptyString(rawInp, ['jobNumber', 'jobId']),
+          readFirstNonEmptyString(candObj, ['jobNumber', 'jobId']),
+          readFirstNonEmptyString(origReqBody, ['jobNumber']),
+          readFirstNonEmptyString(origRespCand, ['jobNumber']),
+          readFirstNonEmptyString(origRespJob, ['jobNumber']),
+          zlMeta?.jobNumber,
+          currentDetail?.originalResume?.jobId,
+          currentDetail?.profile.contactMeta?.jobId,
+          currentDetail?.profile.latestJobKey
+        ) ?? undefined
+      const origReqJobNumber = readFirstNonEmptyString(origReqBody, ['jobNumber'])
+      const origReqMatchesJob = !jobNumber || !origReqJobNumber || origReqJobNumber === jobNumber
+      let resumeNumber =
+        (params.preferLiveRoute ? isValidZhilianResumeNumber(params.resumeNumberHint) : undefined) ||
+        (origReqMatchesJob
+          ? isValidZhilianResumeNumber(readFirstNonEmptyString(origReqBody, ['resumeNumber']))
+          : undefined) ||
+        (origReqMatchesJob
+          ? isValidZhilianResumeNumber(
+              readFirstNonEmptyString(origRespResume, ['resumeNumber', 'number'])
+            )
+          : undefined) ||
+        isValidZhilianResumeNumber(params.resumeNumberHint) ||
+        isValidZhilianResumeNumber(readFirstNonEmptyString(rawInp, ['resumeNumber'])) ||
+        isValidZhilianResumeNumber(readFirstNonEmptyString(candObj, ['resumeNumber'])) ||
+        isValidZhilianResumeNumber(zlMeta?.resumeNumber) ||
+        isValidZhilianResumeNumber(currentDetail?.originalResume?.resumeId) ||
+        isValidZhilianResumeNumber(currentDetail?.profile.resumeId) ||
+        isValidZhilianResumeNumber(currentDetail?.profile.candidateRef) ||
+        undefined
+      const rawLang =
+        params.resumeLanguageHint ??
+        rawInp.resumeLanguage ??
+        rawInp.language ??
+        candObj?.resumeLanguage ??
+        origReqBody?.resumeLanguage ??
+        origRespResume?.language ??
+        '1'
+      let resumeLanguage: string | number =
+        typeof rawLang === 'number' || (typeof rawLang === 'string' && rawLang.trim()) ? rawLang : '1'
+
+      if ((!jobNumber || !resumeNumber) && typeof cliRunner.lookupZhilianResumeRouteHint === 'function') {
+        const lookupRoute = () =>
+          cliRunner.lookupZhilianResumeRouteHint({
+            hints: [
+              canonicalUid,
+              uid,
+              params.resumeNumberHint,
+              zlMeta?.resumeNumber,
+              zlMeta?.userId,
+              currentDetail?.profile.candidateRef,
+              currentDetail?.profile.resumeId
+            ],
+            jobNumber: jobNumber ?? null,
+            workspaceDir: candidateWorkspaceDir
+          })
+        // P0-05: Execute route cache lookup INSIDE resolved.slot context so slot-2 reads slot-2 cache!
+        const cached = await (typeof cliRunner.runWithAccountSlot === 'function'
+          ? cliRunner.runWithAccountSlot(resolved.slot, lookupRoute)
+          : lookupRoute()
+        ).catch(() => null)
+        if (!jobNumber && cached?.jobNumber) jobNumber = cached.jobNumber
+        if (!resumeNumber) {
+          const cachedValidRn = isValidZhilianResumeNumber(cached?.resumeNumber)
+          if (cachedValidRn) resumeNumber = cachedValidRn
+        }
+        if (cached?.resumeLanguage) resumeLanguage = cached.resumeLanguage
+      }
+
+      if (!jobNumber || !resumeNumber) {
+        markTaskDefinitiveFailure('MISSING_ROUTE_FOR_ONLINE_EXPORT', true)
+        return {
+          attempted: false,
+          ok: false,
+          format: 'pdf',
+          status: 'skipped',
+          skippedReason: 'missing_route_for_online_export'
+        }
+      }
+
+      taskState.jobNumber = jobNumber
+      taskState.resumeNumber = resumeNumber
+      taskState.updatedAtMs = Date.now()
+
+      const settleExportResponse = async (
+        exportRes: CliExecutionResult<Record<string, unknown>>
+      ): Promise<ZhilianAutoExportResult> => {
+        const returnedTaskId = extractExportTaskId(exportRes.data)
+        if (returnedTaskId) {
+          taskState.taskId = returnedTaskId
+        }
+        const exportedFile = exportRes.ok ? extractExportedOnlineResumeFile(exportRes.data) : null
+        if (!exportRes.ok || !exportedFile) {
+          const errCode = exportRes.errorCode ?? 'ONLINE_EXPORT_FAILED'
+          const isPendingOrAcceptedOnServer = Boolean(
+            returnedTaskId &&
+              /PENDING|ACCEPTED|IN_PROGRESS|TIMEOUT/i.test(
+                `${errCode} ${String(asPlainObject(exportRes.data)?.status ?? '')}`
+              )
+          )
+          if (isPendingOrAcceptedOnServer) {
+            taskState.status = 'accepted'
+            taskState.updatedAtMs = Date.now()
+            return {
+              attempted: true,
+              ok: false,
+              format: 'pdf',
+              status: 'accepted',
+              requestId: taskState.requestId,
+              taskId: taskState.taskId,
+              errorCode: errCode
+            }
+          }
+          markTaskDefinitiveFailure(errCode, false)
+          return {
+            attempted: true,
+            ok: false,
+            format: 'pdf',
+            status: 'failed',
+            requestId: taskState.requestId,
+            taskId: taskState.taskId,
+            errorCode: errCode
+          }
+        }
+
+        const resolvedExportPath = path.isAbsolute(exportedFile.localPath)
+          ? exportedFile.localPath
+          : path.resolve(candidateWorkspaceDir, exportedFile.localPath)
+        const extractedProbe = await extractLocalAttachmentText({
+          filePath: resolvedExportPath,
+          filename: exportedFile.filename ?? path.basename(resolvedExportPath),
+          mimeType: 'application/pdf',
+          maxChars: 16_000
+        }).catch(() => null)
+        const containsContactInfo = detectContactPresenceInText(extractedProbe?.text)
+        const latestResumeSha =
+          currentDetail?.originalResume?.responseSha256 ??
+          currentDetail?.profile.originalResumeSha256 ??
+          null
+        const savedExport = await effectivePool.archiveOnlineResumeExport({
+          platform: 'zhilian',
+          uid: canonicalUid,
+          localPath: resolvedExportPath,
+          format: 'pdf',
+          source: 'zhilian_official_save_local',
+          filename: exportedFile.filename ?? path.basename(resolvedExportPath),
+          sourceResumeSha256: latestResumeSha,
+          containsContactInfo,
+          accountId: resolved.accountId,
+          accountLabel: displayLabel
+        })
+        if (!taskState.quotaCommitted) {
+          await zhilianExportQuotaStore.increment(accountScope)
+          taskState.quotaCommitted = true
+        }
+        releaseReservedExportQuota(taskState)
+        taskState.status = 'completed'
+        taskState.updatedAtMs = Date.now()
+        taskState.sha256 = savedExport.onlineResumeExport.sha256
+        taskState.containsContactInfo = savedExport.onlineResumeExport.containsContactInfo ?? null
+        captureBatchStore?.notifyExternalChange('zhilian')
+        return {
+          attempted: true,
+          ok: true,
+          format: 'pdf',
+          status: 'completed',
+          requestId: taskState.requestId,
+          taskId: taskState.taskId,
+          sha256: taskState.sha256,
+          containsContactInfo: taskState.containsContactInfo
+        }
+      }
+
+      taskState.dispatched = true
       const runExport = () =>
         cliRunner.exportZhilianOnlineResume({
           jobNumber: jobNumber!,
@@ -2415,88 +2805,105 @@ export function createRecruitingToolRegistry(
           resumeLanguage,
           enterScene: params.enterScene ?? 'RECOMMEND_TAB',
           format: 'pdf',
-          workspaceDir: candidateWorkspaceDir
+          requestId: taskState.requestId,
+          workspaceDir: candidateWorkspaceDir,
+          signal: taskAbort.signal
         })
       const rawExportPromise =
         typeof cliRunner.runWithAccountSlot === 'function'
           ? cliRunner.runWithAccountSlot(resolved.slot, runExport)
           : runExport()
-      const exportRes = await withSoftTimeout(
-        rawExportPromise,
-        POST_DOWNLOAD_HYDRATION_TIMEOUT_MS,
-        'ZHILIAN_ONLINE_EXPORT'
-      )
-      const exportedFile = exportRes.ok ? extractExportedOnlineResumeFile(exportRes.data) : null
-      if (!exportRes.ok || !exportedFile) {
+
+      // Attach background settlement handler so late-arriving responses after soft timeout are NEVER dropped!
+      const settledPromise = rawExportPromise
+        .then((res) => settleExportResponse(res))
+        .catch((err) => {
+          const errCode =
+            err && typeof err === 'object' && 'code' in err
+              ? String((err as { code?: unknown }).code || 'ONLINE_EXPORT_ERROR')
+              : 'ONLINE_EXPORT_ERROR'
+          markTaskDefinitiveFailure(errCode, false)
+          return {
+            attempted: true,
+            ok: false,
+            format: 'pdf' as const,
+            status: 'failed' as const,
+            requestId: taskState.requestId,
+            taskId: taskState.taskId,
+            errorCode: errCode
+          }
+        })
+        .finally(() => {
+          taskState.inFlightPromise = null
+        })
+      taskState.inFlightPromise = settledPromise.then(() => undefined)
+
+      try {
+        return await withSoftTimeout(
+          settledPromise,
+          effectiveOnlineExportSoftTimeoutMs,
+          'ZHILIAN_ONLINE_EXPORT'
+        )
+      } catch (timeoutErr) {
+        const errCode =
+          timeoutErr && typeof timeoutErr === 'object' && 'code' in timeoutErr
+            ? String((timeoutErr as { code?: unknown }).code || 'ONLINE_EXPORT_ERROR')
+            : 'ONLINE_EXPORT_ERROR'
+        if (errCode === 'ZHILIAN_ONLINE_EXPORT_TIMEOUT') {
+          if (!taskState.dispatched) {
+            taskAbort.abort()
+            markTaskDefinitiveFailure(errCode, true)
+            return {
+              attempted: true,
+              ok: false,
+              format: 'pdf',
+              status: 'failed',
+              requestId: taskState.requestId,
+              errorCode: errCode
+            }
+          }
+          // Dispatched task exceeded soft wait: KEEP task in `pending`/`accepted` state (NEVER unlock in finally!)
+          // while background settlement archives any late-arriving PDF and commits quota!
+          if (taskState.status === 'pending' && taskState.taskId) {
+            taskState.status = 'accepted'
+          }
+          taskState.updatedAtMs = Date.now()
+          return {
+            attempted: true,
+            ok: false,
+            format: 'pdf',
+            status: taskState.taskId ? 'accepted' : 'pending',
+            requestId: taskState.requestId,
+            taskId: taskState.taskId,
+            errorCode: errCode
+          }
+        }
+        markTaskDefinitiveFailure(errCode, false)
         return {
           attempted: true,
           ok: false,
           format: 'pdf',
-          errorCode: exportRes.errorCode ?? 'ONLINE_EXPORT_FAILED'
+          status: 'failed',
+          requestId: taskState.requestId,
+          taskId: taskState.taskId,
+          errorCode: errCode
         }
       }
-      const resolvedExportPath = path.isAbsolute(exportedFile.localPath)
-        ? exportedFile.localPath
-        : path.resolve(candidateWorkspaceDir, exportedFile.localPath)
-      const extractedProbe = await extractLocalAttachmentText({
-        filePath: resolvedExportPath,
-        filename: exportedFile.filename ?? path.basename(resolvedExportPath),
-        mimeType: 'application/pdf',
-        maxChars: 16_000
-      }).catch(() => null)
-      const containsContactInfo = detectContactPresenceInText(extractedProbe?.text)
-      const latestResumeSha =
-        currentDetail?.originalResume?.responseSha256 ??
-        currentDetail?.profile.originalResumeSha256 ??
-        null
-      const savedExport = await effectivePool.archiveOnlineResumeExport({
-        platform: 'zhilian',
-        uid: canonicalUid,
-        localPath: resolvedExportPath,
-        format: 'pdf',
-        source: 'zhilian_official_save_local',
-        filename: exportedFile.filename ?? path.basename(resolvedExportPath),
-        sourceResumeSha256: latestResumeSha,
-        containsContactInfo,
-        accountId: resolved.accountId,
-        accountLabel: displayLabel
-      })
-      await zhilianExportQuotaStore.increment(accountScope)
-      captureBatchStore?.notifyExternalChange('zhilian')
-      return {
-        attempted: true,
-        ok: true,
-        format: 'pdf',
-        sha256: savedExport.onlineResumeExport.sha256,
-        containsContactInfo: savedExport.onlineResumeExport.containsContactInfo ?? null
-      }
-    } catch (exportErr) {
+    } catch (outerErr) {
       const errCode =
-        exportErr && typeof exportErr === 'object' && 'code' in exportErr
-          ? String((exportErr as { code?: unknown }).code || 'ONLINE_EXPORT_ERROR')
+        outerErr && typeof outerErr === 'object' && 'code' in outerErr
+          ? String((outerErr as { code?: unknown }).code || 'ONLINE_EXPORT_ERROR')
           : 'ONLINE_EXPORT_ERROR'
-      if (errCode === 'ZHILIAN_ONLINE_EXPORT_TIMEOUT') {
-        timedOutPending = true
-        zhilianExportPendingByKey.set(flightKey, {
-          state: 'accepted_pending_fetch',
-          updatedAtMs: Date.now(),
-          jobNumber,
-          resumeNumber
-        })
-      }
+      markTaskDefinitiveFailure(errCode, !taskState.dispatched)
       return {
-        attempted: true,
+        attempted: taskState.dispatched,
         ok: false,
         format: 'pdf',
-        errorCode: errCode,
-        ...(timedOutPending ? { skippedReason: 'accepted_pending_fetch' } : {})
+        status: 'failed',
+        requestId: taskState.requestId,
+        taskId: taskState.taskId,
+        errorCode: errCode
       }
-    } finally {
-      zhilianInFlightExports.delete(flightKey)
-      if (!timedOutPending) {
-        zhilianExportPendingByKey.delete(flightKey)
-      }
-      releaseFlight()
     }
   }
   const jobPromptStore = deps.jobPromptStore ?? new JobPromptStore({ configStore })
@@ -3907,10 +4314,15 @@ export function createRecruitingToolRegistry(
           ...(!resolved.matched && input.includeAll !== true && configuredItems.length > 0
             ? {
                 availableJobs: configuredItems.map((j) => ({
+                  jobKey: j.jobKey,
                   jobId: j.jobId ?? '',
                   jobTitle: j.jobTitle,
                   platform: j.platform,
-                  ...(j.accountId ? { accountId: j.accountId } : {})
+                  ...(j.accountId ? { accountId: j.accountId } : {}),
+                  ...(typeof j.version === 'number' && Number.isFinite(j.version)
+                    ? { version: Math.trunc(j.version) }
+                    : {}),
+                  ...(j.calibrationStatus ? { calibrationStatus: j.calibrationStatus } : {})
                 }))
               }
             : {}),
@@ -4140,9 +4552,23 @@ export function createRecruitingToolRegistry(
         return formatAccountCliToolResult(inboxGuard.blockedResult, resolved)
       }
       const displayLabel = resolved.accountName || resolved.label
+      // P0-07: Deep-merge input.filters and extraInput.filters (`extraInput.filters` wins on same key,
+      // preserving all non-overlapping filters from both objects instead of clobbering!)
       const mergedRecommendInput =
         input.input || input.extraInput
-          ? { ...(input.input ?? {}), ...(input.extraInput ?? {}) }
+          ? (() => {
+              const baseObj = input.input ?? {}
+              const extraObj = input.extraInput ?? {}
+              const baseFilters = asPlainObject(baseObj.filters)
+              const extraFilters = asPlainObject(extraObj.filters)
+              return {
+                ...baseObj,
+                ...extraObj,
+                ...(baseFilters || extraFilters
+                  ? { filters: { ...(baseFilters ?? {}), ...(extraFilters ?? {}) } }
+                  : {})
+              }
+            })()
           : undefined
       const activity = captureBatchStore?.beginSourcingActivity({
         platform: input.platform,
@@ -4155,6 +4581,69 @@ export function createRecruitingToolRegistry(
         sourcingChannel: 'recommend'
       })
       try {
+        const recommendBatchCacheKey = `${input.platform}::${resolved.accountId}::recommend::${input.jobId}`
+        if (typeof input.localOffset === 'number' && input.localOffset > 0) {
+          const cachedBatch = sourcingBatchCache.get(recommendBatchCacheKey)
+          if (cachedBatch) {
+            const ledgerIndex = await inspectLocalCandidateLedger(
+              input.platform,
+              resolved.slot.workspaceDir,
+              effectiveTalentPoolStore,
+              resolved.accountId
+            )
+            const compact = await projectCompactSourcingOutput({
+              platform: input.platform,
+              mode: 'recommend',
+              rawData: cachedBatch.rawData,
+              workspaceDir: resolved.slot.workspaceDir,
+              ledgerIndex,
+              jobId: input.jobId,
+              localOffset: input.localOffset
+            })
+            const roundProgress = recordRoundEvent(input.platform, resolved.accountId, {
+              kind: 'sourcing_page',
+              streamKey: cachedBatch.streamKey,
+              freshCards: compact.freshCount,
+              visibleCards: compact.visibleCount,
+              unshownFreshCards: compact.unshownFreshCount,
+              exhausted: compact.hardExhausted === true,
+              localContinuation: true,
+              ...(cachedBatch.plannedStreams ? { plannedStreams: cachedBatch.plannedStreams } : {})
+            })
+            return formatAccountCliToolResult(
+              {
+                ok: true,
+                exitCode: 0,
+                category: 'success',
+                data: withFreshCardsCompatAlias(
+                  {
+                    ...compact,
+                    localBatchContinuation: true,
+                    roundProgress,
+                    progressBanner: roundProgress.progressBanner
+                  },
+                  compact.freshCards
+                ),
+                errorCode: null,
+                errorMessage: null,
+                rawStdout: '',
+                rawStderr: '',
+                signal: {
+                  exitCode: 0,
+                  category: 'success',
+                  kind: 'none',
+                  isRiskBlocked: false,
+                  isAuthLost: false,
+                  retryable: false,
+                  code: 'LOCAL_BATCH_CONTINUATION',
+                  chineseReason: '本地批次续评未展示新卡'
+                },
+                durationMs: 0
+              },
+              resolved
+            )
+          }
+        }
         const { result } = await runForResolvedAccount(
           'recruit_channel_recommend',
           input as unknown as Record<string, unknown>,
@@ -4185,7 +4674,7 @@ export function createRecruitingToolRegistry(
             input.platform,
             enrichedData,
             'recommend',
-            { jobKey: input.jobId, jobTitle: discoveredTitle }
+            { accountId: resolved.accountId, jobKey: input.jobId, jobTitle: discoveredTitle }
           )
           if (discoveredTitle) {
             captureBatchStore?.updateSourcingActivityMetadata({
@@ -4209,9 +4698,15 @@ export function createRecruitingToolRegistry(
             ledgerIndex,
             jobId: input.jobId
           })
+          const streamKey = `recommend:${input.jobId}`
+          setCachedSourcingBatch(recommendBatchCacheKey, {
+            rawData: rawObj,
+            streamKey,
+            savedAtMs: Date.now()
+          })
           const roundProgress = recordRoundEvent(input.platform, resolved.accountId, {
             kind: 'sourcing_page',
-            streamKey: `recommend:${input.jobId}`,
+            streamKey,
             freshCards: compact.freshCount,
             visibleCards: compact.visibleCount,
             unshownFreshCards: compact.unshownFreshCount,
@@ -4220,12 +4715,15 @@ export function createRecruitingToolRegistry(
           return formatAccountCliToolResult(
             {
               ...result,
-              data: {
-                ...compact,
-                roundProgress,
-                progressBanner: roundProgress.progressBanner,
-                ...(inboxGuard.warning ? { inboxGuardWarning: inboxGuard.warning } : {})
-              }
+              data: withFreshCardsCompatAlias(
+                {
+                  ...compact,
+                  roundProgress,
+                  progressBanner: roundProgress.progressBanner,
+                  ...(inboxGuard.warning ? { inboxGuardWarning: inboxGuard.warning } : {})
+                },
+                compact.freshCards
+              )
             },
             resolved
           )
@@ -4425,6 +4923,79 @@ export function createRecruitingToolRegistry(
               sourcingChannel: 'search'
             })
       try {
+        const preInputFiltersObj = asPlainObject(input.input?.filters)
+        const preRawSortVal = input.input?.sort ?? preInputFiltersObj?.sort ?? ''
+        const preSearchSort =
+          typeof preRawSortVal === 'object' && preRawSortVal !== null
+            ? String((preRawSortVal as Record<string, unknown>).type ?? '').trim()
+            : String(preRawSortVal ?? '').trim()
+        const preSearchKeyword =
+          input.keyword?.trim() ||
+          readFirstNonEmptyString(input.input, ['keyword', 'keywords', 'query', 'q']) ||
+          ''
+        const preSearchBatchCacheKey = `${input.platform}::${resolved.accountId}::search::${effectiveInputJobId ?? ''}::${preSearchKeyword}::${preSearchSort || 'default'}`
+        if (typeof input.localOffset === 'number' && input.localOffset > 0 && !input.schemaOnly) {
+          const cachedBatch = sourcingBatchCache.get(preSearchBatchCacheKey)
+          if (cachedBatch) {
+            const ledgerIndex = await inspectLocalCandidateLedger(
+              input.platform,
+              resolved.slot.workspaceDir,
+              effectiveTalentPoolStore,
+              resolved.accountId
+            )
+            const compact = await projectCompactSourcingOutput({
+              platform: input.platform,
+              mode: 'search',
+              rawData: cachedBatch.rawData,
+              workspaceDir: resolved.slot.workspaceDir,
+              ledgerIndex,
+              jobId: effectiveInputJobId || undefined,
+              localOffset: input.localOffset
+            })
+            const roundProgress = recordRoundEvent(input.platform, resolved.accountId, {
+              kind: 'sourcing_page',
+              streamKey: cachedBatch.streamKey,
+              freshCards: compact.freshCount,
+              visibleCards: compact.visibleCount,
+              unshownFreshCards: compact.unshownFreshCount,
+              exhausted: compact.hardExhausted === true,
+              localContinuation: true,
+              ...(cachedBatch.plannedStreams ? { plannedStreams: cachedBatch.plannedStreams } : {})
+            })
+            return formatAccountCliToolResult(
+              {
+                ok: true,
+                exitCode: 0,
+                category: 'success',
+                data: withFreshCardsCompatAlias(
+                  {
+                    ...compact,
+                    localBatchContinuation: true,
+                    roundProgress,
+                    progressBanner: roundProgress.progressBanner
+                  },
+                  compact.freshCards
+                ),
+                errorCode: null,
+                errorMessage: null,
+                rawStdout: '',
+                rawStderr: '',
+                signal: {
+                  exitCode: 0,
+                  category: 'success',
+                  kind: 'none',
+                  isRiskBlocked: false,
+                  isAuthLost: false,
+                  retryable: false,
+                  code: 'LOCAL_BATCH_CONTINUATION',
+                  chineseReason: '本地批次续评未展示新卡'
+                },
+                durationMs: 0
+              },
+              resolved
+            )
+          }
+        }
         const { result } = await runForResolvedAccount(
           'recruit_channel_search',
           input as unknown as Record<string, unknown>,
@@ -4472,7 +5043,7 @@ export function createRecruitingToolRegistry(
             input.platform,
             enrichedData,
             'search',
-            { jobKey: effectiveSearchJobId || null, jobTitle: discoveredTitle }
+            { accountId: resolved.accountId, jobKey: effectiveSearchJobId || null, jobTitle: discoveredTitle }
           )
           if (discoveredTitle) {
             captureBatchStore?.updateSourcingActivityMetadata({
@@ -4506,23 +5077,49 @@ export function createRecruitingToolRegistry(
             typeof rawSortVal === 'object' && rawSortVal !== null
               ? String((rawSortVal as Record<string, unknown>).type ?? '').trim()
               : String(rawSortVal ?? '').trim()
+          const streamKey = `search:${effectiveSearchJobId}:${effectiveSearchKeyword}:${effectiveSearchSort || 'default'}`
+          const plannedStreams: string[] = []
+          const compSort =
+            typeof compact.complementarySort === 'string' && compact.complementarySort.trim()
+              ? compact.complementarySort.trim()
+              : ''
+          if (compSort && compSort !== effectiveSearchSort) {
+            plannedStreams.push(
+              `search:${effectiveSearchJobId}:${effectiveSearchKeyword}:${compSort}`
+            )
+          }
+          const searchBatchKey = `${input.platform}::${resolved.accountId}::search::${effectiveSearchJobId}::${effectiveSearchKeyword}::${effectiveSearchSort || 'default'}`
+          const batchEntry: CachedSourcingBatch = {
+            rawData: rawObj,
+            streamKey,
+            ...(plannedStreams.length > 0 ? { plannedStreams } : {}),
+            savedAtMs: Date.now()
+          }
+          setCachedSourcingBatch(searchBatchKey, batchEntry)
+          if (preSearchBatchCacheKey !== searchBatchKey) {
+            setCachedSourcingBatch(preSearchBatchCacheKey, batchEntry)
+          }
           const roundProgress = recordRoundEvent(input.platform, resolved.accountId, {
             kind: 'sourcing_page',
-            streamKey: `search:${effectiveSearchJobId}:${effectiveSearchKeyword}:${effectiveSearchSort || 'default'}`,
+            streamKey,
             freshCards: compact.freshCount,
             visibleCards: compact.visibleCount,
             unshownFreshCards: compact.unshownFreshCount,
-            exhausted: compact.hardExhausted === true
+            exhausted: compact.hardExhausted === true,
+            ...(plannedStreams.length > 0 ? { plannedStreams } : {})
           })
           return formatAccountCliToolResult(
             {
               ...result,
-              data: {
-                ...compact,
-                roundProgress,
-                progressBanner: roundProgress.progressBanner,
-                ...(inboxGuard.warning ? { inboxGuardWarning: inboxGuard.warning } : {})
-              }
+              data: withFreshCardsCompatAlias(
+                {
+                  ...compact,
+                  roundProgress,
+                  progressBanner: roundProgress.progressBanner,
+                  ...(inboxGuard.warning ? { inboxGuardWarning: inboxGuard.warning } : {})
+                },
+                compact.freshCards
+              )
             },
             resolved
           )
@@ -4597,7 +5194,46 @@ export function createRecruitingToolRegistry(
             })
         )
         if (result.ok && result.data) {
-          const candidateRef =
+          // P0-10: Shared single-entity resume validity gate BEFORE counting `resume_read` or archiving
+          const resumeValidity = inspectSingleResumePayloadValidity(input.platform, result.data, {
+            execute: input.execute
+          })
+          if (!resumeValidity.valid && !resumeValidity.isPreview) {
+            const emptyErrCode = resumeValidity.reason || 'RESUME_BODY_EMPTY'
+            const emptyMsg =
+              '在线简历正文为空或仅含身份字段（无有效经历/正文内容），已阻止按成功归档与计入读取；请核对候选人凭证或刷新列表后重试。'
+            return formatAccountCliToolResult(
+              {
+                ...result,
+                ok: false,
+                exitCode: result.exitCode === 0 ? 2 : result.exitCode,
+                category: 'business_error',
+                errorCode: emptyErrCode,
+                errorMessage: emptyMsg,
+                signal: {
+                  ...result.signal,
+                  category: 'business_error',
+                  kind: 'business_error',
+                  isRiskBlocked: false,
+                  isAuthLost: false,
+                  retryable: false,
+                  code: emptyErrCode,
+                  chineseReason: emptyMsg
+                },
+                data: {
+                  ...(asPlainObject(result.data) ?? {}),
+                  emptyResumeBody: true,
+                  errorCode: emptyErrCode
+                }
+              },
+              resolved
+            )
+          }
+
+          // P0-04: Prefer the SINGLE verified/corrected candidate identity propagated by cliRunner
+          // over raw caller args so archiving & downstream context NEVER re-read dirty caller tokens!
+          const resolvedCandObj = asPlainObject(asPlainObject(result.data)?.resolvedCandidate)
+          const rawCandidateRef =
             input.candidateRef ??
             readFirstNonEmptyString(rawInp, ['candidateRef', 'securityId', 'resumeNumber']) ??
             readFirstNonEmptyString(asPlainObject(rawInp.candidate), [
@@ -4605,15 +5241,28 @@ export function createRecruitingToolRegistry(
               'securityId',
               'uid'
             ])
-          const uidHint =
+          const candidateRef =
+            readFirstNonEmptyString(resolvedCandObj, ['securityId', 'candidateRef']) ??
+            (input.platform === 'boss'
+              ? readFirstNonEmptyString(asPlainObject(result.data), ['securityId', 'candidateRef'])
+              : null) ??
+            rawCandidateRef
+          const rawUidHint =
             readFirstNonEmptyString(rawInp, ['uid', 'rawUid', 'userId']) ??
             readFirstNonEmptyString(asPlainObject(rawInp.candidate), ['uid', 'rawUid', 'geekId'])
+          const uidHint =
+            readFirstNonEmptyString(resolvedCandObj, ['uid', 'numericUid']) ?? rawUidHint
           const explicitChannel = normalizeSourcingChannel(
             rawInp.sourcingChannel ?? rawInp.context ?? rawInp.source
           )
           const resolvedSourcingChannel =
             explicitChannel ??
-            captureBatchStore?.lookupSourcingChannel(input.platform, uidHint, candidateRef) ??
+            captureBatchStore?.lookupSourcingChannelForSlot(
+              input.platform,
+              resolved.accountId,
+              uidHint,
+              candidateRef
+            ) ??
             null
           const bossResumeObjPre = asPlainObject(asPlainObject(result.data)?.resume)
           const bossGbiPre = asPlainObject(bossResumeObjPre?.geekBaseInfo)
@@ -4630,11 +5279,15 @@ export function createRecruitingToolRegistry(
                     securityId:
                       candidateRef && !/^\d+$/.test(candidateRef) ? candidateRef : null,
                     friendSource:
-                      typeof rawInp.friendSource === 'number'
-                        ? rawInp.friendSource
-                        : typeof rawInp.geekSource === 'number'
-                          ? rawInp.geekSource
-                          : null
+                      typeof resolvedCandObj?.friendSource === 'number'
+                        ? resolvedCandObj.friendSource
+                        : typeof resolvedCandObj?.geekSource === 'number'
+                          ? resolvedCandObj.geekSource
+                          : typeof rawInp.friendSource === 'number'
+                            ? rawInp.friendSource
+                            : typeof rawInp.geekSource === 'number'
+                              ? rawInp.geekSource
+                              : null
                   }
                 }
               : {}),
@@ -4654,36 +5307,45 @@ export function createRecruitingToolRegistry(
                 }
               : {})
           }
-          const archived = talentPoolStore
-            ? await talentPoolStore
-                .archiveOriginalResumeFromPayload(result.data, {
-                  platform: input.platform,
-                  accountId: resolved.accountId,
-                  accountLabel: displayLabel,
-                  uid: uidHint,
-                  candidateRef,
-                  requestId:
-                    input.requestId ??
-                    (typeof rawInp.requestId === 'string' ? rawInp.requestId : null),
-                  jobId: resolvedJobKey,
-                  jobTitle: resolvedJobTitleHint,
-                  sourcingChannel: resolvedSourcingChannel,
-                  contactMeta: resumeContactMeta
-                })
-                .catch(() => null)
-            : null
+          const archivedRaw =
+            !resumeValidity.isPreview && talentPoolStore
+              ? await talentPoolStore
+                  .archiveOriginalResumeFromPayload(result.data, {
+                    platform: input.platform,
+                    accountId: resolved.accountId,
+                    accountLabel: displayLabel,
+                    uid: uidHint,
+                    candidateRef,
+                    requestId:
+                      input.requestId ??
+                      (typeof rawInp.requestId === 'string' ? rawInp.requestId : null),
+                    jobId: resolvedJobKey,
+                    jobTitle: resolvedJobTitleHint,
+                    sourcingChannel: resolvedSourcingChannel,
+                    contactMeta: resumeContactMeta
+                  })
+                  .catch(() => null)
+              : null
+          // P0-10: Verify archive non-empty independently
+          const archived =
+            archivedRaw && archivedRaw.charCount > 0 && archivedRaw.fullText.trim().length > 0
+              ? archivedRaw
+              : null
 
+          let imOnlineResumeExport: ZhilianAutoExportResult | null = null
           if (archived && captureBatchStore) {
             const finalChannel =
               resolvedSourcingChannel ??
-              captureBatchStore.lookupSourcingChannel(
+              captureBatchStore.lookupSourcingChannelForSlot(
                 input.platform,
+                resolved.accountId,
                 archived.uid,
                 uidHint,
                 candidateRef
               )
-            const finalJobCtx = captureBatchStore.lookupCandidateJobContext(
+            const finalJobCtx = captureBatchStore.lookupCandidateJobContextForSlot(
               input.platform,
+              resolved.accountId,
               archived.uid,
               uidHint,
               candidateRef
@@ -4692,6 +5354,7 @@ export function createRecruitingToolRegistry(
             const finalJobTitle = resolvedJobTitleHint ?? finalJobCtx.jobTitle
             if (finalChannel || finalJobKey || finalJobTitle) {
               captureBatchStore.rememberCandidateContext(input.platform, archived.uid, {
+                accountId: resolved.accountId,
                 sourcingChannel: finalChannel,
                 jobKey: finalJobKey,
                 jobTitle: finalJobTitle
@@ -4721,15 +5384,22 @@ export function createRecruitingToolRegistry(
                   isValidZhilianResumeNumber(candidateRef) ??
                   isValidZhilianResumeNumber(archived.candidateRef) ??
                   null
-                await maybeAutoExportZhilianOfficialPdf({
+                imOnlineResumeExport = await maybeAutoExportZhilianOfficialPdf({
                   uid: archived.uid,
                   resolved,
                   displayLabel,
                   rawInput: rawInp,
                   jobKeyHint: finalJobKey,
                   resumeNumberHint: validResumeNumberHint,
-                  enterScene: finalChannel === 'im' ? 'IM_SESSION' : 'RECOMMEND_TAB'
-                }).catch(() => undefined)
+                  enterScene: finalChannel === 'im' ? 'IM_SESSION' : 'RECOMMEND_TAB',
+                  preferLiveRoute: true
+                }).catch(() => ({
+                  attempted: true,
+                  ok: false,
+                  format: 'pdf' as const,
+                  status: 'failed' as const,
+                  errorCode: 'ONLINE_EXPORT_ERROR'
+                }))
               }
             }
           }
@@ -4741,44 +5411,51 @@ export function createRecruitingToolRegistry(
           const bossResumeObj = asPlainObject(asPlainObject(result.data)?.resume)
           const bossGbi = asPlainObject(bossResumeObj?.geekBaseInfo)
           const bossEncryptGeekId = readFirstNonEmptyString(bossGbi, ['encryptGeekId'])
-          const enriched =
+          const normObj =
             normalizedData && typeof normalizedData === 'object' && !Array.isArray(normalizedData)
-              ? {
-                  ...(normalizedData as Record<string, unknown>),
-                  ...(bossEncryptGeekId ? { encryptGeekId: bossEncryptGeekId } : {}),
-                  ...(archived
-                    ? {
+              ? (normalizedData as Record<string, unknown>)
+              : null
+          const fallbackStructuredFullText =
+            !normObj?.resumeText && !normObj?.fullText
+              ? (archived?.fullText ?? resumeValidity.formattedText ?? null)
+              : null
+          const enriched = normObj
+            ? {
+                ...normObj,
+                ...(bossEncryptGeekId ? { encryptGeekId: bossEncryptGeekId } : {}),
+                ...(fallbackStructuredFullText ? { fullText: fallbackStructuredFullText } : {}),
+                ...(imOnlineResumeExport ? { onlineResumeExport: imOnlineResumeExport } : {}),
+                ...(archived
+                  ? {
+                      uid: archived.uid,
+                      candidateRef: archived.candidateRef ?? candidateRef ?? archived.uid,
+                      ...(archived.structured.baseInfo.name
+                        ? { candidateName: archived.structured.baseInfo.name }
+                        : {}),
+                      archivedOriginalResume: {
+                        archived: true,
+                        platform: archived.platform,
                         uid: archived.uid,
-                        candidateRef: archived.candidateRef ?? candidateRef ?? archived.uid,
-                        ...(archived.structured.baseInfo.name
-                          ? { candidateName: archived.structured.baseInfo.name }
-                          : {}),
-                        ...(!(normalizedData as Record<string, unknown>).resumeText &&
-                        !(normalizedData as Record<string, unknown>).fullText &&
-                        archived.fullText
-                          ? { fullText: archived.fullText }
-                          : {}),
-                        archivedOriginalResume: {
-                          archived: true,
-                          platform: archived.platform,
-                          uid: archived.uid,
-                          charCount: archived.charCount,
-                          sha256: archived.responseSha256,
-                          archivedAt: archived.archivedAt
-                        }
+                        charCount: archived.charCount,
+                        sha256: archived.responseSha256,
+                        archivedAt: archived.archivedAt
                       }
-                    : {})
-                }
-              : normalizedData
-          const roundProgress = recordRoundEvent(input.platform, resolved.accountId, {
-            kind: 'resume_read'
-          })
+                    }
+                  : {})
+              }
+            : normalizedData
+          const roundProgress = resumeValidity.valid
+            ? recordRoundEvent(input.platform, resolved.accountId, {
+                kind: 'resume_read'
+              })
+            : null
           const enrichedWithProgress =
             enriched && typeof enriched === 'object' && !Array.isArray(enriched)
               ? {
                   ...(enriched as Record<string, unknown>),
-                  roundProgress,
-                  progressBanner: roundProgress.progressBanner
+                  ...(roundProgress
+                    ? { roundProgress, progressBanner: roundProgress.progressBanner }
+                    : {})
                 }
               : enriched
           return formatAccountCliToolResult({ ...result, data: enrichedWithProgress }, resolved)
@@ -5270,10 +5947,20 @@ export function createRecruitingToolRegistry(
           readFirstNonEmptyString(input.input, ['candidateRef', 'resumeNumber'])
         if (histTarget) {
           const histOwnUid = extractPlatformOwnUserId(result.data) ?? resolved.accountId
+          const isPartialOrIncompleteHistory = Boolean(
+            (result as unknown as { partial?: boolean }).partial === true ||
+              result.signal?.code === 'READ_INCOMPLETE' ||
+              result.signal?.code === 'RESULT_INCOMPLETE' ||
+              result.errorCode === 'READ_INCOMPLETE'
+          )
           const histSummary = analyzeHistoryMessagesForReconcile(
             input.platform,
             result.data,
-            histOwnUid
+            histOwnUid,
+            {
+              isPartialResult: isPartialOrIncompleteHistory,
+              negativeSelfHealAllowed: !isPartialOrIncompleteHistory
+            }
           )
           await inboxReconcileStore
             .recordHistoryInspection(input.platform, resolved.accountId, histTarget, {
@@ -5535,19 +6222,24 @@ export function createRecruitingToolRegistry(
               if (input.execute !== false) {
                 const candidateWorkspaceDir = resolved.slot.workspaceDir || configStore.getHrWorkspace()
                 let currentDetail = await effectivePool
-                  .getTalentPoolCandidate(archivedRes.uid, input.platform)
+                  .getTalentPoolCandidate(archivedRes.uid, input.platform, resolved.accountId)
                   .catch(() => null)
-                const hydrationRoute = await resolvePostDownloadResumeHydrationRoute({
-                  platform: input.platform,
-                  archivedUid: archivedRes.uid,
-                  input,
-                  rawInp,
-                  dataObj,
-                  resolvedJobKey: resolvedJobKey ?? null,
-                  currentDetail,
-                  candidateWorkspaceDir,
-                  cliRunner
-                }).catch(() => null)
+                const runHydrationRoute = () =>
+                  resolvePostDownloadResumeHydrationRoute({
+                    platform: input.platform,
+                    archivedUid: archivedRes.uid,
+                    input,
+                    rawInp,
+                    dataObj,
+                    resolvedJobKey: resolvedJobKey ?? null,
+                    currentDetail,
+                    candidateWorkspaceDir,
+                    cliRunner
+                  })
+                const hydrationRoute = await (typeof cliRunner.runWithAccountSlot === 'function'
+                  ? cliRunner.runWithAccountSlot(resolved.slot, runHydrationRoute)
+                  : runHydrationRoute()
+                ).catch(() => null)
 
                 // Step A (All 4 platforms): Hydrate unlocked online resume once when missing or lacking unlocked contact
                 try {
@@ -5573,8 +6265,12 @@ export function createRecruitingToolRegistry(
                       skippedReason: 'missing_route_for_resume_refresh'
                     }
                   } else {
+                    const runHydrateResume = () =>
+                      cliRunner.channelResume(input.platform, hydrationRoute.channelResumeParams)
                     const resumeRes = await withSoftTimeout(
-                      cliRunner.channelResume(input.platform, hydrationRoute.channelResumeParams),
+                      typeof cliRunner.runWithAccountSlot === 'function'
+                        ? cliRunner.runWithAccountSlot(resolved.slot, runHydrateResume)
+                        : runHydrateResume(),
                       POST_DOWNLOAD_HYDRATION_TIMEOUT_MS,
                       `${input.platform.toUpperCase()}_ONLINE_RESUME_HYDRATION`
                     )
@@ -5591,7 +6287,7 @@ export function createRecruitingToolRegistry(
                         ...(hydrationRoute.contactMeta ? { contactMeta: hydrationRoute.contactMeta } : {})
                       })
                       currentDetail = await effectivePool
-                        .getTalentPoolCandidate(archivedRes.uid, input.platform)
+                        .getTalentPoolCandidate(archivedRes.uid, input.platform, resolved.accountId)
                         .catch(() => currentDetail)
                       if (captureBatchStore) {
                         await captureBatchStore
@@ -5828,34 +6524,71 @@ export function createRecruitingToolRegistry(
               }
               return undefined
             }
-            const autoMarkReadUid =
+            const reliableChatUidForMarkRead: string | undefined =
               input.platform === 'zhilian' || input.platform === 'boss'
-                ? pickNumericChatUid([
-                    input.uid,
-                    rawInp.userId,
-                    rawInp.uid,
-                    dataObj?.uid,
-                    dataObj?.userId,
-                    workbenchArchived.uid
-                  ]) ??
-                  input.uid ??
-                  workbenchArchived.uid ??
-                  undefined
+                ? await (async (): Promise<string | undefined> => {
+                    const directNumeric = pickNumericChatUid([
+                      input.uid,
+                      rawInp.userId,
+                      rawInp.uid,
+                      dataObj?.uid,
+                      dataObj?.userId
+                    ])
+                    if (directNumeric) return directNumeric
+                    if (
+                      input.platform === 'zhilian' &&
+                      typeof cliRunner.lookupZhilianUidAlias === 'function'
+                    ) {
+                      const lookupAliasInSlot = async (): Promise<string | undefined> => {
+                        for (const cand of [
+                          input.candidateRef,
+                          readFirstNonEmptyString(rawInp, ['resumeNumber', 'sessionId', 'attachmentIdText', 'attachmentId']),
+                          input.uid
+                        ]) {
+                          if (!cand) continue
+                          const mapped = cliRunner.lookupZhilianUidAlias(cand)
+                          if (mapped && /^\d+$/.test(mapped)) return mapped
+                        }
+                        return undefined
+                      }
+                      return typeof cliRunner.runWithAccountSlot === 'function'
+                        ? cliRunner.runWithAccountSlot(resolved.slot, lookupAliasInSlot)
+                        : lookupAliasInSlot()
+                    }
+                    return undefined
+                  })()
                 : workbenchArchived.uid ?? input.uid
-            const { result: marked } = await runForResolvedAccount(
-              'recruit_channel_download',
-              input as unknown as Record<string, unknown>,
-              resolved,
-              () =>
-                cliRunner.maybeAutoMarkReadAfterVerifiedAction(input.platform, result, {
-                  action: 'download',
-                  candidateRef: input.candidateRef,
-                  uid: autoMarkReadUid,
-                  input: rawInp,
-                  workspaceDir: resolved.slot.workspaceDir
-                })
-            )
-            finalDownloadResult = marked
+            if ((input.platform === 'zhilian' || input.platform === 'boss') && !reliableChatUidForMarkRead) {
+              // P0-05: NEVER fall back to workbenchArchived.uid (neither non-numeric archive key nor
+              // unverified numeric archive key) when no reliable platform chat UID is available!
+              finalDownloadResult = {
+                ...result,
+                data: {
+                  ...(dataObj ?? {}),
+                  autoMarkRead: {
+                    attempted: false,
+                    ok: false,
+                    platform: input.platform,
+                    skippedReason: 'missing_reliable_chat_uid'
+                  }
+                }
+              }
+            } else {
+              const { result: marked } = await runForResolvedAccount(
+                'recruit_channel_download',
+                input as unknown as Record<string, unknown>,
+                resolved,
+                () =>
+                  cliRunner.maybeAutoMarkReadAfterVerifiedAction(input.platform, result, {
+                    action: 'download',
+                    candidateRef: input.candidateRef,
+                    uid: reliableChatUidForMarkRead,
+                    input: rawInp,
+                    workspaceDir: resolved.slot.workspaceDir
+                  })
+              )
+              finalDownloadResult = marked
+            }
           }
           const finalDataObj = asPlainObject(finalDownloadResult.data) ?? dataObj
           const enrichedData =

@@ -27,7 +27,19 @@ export type BossCoexistenceBlockReason =
   | 'PLATFORM_STOP_PRESENT'
   | 'ACCOUNT_LOCK_PRESENT'
   | 'RECEIPT_SYMLINK_FORBIDDEN'
+  | 'RECEIPT_INCOMPLETE_REVIEW_REQUIRED'
+  | 'RECEIPT_CONCURRENT_MODIFICATION'
+  | 'LEGACY_BRIDGE_BASELINE_UNSUPPORTED'
   | 'WRITE_FAILED'
+
+export interface BossCoexistenceReceiptEvaluation {
+  kind: 'live_slot_verified' | 'dsh_protocol_baseline_allowlist' | 'incomplete' | 'invalid'
+  allowSend: boolean
+  allowMarkRead: boolean
+  liveSlotVerified: boolean
+  preserveExisting: boolean
+  missingFields: string[]
+}
 
 export type EnsureBossCoexistenceResult =
   | {
@@ -36,6 +48,9 @@ export type EnsureBossCoexistenceResult =
       filePath: string
       userId: string
       protocolSourceSha256: string
+      allowSend: boolean
+      allowMarkRead: boolean
+      liveSlotVerified: boolean
     }
   | {
       ok: false
@@ -44,6 +59,11 @@ export type EnsureBossCoexistenceResult =
       filePath?: string
       actualSha256?: string
       detail?: string
+      preservedExisting?: boolean
+      allowSend?: boolean
+      allowMarkRead?: boolean
+      liveSlotVerified?: boolean
+      missingFields?: string[]
     }
 
 export interface EnsureBossCoexistenceParams {
@@ -137,75 +157,110 @@ export async function computeBossChatMqttProtocolHash(
   }
 }
 
-function isExistingReceiptValid(
+function isNonEmptyStr(value: unknown): boolean {
+  return typeof value === 'string' && value.trim().length > 0
+}
+
+/**
+ * Shared strict validation contract aligned 1:1 with upstream `packages/boss/scripts/bridge.mjs:readChatCoexistenceReceipt`.
+ * Strictly separates "preserve existing receipt on disk" from "allow send / allow markRead / liveSlotVerified".
+ */
+export function evaluateBossCoexistenceReceipt(
   data: unknown,
   userId: string,
-  protocolSourceSha256: string,
-  options: { requireLegacyBridgeFields?: boolean } = {}
-): boolean {
-  if (!isPlainRecord(data)) return false
-  if (String(data.userId ?? '') !== userId) return false
-  if (String(data.protocolSourceSha256 ?? '') !== protocolSourceSha256) return false
+  protocolSourceSha256: string
+): BossCoexistenceReceiptEvaluation {
+  if (!isPlainRecord(data)) {
+    return {
+      kind: 'invalid',
+      allowSend: false,
+      allowMarkRead: false,
+      liveSlotVerified: false,
+      preserveExisting: false,
+      missingFields: ['root_object']
+    }
+  }
+  const fileUserId = String(data.userId ?? '').trim()
+  const fileSha = String(data.protocolSourceSha256 ?? '').trim()
   const verificationKind =
     typeof data.verificationKind === 'string' ? data.verificationKind.trim() : ''
 
-  // Never overwrite a genuine live-slot-verified receipt!
-  const isGenuineLiveSlotReceipt =
-    verificationKind === 'live_slot_verified' ||
-    (!verificationKind &&
-      data.provisioningMode !== 'dsh-verified-protocol-allowlist' &&
-      data.verified === true &&
-      data.effectConfirmed === true &&
-      data.historyConfirmed === true &&
-      data.markReadVerified === true &&
-      data.markReadBusinessOk === true)
-  if (isGenuineLiveSlotReceipt) {
-    return true
-  }
-
-  // Honest baseline allowlist receipt (Item #530 Pillar 6)
-  if (
-    verificationKind === 'dsh_protocol_baseline_allowlist' &&
-    data.protocolBaselineAllowed === true &&
-    data.dshSingleLaneIsolated === true &&
-    Boolean(data.verifiedAt) &&
-    Boolean(data.requestId) &&
-    data.postWhoamiOk === true &&
-    data.platformStopAbsent === true &&
-    data.accountLockAbsent === true
-  ) {
-    if (options.requireLegacyBridgeFields) {
-      return (
-        data.verified === true &&
-        data.effectConfirmed === true &&
-        data.historyConfirmed === true &&
-        data.markReadVerified === true &&
-        Boolean(data.markReadRequestId) &&
-        data.markReadBusinessOk === true
-      )
+  // Honest baseline allowlist receipt — matches bridge.mjs:100-121 EXACTLY
+  if (verificationKind === 'dsh_protocol_baseline_allowlist') {
+    const missing: string[] = []
+    if (!isValidNumericBossUserId(fileUserId) || fileUserId !== userId) missing.push('userId')
+    if (fileSha !== protocolSourceSha256) missing.push('protocolSourceSha256')
+    if (data.dshSingleLaneIsolated !== true) missing.push('dshSingleLaneIsolated')
+    if (!isNonEmptyStr(data.baselineVerifiedRequestId)) missing.push('baselineVerifiedRequestId')
+    if (data.platformStopAbsent !== true) missing.push('platformStopAbsent')
+    if (data.accountLockAbsent !== true) missing.push('accountLockAbsent')
+    if (!isNonEmptyStr(data.verifiedAt)) missing.push('verifiedAt')
+    if (!isNonEmptyStr(data.requestId)) missing.push('requestId')
+    if (data.postWhoamiOk !== true) missing.push('postWhoamiOk')
+    if (data.protocolBaselineAllowed !== true) missing.push('protocolBaselineAllowed')
+    if (missing.length === 0) {
+      return {
+        kind: 'dsh_protocol_baseline_allowlist',
+        allowSend: true,
+        allowMarkRead: true,
+        liveSlotVerified: false,
+        preserveExisting: true,
+        missingFields: []
+      }
     }
-    return true
+    return {
+      kind: 'incomplete',
+      allowSend: false,
+      allowMarkRead: false,
+      liveSlotVerified: false,
+      preserveExisting: true,
+      missingFields: missing
+    }
   }
 
-  // Legacy DSH-provisioned receipt (pre-530 without verificationKind): still valid when legacy bridge compat is active
-  if (options.requireLegacyBridgeFields) {
-    const sendVerified =
-      data.verified === true &&
-      Boolean(data.requestId) &&
-      data.effectConfirmed === true &&
-      data.historyConfirmed === true &&
-      data.postWhoamiOk === true &&
-      data.platformStopAbsent === true &&
-      data.accountLockAbsent === true &&
-      Boolean(data.verifiedAt)
-    const markReadVerified =
-      data.markReadVerified === true &&
-      Boolean(data.markReadRequestId) &&
-      data.markReadBusinessOk === true
-    return sendVerified && markReadVerified
+  // Genuine live-slot-verified receipt (explicit `live_slot_verified` or legacy pre-530 live receipt)
+  // Matches bridge.mjs:122-136 EXACTLY — NEVER blindly trusts `verificationKind === 'live_slot_verified'`!
+  const missingSend: string[] = []
+  const missingMarkRead: string[] = []
+  const idMatch = isValidNumericBossUserId(fileUserId) && fileUserId === userId
+  const shaMatch = fileSha === protocolSourceSha256
+  if (!idMatch) missingSend.push('userId')
+  if (!shaMatch) missingSend.push('protocolSourceSha256')
+  if (data.verified !== true) missingSend.push('verified')
+  if (!isNonEmptyStr(data.requestId)) missingSend.push('requestId')
+  if (data.effectConfirmed !== true) missingSend.push('effectConfirmed')
+  if (data.historyConfirmed !== true) missingSend.push('historyConfirmed')
+  if (data.postWhoamiOk !== true) missingSend.push('postWhoamiOk')
+  if (data.platformStopAbsent !== true) missingSend.push('platformStopAbsent')
+  if (data.accountLockAbsent !== true) missingSend.push('accountLockAbsent')
+  if (!isNonEmptyStr(data.verifiedAt)) missingSend.push('verifiedAt')
+
+  if (data.markReadVerified !== true) missingMarkRead.push('markReadVerified')
+  if (!isNonEmptyStr(data.markReadRequestId)) missingMarkRead.push('markReadRequestId')
+  if (data.markReadBusinessOk !== true) missingMarkRead.push('markReadBusinessOk')
+
+  const sendVerified = missingSend.length === 0
+  const markReadVerified = idMatch && shaMatch && missingMarkRead.length === 0
+  if (sendVerified && markReadVerified) {
+    return {
+      kind: 'live_slot_verified',
+      allowSend: true,
+      allowMarkRead: true,
+      liveSlotVerified: true,
+      preserveExisting: true,
+      missingFields: []
+    }
   }
 
-  return false
+  // Preserve any existing partial/unknown receipt on disk for audit instead of silently clobbering it
+  return {
+    kind: 'incomplete',
+    allowSend: sendVerified,
+    allowMarkRead: markReadVerified,
+    liveSlotVerified: false,
+    preserveExisting: true,
+    missingFields: [...missingSend, ...missingMarkRead]
+  }
 }
 
 /**
@@ -305,39 +360,101 @@ export async function ensureBossChatCoexistenceReceiptForSlot(
         : requestedMode === 'legacy_compat'
           ? false
           : await supportsProtocolBaselineAllowlistReceipt(params.recruitingSkillsPath)
-    const requireLegacyBridgeFields = !bridgeSupportsBaseline
 
-    // Idempotent check: never overwrite an already valid receipt or any symlink
+    // Snapshot file identity before validation so concurrent live receipts arriving mid-flight are NEVER clobbered
     const existingStat = await pathExistsLstat(receiptPath)
+    let existingRawContent: string | null = null
     if (existingStat) {
       if (existingStat.isSymbolicLink()) {
         return {
           ok: false,
           status: 'blocked',
           reason: 'RECEIPT_SYMLINK_FORBIDDEN',
-          filePath: receiptPath
+          filePath: receiptPath,
+          allowSend: false,
+          allowMarkRead: false,
+          liveSlotVerified: false
         }
       }
       const modeOk = process.platform === 'win32' || (existingStat.mode & 0o077) === 0
-      if (existingStat.isFile() && modeOk) {
+      if (existingStat.isFile()) {
         try {
-          const parsed = JSON.parse(await fs.readFile(receiptPath, 'utf8')) as unknown
-          if (
-            isExistingReceiptValid(parsed, cleanUserId, hashRes.sha256, {
-              requireLegacyBridgeFields
-            })
-          ) {
+          existingRawContent = await fs.readFile(receiptPath, 'utf8')
+          const parsed = JSON.parse(existingRawContent) as unknown
+          const evaluation = evaluateBossCoexistenceReceipt(parsed, cleanUserId, hashRes.sha256)
+          if (evaluation.allowSend && evaluation.allowMarkRead && modeOk) {
+            // If legacy bridge doesn't recognize baseline_allowlist, only a genuine live_slot_verified receipt passes!
+            if (evaluation.kind === 'dsh_protocol_baseline_allowlist' && !bridgeSupportsBaseline) {
+              return {
+                ok: false,
+                status: 'blocked',
+                reason: 'LEGACY_BRIDGE_BASELINE_UNSUPPORTED',
+                filePath: receiptPath,
+                preservedExisting: true,
+                allowSend: false,
+                allowMarkRead: false,
+                liveSlotVerified: false,
+                detail:
+                  '当前生效的 BOSS bridge 不支持 dsh_protocol_baseline_allowlist 收据，禁止补造实测字段；请升级 recruiting-skills 或提供同槽实测收据。'
+              }
+            }
             return {
               ok: true,
               status: 'already_valid',
               filePath: receiptPath,
               userId: cleanUserId,
-              protocolSourceSha256: hashRes.sha256
+              protocolSourceSha256: hashRes.sha256,
+              allowSend: evaluation.allowSend,
+              allowMarkRead: evaluation.allowMarkRead,
+              liveSlotVerified: evaluation.liveSlotVerified
+            }
+          }
+          // P1-07: Separate "preserve existing file" from "allow execution":
+          // Malformed or incomplete receipt on disk is PRESERVED for manual review & BLOCKED (never returned as already_valid, never silently overwritten!).
+          if (evaluation.preserveExisting) {
+            return {
+              ok: false,
+              status: 'blocked',
+              reason: 'RECEIPT_INCOMPLETE_REVIEW_REQUIRED',
+              filePath: receiptPath,
+              preservedExisting: true,
+              allowSend: false,
+              allowMarkRead: false,
+              liveSlotVerified: false,
+              missingFields: evaluation.missingFields,
+              detail: `已有共存收据字段不完整或归属/权限不符（缺少/不符: ${evaluation.missingFields.join(', ') || 'mode_0600'}），已保留原件并阻断运行，请人工复核。`
             }
           }
         } catch {
-          // Corrupt/unreadable receipt will be replaced atomically below
+          // Unparseable JSON receipt on disk: preserve file and block for audit rather than silently overwriting!
+          return {
+            ok: false,
+            status: 'blocked',
+            reason: 'RECEIPT_INCOMPLETE_REVIEW_REQUIRED',
+            filePath: receiptPath,
+            preservedExisting: true,
+            allowSend: false,
+            allowMarkRead: false,
+            liveSlotVerified: false,
+            missingFields: ['valid_json'],
+            detail: '已有共存收据 JSON 损坏，已保留原件并阻断运行，请人工复核。'
+          }
         }
+      }
+    }
+
+    // P1-07: NEVER fabricate liveSlotVerified/effectConfirmed/historyConfirmed/markReadVerified in legacy_compat mode!
+    if (!bridgeSupportsBaseline) {
+      return {
+        ok: false,
+        status: 'blocked',
+        reason: 'LEGACY_BRIDGE_BASELINE_UNSUPPORTED',
+        filePath: receiptPath,
+        allowSend: false,
+        allowMarkRead: false,
+        liveSlotVerified: false,
+        detail:
+          '当前 BOSS bridge 仅接受实测收据且不支持 dsh_protocol_baseline_allowlist，已 fail-closed 拒绝补造实测证据；请升级 recruiting-skills 或完成同槽实测。'
       }
     }
 
@@ -358,6 +475,7 @@ export async function ensureBossChatCoexistenceReceiptForSlot(
       protocolBaselineAllowed: true,
       dshSingleLaneIsolated: true,
       liveSlotSelfTested: false,
+      liveSlotVerified: false,
       requestId: `dsh-coex-${slotSafe}-${cleanUserId}-${shortHash}`,
       postWhoamiOk: true,
       platformStopAbsent: true,
@@ -371,18 +489,7 @@ export async function ensureBossChatCoexistenceReceiptForSlot(
         slotMarkReadSelfTested: false,
         baselineRequestId: BASELINE_BOSS_COEXISTENCE_REQUEST_ID
       },
-      slotKey,
-      ...(requireLegacyBridgeFields
-        ? {
-            legacyBridgeCompatShimmed: true,
-            verified: true,
-            effectConfirmed: true,
-            historyConfirmed: true,
-            markReadVerified: true,
-            markReadRequestId: `dsh-coex-mr-${slotSafe}-${cleanUserId}-${shortHash}`,
-            markReadBusinessOk: true
-          }
-        : {})
+      slotKey
     }
 
     const tmpPath = path.join(
@@ -398,7 +505,8 @@ export async function ensureBossChatCoexistenceReceiptForSlot(
       if (process.platform !== 'win32') {
         await fs.chmod(tmpPath, 0o600)
       }
-      // Final symlink check immediately prior to atomic rename
+      // P1-07: Re-verify target file state/version right before atomic rename so a concurrently
+      // written genuine live receipt is NEVER overwritten!
       const recheck = await pathExistsLstat(receiptPath)
       if (recheck?.isSymbolicLink()) {
         await fs.unlink(tmpPath).catch(() => undefined)
@@ -406,7 +514,52 @@ export async function ensureBossChatCoexistenceReceiptForSlot(
           ok: false,
           status: 'blocked',
           reason: 'RECEIPT_SYMLINK_FORBIDDEN',
-          filePath: receiptPath
+          filePath: receiptPath,
+          allowSend: false,
+          allowMarkRead: false,
+          liveSlotVerified: false
+        }
+      }
+      if (recheck) {
+        const versionChanged =
+          !existingStat ||
+          recheck.mtimeMs !== existingStat.mtimeMs ||
+          recheck.size !== existingStat.size
+        if (versionChanged) {
+          await fs.unlink(tmpPath).catch(() => undefined)
+          try {
+            const concurrentRaw = await fs.readFile(receiptPath, 'utf8')
+            const concurrentEval = evaluateBossCoexistenceReceipt(
+              JSON.parse(concurrentRaw) as unknown,
+              cleanUserId,
+              hashRes.sha256
+            )
+            if (concurrentEval.allowSend && concurrentEval.allowMarkRead) {
+              return {
+                ok: true,
+                status: 'already_valid',
+                filePath: receiptPath,
+                userId: cleanUserId,
+                protocolSourceSha256: hashRes.sha256,
+                allowSend: concurrentEval.allowSend,
+                allowMarkRead: concurrentEval.allowMarkRead,
+                liveSlotVerified: concurrentEval.liveSlotVerified
+              }
+            }
+          } catch {
+            // Fall through to blocked concurrent modification
+          }
+          return {
+            ok: false,
+            status: 'blocked',
+            reason: 'RECEIPT_CONCURRENT_MODIFICATION',
+            filePath: receiptPath,
+            preservedExisting: true,
+            allowSend: false,
+            allowMarkRead: false,
+            liveSlotVerified: false,
+            detail: '写入共存收据前检测到并发写入的新收据文件，已保留原件并停止覆盖。'
+          }
         }
       }
       await fs.rename(tmpPath, receiptPath)
@@ -420,7 +573,10 @@ export async function ensureBossChatCoexistenceReceiptForSlot(
       status: 'provisioned',
       filePath: receiptPath,
       userId: cleanUserId,
-      protocolSourceSha256: hashRes.sha256
+      protocolSourceSha256: hashRes.sha256,
+      allowSend: true,
+      allowMarkRead: true,
+      liveSlotVerified: false
     }
   } catch (err) {
     return {

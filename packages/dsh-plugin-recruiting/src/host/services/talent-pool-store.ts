@@ -3504,8 +3504,20 @@ export class TalentPoolStore {
       genericExtracted?.resumeIdHint ??
       null
     const jobId = asNonEmptyString(innerData.jobId) ?? asNonEmptyString(meta.jobId)
+    const resolvedCandObj =
+      innerData.resolvedCandidate &&
+      typeof innerData.resolvedCandidate === 'object' &&
+      !Array.isArray(innerData.resolvedCandidate)
+        ? (innerData.resolvedCandidate as Record<string, unknown>)
+        : null
+    const verifiedBossRef =
+      platform === 'boss'
+        ? asNonEmptyString(resolvedCandObj?.securityId) ??
+          asNonEmptyString(resolvedCandObj?.candidateRef) ??
+          null
+        : null
     const candidateRef =
-      asNonEmptyString(meta.candidateRef) ?? genericExtracted?.candidateRefHint ?? null
+      verifiedBossRef ?? asNonEmptyString(meta.candidateRef) ?? genericExtracted?.candidateRefHint ?? null
     const requestId = asNonEmptyString(meta.requestId)
 
     const structured =
@@ -5974,10 +5986,13 @@ export class TalentPoolStore {
       const pickedExact = rankAndPick(exactAccMatches)
       if (pickedExact) return pickedExact
       if (directMatch) return directMatch
-      // Safe legacy fallback: if no exact account match exists, allow legacy records without explicit accountId
-      const legacyMatches = candidates.filter((e) => !e.accountId || !e.accountId.trim())
-      const pickedLegacy = rankAndPick(legacyMatches)
-      if (pickedLegacy) return pickedLegacy
+      // Safe legacy fallback: ONLY 'default' slot may match legacy records without explicit accountId;
+      // secondary slots (e.g. 'slot-2') MUST NEVER borrow 'default'/unscoped archives!
+      if (cleanAccId === 'default') {
+        const legacyMatches = candidates.filter((e) => !e.accountId || !e.accountId.trim())
+        const pickedLegacy = rankAndPick(legacyMatches)
+        if (pickedLegacy) return pickedLegacy
+      }
       return null
     }
     const pickedAny = rankAndPick(candidates)
@@ -6046,10 +6061,20 @@ export class TalentPoolStore {
   ): Promise<TalentPoolCandidateDetail | null> {
     await this.ensureHydratedOnce()
     const index = await this.readIndex()
-    const entry = this.resolveIndexEntry(index, uid, platform, accountId)
+    const cleanAccId =
+      typeof accountId === 'string' && accountId.trim() ? accountId.trim() : null
+    const entry = this.resolveIndexEntry(index, uid, platform, cleanAccId)
+    if (!entry && cleanAccId && cleanAccId !== 'default') {
+      return null
+    }
     const dirName = entry?.dirName ?? toSafeTalentDirName(uid)
     const profile = await this.readProfileByDir(dirName)
     if (!profile) return null
+    if (platform && profile.platform !== platform) return null
+    if (cleanAccId) {
+      const profileAccId = profile.accountId?.trim() || 'default'
+      if (profileAccId !== cleanAccId) return null
+    }
     const originalResume = await this.readOriginalResumeByDir(dirName)
     const repairedAtt = await this.maybeRepairVerifiedAttachmentMetadata(dirName, profile.attachment)
     let normalizedProfile: TalentPoolCandidateProfile = repairedAtt

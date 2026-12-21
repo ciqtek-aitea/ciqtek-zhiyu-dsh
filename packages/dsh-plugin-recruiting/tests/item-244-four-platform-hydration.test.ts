@@ -869,7 +869,20 @@ describe('Item #419 Track C — Zhilian IM numeric-uid resumeNumber hydration & 
         capturedResumeInputs.push(payload)
         return {
           exitCode: 0,
-          stdout: JSON.stringify({ ok: true, data: { response: { code: 200, data: { user: { id: '1228726535' } } } } }),
+          stdout: JSON.stringify({
+            ok: true,
+            data: {
+              response: {
+                code: 200,
+                data: {
+                  user: { id: '1228726535' },
+                  resume: {
+                    workExperiences: [{ companyName: '测试科技', positionName: '研发工程师' }]
+                  }
+                }
+              }
+            }
+          }),
           stderr: ''
         }
       }
@@ -971,7 +984,14 @@ describe('Item #419 Track C — Zhilian IM numeric-uid resumeNumber hydration & 
         capturedResumeInputs.push(
           JSON.parse(await fs.readFile(inputFile, 'utf8')) as Record<string, unknown>
         )
-        return { exitCode: 0, stdout: JSON.stringify({ ok: true, data: {} }), stderr: '' }
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            ok: true,
+            data: { resume: { workExperiences: [{ companyName: '测试科技', positionName: '研发工程师' }] } }
+          }),
+          stderr: ''
+        }
       }
       return { exitCode: 0, stdout: JSON.stringify({ ok: true, data: {} }), stderr: '' }
     }
@@ -1061,7 +1081,14 @@ describe('Item #419 Track C — Zhilian IM numeric-uid resumeNumber hydration & 
         capturedResumeInputs.push(
           JSON.parse(await fs.readFile(inputFile, 'utf8')) as Record<string, unknown>
         )
-        return { exitCode: 0, stdout: JSON.stringify({ ok: true, data: {} }), stderr: '' }
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            ok: true,
+            data: { resume: { workExperiences: [{ companyName: '测试科技', positionName: '研发工程师' }] } }
+          }),
+          stderr: ''
+        }
       }
       return { exitCode: 0, stdout: JSON.stringify({ ok: true, data: {} }), stderr: '' }
     }

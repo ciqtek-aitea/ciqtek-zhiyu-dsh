@@ -370,28 +370,42 @@ export async function runRecruitingDiagnostics(
 
   if (deps.roundProgressTracker) {
     const telem = await deps.roundProgressTracker.readRecentTelemetry(50).catch(() => null)
+    const trackerDiag = deps.roundProgressTracker.getDiagnosticsSummary()
     if (telem && telem.summary.totalRounds > 0) {
       items.push({
         id: 'round_efficiency_telemetry',
         label: '寻聘轮次效率遥测',
         status: 'pass',
-        summary: `近 ${telem.summary.totalRounds} 轮平均打招呼 ${telem.summary.avgGreetsPerRound} 人/轮 · 命中率 ${Math.round(telem.summary.avgHitRate * 100)}% · 平均耗时 ${telem.summary.avgWallSec}s · 零网络拦截无效查附件 ${telem.summary.totalInvalidAttachBlocked} 次`
+        summary: `近 ${telem.summary.totalRounds} 轮平均打招呼 ${telem.summary.avgGreetsPerRound} 人/轮 · 命中率 ${Math.round(telem.summary.avgHitRate * 100)}% · 平均耗时 ${telem.summary.avgWallSec}s · 零网络拦截无效查附件 ${telem.summary.totalInvalidAttachBlocked} 次 · 活跃投递 ${trackerDiag.activeDeliveriesCount} / 待评估未展示新卡 ${trackerDiag.totalUnshownFreshCards}`
       })
     }
   }
 
   if (deps.blockerWatcher) {
     const watcherDiag = deps.blockerWatcher.getDiagnosticsSummary()
+    const authEpochEntries = Object.entries(watcherDiag.authEpochBySlot ?? {})
+      .map(([k, v]) => `${k}#a${v}`)
+      .join(', ')
+    const riskEpochEntries = Object.entries(watcherDiag.riskEpochBySlot ?? {})
+      .map(([k, v]) => `${k}#r${v}`)
+      .join(', ')
     if (
       watcherDiag.suppressedStaleGraceCount > 0 ||
       watcherDiag.activeAlertsCount > 0 ||
       watcherDiag.pendingGraceTimersCount > 0
     ) {
+      const epochSummary = [
+        authEpochEntries ? `auth代次[${authEpochEntries}]` : '',
+        riskEpochEntries ? `risk代次[${riskEpochEntries}]` : ''
+      ]
+        .filter(Boolean)
+        .join(' · ')
       items.push({
         id: 'blocker_watcher_epoch_hygiene',
-        label: '告警代次防抖观测',
-        status: 'pass',
-        summary: `活跃卡点 ${watcherDiag.activeAlertsCount} 条 · 待触发宽限计时器 ${watcherDiag.pendingGraceTimersCount} 个 · 已抑制过期恢复幽灵告警 ${watcherDiag.suppressedStaleGraceCount} 次`
+        label: '告警代次与活跃卡点观测',
+        // P2-02: Separate active alert status from pass! Active alerts MUST surface as `warn`!
+        status: watcherDiag.activeAlertsCount > 0 ? 'warn' : 'pass',
+        summary: `活跃卡点 ${watcherDiag.activeAlertsCount} 条 · 待触发宽限计时器 ${watcherDiag.pendingGraceTimersCount} 个 · 已抑制过期恢复幽灵告警 ${watcherDiag.suppressedStaleGraceCount} 次${epochSummary ? ` · ${epochSummary}` : ''}`
       })
     }
   }

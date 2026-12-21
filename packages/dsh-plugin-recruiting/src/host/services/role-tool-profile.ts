@@ -97,8 +97,26 @@ export function resolveRecruitingToolRole(params: {
   if (clean === 'boss' || clean.startsWith('boss-')) return 'boss'
   if (clean === 'zhilian' || clean.startsWith('zhilian-')) return 'zhilian'
   if (clean === 'liepin' || clean.startsWith('liepin-')) return 'liepin'
-  if (clean === 'job51' || clean === '51job' || clean.startsWith('job51-')) return '51job'
+  if (
+    clean === 'job51' ||
+    clean === '51job' ||
+    clean.startsWith('job51-') ||
+    clean.startsWith('51job-')
+  ) {
+    return '51job'
+  }
   return 'unknown'
+}
+
+export interface RoleToolApplicationDiagnostic {
+  readonly sessionId: string
+  readonly role: RecruitingToolRole
+  readonly restrictSupported: boolean
+  readonly applied: boolean
+  readonly denyCount: number
+  readonly mergedExistingDenyCount: number
+  readonly reason: string
+  readonly updatedAt: string
 }
 
 export interface RoleToolProfileResult {

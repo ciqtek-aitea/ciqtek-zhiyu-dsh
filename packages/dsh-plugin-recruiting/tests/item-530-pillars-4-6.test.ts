@@ -599,7 +599,8 @@ describe('Item #530 Pillars 4–6 Regression Suite (T-530-14 .. T-530-24)', () =
           'sched-s2': {
             status: 'active',
             record: { title: 'BOSS 副号寻聘', kind: 'interval' },
-            target: { sessionId: 'sess-s2' }
+            target: { sessionId: 'sess-s2' },
+            lastDelivery: { deliveredAt: new Date(nowMs - 180_000).toISOString() }
           }
         }
       }
@@ -738,6 +739,9 @@ describe('Item #530 Pillars 4–6 Regression Suite (T-530-14 .. T-530-24)', () =
     })
     expect(res.ok).toBe(true)
     if (res.ok) {
+      expect(res.allowSend).toBe(true)
+      expect(res.allowMarkRead).toBe(true)
+      expect(res.liveSlotVerified).toBe(false)
       const parsed = JSON.parse(await fs.readFile(res.filePath, 'utf8')) as Record<string, unknown>
       expect(parsed.verificationKind).toBe('dsh_protocol_baseline_allowlist')
       expect(parsed.protocolBaselineAllowed).toBe(true)
@@ -778,7 +782,12 @@ describe('Item #530 Pillars 4–6 Regression Suite (T-530-14 .. T-530-24)', () =
       receiptMode: 'baseline_allowlist'
     })
     expect(keepRes.ok).toBe(true)
-    if (keepRes.ok) expect(keepRes.status).toBe('already_valid')
+    if (keepRes.ok) {
+      expect(keepRes.status).toBe('already_valid')
+      expect(keepRes.allowSend).toBe(true)
+      expect(keepRes.allowMarkRead).toBe(true)
+      expect(keepRes.liveSlotVerified).toBe(true)
+    }
     expect(await fs.readFile(liveFile, 'utf8')).toBe(before)
   })
 

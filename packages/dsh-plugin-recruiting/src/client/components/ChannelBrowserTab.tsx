@@ -140,6 +140,8 @@ export interface ChannelBrowserTabProps {
   singlePlatform?: PlatformId
   /** Optional initial disabled platforms (hydrated from host `/channels` on mount as well). */
   initialDisabledPlatforms?: readonly PlatformId[]
+  /** Optional initial slot views (e.g. for SSR/testing hydration before mount effect). */
+  initialSlotsByPlatform?: Partial<Record<PlatformId, ChannelAccountSlotStatusView[]>>
   onChannelStatusChanged?: (status: ChannelSessionStatus) => void
   /** Opens a specific dedicated Bot chat in the left Bots rail (e.g. `@boss`, `@boss-limin`). */
   onOpenBotChat?: (handle: string, prefillText?: string) => void
@@ -666,6 +668,7 @@ export function ChannelBrowserTab({
   initialPlatform = 'liepin',
   singlePlatform,
   initialDisabledPlatforms,
+  initialSlotsByPlatform,
   onChannelStatusChanged,
   onOpenBotChat,
   headerAction
@@ -702,7 +705,7 @@ export function ChannelBrowserTab({
   >({})
   const [slotsByPlatform, setSlotsByPlatform] = useState<
     Partial<Record<PlatformId, ChannelAccountSlotStatusView[]>>
-  >({})
+  >(() => initialSlotsByPlatform ?? {})
   const [selectedAccountByPlatform, setSelectedAccountByPlatform] = useState<
     Partial<Record<PlatformId, string>>
   >({})
@@ -2299,7 +2302,16 @@ export function ChannelBrowserTab({
                           }`}
                         />
                       )}
-                      <span className="max-w-[96px] truncate">{displayName}</span>
+                      <span
+                        data-testid={`channel-account-active-name-${slot.slotKey}`}
+                        className="max-w-[96px] truncate"
+                      >
+                        {st.accountName?.trim()
+                          ? displayName
+                          : isVerifiedOnline
+                            ? displayName
+                            : `${displayName} · 未确认`}
+                      </span>
                       {isRiskPaused && (
                         <span className="text-[9.5px] font-semibold text-status-warning">
                           ⚠ 风控暂停
@@ -2314,21 +2326,60 @@ export function ChannelBrowserTab({
                           aria-hidden="true"
                           className="h-3 w-px shrink-0 bg-border-default"
                         />
-                        {boundBot ? (
-                          <button
-                            type="button"
-                            data-testid={`channel-account-bot-jump-${slot.slotKey}`}
-                            onClick={(e) => {
-                              e.stopPropagation()
-                              onOpenBotChat?.(boundBot.handle)
-                            }}
-                            title={`已绑定专属 Bot：${boundBot.name} (@${boundBot.handle}) · 代码级硬锁死 ${slot.slotKey} · 点击直达对话`}
-                            className="mx-1 inline-flex h-[18px] items-center gap-0.5 rounded border border-border-default bg-bg-elevated px-1.5 font-mono text-[10px] font-semibold text-text-secondary transition-colors hover:border-accent-ai-border hover:bg-accent-ai-soft hover:text-accent-ai"
-                          >
-                            <Lock className="h-2.5 w-2.5 shrink-0 opacity-75" />
-                            <span>@{boundBot.handle}</span>
-                          </button>
-                        ) : (
+                        {boundBot ? (() => {
+                          const botDisplayLabel = (boundBot.botDisplayName || boundBot.name || '').trim()
+                          const liveAccLabel = (
+                            boundBot.activeAccountName ??
+                            st.accountName ??
+                            ''
+                          ).trim()
+                          const lastKnownAccLabel = (boundBot.lastKnownAccountName ?? '').trim()
+                          const accountDisplayText = liveAccLabel || '未确认'
+                          const isMismatch =
+                            Boolean(liveAccLabel) &&
+                            Boolean(botDisplayLabel) &&
+                            !botDisplayLabel.includes(liveAccLabel) &&
+                            !liveAccLabel.includes(botDisplayLabel)
+                          const chipTitle = [
+                            `Bot 名称：${botDisplayLabel || `@${boundBot.handle}`} (@${boundBot.handle})`,
+                            `当前执行账号：${accountDisplayText}`,
+                            !liveAccLabel && lastKnownAccLabel
+                              ? `历史账号：${lastKnownAccLabel}`
+                              : null,
+                            `硬锁槽位：${slot.slotKey} · 点击直达对话`
+                          ]
+                            .filter(Boolean)
+                            .join(' · ')
+                          return (
+                            <button
+                              type="button"
+                              data-testid={`channel-account-bot-jump-${slot.slotKey}`}
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                onOpenBotChat?.(boundBot.handle)
+                              }}
+                              title={chipTitle}
+                              className={`mx-1 inline-flex h-[18px] min-w-0 max-w-[180px] items-center gap-1 rounded border px-1.5 text-[10px] font-semibold transition-colors hover:border-accent-ai-border hover:bg-accent-ai-soft hover:text-accent-ai ${
+                                isMismatch
+                                  ? 'border-status-warning/50 bg-status-warning/10 text-text-primary'
+                                  : 'border-border-default bg-bg-elevated text-text-secondary'
+                              }`}
+                            >
+                              <Lock className="h-2.5 w-2.5 shrink-0 opacity-75" />
+                              {botDisplayLabel && (
+                                <span
+                                  data-testid={`channel-account-bot-name-${slot.slotKey}`}
+                                  className="max-w-[76px] truncate"
+                                >
+                                  {botDisplayLabel}
+                                </span>
+                              )}
+                              <span className="shrink-0 font-mono text-[9.5px] opacity-80">
+                                @{boundBot.handle}
+                              </span>
+                            </button>
+                          )
+                        })() : (
                           <button
                             type="button"
                             data-testid={`channel-account-create-bot-btn-${slot.slotKey}`}

@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -304,6 +304,9 @@ export interface PlatformStopInspection {
   observedAt: string | null
   code: string | null
   signal: string | null
+  stopCategory?: string | null
+  endpoint?: string | null
+  fingerprint?: string
   isSessionExpiryOnly: boolean
   summary: string
   raw: Record<string, unknown>
@@ -633,12 +636,21 @@ async function inspectSinglePlatformStopFile(
   const httpStatus = typeof parsed.httpStatus === 'number' ? parsed.httpStatus : null
   const recoveryAction =
     typeof parsed.recoveryAction === 'string' ? parsed.recoveryAction.trim() : ''
+  const stopCategory =
+    typeof parsed.stopCategory === 'string' && parsed.stopCategory.trim()
+      ? parsed.stopCategory.trim().toLowerCase()
+      : null
+  const endpointStr =
+    typeof parsed.endpoint === 'string' && parsed.endpoint.trim()
+      ? parsed.endpoint.trim().toLowerCase()
+      : null
 
   const riskCorpus = [
     signalStr,
     codeStr,
+    stopCategory,
     typeof parsed.source === 'string' ? parsed.source : '',
-    typeof parsed.endpoint === 'string' ? parsed.endpoint : '',
+    endpointStr ?? '',
     typeof parsed.note === 'string' ? parsed.note : '',
     typeof parsed.reason === 'string' ? parsed.reason : '',
     httpStatus !== null ? String(httpStatus) : ''
@@ -646,14 +658,24 @@ async function inspectSinglePlatformStopFile(
     .filter(Boolean)
     .join(' ')
 
-  const hasRiskSignal = PLATFORM_STOP_RISK_BLOCKLIST_RE.test(riskCorpus)
+  const explicitNonSessionCategory =
+    stopCategory !== null && stopCategory !== 'session_expired'
+  const hasRiskSignal =
+    explicitNonSessionCategory || PLATFORM_STOP_RISK_BLOCKLIST_RE.test(riskCorpus)
+  const isStrict401Session =
+    (Number(parsed.code) === 401 || httpStatus === 401) &&
+    (stopCategory === 'session_expired' ||
+      endpointStr === 'session' ||
+      endpointStr === null ||
+      endpointStr === '')
   const matchesSessionExpiry =
-    Number(parsed.code) === 401 ||
-    httpStatus === 401 ||
+    stopCategory === 'session_expired' ||
+    isStrict401Session ||
     recoveryAction === 'relogin-qr-required' ||
     PLATFORM_STOP_SESSION_EXPIRY_RE.test(`${signalStr ?? ''} ${codeStr ?? ''}`)
 
   const isSessionExpiryOnly = !hasRiskSignal && matchesSessionExpiry
+  const fingerprint = createHash('sha256').update(rawText).digest('hex').slice(0, 24)
   const summary = isSessionExpiryOnly
     ? '历史登录会话已失效（401 / 会话过期）'
     : signalStr || codeStr
@@ -666,6 +688,9 @@ async function inspectSinglePlatformStopFile(
     observedAt,
     code: codeStr,
     signal: signalStr,
+    stopCategory,
+    endpoint: endpointStr,
+    fingerprint,
     isSessionExpiryOnly,
     summary,
     raw: parsed
@@ -935,6 +960,7 @@ export interface ChannelCoordinatorOptions {
     accountId: string
     slotKey: ChannelSlotKey
     scope: 'session_stop' | 'manual_clear'
+    incidentId?: string
   }) => void
   isPlatformDisabled?: (platform: PlatformId) => boolean
   getDisabledPlatforms?: () => readonly PlatformId[]
@@ -1531,6 +1557,7 @@ function createInitialStatus(
     label?: string
     partition?: string
     isDefault?: boolean
+    serverInstanceId?: string
   }
 ): ChannelSessionStatus {
   const slotId = normalizeSlotId(slot?.slotId)
@@ -1559,6 +1586,8 @@ function createInitialStatus(
     activeActionLabel: null,
     activeToolName: null,
     lockMode: 'idle',
+    statusVersion: 0,
+    ...(slot?.serverInstanceId ? { serverInstanceId: slot.serverInstanceId } : {}),
     updatedAt: new Date().toISOString()
   }
 }
@@ -1902,9 +1931,16 @@ export class ChannelSessionCoordinator {
   private readonly now: () => number
   private readonly isPidAlive: (pid: number) => boolean
   private readonly inFlightWhoamiProbe = new Map<
-    ChannelSlotKey,
+    string,
     Promise<CliExecutionResult<LiepinWhoamiData>>
   >()
+  private readonly slotSyncEpochs = new Map<ChannelSlotKey, number>()
+  private readonly lastRecoveryIncidentBySlot = new Map<
+    ChannelSlotKey,
+    { incidentId: string; syncedAt: string }
+  >()
+  private readonly serverInstanceId = randomUUID()
+  private snapshotSeq = 0
   private readonly lastWhoamiTransportFailureAt = new Map<
     ChannelSlotKey,
     { at: number; errorCode: string; errorMessage: string; remediation?: string }
@@ -1921,6 +1957,7 @@ export class ChannelSessionCoordinator {
     accountId: string
     slotKey: ChannelSlotKey
     scope: 'session_stop' | 'manual_clear'
+    incidentId?: string
   }) => void
   private readonly slotStatusVersions = new Map<ChannelSlotKey, number>()
   private readonly platformMutexTails = new Map<ChannelSlotKey, Promise<void>>()
@@ -2022,7 +2059,8 @@ export class ChannelSessionCoordinator {
           slotId: DEFAULT_ACCOUNT_SLOT_ID,
           label: '主账号',
           partition: descriptor.partition,
-          isDefault: true
+          isDefault: true,
+          serverInstanceId: this.serverInstanceId
         })
       )
     }
@@ -2091,7 +2129,8 @@ export class ChannelSessionCoordinator {
       slotId: parsed.accountId,
       label: slot?.label ?? (parsed.accountId === DEFAULT_ACCOUNT_SLOT_ID ? '主账号' : parsed.accountId),
       partition: slot?.partition ?? buildChannelSlotPartition(parsed.platform, parsed.accountId),
-      isDefault: slot?.isDefault ?? parsed.accountId === DEFAULT_ACCOUNT_SLOT_ID
+      isDefault: slot?.isDefault ?? parsed.accountId === DEFAULT_ACCOUNT_SLOT_ID,
+      serverInstanceId: this.serverInstanceId
     })
     this.statuses.set(slotKey, initial)
     return initial
@@ -2132,7 +2171,8 @@ export class ChannelSessionCoordinator {
         slotId: slot.accountId,
         label: slot.label,
         partition: slot.partition,
-        isDefault: slot.isDefault
+        isDefault: slot.isDefault,
+        serverInstanceId: this.serverInstanceId
       })
       this.statuses.set(slot.slotKey, created)
       return { ...created }
@@ -2970,6 +3010,27 @@ export class ChannelSessionCoordinator {
     return this.getStatus(slotKey)
   }
 
+  getServerInstanceId(): string {
+    return this.serverInstanceId
+  }
+
+  nextSnapshotSeq(): number {
+    this.snapshotSeq += 1
+    return this.snapshotSeq
+  }
+
+  getLastRecoveryIncidentForSync(
+    target: ChannelTarget,
+    accountId?: string | null,
+    syncedAt?: string | null
+  ): string | null {
+    const { slotKey } = this.resolveSlotTarget(target, accountId)
+    const entry = this.lastRecoveryIncidentBySlot.get(slotKey)
+    if (!entry) return null
+    if (syncedAt && entry.syncedAt !== syncedAt) return null
+    return entry.incidentId
+  }
+
   setOnPlatformRecovered(
     handler:
       | ((event: {
@@ -2977,23 +3038,44 @@ export class ChannelSessionCoordinator {
           accountId: string
           slotKey: ChannelSlotKey
           scope: 'session_stop' | 'manual_clear'
+          incidentId?: string
         }) => void)
       | undefined
   ): void {
     this.onPlatformRecovered = handler
   }
 
+  private hasInFlightWhoamiProbe(slotKey: ChannelSlotKey): boolean {
+    const prefix = `${slotKey}|`
+    for (const key of this.inFlightWhoamiProbe.keys()) {
+      if (key.startsWith(prefix)) return true
+    }
+    return false
+  }
+
   private runCoalescedWhoamiProbe(
     slotKey: ChannelSlotKey,
     platform: PlatformId,
     client: ChannelProtocolClient,
-    probeOptions?: { internalRecoveryProbe?: boolean; probeSessionStop?: boolean }
+    probeOptions?: {
+      internalRecoveryProbe?: boolean
+      probeSessionStop?: boolean
+      syncEpoch?: number
+    }
   ): Promise<CliExecutionResult<LiepinWhoamiData>> {
     if (this.getPostClearCooldownRemainingMs(slotKey) > 0) {
       return Promise.resolve(this.buildPostClearCooldownWhoamiResult(slotKey))
     }
 
-    const existing = this.inFlightWhoamiProbe.get(slotKey)
+    const syncEpoch = probeOptions?.syncEpoch ?? 0
+    const probeKind = probeOptions?.probeSessionStop
+      ? 'recovery_session_stop'
+      : probeOptions?.internalRecoveryProbe && syncEpoch > 0
+        ? 'recovery'
+        : 'normal'
+    const probeKey = `${slotKey}|${probeKind}|${syncEpoch}`
+
+    const existing = this.inFlightWhoamiProbe.get(probeKey)
     if (existing) return existing
 
     const invokeWhoamiSafe = async (): Promise<CliExecutionResult<LiepinWhoamiData>> => {
@@ -3001,7 +3083,14 @@ export class ChannelSessionCoordinator {
         return this.buildPostClearCooldownWhoamiResult(slotKey)
       }
       try {
-        return await (probeOptions ? client.whoami(probeOptions) : client.whoami())
+        const cliOpts =
+          probeOptions && (probeOptions.internalRecoveryProbe || probeOptions.probeSessionStop)
+            ? {
+                ...(probeOptions.internalRecoveryProbe ? { internalRecoveryProbe: true } : {}),
+                ...(probeOptions.probeSessionStop ? { probeSessionStop: true } : {})
+              }
+            : undefined
+        return await (cliOpts ? client.whoami(cliOpts) : client.whoami())
       } catch (err) {
         if (isPostClearCooldownError(err)) {
           return this.buildPostClearCooldownWhoamiResult(slotKey, err)
@@ -3017,6 +3106,7 @@ export class ChannelSessionCoordinator {
         if (
           !whoamiRes.ok &&
           whoamiRes.errorCode !== 'POST_CLEAR_COOLDOWN_ACTIVE' &&
+          whoamiRes.errorCode !== 'RECOVERY_PROBE_UNSUPPORTED' &&
           isTransientWhoamiFailure(whoamiRes)
         ) {
           await this.sleepFn(this.whoamiRetryDelayMs)
@@ -3026,6 +3116,7 @@ export class ChannelSessionCoordinator {
           this.lastWhoamiTransportFailureAt.delete(slotKey)
         } else if (
           whoamiRes.errorCode !== 'POST_CLEAR_COOLDOWN_ACTIVE' &&
+          whoamiRes.errorCode !== 'RECOVERY_PROBE_UNSUPPORTED' &&
           (isPersistentWhoamiTransportFailure(whoamiRes) ||
             isTransportErrorCodeOrMeta(whoamiRes.errorCode || whoamiRes.signal.code, whoamiRes.errorMeta))
         ) {
@@ -3033,14 +3124,14 @@ export class ChannelSessionCoordinator {
         }
         return whoamiRes
       } finally {
-        if (inFlightBox.ref && this.inFlightWhoamiProbe.get(slotKey) === inFlightBox.ref) {
-          this.inFlightWhoamiProbe.delete(slotKey)
+        if (inFlightBox.ref && this.inFlightWhoamiProbe.get(probeKey) === inFlightBox.ref) {
+          this.inFlightWhoamiProbe.delete(probeKey)
         }
       }
     })()
 
     inFlightBox.ref = probePromise
-    this.inFlightWhoamiProbe.set(slotKey, probePromise)
+    this.inFlightWhoamiProbe.set(probeKey, probePromise)
     return probePromise
   }
 
@@ -4410,7 +4501,7 @@ export class ChannelSessionCoordinator {
     }
 
     const activeCooldown =
-      options.background === true && !this.inFlightWhoamiProbe.has(slotKey)
+      options.background === true && !this.hasInFlightWhoamiProbe(slotKey)
         ? this.getActiveTransportCooldown(slotKey)
         : null
     if (activeCooldown) {
@@ -4444,92 +4535,104 @@ export class ChannelSessionCoordinator {
       })
     }
 
-    // Atomic serial recovery order:
+    // Atomic serial recovery order (P0-01):
     // 1. One-way session snapshot sync already written above.
-    // 2. Run controlled internal whoami probe (never feeds external blockerWatcher) BEFORE archiving platform-stop.json.
-    // 3. Only if whoami succeeds do we archive the session-expiry stop file and notify recovery; if a legacy/BOSS CLI
-    //    refuses whoami purely due to the on-disk session-expiry stop file, temporarily stage it aside for the probe
-    //    and atomically restore it on disk if whoami still fails!
-    const recoveryProbeOptions: { internalRecoveryProbe: boolean; probeSessionStop?: boolean } = {
-      internalRecoveryProbe: true,
-      ...(platform === 'zhilian' && hadSessionExpiryStop ? { probeSessionStop: true } : {})
+    // 2. Run controlled internal whoami probe isolated by (slotKey, syncEpoch, probeKind)
+    //    WITHOUT EVER unlinking or mutating on-disk `platform-stop.json`.
+    // 3. Verify whoami ok -> no risk escalation -> duplicate account guard -> workspace binding guard.
+    // 4. Re-inspect on-disk stop file fingerprint & category, archive stop file (failing closed if
+    //    archive returns false / throws / stop changed mid-probe), and emit `onPlatformRecovered`
+    //    EXACTLY ONCE only after confirmed archive.
+    const isRoutineBackgroundSync = options.background === true && !preSyncStopInspection
+    const syncEpoch = isRoutineBackgroundSync ? 0 : (this.slotSyncEpochs.get(slotKey) ?? 0) + 1
+    if (!isRoutineBackgroundSync) {
+      this.slotSyncEpochs.set(slotKey, syncEpoch)
     }
-    let whoamiRes = await this.runCoalescedWhoamiProbe(
-      slotKey,
-      platform,
-      client,
-      recoveryProbeOptions
-    )
-    if (whoamiRes.errorCode === 'POST_CLEAR_COOLDOWN_ACTIVE') {
-      const untilMs = this.slotPostClearCooldownUntil.get(slotKey)
-      const untilIso =
-        (typeof whoamiRes.errorMeta?.cooldownUntil === 'string' &&
-          whoamiRes.errorMeta.cooldownUntil) ||
-        (untilMs ? new Date(untilMs).toISOString() : null)
-      return this.transition(slotKey, {
-        state: 'human_gui',
-        lastSyncedAt: syncedAt,
-        postClearCooldownUntil: untilIso,
-        officialViewLocked: false,
-        protocolAllowed: false
-      })
-    }
-    const isStopBlockedWhoami =
-      !whoamiRes.ok &&
-      hadSessionExpiryStop &&
-      /PLATFORM_PAUSED|PLATFORM_STOPPED/i.test(
-        `${whoamiRes.errorCode ?? ''} ${whoamiRes.signal.code ?? ''}`
-      )
-    let stagedStopRestoredOnFailure = false
-    let stagedStopRawBytes: Buffer | null = null
-    let stagedStopFilePath: string | null = null
-    if (isStopBlockedWhoami && preSyncStopInspection?.filePath) {
-      try {
-        stagedStopRawBytes = await fs.readFile(preSyncStopInspection.filePath)
-        stagedStopFilePath = preSyncStopInspection.filePath
-        await fs.unlink(preSyncStopInspection.filePath)
-        whoamiRes = await this.runCoalescedWhoamiProbe(slotKey, platform, client, {
-          internalRecoveryProbe: true
-        })
-        if (!whoamiRes.ok) {
-          await fs.writeFile(preSyncStopInspection.filePath, stagedStopRawBytes, { mode: 0o600 })
-          stagedStopRestoredOnFailure = true
-        }
-      } catch {
-        // If staging failed, keep original whoamiRes untouched
-      }
-    }
-    if (whoamiRes.errorCode === 'POST_CLEAR_COOLDOWN_ACTIVE') {
-      const untilMs = this.slotPostClearCooldownUntil.get(slotKey)
-      const untilIso =
-        (typeof whoamiRes.errorMeta?.cooldownUntil === 'string' &&
-          whoamiRes.errorMeta.cooldownUntil) ||
-        (untilMs ? new Date(untilMs).toISOString() : null)
-      return this.transition(slotKey, {
-        state: 'human_gui',
-        lastSyncedAt: syncedAt,
-        postClearCooldownUntil: untilIso,
-        officialViewLocked: false,
-        protocolAllowed: false
-      })
-    }
-    if (whoamiRes.ok) {
-      if (stagedStopRawBytes && stagedStopFilePath && !stagedStopRestoredOnFailure) {
-        try {
-          await fs.writeFile(stagedStopFilePath, stagedStopRawBytes, { mode: 0o600 })
-          await this.autoArchiveSessionExpiryStopOnRelogin(slotKey).catch(() => undefined)
-        } catch {
-          // Non-fatal archive write failure after live verification
-        }
-      } else if (hadSessionExpiryStop) {
-        await this.autoArchiveSessionExpiryStopOnRelogin(slotKey).catch(() => undefined)
-      }
-      this.onPlatformRecovered?.({
-        platform,
-        accountId: slotId,
+
+    if (preSyncStopInspection && !preSyncStopInspection.isSessionExpiryOnly) {
+      const stopCode = `${platform === '51job' ? 'JOB51' : platform.toUpperCase()}_PLATFORM_PAUSED`
+      const warning = await this.buildEnrichedWorkspaceWarning(
         slotKey,
-        scope: 'session_stop'
+        stopCode,
+        preSyncStopInspection.summary ||
+          `检测到${platformDisplayName(platform)}存在安全/风控暂停记录，已保持人工介入拦截，严禁自动清除。`
+      )
+      return this.transition(slotKey, {
+        state: 'human_gui',
+        lastSyncedAt: syncedAt,
+        interventionKind: null,
+        interventionReason: null,
+        interventionCode: null,
+        workspaceWarning: warning,
+        aiStartedAt: null,
+        officialViewLocked: false,
+        protocolAllowed: false
       })
+    }
+
+    const recoveryProbeOptions: {
+      internalRecoveryProbe: boolean
+      probeSessionStop?: boolean
+      syncEpoch: number
+    } = {
+      internalRecoveryProbe: true,
+      syncEpoch,
+      ...(hadSessionExpiryStop ? { probeSessionStop: true } : {})
+    }
+    let whoamiRes: CliExecutionResult<LiepinWhoamiData>
+    try {
+      whoamiRes = await this.runCoalescedWhoamiProbe(
+        slotKey,
+        platform,
+        client,
+        recoveryProbeOptions
+      )
+    } catch (probeErr) {
+      if (preSyncStopInspection) {
+        const errMsg = probeErr instanceof Error ? probeErr.message : String(probeErr)
+        return this.enterInterventionRequired(
+          slotKey,
+          preSyncStopInspection.code || 'RECOVERY_PROBE_FAILED',
+          `${platformDisplayName(platform)}受控恢复验活异常，已保留原停机保护记录：${errMsg}`,
+          'risk_or_auth',
+          { lastSyncedAt: syncedAt }
+        )
+      }
+      throw probeErr
+    }
+    if (whoamiRes.errorCode === 'POST_CLEAR_COOLDOWN_ACTIVE') {
+      const untilMs = this.slotPostClearCooldownUntil.get(slotKey)
+      const untilIso =
+        (typeof whoamiRes.errorMeta?.cooldownUntil === 'string' &&
+          whoamiRes.errorMeta.cooldownUntil) ||
+        (untilMs ? new Date(untilMs).toISOString() : null)
+      return this.transition(slotKey, {
+        state: 'human_gui',
+        lastSyncedAt: syncedAt,
+        postClearCooldownUntil: untilIso,
+        officialViewLocked: false,
+        protocolAllowed: false
+      })
+    }
+    if (!whoamiRes.ok && preSyncStopInspection) {
+      const isStopOrProbeFailure =
+        whoamiRes.errorCode === 'RECOVERY_PROBE_UNSUPPORTED' ||
+        /PLATFORM_PAUSED|PLATFORM_STOPPED/i.test(
+          `${whoamiRes.errorCode ?? ''} ${whoamiRes.signal.code ?? ''}`
+        )
+      if (isStopOrProbeFailure) {
+        return this.enterInterventionRequired(
+          slotKey,
+          whoamiRes.errorCode === 'RECOVERY_PROBE_UNSUPPORTED'
+            ? 'RECOVERY_PROBE_UNSUPPORTED'
+            : preSyncStopInspection.code || whoamiRes.errorCode || 'PLATFORM_STOPPED',
+          whoamiRes.errorCode === 'RECOVERY_PROBE_UNSUPPORTED'
+            ? `${platformDisplayName(platform)}当前 CLI 不支持受控会话停机探针，已保留原停机保护记录，请人工核查或升级运行环境后解除暂停。`
+            : whoamiRes.signal.chineseReason || preSyncStopInspection.summary,
+          'risk_or_auth',
+          { lastSyncedAt: syncedAt, upstreamDetails: sanitizeUpstreamDetails(whoamiRes.errorMeta) }
+        )
+      }
     }
     if (whoamiRes.signal.isRiskBlocked || whoamiRes.signal.isAuthLost) {
       return this.enterInterventionRequired(
@@ -4537,7 +4640,7 @@ export class ChannelSessionCoordinator {
         whoamiRes.signal.code,
         whoamiRes.signal.chineseReason,
         'risk_or_auth',
-        { upstreamDetails: sanitizeUpstreamDetails(whoamiRes.errorMeta) }
+        { lastSyncedAt: syncedAt, upstreamDetails: sanitizeUpstreamDetails(whoamiRes.errorMeta) }
       )
     }
     if (isProtectiveCooldownCode(whoamiRes.errorCode || whoamiRes.signal.code)) {
@@ -4617,6 +4720,32 @@ export class ChannelSessionCoordinator {
         officialViewLocked: false,
         protocolAllowed: false
       })
+    }
+
+    // Check upstream probedSessionStop for any risk escalation before identity/archive commit
+    const rawWhoamiData =
+      whoamiRes.data && typeof whoamiRes.data === 'object' && !Array.isArray(whoamiRes.data)
+        ? (whoamiRes.data as Record<string, unknown>)
+        : null
+    const probedSessionStopObj =
+      rawWhoamiData?.probedSessionStop &&
+      typeof rawWhoamiData.probedSessionStop === 'object' &&
+      !Array.isArray(rawWhoamiData.probedSessionStop)
+        ? (rawWhoamiData.probedSessionStop as Record<string, unknown>)
+        : null
+    const probedStopCategory =
+      typeof probedSessionStopObj?.stopCategory === 'string' &&
+      probedSessionStopObj.stopCategory.trim()
+        ? probedSessionStopObj.stopCategory.trim().toLowerCase()
+        : null
+    if (probedStopCategory && probedStopCategory !== 'session_expired') {
+      return this.enterInterventionRequired(
+        slotKey,
+        String(probedSessionStopObj?.code ?? 'PLATFORM_STOPPED'),
+        `受控验活发现${platformDisplayName(platform)}停机分类已升级为非会话过期（${probedStopCategory}），已保持人工介入拦截。`,
+        'risk_or_auth',
+        { lastSyncedAt: syncedAt }
+      )
     }
 
     const whoamiIdentity = extractWhoamiIdentity(whoamiRes.data ?? {})
@@ -4718,6 +4847,62 @@ export class ChannelSessionCoordinator {
       }
     }
 
+    // P0-01: Re-verify on-disk stop file consistency AFTER identity, duplicate-account, and
+    // workspace-binding checks have ALL succeeded. Never archive a changed/escalated stop file,
+    // and never emit `onPlatformRecovered` if archive fails or returns false!
+    const postProbeStopInspection = await inspectPlatformStopFile(
+      platform,
+      this.platformStateRoot,
+      stopAccountId,
+      explicitSlotStateRoot
+    ).catch(() => null)
+    if (postProbeStopInspection) {
+      const fingerprintChanged = Boolean(
+        !preSyncStopInspection ||
+          !preSyncStopInspection.isSessionExpiryOnly ||
+          !postProbeStopInspection.isSessionExpiryOnly ||
+          (preSyncStopInspection.fingerprint &&
+            postProbeStopInspection.fingerprint &&
+            preSyncStopInspection.fingerprint !== postProbeStopInspection.fingerprint)
+      )
+      const probedObservedAt =
+        typeof probedSessionStopObj?.observedAt === 'string' &&
+        probedSessionStopObj.observedAt.trim()
+          ? probedSessionStopObj.observedAt.trim()
+          : null
+      const probedMismatch = Boolean(
+        probedObservedAt &&
+          postProbeStopInspection.observedAt &&
+          probedObservedAt !== postProbeStopInspection.observedAt
+      )
+      if (fingerprintChanged || probedMismatch) {
+        return this.enterInterventionRequired(
+          slotKey,
+          postProbeStopInspection.code || postProbeStopInspection.signal || 'PLATFORM_STOPPED',
+          `验活期间检测到${platformDisplayName(platform)}停机记录发生变化或风险升级，已保留最新停机证据并保持人工介入状态。`,
+          'risk_or_auth',
+          { lastSyncedAt: syncedAt }
+        )
+      }
+      let archivedOk = false
+      try {
+        archivedOk = await this.autoArchiveSessionExpiryStopOnRelogin(slotKey, {
+          expectedFingerprint: preSyncStopInspection?.fingerprint
+        })
+      } catch {
+        archivedOk = false
+      }
+      if (!archivedOk) {
+        return this.enterInterventionRequired(
+          slotKey,
+          postProbeStopInspection.code || 'STOP_ARCHIVE_FAILED',
+          `${platformDisplayName(platform)}历史停机保护记录归档失败，已保留原停机文件与人工介入状态，请稍后重试或手动解除暂停。`,
+          'risk_or_auth',
+          { lastSyncedAt: syncedAt }
+        )
+      }
+    }
+
     const defaultLabel = `${platformDisplayName(platform)}账号`
     const resolvedAccountName =
       whoamiIdentity.accountName ??
@@ -4746,6 +4931,18 @@ export class ChannelSessionCoordinator {
       aiStartedAt: null,
       officialViewLocked: false,
       protocolAllowed: false
+    })
+
+    const recoveryIncidentId = preSyncStopInspection?.fingerprint
+      ? `session_stop:${slotKey}:${preSyncStopInspection.fingerprint}`
+      : `sync:${slotKey}:${syncEpoch}`
+    this.lastRecoveryIncidentBySlot.set(slotKey, { incidentId: recoveryIncidentId, syncedAt })
+    this.onPlatformRecovered?.({
+      platform,
+      accountId: slotId,
+      slotKey,
+      scope: 'session_stop',
+      incidentId: recoveryIncidentId
     })
 
     if (wsReady?.accountBound !== false && !this.isSlotActivelyLockedOrExecuting(slotKey)) {
@@ -5613,7 +5810,10 @@ export class ChannelSessionCoordinator {
     return healedAny
   }
 
-  private async autoArchiveSessionExpiryStopOnRelogin(target: ChannelTarget): Promise<boolean> {
+  private async autoArchiveSessionExpiryStopOnRelogin(
+    target: ChannelTarget,
+    options: { expectedFingerprint?: string } = {}
+  ): Promise<boolean> {
     const { platform, slotKey } = this.resolveSlotTarget(target)
     const { accountId, explicitSlotStateRoot } = this.getSlotStopOptions(slotKey)
     const inspection = await inspectPlatformStopFile(
@@ -5623,6 +5823,13 @@ export class ChannelSessionCoordinator {
       explicitSlotStateRoot
     )
     if (!inspection || !inspection.isSessionExpiryOnly) {
+      return false
+    }
+    if (
+      options.expectedFingerprint &&
+      inspection.fingerprint &&
+      inspection.fingerprint !== options.expectedFingerprint
+    ) {
       return false
     }
     const res = await archivePlatformStopFile(platform, {
@@ -8581,6 +8788,7 @@ export class ChannelSessionCoordinator {
       partition: slot?.partition ?? prev.partition ?? buildChannelSlotPartition(platform, slotId),
       isDefault: slot?.isDefault ?? prev.isDefault ?? slotId === DEFAULT_ACCOUNT_SLOT_ID,
       statusVersion: nextVersion,
+      serverInstanceId: this.serverInstanceId,
       updatedAt: new Date().toISOString()
     }
     this.statuses.set(slotKey, next)

@@ -241,7 +241,7 @@ async function runEoffer01(): Promise<BeisenOfferEvalCaseResult> {
   const started = Date.now()
   return withTempDir(async (dir) => {
     let networkCalls = 0
-    const configStore = new ConfigStore({ hrWorkspace: path.join(dir, 'wb') })
+    const configStore = new ConfigStore({ hrWorkspace: path.join(dir, 'wb'), platformStateRoot: path.join(dir, 'state') })
     const svc = new BeisenWorkflowService({
       configStore,
       fetchImpl: async () => {
@@ -627,7 +627,7 @@ async function runEoffer09(): Promise<BeisenOfferEvalCaseResult> {
 async function runEoffer10(): Promise<BeisenOfferEvalCaseResult> {
   const started = Date.now()
   return withTempDir(async (dir) => {
-    const host = createRecruitingHostPlugin({ hrWorkspace: path.join(dir, 'wb') })
+    const host = createRecruitingHostPlugin({ hrWorkspace: path.join(dir, 'wb'), platformStateRoot: path.join(dir, 'state') })
     try {
       const specs = buildRecruitingDshToolSpecs(host, createFallbackDshToolsModule().ToolArgsError)
       assert(specs.length === 59, `expected 59 tools, got ${specs.length}`)

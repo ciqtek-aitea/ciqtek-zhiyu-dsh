@@ -92,7 +92,13 @@ describe('NodeCliRunner (error separation + doctor + read commands + serial queu
       }
       return {
         exitCode: 0,
-        stdout: JSON.stringify({ ok: true, data: { command: cmd } }),
+        stdout: JSON.stringify({
+          ok: true,
+          data: {
+            command: cmd,
+            ...(cmd === 'resume' ? { text: '测试候选人完整在线简历正文' } : {})
+          }
+        }),
         stderr: ''
       }
     }

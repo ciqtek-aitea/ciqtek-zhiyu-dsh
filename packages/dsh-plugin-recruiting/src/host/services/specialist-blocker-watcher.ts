@@ -98,7 +98,7 @@ const RECEIPT_BLOCKED_TICKET_RE =
   /^(?:【[^】]{1,24}】\s*)?(?:已)?(?:收到|已知悉|批复|确认(?:收到|知悉)|维持(?:暂停|blocked|等待)|保持(?:暂停|blocked|等待))/i
 
 const ACTIONABLE_TOOL_BLOCKER_RE =
-  /\b(?:ACCOUNT_ON_HOLD|ACCOUNT_HOLD|ACCOUNT_ACTION_UNRESOLVED|ACCOUNT_LOCK_PRESENT|ACCOUNT_LOCK_UNRESOLVED|WRITE_LOCK_PRESENT|UNRESOLVED_REQUESTS|UNRESOLVED_REQUEST_INTENT|EXTERNAL_ACTION_UNKNOWN|ACCOUNT_DISAMBIGUATION_REQUIRED|PLATFORM_STOPPED|PLATFORM_PAUSED|RISK_VERIFICATION_REQUIRED|PLATFORM_LOGIN_REQUIRED|SESSION_EXPIRED|SESSION_INVALID|BEISEN_WEB_AUTH_EXPIRED|BEISEN_WEB_QUARK_DRIFT|ZHIYU_AUTH_REQUIRED|QUOTA_EXHAUSTED|[A-Z0-9_]+_RISK_BLOCKED|[A-Z0-9_]+_PLATFORM_PAUSED|[A-Z0-9_]+_ACCOUNT_RISK_PAUSED|[A-Z0-9_]+_SESSION_EXPIRED|[A-Z0-9_]+_PAID_REQUIRED|[A-Z0-9_]+_PERMISSION_REQUIRED|[A-Z0-9_]+_WRITE_UNKNOWN)\b/i
+  /\b(?:ACCOUNT_ON_HOLD|ACCOUNT_HOLD|ACCOUNT_ACTION_UNRESOLVED|ACCOUNT_LOCK_PRESENT|ACCOUNT_LOCK_UNRESOLVED|WRITE_LOCK_PRESENT|UNRESOLVED_REQUESTS|UNRESOLVED_REQUEST_INTENT|EXTERNAL_ACTION_UNKNOWN|ACCOUNT_DISAMBIGUATION_REQUIRED|PLATFORM_STOPPED|PLATFORM_PAUSED|RISK_VERIFICATION_REQUIRED|CAPTCHA_REQUIRED|PLATFORM_LOGIN_REQUIRED|SESSION_EXPIRED|SESSION_INVALID|BEISEN_WEB_AUTH_EXPIRED|BEISEN_WEB_QUARK_DRIFT|ZHIYU_AUTH_REQUIRED|QUOTA_EXHAUSTED|[A-Z0-9_]+_RISK_BLOCKED|[A-Z0-9_]+_PLATFORM_PAUSED|[A-Z0-9_]+_ACCOUNT_RISK_PAUSED|[A-Z0-9_]+_SESSION_EXPIRED|[A-Z0-9_]+_PAID_REQUIRED|[A-Z0-9_]+_PERMISSION_REQUIRED|[A-Z0-9_]+_WRITE_UNKNOWN)\b/i
 
 const SILENT_TEXT_BLOCKER_RE =
   /安全验证|验证码|滑块|风控|登录态(?:已)?失效|掉线|重新扫码|残留写锁|中断写操作|已自动暂停|暂停\s*AI|需要(?:你|您|主人|HR)(?:确认|拍板|扫码|过验证|处理|授权|解锁)|额度(?:不足|耗尽)|重名面试官|未完成知遇授权/
@@ -472,12 +472,17 @@ function classifyStopReason(parsed: Record<string, unknown> | null): {
   const endpointRaw = String(parsed?.endpoint ?? errObj?.endpoint ?? '').trim().toLowerCase()
   const httpStatusNum = Number(parsed?.httpStatus ?? errObj?.httpStatus)
   const stopCategoryRaw = String(parsed?.stopCategory ?? '').trim().toLowerCase()
-  const reasonText = `${rawCode} ${endpointRaw} ${String(parsed?.reason ?? '')} ${String(parsed?.message ?? '')}`
+  const reasonText = `${rawCode} ${endpointRaw} ${stopCategoryRaw} ${String(parsed?.reason ?? '')} ${String(parsed?.message ?? '')}`
+  const explicitNonSessionCategory =
+    stopCategoryRaw !== '' && stopCategoryRaw !== 'session_expired'
   const isExplicitSession401 =
-    stopCategoryRaw === 'session_expired' ||
-    rawCode.toUpperCase() === 'ZHILIAN_SESSION_EXPIRED' ||
-    (endpointRaw === 'session' && (rawCode === '401' || httpStatusNum === 401))
-  const hasRisk = !isExplicitSession401 && PLATFORM_STOP_RISK_RE.test(reasonText)
+    !explicitNonSessionCategory &&
+    (stopCategoryRaw === 'session_expired' ||
+      rawCode.toUpperCase() === 'ZHILIAN_SESSION_EXPIRED' ||
+      ((endpointRaw === 'session' || endpointRaw === '') &&
+        (rawCode === '401' || httpStatusNum === 401)))
+  // Risk ALWAYS takes priority over 401 / session wording!
+  const hasRisk = explicitNonSessionCategory || PLATFORM_STOP_RISK_RE.test(reasonText)
   const hasExpiry = isExplicitSession401 || PLATFORM_STOP_SESSION_EXPIRY_RE.test(reasonText)
   const isSessionExpiryOnly = !hasRisk && hasExpiry
   return {
@@ -533,6 +538,8 @@ export class SpecialistBlockerWatcher {
     }
   >()
   private readonly slotCategoryEpoch = new Map<string, number>()
+  private readonly slotStopCategory = new Map<string, 'auth' | 'risk'>()
+  private readonly handledRecoveryIncidentIds = new Map<string, number>()
   private suppressedStaleGraceCount = 0
   private readonly healthyWatches = new Map<string, PendingHealthyWatch>()
   private readonly seenTicketEventKeys = new Set<string>()
@@ -540,7 +547,7 @@ export class SpecialistBlockerWatcher {
   private readonly staleLockPresent = new Map<string, boolean>()
   private readonly ticketTransientErrorCount = new Map<string, number>()
   private readonly ticketTurnTrackers = new Map<string, TicketTurnTracker>()
-  private readonly recentSpecialistReportByPlatform = new Map<string, number>()
+  private readonly recentSpecialistReportBySlot = new Map<string, number>()
   private readonly recentPlatformActivityAt = new Map<string, number>()
   private readonly selfInjectedMessageIds = new Set<string>()
 
@@ -894,15 +901,28 @@ export class SpecialistBlockerWatcher {
     activeAlertsCount: number
     pendingGraceTimersCount: number
     suppressedStaleGraceCount: number
+    authEpochBySlot: Record<string, number>
+    riskEpochBySlot: Record<string, number>
   } {
     let activeAlertsCount = 0
     for (const item of this.activeAlerts.values()) {
       if (!item.resolvedAt) activeAlertsCount += 1
     }
+    const authEpochBySlot: Record<string, number> = {}
+    const riskEpochBySlot: Record<string, number> = {}
+    for (const [k, epoch] of this.slotCategoryEpoch.entries()) {
+      if (k.endsWith(':auth')) {
+        authEpochBySlot[k.slice(0, -':auth'.length)] = epoch
+      } else if (k.endsWith(':risk')) {
+        riskEpochBySlot[k.slice(0, -':risk'.length)] = epoch
+      }
+    }
     return {
       activeAlertsCount,
       pendingGraceTimersCount: this.graceTimers.size,
-      suppressedStaleGraceCount: this.suppressedStaleGraceCount
+      suppressedStaleGraceCount: this.suppressedStaleGraceCount,
+      authEpochBySlot,
+      riskEpochBySlot
     }
   }
 
@@ -1032,10 +1052,10 @@ export class SpecialistBlockerWatcher {
           return
         }
       }
-      // Coalesce: if a specialist already submitted a blocked/question report for this platform
-      // during the 3s grace window, let the richer specialist report win.
+      // Coalesce ONLY within the exact same slot (`platform:accountSlotId`) so a specialist report
+      // on `default` NEVER suppresses a pending grace alert on `slot-2` (and vice versa).
       if (platformKey) {
-        const recentAt = this.recentSpecialistReportByPlatform.get(platformKey) ?? 0
+        const recentAt = this.recentSpecialistReportBySlot.get(slotKey) ?? 0
         if (recentAt >= scheduledAt - 1_000) {
           return
         }
@@ -1224,6 +1244,12 @@ export class SpecialistBlockerWatcher {
         }
         const stop = await this.inspectStopFile(path.join(slot.dir, 'platform-stop.json'))
         this.platformStopPresent.set(key, stop.present)
+        if (stop.present) {
+          const classified = classifyStopReason(stop.parsed)
+          this.slotStopCategory.set(key, classified.isSessionExpiryOnly ? 'auth' : 'risk')
+        } else {
+          this.slotStopCategory.delete(key)
+        }
         const lock = await this.inspectStaleLock(slot.dir, slot.platform, slot.workspaceDir)
         this.staleLockPresent.set(key, lock.stuck)
       })
@@ -1327,7 +1353,8 @@ export class SpecialistBlockerWatcher {
             continue
           }
           if (plat) {
-            this.recentSpecialistReportByPlatform.set(plat, nowMs)
+            const reportSlotKey = `${plat}:${boundAccountSlotId ?? DEFAULT_ACCOUNT_SLOT_ID}`
+            this.recentSpecialistReportBySlot.set(reportSlotKey, nowMs)
           }
           const alert: BlockerAlertItem = {
             alertId: `blk_${randomUUID().replace(/-/g, '').slice(0, 12)}`,
@@ -1505,10 +1532,11 @@ export class SpecialistBlockerWatcher {
 
       if (!wasStopPresent && stop.present) {
         const classified = classifyStopReason(stop.parsed)
-        const stopCategory = classified.isSessionExpiryOnly ? 'auth' : 'risk'
+        const stopCategory: 'auth' | 'risk' = classified.isSessionExpiryOnly ? 'auth' : 'risk'
+        this.slotStopCategory.set(slotKey, stopCategory)
         const fingerprint = `platform:${slotKey}:incident:${stopCategory}`
         this.scheduleGraceEscalation(
-          `grace:stop:${slotKey}`,
+          `grace:stop:${slotKey}:${stopCategory}`,
           slot.platform,
           () => ({
             alertId: `blk_${randomUUID().replace(/-/g, '').slice(0, 12)}`,
@@ -1540,13 +1568,14 @@ export class SpecialistBlockerWatcher {
           }
         )
       } else if (wasStopPresent && !stop.present) {
-        // User or relogin sync cleared platform-stop.json -> bump epoch & cancel BOTH grace:stop:* and matching grace:tool:* timers!
-        this.bumpIncidentEpoch(slotKey, 'auth')
-        this.bumpIncidentEpoch(slotKey, 'risk')
+        // File vanished -> ONLY clear the category that was actually stored in platform-stop.json,
+        // NEVER clearing an independent concurrent `risk` timer/alert when an `auth` stop disappears!
+        const clearedCategory: 'auth' | 'risk' = this.slotStopCategory.get(slotKey) ?? 'auth'
+        this.slotStopCategory.delete(slotKey)
+        this.bumpIncidentEpoch(slotKey, clearedCategory)
         for (const key of [
-          `grace:stop:${slotKey}`,
-          `grace:tool:${slotKey}:auth`,
-          `grace:tool:${slotKey}:risk`
+          `grace:stop:${slotKey}:${clearedCategory}`,
+          `grace:tool:${slotKey}:${clearedCategory}`
         ]) {
           const entry = this.graceTimers.get(key)
           if (entry) {
@@ -1558,15 +1587,16 @@ export class SpecialistBlockerWatcher {
         this.resolveAlertsMatching(
           (a) =>
             a.platform === slot.platform &&
-            (a.source === 'platform_stop' ||
-              (a.source === 'tool_blocker' &&
-                (a.fingerprint.endsWith(':auth') || a.fingerprint.endsWith(':risk')))) &&
-            (a.accountSlotId == null || a.accountSlotId === slot.accountId)
+            (a.accountSlotId ?? DEFAULT_ACCOUNT_SLOT_ID) === slot.accountId &&
+            (a.source === 'platform_stop' || a.source === 'tool_blocker') &&
+            a.fingerprint.endsWith(`:${clearedCategory}`)
         )
-        this.cooldownMap.delete(`platform:${slotKey}:incident:risk`)
-        this.cooldownMap.delete(`platform:${slotKey}:incident:auth`)
-        this.cooldownMap.delete(`platform:${slotKey}:stop:risk`)
-        this.cooldownMap.delete(`platform:${slotKey}:stop:session`)
+        this.cooldownMap.delete(`platform:${slotKey}:incident:${clearedCategory}`)
+        this.cooldownMap.delete(
+          clearedCategory === 'auth'
+            ? `platform:${slotKey}:stop:session`
+            : `platform:${slotKey}:stop:risk`
+        )
       }
 
       // 2. account.lock / stuck lock detection
@@ -1630,7 +1660,7 @@ export class SpecialistBlockerWatcher {
           (a) =>
             a.platform === slot.platform &&
             a.source === 'write_lock_stuck' &&
-            (a.accountSlotId == null || a.accountSlotId === slot.accountId)
+            (a.accountSlotId ?? DEFAULT_ACCOUNT_SLOT_ID) === slot.accountId
         )
         this.cooldownMap.delete(`platform:${slotKey}:write_lock`)
       }
@@ -1707,24 +1737,45 @@ export class SpecialistBlockerWatcher {
       this.recentPlatformActivityAt.set(inferredPlatform, nowMs)
     }
 
-    const slotKey = `${inferredPlatform ?? 'general'}:${params.accountSlotId ?? 'default'}`
+    const resolvedSlotId =
+      typeof params.accountSlotId === 'string' && params.accountSlotId.trim()
+        ? params.accountSlotId.trim()
+        : DEFAULT_ACCOUNT_SLOT_ID
+    const slotKey = `${inferredPlatform ?? 'general'}:${resolvedSlotId}`
     const isDecisionNeeded = /DISAMBIGUATION/i.test(detectedCode)
-    const isAuthIssue =
-      /LOGIN|AUTH|SESSION_EXPIRED|SESSION_INVALID|ZHIYU_AUTH/i.test(detectedCode) ||
-      (/\b401\b/.test(combined) && /session|登录|失效/i.test(combined))
     const isLockIssue =
       /(?:^|_)LOCK(?:$|_)|UNRESOLVED|EXTERNAL_ACTION_UNKNOWN|WRITE_UNKNOWN/i.test(detectedCode)
     const isQuotaIssue = /QUOTA|PAID_REQUIRED/i.test(detectedCode)
+    // Risk ALWAYS takes priority over 401 / auth wording!
+    // Distinguish explicit risk/security signals from generic stop-present codes (`PLATFORM_PAUSED` /
+    // `PLATFORM_STOPPED`), which inherit `'auth'` ONLY when the on-disk stop file is confirmed `'auth'`
+    // and no explicit risk keywords appear in code or message.
+    const isGenericStopCode = /(?:^|_)PLATFORM_(?:PAUSED|STOPPED)$/i.test(detectedCode)
+    const explicitRiskTextRe =
+      /RISK|CAPTCHA|VERIFY|SLIDER|FORBIDDEN|403|429|HOLD|RATE_LIMIT|ABNORMAL|LIMIT|风控|验证|滑块|封禁/i
+    const isExplicitRiskIssue =
+      /RISK|CAPTCHA|VERIFY|SLIDER|ACCOUNT_RISK_PAUSED|ACCOUNT_ON_HOLD|ACCOUNT_HOLD|RATE_LIMIT|403|429/i.test(
+        detectedCode
+      ) || explicitRiskTextRe.test(combined)
+    const isAuthStopInherited =
+      isGenericStopCode && !isExplicitRiskIssue && this.slotStopCategory.get(slotKey) === 'auth'
+    const isAuthIssue =
+      !isExplicitRiskIssue &&
+      (isAuthStopInherited ||
+        /LOGIN|AUTH|SESSION_EXPIRED|SESSION_INVALID|ZHIYU_AUTH/i.test(detectedCode) ||
+        (/\b401\b/.test(combined) && /session|登录|失效/i.test(combined)))
 
     const codeGroup = isDecisionNeeded
       ? 'disambiguation'
-      : isAuthIssue
-        ? 'auth'
-        : isLockIssue
-          ? 'lock'
-          : isQuotaIssue
-            ? 'quota'
-            : 'risk'
+      : isLockIssue
+        ? 'lock'
+        : isQuotaIssue
+          ? 'quota'
+          : isExplicitRiskIssue
+            ? 'risk'
+            : isAuthIssue
+              ? 'auth'
+              : 'risk'
 
     const fingerprint = `platform:${slotKey}:incident:${codeGroup}`
     const platName = platformLabel(inferredPlatform)
@@ -1770,14 +1821,17 @@ export class SpecialistBlockerWatcher {
         source: 'tool_blocker',
         severity: isDecisionNeeded ? 'action_required' : 'urgent',
         platform: inferredPlatform,
-        accountSlotId: params.accountSlotId ?? null,
+        accountSlotId: resolvedSlotId,
         accountLabel: null,
         specialistHandle:
-          inferredPlatform === '51job'
+          (inferredPlatform && isKnownPlatformId(inferredPlatform)
+            ? this.resolveBotHandleForSlot?.(inferredPlatform, resolvedSlotId)
+            : null) ??
+          (inferredPlatform === '51job'
             ? 'job51'
             : inferredPlatform && inferredPlatform !== 'zhiyu'
               ? inferredPlatform
-              : null,
+              : null),
         ticketId: ticketIdMatch?.[1] ?? null,
         errorCode: detectedCode,
         title,
@@ -2175,56 +2229,141 @@ export class SpecialistBlockerWatcher {
 
   /**
    * Notifies the watcher that a platform stop or lock was cleared by HR or self-healed on relogin.
-   * When `scope === 'session_stop'`, revokes pending `grace:stop:*` and `grace:tool:*:(auth|risk)` timers
-   * for the prior epoch WITHOUT clearing concurrent unrelated write-lock / quota / disambiguation / ticket alerts.
+   *
+   * P0-02 strict isolation & idempotency contract:
+   * - `scope === 'session_stop'`: ONLY bumps `auth` epoch and revokes `grace:stop:<slot>:auth` +
+   *   `grace:tool:<slot>:auth` + active `:auth` alerts; NEVER touches `risk` or `lock` epochs/timers/alerts!
+   * - `scope === 'lock_only'`: ONLY clears `lock` epoch/timers/alerts; NEVER touches `auth` or `risk`!
+   * - `scope === 'stop_only' | 'manual_clear'`: clears `auth` and `risk` stops/tool-blockers; NEVER clears `lock`!
+   * - When `incidentId` is supplied, duplicate recovery notifications (e.g., coordinator + HTTP double callback)
+   *   are strictly idempotent no-ops so events arriving between callbacks are NEVER wiped.
    */
   markPlatformRecovered(
     platform: PlatformId,
     accountSlotId?: string | null,
-    options: { scope?: 'session_stop' | 'manual_clear' | 'all' } = {}
+    options: {
+      scope?: 'session_stop' | 'stop_only' | 'lock_only' | 'manual_clear' | 'all'
+      incidentId?: string | null
+      authEpoch?: number | null
+    } = {}
   ): void {
-    const slotId = accountSlotId || 'default'
+    const slotId =
+      typeof accountSlotId === 'string' && accountSlotId.trim()
+        ? accountSlotId.trim()
+        : DEFAULT_ACCOUNT_SLOT_ID
     const slotKey = `${platform}:${slotId}`
     const scope = options.scope ?? 'all'
-    this.platformStopPresent.set(slotKey, false)
-    this.bumpIncidentEpoch(slotKey, 'auth')
-    this.bumpIncidentEpoch(slotKey, 'risk')
-    const cancelKeys = [
-      `grace:stop:${slotKey}`,
-      `grace:tool:${slotKey}:auth`,
-      `grace:tool:${slotKey}:risk`
-    ]
-    if (scope !== 'session_stop') {
-      this.staleLockPresent.set(slotKey, false)
-      this.bumpIncidentEpoch(slotKey, 'lock')
-      cancelKeys.push(`grace:lock:${slotKey}`, `grace:tool:${slotKey}:lock`)
-    }
-    for (const key of cancelKeys) {
-      const entry = this.graceTimers.get(key)
-      if (entry) {
-        clearTimeout(entry.timer)
-        this.graceTimers.delete(key)
-        this.suppressedStaleGraceCount += 1
+
+    if (typeof options.incidentId === 'string' && options.incidentId.trim()) {
+      const dedupKey = `${slotKey}:${scope}:${options.incidentId.trim()}`
+      if (this.handledRecoveryIncidentIds.has(dedupKey)) {
+        return
+      }
+      this.handledRecoveryIncidentIds.set(dedupKey, this.now())
+      if (this.handledRecoveryIncidentIds.size > 500) {
+        const oldest = this.handledRecoveryIncidentIds.keys().next().value
+        if (oldest) this.handledRecoveryIncidentIds.delete(oldest)
       }
     }
+
+    const cancelTimer = (key: string, maxEpoch?: number | null) => {
+      const entry = this.graceTimers.get(key)
+      if (!entry) return
+      if (typeof maxEpoch === 'number' && entry.capturedEpoch > maxEpoch) return
+      clearTimeout(entry.timer)
+      this.graceTimers.delete(key)
+      this.suppressedStaleGraceCount += 1
+    }
+
     if (scope === 'session_stop') {
+      if (this.slotStopCategory.get(slotKey) !== 'risk') {
+        this.platformStopPresent.set(slotKey, false)
+        this.slotStopCategory.delete(slotKey)
+      }
+      const targetAuthEpoch =
+        typeof options.authEpoch === 'number' ? options.authEpoch : this.getIncidentEpoch(slotKey, 'auth')
+      if (this.getIncidentEpoch(slotKey, 'auth') <= targetAuthEpoch) {
+        this.bumpIncidentEpoch(slotKey, 'auth')
+      }
+      cancelTimer(`grace:stop:${slotKey}:auth`, options.authEpoch)
+      cancelTimer(`grace:tool:${slotKey}:auth`, options.authEpoch)
       this.resolveAlertsMatching(
         (a) =>
           a.platform === platform &&
-          (a.accountSlotId == null || a.accountSlotId === slotId) &&
+          (a.accountSlotId ?? DEFAULT_ACCOUNT_SLOT_ID) === slotId &&
+          (a.source === 'platform_stop' || a.source === 'tool_blocker') &&
+          a.fingerprint.endsWith(':auth')
+      )
+      this.cooldownMap.delete(`platform:${slotKey}:incident:auth`)
+      this.cooldownMap.delete(`platform:${slotKey}:stop:session`)
+      return
+    }
+
+    if (scope === 'lock_only') {
+      this.staleLockPresent.set(slotKey, false)
+      this.bumpIncidentEpoch(slotKey, 'lock')
+      cancelTimer(`grace:lock:${slotKey}`)
+      cancelTimer(`grace:tool:${slotKey}:lock`)
+      this.resolveAlertsMatching(
+        (a) =>
+          a.platform === platform &&
+          (a.accountSlotId ?? DEFAULT_ACCOUNT_SLOT_ID) === slotId &&
+          (a.source === 'write_lock_stuck' ||
+            (a.source === 'tool_blocker' && a.fingerprint.endsWith(':lock')))
+      )
+      this.cooldownMap.delete(`platform:${slotKey}:write_lock`)
+      this.cooldownMap.delete(`platform:${slotKey}:incident:lock`)
+      return
+    }
+
+    if (scope === 'stop_only' || scope === 'manual_clear') {
+      this.platformStopPresent.set(slotKey, false)
+      this.slotStopCategory.delete(slotKey)
+      this.bumpIncidentEpoch(slotKey, 'auth')
+      this.bumpIncidentEpoch(slotKey, 'risk')
+      cancelTimer(`grace:stop:${slotKey}:auth`)
+      cancelTimer(`grace:stop:${slotKey}:risk`)
+      cancelTimer(`grace:tool:${slotKey}:auth`)
+      cancelTimer(`grace:tool:${slotKey}:risk`)
+      this.resolveAlertsMatching(
+        (a) =>
+          a.platform === platform &&
+          (a.accountSlotId ?? DEFAULT_ACCOUNT_SLOT_ID) === slotId &&
           (a.source === 'platform_stop' ||
             (a.source === 'tool_blocker' &&
               (a.fingerprint.endsWith(':auth') || a.fingerprint.endsWith(':risk'))))
       )
-    } else {
-      this.resolveAlertsMatching(
-        (a) =>
-          a.platform === platform &&
-          (a.accountSlotId == null || a.accountSlotId === slotId)
-      )
-      this.cooldownMap.delete(`platform:${slotKey}:write_lock`)
-      this.cooldownMap.delete(`platform:${slotKey}:incident:lock`)
+      this.cooldownMap.delete(`platform:${slotKey}:incident:risk`)
+      this.cooldownMap.delete(`platform:${slotKey}:incident:auth`)
+      this.cooldownMap.delete(`platform:${slotKey}:stop:risk`)
+      this.cooldownMap.delete(`platform:${slotKey}:stop:session`)
+      return
     }
+
+    // scope === 'all' (explicit full slot reset only — still strictly scoped to exact `slotId`)
+    this.platformStopPresent.set(slotKey, false)
+    this.slotStopCategory.delete(slotKey)
+    this.staleLockPresent.set(slotKey, false)
+    this.bumpIncidentEpoch(slotKey, 'auth')
+    this.bumpIncidentEpoch(slotKey, 'risk')
+    this.bumpIncidentEpoch(slotKey, 'lock')
+    for (const key of [
+      `grace:stop:${slotKey}:auth`,
+      `grace:stop:${slotKey}:risk`,
+      `grace:tool:${slotKey}:auth`,
+      `grace:tool:${slotKey}:risk`,
+      `grace:lock:${slotKey}`,
+      `grace:tool:${slotKey}:lock`
+    ]) {
+      cancelTimer(key)
+    }
+    this.resolveAlertsMatching(
+      (a) =>
+        a.platform === platform &&
+        (a.accountSlotId ?? DEFAULT_ACCOUNT_SLOT_ID) === slotId
+    )
+    this.cooldownMap.delete(`platform:${slotKey}:write_lock`)
+    this.cooldownMap.delete(`platform:${slotKey}:incident:lock`)
     this.cooldownMap.delete(`platform:${slotKey}:incident:risk`)
     this.cooldownMap.delete(`platform:${slotKey}:incident:auth`)
     this.cooldownMap.delete(`platform:${slotKey}:stop:risk`)

@@ -169,7 +169,7 @@ describe('Item #274 Phase 2B: autoMarkRead hardening, lock telemetry, watcher & 
 
       // Liepin & Zhilian slots are unaffected by BOSS backoff AND also cap timeout to 25s!
       const lpRes = await runner.channelDownload('liepin', { candidateRef: 'lp_1', execute: true })
-      const zlRes = await runner.channelDownload('zhilian', { uid: 'zl_1', execute: true })
+      const zlRes = await runner.channelDownload('zhilian', { uid: '1199274001', execute: true })
       expect(lpRes.ok).toBe(true)
       expect(zlRes.ok).toBe(true)
       const lpMark = recordedCalls.find((c) => c.platform === 'liepin' && c.subcommand === 'mark-read')

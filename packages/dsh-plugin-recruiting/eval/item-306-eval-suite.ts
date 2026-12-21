@@ -300,6 +300,7 @@ export async function runItem306GoldenEvalSuite(): Promise<Item306GoldenEvalRepo
             JSON.stringify({
               bots: [
                 { id: 'bot-boss', handle: 'boss', sessionId: 'sess-old' },
+                { id: 'bot-zl', handle: 'zhilian', sessionId: 'sess-zl' },
                 { id: 'bot-xs', handle: 'xs', sessionId: 'sess-xs' }
               ]
             })
@@ -320,7 +321,7 @@ export async function runItem306GoldenEvalSuite(): Promise<Item306GoldenEvalRepo
               tickets: [
                 {
                   id: 't-zombie',
-                  botId: 'bot-boss',
+                  botId: 'bot-zl',
                   createdAt: nowMs - 20 * hour,
                   lastHumanAt: nowMs - 12 * hour,
                   reports: Array.from({ length: 11 }, () => ({ status: 'progress' }))
@@ -343,7 +344,8 @@ export async function runItem306GoldenEvalSuite(): Promise<Item306GoldenEvalRepo
                   s1: {
                     status: 'active',
                     record: { title: 'BOSS 日间寻聘', kind: 'interval' },
-                    target: { sessionId: 'sess-old' }
+                    target: { sessionId: 'sess-old' },
+                    lastDelivery: { deliveredAt: new Date(nowMs - 180_000).toISOString() }
                   }
                 }
               }

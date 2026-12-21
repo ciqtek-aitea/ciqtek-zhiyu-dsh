@@ -272,7 +272,11 @@ export function extractPlatformOwnUserId(
 export function analyzeHistoryMessagesForReconcile(
   platform: PlatformId,
   data: Record<string, unknown> | null | undefined,
-  ownAccountId?: string | null
+  ownAccountId?: string | null,
+  options: {
+    isPartialResult?: boolean
+    negativeSelfHealAllowed?: boolean
+  } = {}
 ): HistoryInspectionSummary {
   if (!data) return {}
   const respData = asRecord(asRecord(data.response)?.data)
@@ -292,20 +296,35 @@ export function analyzeHistoryMessagesForReconcile(
       ? ownAccountId.trim()
       : null)
 
-  const historyComplete =
-    data.complete === false || data.partial === true || data.truncated === true
-      ? false
-      : data.complete === true
-        ? true
-        : rawMessages.length > 0
+  const upstreamStateObj = asRecord(data.pendingResumeAcceptState)
+  const upstreamInsufficient = upstreamStateObj?.status === 'insufficient_evidence'
+  const explicitIncomplete =
+    data.complete === false ||
+    data.historyComplete === false ||
+    data.partial === true ||
+    data.truncated === true ||
+    data.stoppedEarly === true ||
+    Boolean(data.failure) ||
+    options.isPartialResult === true ||
+    options.negativeSelfHealAllowed === false ||
+    upstreamInsufficient
+  const explicitComplete =
+    data.complete === true || data.historyComplete === true
+  const historyComplete = !explicitIncomplete && explicitComplete && rawMessages.length > 0
+  const negativeSelfHealAllowed = historyComplete && options.negativeSelfHealAllowed !== false
   let pendingResumeAcceptState: 'valid' | 'invalid' | 'insufficient_evidence' | undefined
 
   const aliases = new Set<string>()
+  const inspectedMsgIds: string[] = []
   let latestMsgTimeMs: number | null = null
   let latestMsgId: string | null = null
   let lastMessageSenderType: 'CANDIDATE' | 'STAFF' | 'SYSTEM' | null = null
   let lastMsgSenderRankTs = -1
-  let hasPendingAttachment = false
+  const upstreamAttachments =
+    (Array.isArray(data.attachments) && data.attachments) ||
+    (Array.isArray(respData?.attachments) && respData.attachments) ||
+    []
+  let hasPendingAttachment = upstreamAttachments.length > 0
   let pendingResumeAccept = false
   let hasUnansweredQuestion = false
   let needsHrDecision = false
@@ -318,6 +337,7 @@ export function analyzeHistoryMessagesForReconcile(
     const rec = asRecord(rawMsg)
     if (!rec) continue
     const msgId = readStr(rec, ['id', 'mid', 'msgId', 'messageId', 'idServer'])
+    if (msgId) inspectedMsgIds.push(msgId)
     const msgTs = parseTimeMs(rec.time ?? rec.sendTime ?? rec.createTime ?? rec.timestamp ?? rec.sentAt)
     if (msgTs !== null && (latestMsgTimeMs === null || msgTs >= latestMsgTimeMs)) {
       latestMsgTimeMs = msgTs
@@ -356,7 +376,10 @@ export function analyzeHistoryMessagesForReconcile(
     const bodyObj = asRecord(rec.body)
     const dialogObj = asRecord(bodyObj?.dialog)
     const fileObj = asRecord(bodyObj?.file) ?? asRecord(rec.attachment)
-    const hyperObj = asRecord(bodyObj?.hyperLink)
+    const hyperObj = asRecord(bodyObj?.hyperLink) ?? asRecord(bodyObj?.hyperlink)
+    const isHyperLinkAttachment = Boolean(
+      hyperObj && Number(hyperObj.hyperLinkType ?? hyperObj.hyperlinkType) === 1
+    )
     let msgText =
       readStr(rec, ['text', 'message', 'msgText']) ??
       (typeof rec.content === 'string' && !rec.content.trim().startsWith('{') ? rec.content.trim() : null) ??
@@ -425,7 +448,7 @@ export function analyzeHistoryMessagesForReconcile(
     if (!isStaff && !isSystem) {
       if (
         !isNonAttachmentCustomCard &&
-        (msgTypeNum === 177 || fileObj || rec.hasAttachment === true)
+        (msgTypeNum === 177 || fileObj || isHyperLinkAttachment || rec.hasAttachment === true)
       ) {
         hasPendingAttachment = true
       }
@@ -485,10 +508,12 @@ export function analyzeHistoryMessagesForReconcile(
     ...(sessionId ? { sessionId } : {}),
     latestMsgTimeMs,
     latestMsgId,
+    ...(inspectedMsgIds.length > 0 ? { inspectedMsgIds } : {}),
     hasPendingAttachment,
     pendingResumeAccept,
     ...(pendingResumeAcceptState ? { pendingResumeAcceptState } : {}),
     historyComplete,
+    negativeSelfHealAllowed,
     hasUnansweredQuestion,
     needsHrDecision,
     candidateDeclined,

@@ -460,6 +460,8 @@ describe('Item #501: BOSS inbox degradation protection, Zhilian system-card heal
       const uid = `61000${String(i).padStart(4, '0')}`
       const rawHistory = {
         identity: { userId: '114500001' },
+        complete: true,
+        historyComplete: true,
         messages: [
           {
             id: `sys-${i}`,

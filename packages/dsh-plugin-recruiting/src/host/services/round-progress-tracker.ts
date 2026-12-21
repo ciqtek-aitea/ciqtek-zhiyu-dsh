@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import type { PlatformId } from '../../shared/types.js'
@@ -133,6 +134,10 @@ interface ActiveRoundState {
   zhiyuPushed: number
   invalidAttachBlocked: number
   observedStreams: Map<string, boolean>
+  /** Unshown fresh card backlog tracked per streamKey so local batch continuation decrements backlog accurately. */
+  unshownByStream: Map<string, number>
+  /** Planned complementary streams (e.g., Zhilian 综合排序) that must be visited before declaring `all_streams_exhausted`. */
+  plannedStreams: Set<string>
   inboxReconciledAtMs: number | null
   pendingAttachmentsRemaining: number
   pendingRepliesRemaining: number
@@ -152,6 +157,10 @@ export type RoundProgressEvent =
       visibleCards?: number
       unshownFreshCards?: number
       exhausted?: boolean
+      /** True when serving a local continuation slice of an already-fetched page (does not double-count pagesScanned or freshCards). */
+      localContinuation?: boolean
+      /** Optional planned complementary streams (e.g. complementary sort) required before all_streams_exhausted. */
+      plannedStreams?: readonly string[]
     }
   | { kind: 'resume_read' }
   | { kind: 'greet_succeeded' }
@@ -173,17 +182,37 @@ export type RoundProgressEvent =
   | { kind: 'outbound_reserve_reached' }
 
 const DEFAULT_ROUND_IDLE_RESET_MS = 25 * 60_000
+const MAX_ACTIVE_ROUNDS = 200
+const MAX_SETTLED_DELIVERIES = 500
+const ORPHAN_ROUND_TTL_MS = 4 * 60 * 60_000
 
-function roundKey(platform: PlatformId, accountId: string, sessionId: string): string {
-  return `${platform}::${accountId || 'default'}::${sessionId || 'default'}`
+let roundIdCounter = 0
+
+/** Normalizes empty or legacy `'__default__'` session markers to canonical `'default'`. */
+export function normalizeTrackerSessionKey(sessionId?: string | null): string {
+  const clean = (sessionId ?? '').trim()
+  if (!clean || clean === '__default__') return 'default'
+  return clean
 }
 
-function makeRoundId(platform: PlatformId, startedAtMs: number): string {
+/** Generates an opaque, zero-PII random delivery identifier (never embeds session keys). */
+export function generateOpaqueDeliveryId(): string {
+  return `del_${randomUUID().replace(/-/g, '').slice(0, 16)}`
+}
+
+function roundKey(platform: PlatformId, accountId: string, sessionId: string): string {
+  return `${platform}::${accountId || 'default'}::${normalizeTrackerSessionKey(sessionId)}`
+}
+
+function makeRoundId(platform: PlatformId, startedAtMs: number, accountId = 'default'): string {
   const iso = new Date(startedAtMs)
     .toISOString()
     .replace(/[-:]/g, '')
     .replace(/\.\d+Z$/, 'Z')
-  return `${platform}-${iso}`
+  roundIdCounter = (roundIdCounter + 1) % 100_000
+  const slotSafe = (accountId || 'default').replace(/[^a-zA-Z0-9_-]+/g, '').slice(0, 12) || 'default'
+  const seq = String(roundIdCounter).padStart(3, '0')
+  return `${platform}-${slotSafe}-${iso}-${seq}`
 }
 
 function exitReasonLabelZh(reason: RoundExitReason): string {
@@ -263,8 +292,13 @@ export class RoundProgressTracker {
   private readonly activeRounds = new Map<string, ActiveRoundState>()
   private readonly sessionDeliveries = new Map<
     string,
-    { deliveryId: string; startedAtMs: number }
+    { deliveryId: string; deliveryEpoch: number; startedAtMs: number }
   >()
+  private readonly settledDeliveries = new Map<
+    string,
+    { sessionId: string; deliveryEpoch: number; settledAtMs: number }
+  >()
+  private deliveryEpochSeq = 0
 
   constructor(options: RoundProgressTrackerOptions) {
     this.workbenchDir = options.workbenchDir
@@ -281,71 +315,176 @@ export class RoundProgressTracker {
     return path.join(this.workbenchDir, 'rounds', 'efficiency-telemetry.jsonl')
   }
 
-  /**
-   * Registers the start of a discrete scheduled or interactive turn delivery for `sessionId`.
-   * Any prior active round in the same session with a different `deliveryId` is settled immediately,
-   * eliminating the 25-minute idle heuristic bug on 30-minute recurring schedules.
-   */
-  beginTurnDelivery(
-    sessionId: string,
-    deliveryId: string,
-    startedAtMs?: number
-  ): void {
-    const cleanSession = (sessionId || 'default').trim() || 'default'
-    const cleanDelivery = deliveryId.trim()
-    if (!cleanDelivery) return
-    const effectiveStartedAtMs =
-      typeof startedAtMs === 'number' && Number.isFinite(startedAtMs) && startedAtMs > 0
-        ? startedAtMs
-        : this.now()
-    this.sessionDeliveries.set(cleanSession, {
-      deliveryId: cleanDelivery,
-      startedAtMs: effectiveStartedAtMs
-    })
-    for (const [key, state] of [...this.activeRounds.entries()]) {
-      if (state.sessionId === cleanSession && state.deliveryId !== cleanDelivery) {
-        if (!state.flushedOnce) {
-          state.flushedOnce = true
-          void this.persistTelemetryRecord(this.toSnapshot(state)).catch(() => undefined)
+  private pruneBoundedState(nowMs: number): void {
+    // Prune stale orphaned active rounds exceeding 4h TTL or max capacity
+    if (this.activeRounds.size > MAX_ACTIVE_ROUNDS) {
+      const sorted = [...this.activeRounds.entries()].sort(
+        (a, b) => a[1].lastEventAtMs - b[1].lastEventAtMs
+      )
+      for (const [key, st] of sorted) {
+        if (
+          this.activeRounds.size <= MAX_ACTIVE_ROUNDS &&
+          nowMs - st.lastEventAtMs <= ORPHAN_ROUND_TTL_MS
+        ) {
+          break
         }
         this.activeRounds.delete(key)
       }
+    } else {
+      for (const [key, st] of [...this.activeRounds.entries()]) {
+        if (nowMs - st.lastEventAtMs > ORPHAN_ROUND_TTL_MS) {
+          this.activeRounds.delete(key)
+        }
+      }
+    }
+    while (this.settledDeliveries.size > MAX_SETTLED_DELIVERIES) {
+      const oldestKey = this.settledDeliveries.keys().next().value
+      if (!oldestKey) break
+      this.settledDeliveries.delete(oldestKey)
     }
   }
 
   /**
-   * Settles and flushes all active rounds associated with `sessionId` when a turn ends, aborts, or errors.
+   * Registers the start of a discrete scheduled or interactive turn delivery for `sessionId`.
+   * Any prior active round in the same session with a different `deliveryId` is synchronously
+   * detached before asynchronous telemetry persistence, eliminating both the 25-minute idle
+   * heuristic bug and endTurnDelivery-vs-beginTurnDelivery race conditions.
+   */
+  beginTurnDelivery(
+    sessionId: string,
+    deliveryId?: string | null,
+    startedAtMs?: number
+  ): { deliveryId: string; deliveryEpoch: number; startedAtMs: number } {
+    const cleanSession = normalizeTrackerSessionKey(sessionId)
+    const cleanDelivery =
+      typeof deliveryId === 'string' && deliveryId.trim()
+        ? deliveryId.trim()
+        : generateOpaqueDeliveryId()
+    const nowMs = this.now()
+    const effectiveStartedAtMs =
+      typeof startedAtMs === 'number' && Number.isFinite(startedAtMs) && startedAtMs > 0
+        ? startedAtMs
+        : nowMs
+    const prev = this.sessionDeliveries.get(cleanSession)
+    if (prev && prev.deliveryId !== cleanDelivery) {
+      this.settledDeliveries.set(prev.deliveryId, {
+        sessionId: cleanSession,
+        deliveryEpoch: prev.deliveryEpoch,
+        settledAtMs: nowMs
+      })
+    }
+    this.deliveryEpochSeq += 1
+    const entry = {
+      deliveryId: cleanDelivery,
+      deliveryEpoch: this.deliveryEpochSeq,
+      startedAtMs: effectiveStartedAtMs
+    }
+    this.sessionDeliveries.set(cleanSession, entry)
+    this.settledDeliveries.delete(cleanDelivery)
+
+    // Synchronously detach prior rounds of this session before async telemetry flush
+    const toFlush: RoundProgressSnapshot[] = []
+    for (const [key, state] of [...this.activeRounds.entries()]) {
+      if (state.sessionId === cleanSession && state.deliveryId !== cleanDelivery) {
+        this.activeRounds.delete(key)
+        if (!state.flushedOnce) {
+          state.flushedOnce = true
+          toFlush.push(this.toSnapshot(state))
+        }
+      }
+    }
+    for (const snap of toFlush) {
+      void this.persistTelemetryRecord(snap).catch(() => undefined)
+    }
+    this.pruneBoundedState(nowMs)
+    return entry
+  }
+
+  /**
+   * Settles and flushes active rounds associated with `sessionId` when a turn ends, aborts, errors,
+   * or hits lock-timeout fallback.
+   *
+   * P0-09 race invariant: matching state entries are detached SYNCHRONOUSLY before awaiting
+   * disk persistence so a concurrent `beginTurnDelivery(sessionId, B)` is NEVER deleted when
+   * delivery A's persistence promise resolves!
    */
   async endTurnDelivery(
     sessionId: string,
     deliveryId?: string | null
   ): Promise<RoundTelemetryRecord[]> {
-    const cleanSession = (sessionId || 'default').trim() || 'default'
+    const cleanSession = normalizeTrackerSessionKey(sessionId)
     const cleanDelivery = typeof deliveryId === 'string' && deliveryId.trim() ? deliveryId.trim() : null
+    const nowMs = this.now()
     const current = this.sessionDeliveries.get(cleanSession)
-    if (!cleanDelivery || !current || current.deliveryId === cleanDelivery) {
+
+    // If a specific deliveryId is provided and a newer delivery B is already active, do NOT disturb B!
+    if (cleanDelivery && current && current.deliveryId !== cleanDelivery) {
+      this.settledDeliveries.set(cleanDelivery, {
+        sessionId: cleanSession,
+        deliveryEpoch: current.deliveryEpoch - 1,
+        settledAtMs: nowMs
+      })
+    } else if (!cleanDelivery || !current || current.deliveryId === cleanDelivery) {
+      if (current) {
+        this.settledDeliveries.set(current.deliveryId, {
+          sessionId: cleanSession,
+          deliveryEpoch: current.deliveryEpoch,
+          settledAtMs: nowMs
+        })
+      }
       this.sessionDeliveries.delete(cleanSession)
     }
-    const flushed: RoundTelemetryRecord[] = []
+
+    // Step 1: Synchronously detach ONLY the rounds belonging to the ending delivery BEFORE any `await`
+    const detachedSnapshots: RoundProgressSnapshot[] = []
     for (const [key, state] of [...this.activeRounds.entries()]) {
       if (state.sessionId !== cleanSession) continue
-      if (cleanDelivery && state.deliveryId && state.deliveryId !== cleanDelivery) continue
-      const snapshot = this.toSnapshot(state)
+      if (cleanDelivery) {
+        if (state.deliveryId !== cleanDelivery) continue
+      } else if (current && state.deliveryId && state.deliveryId !== current.deliveryId) {
+        continue
+      }
+      // Remove immediately while synchronous so newer deliveries in same slot/session are untouched
+      this.activeRounds.delete(key)
       if (!state.flushedOnce) {
         state.flushedOnce = true
-        const rec = await this.persistTelemetryRecord(snapshot).catch(() => null)
-        if (rec) flushed.push(rec)
+        detachedSnapshots.push(this.toSnapshot(state))
       }
-      this.activeRounds.delete(key)
     }
+
+    // Step 2: Persist detached snapshots asynchronously (no map deletion after await!)
+    const flushed: RoundTelemetryRecord[] = []
+    for (const snapshot of detachedSnapshots) {
+      const rec = await this.persistTelemetryRecord(snapshot).catch(() => null)
+      if (rec) flushed.push(rec)
+    }
+    this.pruneBoundedState(nowMs)
     return flushed
   }
 
   getActiveDeliveryForSession(
     sessionId: string
-  ): { deliveryId: string; startedAtMs: number } | null {
-    const cleanSession = (sessionId || 'default').trim() || 'default'
+  ): { deliveryId: string; deliveryEpoch: number; startedAtMs: number } | null {
+    const cleanSession = normalizeTrackerSessionKey(sessionId)
     return this.sessionDeliveries.get(cleanSession) ?? null
+  }
+
+  getDiagnosticsSummary(): {
+    activeRoundsCount: number
+    activeDeliveriesCount: number
+    settledDeliveriesCount: number
+    totalUnshownFreshCards: number
+  } {
+    let totalUnshownFreshCards = 0
+    for (const st of this.activeRounds.values()) {
+      totalUnshownFreshCards += Math.max(0, st.unshownFreshCards)
+    }
+    return {
+      activeRoundsCount: this.activeRounds.size,
+      activeDeliveriesCount: this.sessionDeliveries.size,
+      settledDeliveriesCount: this.settledDeliveries.size,
+      totalUnshownFreshCards
+    }
   }
 
   private getOrCreateRound(
@@ -353,17 +492,67 @@ export class RoundProgressTracker {
     accountId: string,
     sessionId: string,
     deliveryCtx?: RoundDeliveryContext
-  ): ActiveRoundState {
-    const cleanSession = sessionId || 'default'
+  ): { state: ActiveRoundState; isLateDetached: boolean } {
+    const cleanSession = normalizeTrackerSessionKey(sessionId)
     const key = roundKey(platform, accountId, cleanSession)
     const nowMs = this.now()
     const registeredDelivery = this.sessionDeliveries.get(cleanSession)
-    const effectiveDeliveryId =
-      (typeof deliveryCtx?.deliveryId === 'string' && deliveryCtx.deliveryId.trim()
+    const explicitDeliveryId =
+      typeof deliveryCtx?.deliveryId === 'string' && deliveryCtx.deliveryId.trim()
         ? deliveryCtx.deliveryId.trim()
-        : null) ??
-      registeredDelivery?.deliveryId ??
-      null
+        : null
+
+    // P0-09: Detect late tool events belonging to an older/settled delivery A after delivery B started!
+    // Never overwrite or flip `activeRounds` from B back to A!
+    const isLateStaleDelivery = Boolean(
+      explicitDeliveryId &&
+        ((registeredDelivery && registeredDelivery.deliveryId !== explicitDeliveryId) ||
+          this.settledDeliveries.has(explicitDeliveryId))
+    )
+
+    if (isLateStaleDelivery && explicitDeliveryId) {
+      const lateStartMs =
+        typeof deliveryCtx?.deliveryStartedAtMs === 'number' &&
+        Number.isFinite(deliveryCtx.deliveryStartedAtMs) &&
+        deliveryCtx.deliveryStartedAtMs > 0
+          ? deliveryCtx.deliveryStartedAtMs
+          : nowMs
+      const lateState: ActiveRoundState = {
+        roundId: makeRoundId(platform, lateStartMs, accountId || 'default'),
+        deliveryId: explicitDeliveryId,
+        platform,
+        accountId: accountId || 'default',
+        sessionId: cleanSession,
+        startedAtMs: lateStartMs,
+        lastEventAtMs: nowMs,
+        targetGreets: this.targetGreetsByPlatform[platform] ?? 10,
+        timeBudgetMinutes: this.timeBudgetMinutes,
+        pagesScanned: 0,
+        freshCards: 0,
+        visibleCards: 0,
+        unshownFreshCards: 0,
+        resumesRead: 0,
+        greetsSucceeded: 0,
+        attachmentsDownloaded: 0,
+        zhiyuPushed: 0,
+        invalidAttachBlocked: 0,
+        observedStreams: new Map<string, boolean>(),
+        unshownByStream: new Map<string, number>(),
+        plannedStreams: new Set<string>(),
+        inboxReconciledAtMs: null,
+        pendingAttachmentsRemaining: 0,
+        pendingRepliesRemaining: 0,
+        inboxUnreadState: null,
+        unknownUnreadSessions: null,
+        pendingHistoryChecksRemaining: 0,
+        backstopCount: 0,
+        outboundReserveReached: false,
+        flushedOnce: true
+      }
+      return { state: lateState, isLateDetached: true }
+    }
+
+    const effectiveDeliveryId = explicitDeliveryId ?? registeredDelivery?.deliveryId ?? null
     const effectiveStartedAtMs =
       (typeof deliveryCtx?.deliveryStartedAtMs === 'number' &&
       Number.isFinite(deliveryCtx.deliveryStartedAtMs) &&
@@ -375,11 +564,16 @@ export class RoundProgressTracker {
 
     const existing = this.activeRounds.get(key)
     if (effectiveDeliveryId) {
+      // Delivery-scoped round: ONLY reuse when exact `deliveryId` matches (NEVER reuse an ID-less old round!)
       if (existing && existing.deliveryId === effectiveDeliveryId) {
-        return existing
+        return { state: existing, isLateDetached: false }
       }
-    } else if (existing && nowMs - existing.lastEventAtMs <= this.roundIdleResetMs) {
-      return existing
+    } else if (
+      existing &&
+      existing.deliveryId === null &&
+      nowMs - existing.lastEventAtMs <= this.roundIdleResetMs
+    ) {
+      return { state: existing, isLateDetached: false }
     }
     if (existing && !existing.flushedOnce) {
       existing.flushedOnce = true
@@ -387,7 +581,7 @@ export class RoundProgressTracker {
     }
     const startMs = effectiveDeliveryId ? effectiveStartedAtMs : nowMs
     const fresh: ActiveRoundState = {
-      roundId: makeRoundId(platform, startMs),
+      roundId: makeRoundId(platform, startMs, accountId || 'default'),
       deliveryId: effectiveDeliveryId,
       platform,
       accountId: accountId || 'default',
@@ -406,6 +600,8 @@ export class RoundProgressTracker {
       zhiyuPushed: 0,
       invalidAttachBlocked: 0,
       observedStreams: new Map<string, boolean>(),
+      unshownByStream: new Map<string, number>(),
+      plannedStreams: new Set<string>(),
       inboxReconciledAtMs: null,
       pendingAttachmentsRemaining: 0,
       pendingRepliesRemaining: 0,
@@ -417,7 +613,8 @@ export class RoundProgressTracker {
       flushedOnce: false
     }
     this.activeRounds.set(key, fresh)
-    return fresh
+    this.pruneBoundedState(nowMs)
+    return { state: fresh, isLateDetached: false }
   }
 
   private toSnapshot(state: ActiveRoundState): RoundProgressSnapshot {
@@ -428,8 +625,19 @@ export class RoundProgressTracker {
     for (const exhausted of state.observedStreams.values()) {
       if (exhausted) streamsExhausted += 1
     }
+    let hasUncoveredPlannedStream = false
+    for (const planned of state.plannedStreams) {
+      if (state.observedStreams.get(planned) !== true) {
+        hasUncoveredPlannedStream = true
+        break
+      }
+    }
+    // P0-08: NEVER declare `allStreamsExhausted` while unshown fresh cards remain unevaluated OR planned complementary streams are uncovered!
     const allStreamsExhausted =
-      totalStreamsObserved > 0 && streamsExhausted === totalStreamsObserved
+      totalStreamsObserved > 0 &&
+      streamsExhausted === totalStreamsObserved &&
+      state.unshownFreshCards === 0 &&
+      !hasUncoveredPlannedStream
 
     let exitReason: RoundExitReason = 'in_progress'
     if (state.outboundReserveReached) {
@@ -490,12 +698,17 @@ export class RoundProgressTracker {
     event: RoundProgressEvent,
     deliveryCtx?: RoundDeliveryContext
   ): RoundProgressSnapshot {
-    const state = this.getOrCreateRound(platform, accountId, sessionId, deliveryCtx)
+    const { state, isLateDetached } = this.getOrCreateRound(
+      platform,
+      accountId,
+      sessionId,
+      deliveryCtx
+    )
     state.lastEventAtMs = this.now()
 
     switch (event.kind) {
       case 'sourcing_page': {
-        state.pagesScanned += 1
+        const streamKey = event.streamKey?.trim() || '__default_stream__'
         const pageFresh = Math.max(0, Math.trunc(event.freshCards ?? 0))
         const pageVisible =
           typeof event.visibleCards === 'number' && Number.isFinite(event.visibleCards)
@@ -505,11 +718,29 @@ export class RoundProgressTracker {
           typeof event.unshownFreshCards === 'number' && Number.isFinite(event.unshownFreshCards)
             ? Math.max(0, Math.trunc(event.unshownFreshCards))
             : Math.max(0, pageFresh - pageVisible)
-        state.freshCards += pageFresh
-        state.visibleCards += pageVisible
-        state.unshownFreshCards += pageUnshown
+        if (event.localContinuation) {
+          // Local batch continuation of an already-fetched page: advance visible count and replace this stream's remaining unshown backlog
+          state.visibleCards += pageVisible
+          state.unshownByStream.set(streamKey, pageUnshown)
+        } else {
+          state.pagesScanned += 1
+          state.freshCards += pageFresh
+          state.visibleCards += pageVisible
+          state.unshownByStream.set(streamKey, pageUnshown)
+        }
+        let totalUnshown = 0
+        for (const rem of state.unshownByStream.values()) {
+          totalUnshown += Math.max(0, rem)
+        }
+        state.unshownFreshCards = totalUnshown
         if (event.streamKey) {
           state.observedStreams.set(event.streamKey, event.exhausted === true)
+        }
+        if (Array.isArray(event.plannedStreams)) {
+          for (const planned of event.plannedStreams) {
+            const p = planned.trim()
+            if (p) state.plannedStreams.add(p)
+          }
         }
         break
       }
@@ -559,7 +790,7 @@ export class RoundProgressTracker {
     }
 
     const snapshot = this.toSnapshot(state)
-    if (snapshot.targetMet && !state.flushedOnce) {
+    if (!isLateDetached && snapshot.targetMet && !state.flushedOnce) {
       state.flushedOnce = true
       void this.persistTelemetryRecord(snapshot).catch(() => undefined)
     }
@@ -607,8 +838,8 @@ export class RoundProgressTracker {
     if (!state) return null
     const snapshot = this.toSnapshot(state)
     state.flushedOnce = true
-    const rec = await this.persistTelemetryRecord(snapshot)
     this.activeRounds.delete(key)
+    const rec = await this.persistTelemetryRecord(snapshot)
     return rec
   }
 

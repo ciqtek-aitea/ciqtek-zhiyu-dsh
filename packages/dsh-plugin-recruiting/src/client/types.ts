@@ -137,6 +137,8 @@ export interface RecruitingChannelsResponse {
   slotStatuses?: ChannelSessionStatus[]
   disabledPlatforms?: PlatformId[]
   enabledPlatforms?: PlatformId[]
+  serverInstanceId?: string
+  snapshotSeq?: number
 }
 
 export interface PushBatchRequest {

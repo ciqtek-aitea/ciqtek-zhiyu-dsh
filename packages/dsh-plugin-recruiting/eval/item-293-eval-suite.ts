@@ -207,7 +207,7 @@ export async function runItem293GoldenEvalSuite(): Promise<Item293GoldenEvalRepo
         executor
       })
       await runner.channelDownload('boss', { uid: 'u_eval_boss', execute: true })
-      await runner.channelDownload('zhilian', { uid: 'u_eval_zl', execute: true })
+      await runner.channelDownload('zhilian', { uid: '1199293001', execute: true })
       assert(seen.length >= 2, `expected BOSS + Zhilian mark-read calls, got ${seen.length}`)
       for (const item of seen) {
         assert(

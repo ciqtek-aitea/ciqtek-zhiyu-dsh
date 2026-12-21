@@ -543,6 +543,17 @@ export interface CliErrorMeta {
   pidAlive?: boolean | null
   hasSubmission?: boolean | null
   receiptOutcome?: string | null
+  field?: string | null
+  unsupportedFields?: string[] | null
+  allowedFields?: string[] | null
+  missingFields?: string[] | null
+  collisionWarning?: {
+    code?: string | null
+    count24h?: number | null
+    windowHours?: number | null
+    message?: string | null
+  } | null
+  stopCategory?: string | null
 }
 
 /**
@@ -1881,6 +1892,51 @@ export function extractErrorFields(payload: Record<string, unknown> | null): {
   const rawIdempotentAction = pickRaw('idempotentAction')
   const idempotentAction = typeof rawIdempotentAction === 'boolean' ? rawIdempotentAction : null
 
+  const sanitizeFieldNameList = (rawVal: unknown, maxItems: number): string[] | null => {
+    if (!Array.isArray(rawVal)) return null
+    const out: string[] = []
+    for (const item of rawVal) {
+      if (out.length >= maxItems) break
+      if (typeof item !== 'string') continue
+      const clean = item.trim()
+      if (!clean || clean.length > 64 || !/^[a-zA-Z0-9_.\-\u4e00-\u9fa5]+$/.test(clean)) continue
+      if (!out.includes(clean)) out.push(clean)
+    }
+    return out.length > 0 ? out : null
+  }
+
+  const fieldName = sanitizeCliShortToken(pickRaw('field'), 64)
+  const unsupportedFields = sanitizeFieldNameList(
+    pickRaw('unsupportedFields') ?? pickRaw('unknownFields'),
+    20
+  )
+  const allowedFields = sanitizeFieldNameList(pickRaw('allowedFields'), 40)
+  const missingFields = sanitizeFieldNameList(pickRaw('missingFields'), 20)
+  const stopCategory = sanitizeCliShortToken(pickRaw('stopCategory'), 48)
+  const rawCollision = pickRaw('collisionWarning')
+  const collisionWarning = (() => {
+    if (typeof rawCollision === 'string' && rawCollision.trim()) {
+      const codeTok = sanitizeCliShortToken(rawCollision, 64)
+      return codeTok ? { code: codeTok } : null
+    }
+    if (!rawCollision || typeof rawCollision !== 'object' || Array.isArray(rawCollision)) return null
+    const rec = rawCollision as Record<string, unknown>
+    const cwCode = sanitizeCliShortToken(rec.code, 64)
+    const cwCount = sanitizeCliNonNegativeInt(rec.count24h ?? rec.kicks401In24h)
+    const cwWindow = sanitizeCliNonNegativeInt(rec.windowHours)
+    const cwMsg =
+      typeof rec.message === 'string' && rec.message.trim()
+        ? redactSecrets(rec.message.trim()).slice(0, 240)
+        : null
+    if (!cwCode && cwCount === null && cwWindow === null && !cwMsg) return null
+    return {
+      ...(cwCode ? { code: cwCode } : {}),
+      ...(cwCount !== null ? { count24h: cwCount } : {}),
+      ...(cwWindow !== null ? { windowHours: cwWindow } : {}),
+      ...(cwMsg ? { message: cwMsg } : {})
+    }
+  })()
+
   const lockDetails: CliLockDetails = {}
   if (lockFile !== null) lockDetails.lockFile = lockFile
   if (operation !== null) lockDetails.operation = operation
@@ -1926,6 +1982,24 @@ export function extractErrorFields(payload: Record<string, unknown> | null): {
   if (pidAlive !== null) errorMeta.pidAlive = pidAlive
   if (hasSubmission !== null) errorMeta.hasSubmission = hasSubmission
   if (receiptOutcome !== null) errorMeta.receiptOutcome = receiptOutcome
+  if (fieldName !== null) {
+    errorMeta.field = fieldName
+  }
+  if (unsupportedFields && unsupportedFields.length > 0) {
+    errorMeta.unsupportedFields = unsupportedFields
+  }
+  if (allowedFields && allowedFields.length > 0) {
+    errorMeta.allowedFields = allowedFields
+  }
+  if (missingFields && missingFields.length > 0) {
+    errorMeta.missingFields = missingFields
+  }
+  if (collisionWarning) {
+    errorMeta.collisionWarning = collisionWarning
+  }
+  if (stopCategory !== null) {
+    errorMeta.stopCategory = stopCategory
+  }
 
   return {
     code,
@@ -1944,6 +2018,294 @@ const PAGINATED_PARTIAL_OK_SUBCOMMANDS = new Set([
   'inbox',
   'history'
 ])
+
+export interface SingleResumeValidityResult {
+  valid: boolean
+  isPreview: boolean
+  hasPlainText: boolean
+  hasStructuredContent: boolean
+  formattedText: string | null
+  reason?: string
+}
+
+/**
+ * Shared single-entity resume validity evaluator (P0-10):
+ * - Rejects `null`, `{}`, whitespace-only strings, missing resume fields, `ok === false`,
+ *   `decryptError`, and identity-only stubs (`{ uid, name }`).
+ * - Recognizes substantive structured experience/education/project/summary records and formats
+ *   them into readable text so even if archiving fails, valid structured resumes are never falsely
+ *   reported as empty.
+ * - Preview exemption applies ONLY to Liepin/51job explicit preview payloads (NEVER BOSS/Zhilian).
+ */
+export function inspectSingleResumePayloadValidity(
+  platform: PlatformId | string,
+  rawData: unknown,
+  options: { execute?: boolean } = {}
+): SingleResumeValidityResult {
+  if (!rawData || typeof rawData !== 'object' || Array.isArray(rawData)) {
+    return {
+      valid: false,
+      isPreview: false,
+      hasPlainText: false,
+      hasStructuredContent: false,
+      formattedText: null,
+      reason: 'RESUME_BODY_EMPTY'
+    }
+  }
+  const data = rawData as Record<string, unknown>
+  if (data.ok === false) {
+    return {
+      valid: false,
+      isPreview: false,
+      hasPlainText: false,
+      hasStructuredContent: false,
+      formattedText: null,
+      reason: String(data.errorCode || 'RESUME_READ_INCOMPLETE')
+    }
+  }
+  if (data.decryptError) {
+    return {
+      valid: false,
+      isPreview: false,
+      hasPlainText: false,
+      hasStructuredContent: false,
+      formattedText: null,
+      reason: 'RESUME_DECRYPT_FAILED'
+    }
+  }
+
+  const supportsPreview = platform === 'liepin' || platform === '51job'
+  const isPreview = Boolean(
+    supportsPreview &&
+      (options.execute === false ||
+        data.mode === 'preview' ||
+        data.preview === true ||
+        (data.preview && typeof data.preview === 'object'))
+  )
+
+  const asRec = (v: unknown): Record<string, unknown> | null =>
+    v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null
+  const nonEmptyStr = (v: unknown): string | null =>
+    typeof v === 'string' && v.trim().length > 0 ? v.trim() : null
+
+  const respData = asRec(asRec(data.response)?.data)
+  const completeness = asRec(data.completeness)
+  const resumeObj = asRec(data.resume) ?? asRec(respData?.resume)
+  const detailObj =
+    asRec(asRec(data.detail)?.resumeDetailVo) ??
+    asRec(data.resumeDetailVo) ??
+    asRec(data.detail) ??
+    asRec(asRec(respData?.detail)?.resumeDetailVo) ??
+    asRec(respData?.resumeDetailVo) ??
+    asRec(respData?.detail)
+
+  const plainCandidates = [
+    completeness?.text,
+    data.resumeText,
+    data.fullText,
+    data.text,
+    resumeObj?.text,
+    resumeObj?.resumeText,
+    resumeObj?.fullText,
+    detailObj?.text,
+    detailObj?.resumeText,
+    respData?.resumeText,
+    respData?.fullText,
+    respData?.text
+  ]
+  const plainText = plainCandidates.map(nonEmptyStr).find((s): s is string => Boolean(s)) ?? null
+  if (plainText) {
+    return {
+      valid: true,
+      isPreview: false,
+      hasPlainText: true,
+      hasStructuredContent: false,
+      formattedText: plainText
+    }
+  }
+
+  const containers = [data, respData, resumeObj, detailObj].filter(
+    (c): c is Record<string, unknown> => Boolean(c)
+  )
+  const sections: string[] = []
+  const pickArray = (keys: readonly string[]): unknown[] => {
+    for (const container of containers) {
+      for (const k of keys) {
+        const val = container[k]
+        if (Array.isArray(val) && val.length > 0) return val
+      }
+    }
+    return []
+  }
+  const formatObjLine = (obj: Record<string, unknown>, keys: readonly string[]): string => {
+    const parts: string[] = []
+    for (const k of keys) {
+      const s = nonEmptyStr(obj[k])
+      if (s) parts.push(s)
+    }
+    return parts.join(' | ')
+  }
+
+  const works = pickArray([
+    'workExperiences',
+    'works',
+    'workExpList',
+    'geekWorks',
+    'geekWorkExpList',
+    'workExperienceList',
+    'workHistory'
+  ])
+  const workLines: string[] = []
+  for (const w of works) {
+    if (typeof w === 'string' && w.trim()) {
+      workLines.push(w.trim())
+      continue
+    }
+    const rec = asRec(w)
+    if (!rec) continue
+    const line = formatObjLine(rec, [
+      'timeRange',
+      'startDate',
+      'endDate',
+      'company',
+      'companyName',
+      'orgName',
+      'position',
+      'positionName',
+      'jobTitle',
+      'title',
+      'role',
+      'workDescription',
+      'description',
+      'duty',
+      'responsibility',
+      'content',
+      'summary'
+    ])
+    if (line) workLines.push(line)
+  }
+  if (workLines.length > 0) {
+    sections.push(`【工作经历】\n${workLines.join('\n')}`)
+  }
+
+  const edus = pickArray([
+    'educationExperiences',
+    'eduExperiences',
+    'educations',
+    'geekEdus',
+    'geekEduExpList',
+    'eduExpList',
+    'educationList'
+  ])
+  const eduLines: string[] = []
+  for (const e of edus) {
+    if (typeof e === 'string' && e.trim()) {
+      eduLines.push(e.trim())
+      continue
+    }
+    const rec = asRec(e)
+    if (!rec) continue
+    const line = formatObjLine(rec, [
+      'timeRange',
+      'startDate',
+      'endDate',
+      'school',
+      'schoolName',
+      'university',
+      'major',
+      'majorName',
+      'degree',
+      'degreeName',
+      'educationLabel',
+      'edu'
+    ])
+    if (line) eduLines.push(line)
+  }
+  if (eduLines.length > 0) {
+    sections.push(`【教育背景】\n${eduLines.join('\n')}`)
+  }
+
+  const projects = pickArray([
+    'projectExperiences',
+    'projects',
+    'geekProjExpList',
+    'projExpList',
+    'projectList'
+  ])
+  const projLines: string[] = []
+  for (const p of projects) {
+    if (typeof p === 'string' && p.trim()) {
+      projLines.push(p.trim())
+      continue
+    }
+    const rec = asRec(p)
+    if (!rec) continue
+    const line = formatObjLine(rec, [
+      'timeRange',
+      'name',
+      'projectName',
+      'role',
+      'description',
+      'projectDesc',
+      'performance',
+      'content'
+    ])
+    if (line) projLines.push(line)
+  }
+  if (projLines.length > 0) {
+    sections.push(`【项目经历】\n${projLines.join('\n')}`)
+  }
+
+  const summaryParts: string[] = []
+  const gbi = asRec(resumeObj?.geekBaseInfo) ?? asRec(data.geekBaseInfo)
+  for (const container of [...containers, ...(gbi ? [gbi] : [])]) {
+    for (const k of [
+      'userDescription',
+      'selfEvaluation',
+      'selfDesc',
+      'advantage',
+      'summary',
+      'highlights',
+      'skillsText'
+    ]) {
+      const s = nonEmptyStr(container[k])
+      if (s && !summaryParts.includes(s)) summaryParts.push(s)
+    }
+  }
+  if (summaryParts.length > 0) {
+    sections.push(`【自我评价/摘要】\n${summaryParts.join('\n')}`)
+  }
+
+  if (sections.length > 0) {
+    return {
+      valid: true,
+      isPreview: false,
+      hasPlainText: false,
+      hasStructuredContent: true,
+      formattedText: sections.join('\n\n')
+    }
+  }
+
+  if (isPreview) {
+    return {
+      valid: false,
+      isPreview: true,
+      hasPlainText: false,
+      hasStructuredContent: false,
+      formattedText: null,
+      reason: 'RESUME_PREVIEW_ONLY'
+    }
+  }
+
+  return {
+    valid: false,
+    isPreview: false,
+    hasPlainText: false,
+    hasStructuredContent: false,
+    formattedText: null,
+    reason: 'RESUME_BODY_EMPTY'
+  }
+}
 
 export function classifyLiepinSignal(
   combinedText: string,
@@ -2208,19 +2570,18 @@ export function classifyLiepinSignal(
     payloadCode === 'READ_INCOMPLETE' ||
     payloadCode === 'RESUME_READ_INCOMPLETE' ||
     payloadCode === 'BOSS_RESUME_EMPTY'
+  const resumeValidity =
+    isSingleResumeSubcommand && payloadDataObj
+      ? inspectSingleResumePayloadValidity(resolvedPlatform, payloadDataObj)
+      : null
   const isEmptySingleResume =
     isSingleResumeSubcommand &&
     Boolean(
-      payloadDataObj &&
+      (payloadDataObj &&
         (payloadDataObj.ok === false ||
           Boolean(payloadDataObj.decryptError) ||
-          ('resume' in payloadDataObj &&
-            !payloadDataObj.resume &&
-            !payloadDataObj.resumeText &&
-            !payloadDataObj.fullText &&
-            !payloadDataObj.text &&
-            !payloadDataObj.resumeDetailVo &&
-            !payloadDataObj.detail))
+          (!resumeValidity?.valid && !resumeValidity?.isPreview))) ||
+        (exitCode === 0 && payload?.ok === true && !payloadDataObj)
     )
   const hasExplicitAuthPattern = AUTH_LOST_PATTERNS.some((re) => re.test(inspectText))
   if (
@@ -2237,7 +2598,9 @@ export function classifyLiepinSignal(
         payload?.ok !== true))
   ) {
     const resolvedResumeErrCode =
-      payloadCode && payloadCode !== 'RESULT_INCOMPLETE' ? payloadCode : 'RESUME_READ_INCOMPLETE'
+      payloadCode && payloadCode !== 'RESULT_INCOMPLETE'
+        ? payloadCode
+        : resumeValidity?.reason || 'RESUME_READ_INCOMPLETE'
     return {
       exitCode: exitCode === 0 ? 2 : exitCode,
       category: 'business_error',
@@ -2271,6 +2634,32 @@ export function classifyLiepinSignal(
       isAuthLost: false,
       code: 'PARTIAL_OK',
       chineseReason: '已按上限返回当前页结果（可继续翻页）'
+    }
+  }
+
+  // P1-02: Separate READ_INCOMPLETE (partial retrieved items followed by a non-auth failure)
+  // from AUTH_REQUIRED so interrupted paginated/history reads NEVER pause the account as auth_required,
+  // while explicitly flagging non-auth incomplete reads so negative self-heal is blocked!
+  const isNonAuthReadIncomplete =
+    !hasExplicitAuthPattern &&
+    !isSingleResumeSubcommand &&
+    (payloadCode === 'READ_INCOMPLETE' ||
+      (exitCode === 2 &&
+        (payload?.status === 'partial' || payloadDataObj?.ok === false) &&
+        payloadDataObj !== null))
+  if (isNonAuthReadIncomplete) {
+    return {
+      exitCode: exitCode === 0 ? 2 : exitCode,
+      category: 'business_error',
+      kind: 'business_error',
+      isRiskBlocked: false,
+      isAuthLost: false,
+      retryable: true,
+      code: payloadCode || 'READ_INCOMPLETE',
+      chineseReason:
+        payloadMessage?.trim() ||
+        '分页或历史读取中途未完成（已保留部分取回结果，非登录失效，禁止据此执行负向自愈）。',
+      remediation: '可按原游标稍后重试翻页；严禁将未完成的历史片段当作完整历史清除待办。'
     }
   }
 
@@ -3233,7 +3622,13 @@ function mapZhilianEducationToCodes(value: unknown): string[] {
 export function normalizeZhilianChannelInput(
   mode: 'search' | 'recommend',
   rawInput: Record<string, unknown> | undefined,
-  defaults: { jobNumber: string; pageNo: number; pageSize: number; keyword?: string }
+  defaults: {
+    jobNumber: string
+    pageNo: number
+    pageSize: number
+    keyword?: string
+    explicitTopLevelLimit?: number
+  }
 ): Record<string, unknown> {
   const allowedTopLevel =
     mode === 'search' ? ZHILIAN_SEARCH_TOP_LEVEL_KEYS : ZHILIAN_RECOMMEND_TOP_LEVEL_KEYS
@@ -3267,20 +3662,26 @@ export function normalizeZhilianChannelInput(
     }
   }
 
-  // 2.5 Promote legacy/nested `limit` to top-level `pageSize` before stripping from filters
-  if (inputObj.pageSize === undefined) {
-    const rawLimitCandidate =
-      inputObj.limit !== undefined ? inputObj.limit : mergedFilters.limit
-    const parsedLimit =
-      typeof rawLimitCandidate === 'number'
-        ? rawLimitCandidate
-        : typeof rawLimitCandidate === 'string' && /^\d+$/.test(rawLimitCandidate.trim())
-          ? Number(rawLimitCandidate.trim())
+  // 2.5 P0-07 Single authoritative pageSize calculation shared identically by search & recommend:
+  // Precedence: explicit top-level `limit` > `input.pageSize` > `input.limit` > `filters.limit` > `defaults.pageSize`
+  const parsePositivePageSize = (raw: unknown): number | null => {
+    const n =
+      typeof raw === 'number'
+        ? raw
+        : typeof raw === 'string' && /^\d+$/.test(raw.trim())
+          ? Number(raw.trim())
           : NaN
-    if (Number.isFinite(parsedLimit) && parsedLimit >= 1) {
-      top.pageSize = Math.min(50, Math.max(1, Math.trunc(parsedLimit)))
-    }
+    if (!Number.isFinite(n) || n < 1) return null
+    return Math.min(50, Math.max(1, Math.trunc(n)))
   }
+  const authoritativePageSize =
+    parsePositivePageSize(defaults.explicitTopLevelLimit) ??
+    parsePositivePageSize(inputObj.pageSize) ??
+    parsePositivePageSize(inputObj.limit) ??
+    parsePositivePageSize(mergedFilters.limit) ??
+    parsePositivePageSize(defaults.pageSize) ??
+    defaults.pageSize
+  top.pageSize = authoritativePageSize
 
   // 3. Enforce canonical top-level identifiers
   if (defaults.jobNumber) {
@@ -4081,6 +4482,7 @@ export class NodeCliRunner {
     {
       lastPage: number
       pageSize: number
+      fetchedOffset: number
       totalCount: number | null
       foundTotal: number | null
       hardExhausted: boolean
@@ -4093,11 +4495,21 @@ export class NodeCliRunner {
     string,
     { historyFile: string; messages: Array<Record<string, unknown>>; cachedAt: number }
   >()
+  private bossCacheClock = 0
   private readonly bossCandidateCache = new Map<
     string,
-    { candidate: Record<string, unknown>; source: 'recommend' | 'search'; jobId: string }
+    {
+      candidate: Record<string, unknown>
+      source: 'recommend' | 'search'
+      jobId: string
+      updatedAtMs?: number
+    }
   >()
   private readonly bossConversationCache = new Map<string, Record<string, unknown>>()
+  private readonly bossConversationMeta = new Map<
+    string,
+    { updatedAtMs: number; source: string }
+  >()
   private readonly bossHistoryCache = new Map<string, Array<Record<string, unknown>>>()
   private readonly bossRecentHistoryProof = new Map<
     string,
@@ -4122,6 +4534,7 @@ export class NodeCliRunner {
   private executionObserver:
     | ((event: {
         platform: PlatformId
+        accountSlotId: string
         subcommand?: string
         result: CliExecutionResult<unknown>
         isAutoMarkRead?: boolean
@@ -4178,6 +4591,7 @@ export class NodeCliRunner {
     observer:
       | ((event: {
           platform: PlatformId
+          accountSlotId: string
           subcommand?: string
           result: CliExecutionResult<unknown>
           isAutoMarkRead?: boolean
@@ -4194,9 +4608,15 @@ export class NodeCliRunner {
     options: { isAutoMarkRead?: boolean; isInternalRecoveryProbe?: boolean } = {}
   ): void {
     if (!this.executionObserver) return
+    const activeSlot = this.slotContext.getStore()
+    const accountSlotId =
+      activeSlot && activeSlot.platform === platform && activeSlot.accountId
+        ? activeSlot.accountId
+        : DEFAULT_ACCOUNT_SLOT_ID
     try {
       this.executionObserver({
         platform,
+        accountSlotId,
         subcommand: result.subcommand,
         result,
         ...(options.isAutoMarkRead ? { isAutoMarkRead: true } : {}),
@@ -5469,10 +5889,33 @@ export class NodeCliRunner {
           ...(expectId !== undefined ? { expectId } : {}),
           ...(geekSource !== undefined ? { geekSource } : {})
         }
+        const updatedAtMs = ++this.bossCacheClock
         const entry = {
           candidate: normalizedCard,
           source: kind,
-          jobId: encryptJobId
+          jobId: encryptJobId,
+          updatedAtMs
+        }
+        // Evict stale securityId alias for the same numericUid when token rotates
+        if (numericUid && typeof securityId === 'string' && securityId.trim()) {
+          const prevCand = this.bossCandidateCache.get(this.scopedCacheKey('boss', numericUid))
+          const prevSec =
+            typeof prevCand?.candidate?.securityId === 'string'
+              ? prevCand.candidate.securityId.trim()
+              : ''
+          if (prevSec && prevSec !== securityId.trim()) {
+            const prevBySec = this.bossCandidateCache.get(this.scopedCacheKey('boss', prevSec))
+            const prevSecUid = prevBySec
+              ? this.extractNumericBossUidFromValues([
+                  prevBySec.candidate.uid,
+                  prevBySec.candidate.geekId,
+                  prevBySec.candidate.userId
+                ])
+              : null
+            if (!prevSecUid || prevSecUid === numericUid) {
+              this.bossCandidateCache.delete(this.scopedCacheKey('boss', prevSec))
+            }
+          }
         }
         for (const idVal of [
           normalizedCard.uid,
@@ -5496,13 +5939,74 @@ export class NodeCliRunner {
         : []
       for (const c of convs) {
         if (!c || typeof c !== 'object') continue
+        const updatedAtMs = ++this.bossCacheClock
+        const convUid = this.extractNumericBossUidFromValues([c.uid, c.friendId, c.geekId, c.userId])
+        const convSec =
+          typeof c.securityId === 'string' && c.securityId.trim() && !/^\d+$/.test(c.securityId.trim())
+            ? c.securityId.trim()
+            : ''
+        if (convUid && convSec) {
+          this.evictStaleBossSecurityAliases(convUid, convSec, updatedAtMs)
+        }
         for (const idVal of [c.uid, c.friendId, c.securityId, c.encryptUid]) {
           if (idVal !== undefined && idVal !== null && String(idVal).trim()) {
-            this.bossConversationCache.set(this.scopedCacheKey('boss', String(idVal).trim()), c)
+            const scoped = this.scopedCacheKey('boss', String(idVal).trim())
+            this.bossConversationCache.set(scoped, c)
+            this.bossConversationMeta.set(scoped, { updatedAtMs, source: 'conversations' })
           }
         }
       }
       void this.persistBossDiskCache(workspaceDir)
+    }
+  }
+
+  private evictStaleBossSecurityAliases(
+    numericUid: string,
+    freshSec: string,
+    updatedAtMs: number
+  ): void {
+    const uidKey = this.scopedCacheKey('boss', numericUid)
+    const prevConv = this.bossConversationCache.get(uidKey)
+    const prevConvSec =
+      typeof prevConv?.securityId === 'string' ? prevConv.securityId.trim() : ''
+    if (prevConvSec && prevConvSec !== freshSec) {
+      const staleKey = this.scopedCacheKey('boss', prevConvSec)
+      const staleRec = this.bossConversationCache.get(staleKey)
+      const staleUid = staleRec
+        ? this.extractNumericBossUidFromValues([staleRec.uid, staleRec.friendId, staleRec.geekId])
+        : null
+      if (!staleUid || staleUid === numericUid) {
+        this.bossConversationCache.delete(staleKey)
+        this.bossConversationMeta.delete(staleKey)
+      }
+    }
+    const prevCand = this.bossCandidateCache.get(uidKey)
+    if (prevCand) {
+      const prevCandSec =
+        typeof prevCand.candidate.securityId === 'string'
+          ? prevCand.candidate.securityId.trim()
+          : ''
+      if (prevCandSec && prevCandSec !== freshSec) {
+        const staleKey = this.scopedCacheKey('boss', prevCandSec)
+        const staleEntry = this.bossCandidateCache.get(staleKey)
+        const staleUid = staleEntry
+          ? this.extractNumericBossUidFromValues([
+              staleEntry.candidate.uid,
+              staleEntry.candidate.geekId,
+              staleEntry.candidate.userId
+            ])
+          : null
+        if (!staleUid || staleUid === numericUid) {
+          this.bossCandidateCache.delete(staleKey)
+        }
+        const refreshedEntry = {
+          ...prevCand,
+          candidate: { ...prevCand.candidate, securityId: freshSec },
+          updatedAtMs
+        }
+        this.bossCandidateCache.set(uidKey, refreshedEntry)
+        this.bossCandidateCache.set(this.scopedCacheKey('boss', freshSec), refreshedEntry)
+      }
     }
   }
 
@@ -5591,8 +6095,14 @@ export class NodeCliRunner {
     if (extras?.name && !merged.name) {
       merged.name = extras.name
     }
-    this.bossConversationCache.set(this.scopedCacheKey('boss', cleanUid), merged)
-    this.bossConversationCache.set(this.scopedCacheKey('boss', cleanSec), merged)
+    const updatedAtMs = ++this.bossCacheClock
+    this.evictStaleBossSecurityAliases(cleanUid, cleanSec, updatedAtMs)
+    const uidScoped = this.scopedCacheKey('boss', cleanUid)
+    const secScoped = this.scopedCacheKey('boss', cleanSec)
+    this.bossConversationCache.set(uidScoped, merged)
+    this.bossConversationCache.set(secScoped, merged)
+    this.bossConversationMeta.set(uidScoped, { updatedAtMs, source: 'conversation_upsert' })
+    this.bossConversationMeta.set(secScoped, { updatedAtMs, source: 'conversation_upsert' })
     void this.persistBossDiskCache(workspaceDir)
   }
 
@@ -5649,8 +6159,14 @@ export class NodeCliRunner {
           securityId: secId,
           ...(friendSource !== undefined ? { friendSource } : {})
         }
-        this.bossConversationCache.set(this.scopedCacheKey('boss', numericUid), merged)
-        this.bossConversationCache.set(this.scopedCacheKey('boss', secId), merged)
+        const updatedAtMs = ++this.bossCacheClock
+        this.evictStaleBossSecurityAliases(numericUid, secId, updatedAtMs)
+        const uidScoped = this.scopedCacheKey('boss', numericUid)
+        const secScoped = this.scopedCacheKey('boss', secId)
+        this.bossConversationCache.set(uidScoped, merged)
+        this.bossConversationCache.set(secScoped, merged)
+        this.bossConversationMeta.set(uidScoped, { updatedAtMs, source: 'inbox' })
+        this.bossConversationMeta.set(secScoped, { updatedAtMs, source: 'inbox' })
         updated = true
       }
     }
@@ -5848,8 +6364,9 @@ export class NodeCliRunner {
    */
   private resolveAuthoritativeBossSecurityId(params: {
     numericUid?: string | null
-    callerSecurityId?: string | null
-    callerCandidateRef?: string | null
+    callerSecurityId?: unknown
+    callerCandidateRef?: unknown
+    jobId?: string | null
     mode: 'read' | 'write'
     preferConversationCache?: boolean
   }):
@@ -5874,6 +6391,18 @@ export class NodeCliRunner {
         callerLen?: number
         authoritativeLen?: number
       } {
+    // P0-04: Strictly reject numeric-typed securityId / candidateRef BEFORE CLI
+    if (
+      typeof params.callerSecurityId === 'number' ||
+      typeof params.callerCandidateRef === 'number'
+    ) {
+      return {
+        ok: false,
+        errorCode: 'BOSS_SECURITY_ID_CONFLICT',
+        errorMessage:
+          'BOSS securityId / candidateRef 必须为非纯数字字符串令牌，禁止传入数值类型；请改传字符串 uid 由宿主从缓存自动托管。'
+      }
+    }
     const rawSec = typeof params.callerSecurityId === 'string' ? params.callerSecurityId.trim() : ''
     const rawRef =
       typeof params.callerCandidateRef === 'string' ? params.callerCandidateRef.trim() : ''
@@ -5886,50 +6415,136 @@ export class NodeCliRunner {
         : null) ??
       (rawSecIsNumeric ? rawSec : null) ??
       (rawRefIsNumeric ? rawRef : null)
+    const requestedJobId = typeof params.jobId === 'string' && params.jobId.trim() ? params.jobId.trim() : ''
 
     const readCachedSec = (rec: Record<string, unknown> | undefined): string => {
       if (!rec) return ''
       const val = typeof rec.securityId === 'string' ? rec.securityId.trim() : ''
       return val && !/^\d+$/.test(val) ? val : ''
     }
+    const readCachedUid = (rec: Record<string, unknown> | undefined): string | null =>
+      rec
+        ? this.extractNumericBossUidFromValues([
+            rec.uid,
+            rec.geekId,
+            rec.userId,
+            rec.rawUid,
+            rec.friendId
+          ])
+        : null
+    const readCachedJobId = (rec: Record<string, unknown> | undefined, fallbackJobId?: string): string => {
+      const direct =
+        typeof rec?.encryptJobId === 'string' && rec.encryptJobId.trim()
+          ? rec.encryptJobId.trim()
+          : typeof rec?.jobId === 'string' && rec.jobId.trim()
+            ? rec.jobId.trim()
+            : ''
+      return direct || (fallbackJobId?.trim() ?? '')
+    }
 
-    let cachedRecord: Record<string, unknown> | undefined
-    let authoritativeSec = ''
+    type CacheCandidateHit = {
+      record: Record<string, unknown>
+      securityId: string
+      uid: string | null
+      jobId: string
+      updatedAtMs: number
+      kind: 'candidate' | 'conversation'
+    }
 
-    const lookupByKey = (key: string): void => {
-      if (!key || authoritativeSec) return
+    const collectHitsForKey = (key: string): CacheCandidateHit[] => {
+      if (!key) return []
       const scoped = this.scopedCacheKey('boss', key)
-      const first = params.preferConversationCache
-        ? this.bossConversationCache.get(scoped)
-        : this.bossCandidateCache.get(scoped)?.candidate
-      const second = params.preferConversationCache
-        ? this.bossCandidateCache.get(scoped)?.candidate
-        : this.bossConversationCache.get(scoped)
-      for (const hit of [first, second]) {
-        const sec = readCachedSec(hit)
+      const hits: CacheCandidateHit[] = []
+      const candEntry = this.bossCandidateCache.get(scoped)
+      if (candEntry) {
+        const sec = readCachedSec(candEntry.candidate)
         if (sec) {
-          cachedRecord = hit
-          authoritativeSec = sec
-          return
+          hits.push({
+            record: candEntry.candidate,
+            securityId: sec,
+            uid: readCachedUid(candEntry.candidate),
+            jobId: readCachedJobId(candEntry.candidate, candEntry.jobId),
+            updatedAtMs: candEntry.updatedAtMs ?? 0,
+            kind: 'candidate'
+          })
         }
-        if (hit && !cachedRecord) cachedRecord = hit
+      }
+      const convRec = this.bossConversationCache.get(scoped)
+      if (convRec) {
+        const sec = readCachedSec(convRec)
+        if (sec) {
+          hits.push({
+            record: convRec,
+            securityId: sec,
+            uid: readCachedUid(convRec),
+            jobId: readCachedJobId(convRec),
+            updatedAtMs: this.bossConversationMeta.get(scoped)?.updatedAtMs ?? 0,
+            kind: 'conversation'
+          })
+        }
+      }
+      hits.sort((a, b) => {
+        if (b.updatedAtMs !== a.updatedAtMs) return b.updatedAtMs - a.updatedAtMs
+        if (params.preferConversationCache) {
+          return (b.kind === 'conversation' ? 1 : 0) - (a.kind === 'conversation' ? 1 : 0)
+        }
+        return (b.kind === 'candidate' ? 1 : 0) - (a.kind === 'candidate' ? 1 : 0)
+      })
+      return hits
+    }
+
+    // 1. Cross-candidate verification FIRST: if callerToken hits a cached record whose UID differs
+    //    from caller's numericUid, ALWAYS hard-block (NEVER return Person A as Person B)!
+    const tokenHits = callerToken ? collectHitsForKey(callerToken) : []
+    if (numericUid && tokenHits.length > 0) {
+      const conflictingHit = tokenHits.find((h) => h.uid && h.uid !== numericUid)
+      const matchingUidHit = tokenHits.find((h) => h.uid === numericUid)
+      if (conflictingHit && !matchingUidHit) {
+        return {
+          ok: false,
+          errorCode: 'BOSS_SECURITY_ID_CONFLICT',
+          errorMessage: `传入的 BOSS uid（${numericUid}）与 securityId 归属的缓存候选人 uid（${conflictingHit.uid}）冲突，疑似跨候选人混用令牌，已硬阻断；请核对目标候选人后重新从列表获取。`,
+          callerLen: callerToken.length,
+          authoritativeLen: conflictingHit.securityId.length
+        }
       }
     }
 
-    if (numericUid) lookupByKey(numericUid)
-    if (!authoritativeSec && callerToken) lookupByKey(callerToken)
+    // 2. Look up authoritative record(s) for numericUid (unified freshness across recommend/search & conversations)
+    const uidHits = numericUid ? collectHitsForKey(numericUid) : []
+    let chosenHit: CacheCandidateHit | undefined = uidHits[0]
 
-    // Prefix-match recovery within the active slot ONLY (>=32 char shared prefix catches tail truncation/concatenation)
+    // If callerToken matches one of the same-UID cache hits (e.g. rotated token in conversations vs recommend),
+    // respect the matching hit if it is valid for this same UID!
+    if (callerToken && uidHits.length > 0) {
+      const exactSameUidHit = uidHits.find((h) => h.securityId === callerToken)
+      if (exactSameUidHit) {
+        chosenHit = exactSameUidHit
+      }
+    }
+
+    if (!chosenHit && tokenHits.length > 0) {
+      chosenHit = tokenHits[0]
+    }
+
+    let cachedRecord: Record<string, unknown> | undefined = chosenHit?.record
+    let authoritativeSec = chosenHit?.securityId ?? ''
+    let authoritativeJobId = chosenHit?.jobId ?? ''
+
+    // 3. Prefix-match recovery within the active slot ONLY (>=32 char shared prefix catches tail truncation/concatenation),
+    //    strictly verifying UID compatibility (never matching another candidate!).
     if (!authoritativeSec && callerToken.length >= 32) {
       const prefix = callerToken.slice(0, 32)
       const slotPrefix = `${this.resolveActiveSlotKey('boss')}::`
-      const prefixMatches = new Map<string, Record<string, unknown>>()
+      const prefixMatches = new Map<string, { rec: Record<string, unknown>; uid: string | null }>()
       const inspectMap = (entries: Iterable<[string, Record<string, unknown>]>) => {
         for (const [k, rec] of entries) {
           if (!k.startsWith(slotPrefix)) continue
           const sec = readCachedSec(rec)
           if (sec && sec.length >= 32 && sec.startsWith(prefix)) {
-            if (!prefixMatches.has(sec)) prefixMatches.set(sec, rec)
+            if (!prefixMatches.has(sec)) {
+              prefixMatches.set(sec, { rec, uid: readCachedUid(rec) })
+            }
           }
         }
       }
@@ -5945,9 +6560,19 @@ export class NodeCliRunner {
         inspectMap(this.bossConversationCache.entries())
       }
       if (prefixMatches.size === 1) {
-        const [sec, rec] = [...prefixMatches.entries()][0]!
+        const [sec, hit] = [...prefixMatches.entries()][0]!
+        if (numericUid && hit.uid && hit.uid !== numericUid) {
+          return {
+            ok: false,
+            errorCode: 'BOSS_SECURITY_ID_CONFLICT',
+            errorMessage: `传入的 BOSS securityId 前缀命中了其他候选人（缓存 uid=${hit.uid}，入参 uid=${numericUid}），已拒绝跨人匹配；请核对候选人 uid 后重试。`,
+            callerLen: callerToken.length,
+            authoritativeLen: sec.length
+          }
+        }
         authoritativeSec = sec
-        cachedRecord = rec
+        cachedRecord = hit.rec
+        authoritativeJobId = readCachedJobId(hit.rec)
       } else if (prefixMatches.size > 1) {
         return {
           ok: false,
@@ -5994,20 +6619,40 @@ export class NodeCliRunner {
           numericUid
         }
       }
-      // Distinguish genuine LLM corruption/mutation of opaque BOSS tokens (real tokens >= 64 chars,
-      // shared >= 24-char prefix, or truncation/superstring) from distinct short rotated tokens.
       const commonPrefixLen = (() => {
         const minLen = Math.min(callerToken.length, authoritativeSec.length)
         let i = 0
         while (i < minLen && callerToken[i] === authoritativeSec[i]) i += 1
         return i
       })()
-      const isOpaqueTokenCorruption =
-        authoritativeSec.length >= 64 ||
-        callerToken.length >= 64 ||
+      const hasRepeatedTail = (() => {
+        if (callerToken.length <= 900) return false
+        const sample = callerToken.slice(32, 72)
+        return sample.length === 40 && callerToken.indexOf(sample, 100) > 0
+      })()
+      const isStructuralCorruption =
+        hasRepeatedTail ||
         commonPrefixLen >= 24 ||
         (Math.min(callerToken.length, authoritativeSec.length) >= 16 &&
           (callerToken.includes(authoritativeSec) || authoritativeSec.includes(callerToken)))
+      const isDifferentJobRotation = Boolean(
+        requestedJobId && authoritativeJobId && requestedJobId !== authoritativeJobId && !isStructuralCorruption
+      )
+      if (isDifferentJobRotation) {
+        return {
+          ok: true,
+          securityId: callerToken,
+          source: 'caller_unverified',
+          cachedRecord: undefined,
+          callerLen: callerToken.length,
+          authoritativeLen: authoritativeSec.length,
+          numericUid
+        }
+      }
+      const isOpaqueTokenCorruption =
+        isStructuralCorruption ||
+        authoritativeSec.length >= 64 ||
+        callerToken.length >= 64
       if (!isOpaqueTokenCorruption) {
         return {
           ok: true,
@@ -6039,12 +6684,12 @@ export class NodeCliRunner {
       }
     }
 
-    if (!callerToken && (rawSecIsNumeric || rawRefIsNumeric)) {
+    if (!callerToken && (rawSecIsNumeric || rawRefIsNumeric || (params.mode === 'read' && numericUid))) {
       if (params.mode === 'read') {
         return {
           ok: false,
           errorCode: 'BOSS_SECURITY_ID_MISSING',
-          errorMessage: `BOSS 在线简历读取不能用纯数字 uid（${numericUid ?? ''}）冒充 securityId，且本账号缓存未命中权威 securityId；请先翻页 recommend/search/conversations 刷新该候选人上下文。`
+          errorMessage: `BOSS 在线简历读取缺少有效不透明 securityId（不能仅靠纯数字 uid=${numericUid ?? ''} 冒充），且本账号缓存未命中；请先翻页 recommend/search/conversations 刷新该候选人上下文。`
         }
       }
       return {
@@ -8137,30 +8782,25 @@ export class NodeCliRunner {
         data?.uid,
         data?.userId
       ])
-      const directUid = firstNonEmpty([
-        hints.uid,
-        inp.userId,
-        inp.uid,
-        inpCand?.userId,
-        inpCand?.userMasterId,
-        data?.uid,
-        data?.userId
-      ])
+      const resolveNumericFromCache = (v: string | undefined): string => {
+        if (!v) return ''
+        const hit = this.zhilianResumeToUidCache.get(this.scopedCacheKey('zhilian', v)) ?? ''
+        return /^\d+$/.test(hit) ? hit : ''
+      }
+      const attResolved = attachmentId
+        ? (() => {
+            const hit = this.zhilianAttachmentUidMap.get(this.scopedCacheKey('zhilian', attachmentId)) ?? ''
+            return /^\d+$/.test(hit) ? hit : ''
+          })()
+        : ''
+      // P0-05: Zhilian `mark-read` requires a reliable numeric chat UID — NEVER fall back to
+      // a non-numeric 32-char resumeNumber or unverified archive primary key!
       const resolvedUid =
         numericDirectUid ||
-        (attachmentId
-          ? this.zhilianAttachmentUidMap.get(this.scopedCacheKey('zhilian', attachmentId)) ?? ''
-          : '') ||
-        (resumeRef
-          ? this.zhilianResumeToUidCache.get(this.scopedCacheKey('zhilian', resumeRef)) ?? ''
-          : '') ||
-        (hints.uid
-          ? this.zhilianResumeToUidCache.get(this.scopedCacheKey('zhilian', hints.uid)) ?? ''
-          : '') ||
-        (sessionId
-          ? this.zhilianResumeToUidCache.get(this.scopedCacheKey('zhilian', sessionId)) ?? ''
-          : '') ||
-        directUid ||
+        attResolved ||
+        resolveNumericFromCache(resumeRef) ||
+        resolveNumericFromCache(hints.uid) ||
+        resolveNumericFromCache(sessionId) ||
         (/^\d+$/.test(resumeRef) ? resumeRef : '')
       if (!resolvedUid) return null
       const jobNumber = firstNonEmpty([
@@ -8965,11 +9605,16 @@ export class NodeCliRunner {
         `${res.errorCode ?? ''} ${res.errorMessage ?? ''} ${res.rawStderr ?? ''}`
       )
     ) {
-      return this.runChannelCommand<LiepinWhoamiData>(platform, ['whoami'], {
-        workspaceDir,
-        timeoutMs: this.resolveWhoamiTimeoutMs(),
-        internalRecoveryProbe: options.internalRecoveryProbe
-      })
+      // P0-01: Legacy CLI lacks `--probe-session-stop` support. NEVER silently fall back to plain
+      // `whoami` or unlink `platform-stop.json`; return an explicit failure preserving the stop file!
+      return {
+        ...res,
+        ok: false,
+        errorCode: 'RECOVERY_PROBE_UNSUPPORTED',
+        errorMessage:
+          res.errorMessage ||
+          '当前智联 CLI 不支持 --probe-session-stop 受控会话探针，已保留原停机保护记录。'
+      }
     }
     return res
   }
@@ -9419,7 +10064,8 @@ export class NodeCliRunner {
       const zhilianInput = normalizeZhilianChannelInput('recommend', params.input, {
         jobNumber: params.jobId,
         pageNo: params.pageNo ?? 0,
-        pageSize: params.limit ?? 20
+        pageSize: 20,
+        explicitTopLevelLimit: params.limit
       })
       const res = await withTempJsonInputFile('dsh-zl-recommend', zhilianInput, (filePath) =>
         this.runChannelCommand<Record<string, unknown>>(
@@ -9566,13 +10212,21 @@ export class NodeCliRunner {
               ? String((params.input?.filters as Record<string, unknown>).keyword)
               : '')
       const kwSanitization = sanitizeZhilianSearchKeyword(rawKeyword)
-      const effectivePageSize = params.limit ?? 50
       const baseNormalized = normalizeZhilianChannelInput('search', params.input, {
         jobNumber: jobId,
         pageNo: params.pageNo ?? 1,
-        pageSize: effectivePageSize,
-        keyword: params.keyword
+        pageSize: 50,
+        keyword: params.keyword,
+        explicitTopLevelLimit: params.limit
       })
+      // P0-07: Compute ONE authoritative effectivePageSize used identically for CLI request,
+      // cursor persistence, response metadata, and exhaustion calculation!
+      const effectivePageSize =
+        typeof baseNormalized.pageSize === 'number' &&
+        Number.isFinite(baseNormalized.pageSize) &&
+        baseNormalized.pageSize >= 1
+          ? Math.trunc(baseNormalized.pageSize)
+          : 50
       const filtersObj =
         baseNormalized.filters && typeof baseNormalized.filters === 'object'
           ? (baseNormalized.filters as Record<string, unknown>)
@@ -9599,14 +10253,18 @@ export class NodeCliRunner {
       const prevCursor = this.zhilianSearchCursors.get(streamKey)
       let effectivePageNo = params.pageNo ?? 1
       if (params.resume === true && params.pageNo === undefined && prevCursor) {
-        if (prevCursor.hardExhausted) {
+        const prevFetchedOffset = prevCursor.fetchedOffset ?? prevCursor.lastPage * prevCursor.pageSize
+        const prevPageBoundEnd = prevCursor.lastPage * prevCursor.pageSize
+        const stillHasUnfetchedTotal =
+          prevCursor.totalCount !== null && prevPageBoundEnd < prevCursor.totalCount
+        if (prevCursor.hardExhausted && !stillHasUnfetchedTotal) {
           const exhaustedTip = `当前条件（词「${String(baseNormalized.keyword ?? '')}」· ${sortMode}）已硬见底（累计 ${prevCursor.lastPage} 页 / total=${prevCursor.totalCount ?? 0}），无需继续翻页；请补跑互补排序通道（sort: "${complementarySort}"）并按 uid 去重，若双排序均已硬见底则切换下一个独立特殊经验短词。`
           const exhaustedPayload: Record<string, unknown> = {
             platform: 'zhilian',
             items: [],
             count: 0,
             pageNo: prevCursor.lastPage,
-            pageSize: prevCursor.pageSize,
+            pageSize: effectivePageSize,
             totalCount: prevCursor.totalCount,
             foundTotal: prevCursor.foundTotal,
             hasMore: false,
@@ -9638,14 +10296,16 @@ export class NodeCliRunner {
             durationMs: 0
           }
         }
-        effectivePageNo = prevCursor.lastPage + 1
+        // When pageSize changes mid-stream, convert via fetchedOffset so zero candidates are skipped!
+        effectivePageNo =
+          prevCursor.pageSize === effectivePageSize
+            ? prevCursor.lastPage + 1
+            : Math.floor(prevFetchedOffset / effectivePageSize) + 1
       }
       const zhilianInput: Record<string, unknown> = {
         ...baseNormalized,
         pageNo: effectivePageNo,
-        pageSize:
-          params.limit ??
-          (typeof baseNormalized.pageSize === 'number' ? baseNormalized.pageSize : effectivePageSize)
+        pageSize: effectivePageSize
       }
       const res = await withTempJsonInputFile('dsh-zl-search', zhilianInput, (filePath) =>
         this.runChannelCommand<Record<string, unknown>>(
@@ -9690,9 +10350,22 @@ export class NodeCliRunner {
             : Array.isArray(dataRec.items)
               ? dataRec.items
               : []
+          const explicitPlatformHasMore =
+            typeof respData.hasMore === 'boolean'
+              ? respData.hasMore
+              : typeof dataRec.hasMore === 'boolean'
+                ? dataRec.hasMore
+                : null
+          const offsetEnd = (effectivePageNo - 1) * effectivePageSize + rawList.length
+          const pageBoundEnd = effectivePageNo * effectivePageSize
           const hardExhausted =
-            rawList.length === 0 ||
-            (totalCount !== null && effectivePageNo * effectivePageSize >= totalCount)
+            rawList.length === 0
+              ? true
+              : explicitPlatformHasMore === true
+                ? false
+                : explicitPlatformHasMore === false
+                  ? true
+                  : totalCount !== null && pageBoundEnd >= totalCount
           const hasMore = !hardExhausted
           const hit1000Cap =
             (foundTotal !== null && foundTotal > 1000) || (totalCount !== null && totalCount >= 1000)
@@ -9700,6 +10373,7 @@ export class NodeCliRunner {
           this.zhilianSearchCursors.set(streamKey, {
             lastPage: effectivePageNo,
             pageSize: effectivePageSize,
+            fetchedOffset: Math.max(prevCursor?.fetchedOffset ?? 0, offsetEnd),
             totalCount,
             foundTotal,
             hardExhausted,
@@ -9837,12 +10511,11 @@ export class NodeCliRunner {
       const tokenCheck = this.resolveAuthoritativeBossSecurityId({
         numericUid: callerNumericUid,
         callerSecurityId:
-          typeof candidateObj.securityId === 'string'
-            ? candidateObj.securityId
-            : typeof rawInput.securityId === 'string'
-              ? rawInput.securityId
-              : null,
+          candidateObj.securityId !== undefined ? candidateObj.securityId : rawInput.securityId,
         callerCandidateRef: params.candidateRef ?? null,
+        jobId:
+          params.jobId ??
+          (typeof candidateObj.encryptJobId === 'string' ? candidateObj.encryptJobId : null),
         mode: 'read',
         preferConversationCache: false
       })
@@ -9924,6 +10597,29 @@ export class NodeCliRunner {
       ) {
         delete candidateObj.securityId
       }
+      if (!candidateObj.securityId) {
+        const missingMsg = `BOSS 在线简历读取缺少有效不透明 securityId（不能以空引用或纯数字 uid=${callerNumericUid ?? ''} 发起请求）；请先从推荐/搜索/会话列表刷新候选人上下文。`
+        const signal = classifyPlatformSignal(
+          'boss',
+          `BOSS_SECURITY_ID_MISSING: ${missingMsg}`,
+          1,
+          { ok: false, error: { code: 'BOSS_SECURITY_ID_MISSING', message: missingMsg } },
+          'resume'
+        )
+        return {
+          ok: false,
+          exitCode: 1,
+          category: 'business_error',
+          data: { retryable: false, errorCode: 'BOSS_SECURITY_ID_MISSING' },
+          errorCode: 'BOSS_SECURITY_ID_MISSING',
+          errorMessage: missingMsg,
+          rawStdout: '',
+          rawStderr: missingMsg,
+          signal,
+          durationMs: 0,
+          subcommand: 'resume'
+        }
+      }
       if (callerNumericUid && isBlank(candidateObj.uid)) {
         candidateObj.uid = callerNumericUid
       }
@@ -9935,25 +10631,65 @@ export class NodeCliRunner {
           timeoutMs: this.resolvePlatformTimeoutMs('boss', 180_000)
         })
       )
-      if (tokenCheck.source === 'host_cache_corrected' && isPlainRecord(res.data)) {
-        ;(res.data as Record<string, unknown>).tokenResolution = {
-          source: 'host_cache_corrected',
-          callerLen: tokenCheck.callerLen,
-          authoritativeLen: tokenCheck.authoritativeLen
+      if (isPlainRecord(res.data)) {
+        const resData = res.data as Record<string, unknown>
+        const resolvedSec =
+          typeof candidateObj.securityId === 'string' ? candidateObj.securityId.trim() : null
+        const resolvedUidStr =
+          this.extractNumericBossUidFromValues([
+            isPlainRecord(resData.resume) && isPlainRecord(resData.resume.geekBaseInfo)
+              ? (resData.resume.geekBaseInfo as Record<string, unknown>).userId
+              : null,
+            isPlainRecord(resData.resume) && isPlainRecord(resData.resume.geekBaseInfo)
+              ? (resData.resume.geekBaseInfo as Record<string, unknown>).geekId
+              : null,
+            candidateObj.uid,
+            candidateObj.geekId,
+            callerNumericUid
+          ]) ?? null
+        // P0-04: Propagate the SINGLE verified/corrected candidate identity downstream so archiving
+        // and follow-up actions NEVER re-read raw/hallucinated caller params or re-index dirty aliases!
+        resData.resolvedCandidate = {
+          ...(resolvedUidStr ? { uid: resolvedUidStr, numericUid: resolvedUidStr } : {}),
+          ...(resolvedSec ? { securityId: resolvedSec, candidateRef: resolvedSec } : {}),
+          ...(typeof candidateObj.encryptJobId === 'string' && candidateObj.encryptJobId.trim()
+            ? { encryptJobId: candidateObj.encryptJobId.trim() }
+            : {}),
+          ...(typeof candidateObj.encryptGeekId === 'string' && candidateObj.encryptGeekId.trim()
+            ? { encryptGeekId: candidateObj.encryptGeekId.trim() }
+            : {}),
+          ...(typeof candidateObj.geekSource === 'number'
+            ? { geekSource: candidateObj.geekSource }
+            : {}),
+          ...(typeof candidateObj.friendSource === 'number'
+            ? { friendSource: candidateObj.friendSource }
+            : {})
+        }
+        if (resolvedSec) {
+          resData.securityId = resolvedSec
+          resData.candidateRef = resolvedSec
+        }
+        if (resolvedUidStr && !resData.uid) {
+          resData.uid = resolvedUidStr
+        }
+        if (tokenCheck.source === 'host_cache_corrected') {
+          resData.tokenResolution = {
+            source: 'host_cache_corrected',
+            callerLen: tokenCheck.callerLen,
+            authoritativeLen: tokenCheck.authoritativeLen
+          }
         }
       }
       if (res.ok) {
-        this.indexBossResumeResult(
-          [
-            params.candidateRef,
-            candidateObj.securityId,
-            candidateObj.uid,
-            candidateObj.geekId,
-            candidateObj.encryptGeekId
-          ],
-          res.data,
-          params.workspaceDir
-        )
+        // NEVER include unverified/corrupted params.candidateRef in indexBossResumeResult lookupHints!
+        const safeLookupHints = [
+          ...(tokenCheck.source === 'caller_verified' ? [params.candidateRef] : []),
+          candidateObj.securityId,
+          candidateObj.uid,
+          candidateObj.geekId,
+          candidateObj.encryptGeekId
+        ]
+        this.indexBossResumeResult(safeLookupHints, res.data, params.workspaceDir)
       }
       return res
     }
@@ -11425,6 +12161,7 @@ export class NodeCliRunner {
     hints: readonly (string | null | undefined)[]
     attachmentId?: string | null
     sourceEvidence?: string | null
+    jobNumber?: string | null
     workspaceDir?: string
   }): Promise<{
     resumeNumber?: string
@@ -11476,20 +12213,33 @@ export class NodeCliRunner {
       }
     }
 
-    // 2. Check in-memory + disk Zhilian sourcing & conversation caches
+    // 2. Check in-memory + disk Zhilian sourcing & conversation caches scoped to active account slot
     await this.ensureZhilianSourcingDiskCacheLoaded(params.workspaceDir)
+    const preferredJobNumber = cleanStr(params.jobNumber)
     for (const raw of params.hints) {
       const key = cleanStr(raw)
       if (!key) continue
       const scoped = this.scopedCacheKey('zhilian', key)
       const sourcing = this.zhilianSourcingCache.get(scoped)
       if (sourcing) {
-        resumeNumber = resumeNumber ?? cleanStr(sourcing.resumeNumber)
-        jobNumber = jobNumber ?? cleanStr(sourcing.jobNumber)
+        const jobMatches =
+          !preferredJobNumber || !sourcing.jobNumber || sourcing.jobNumber === preferredJobNumber
+        if (jobMatches) {
+          resumeNumber = resumeNumber ?? cleanStr(sourcing.resumeNumber)
+          jobNumber = jobNumber ?? cleanStr(sourcing.jobNumber)
+        }
       }
       const conv = this.zhilianConversationCache.get(scoped)
       if (conv) {
-        jobNumber = jobNumber ?? cleanStr(conv.jobNumber)
+        const jobMatches =
+          !preferredJobNumber || !conv.jobNumber || conv.jobNumber === preferredJobNumber
+        if (jobMatches) {
+          resumeNumber = resumeNumber ?? cleanStr(conv.resumeNumber)
+          jobNumber = jobNumber ?? cleanStr(conv.jobNumber)
+          if (resumeLanguage === undefined && conv.resumeLanguage) {
+            resumeLanguage = conv.resumeLanguage
+          }
+        }
       }
       if (resumeNumber && jobNumber) break
     }
@@ -11550,6 +12300,7 @@ export class NodeCliRunner {
     enterScene?: 'RECOMMEND_TAB' | 'IM_SESSION'
     format?: 'pdf'
     requestId?: string
+    taskId?: string | null
     execute?: boolean
     workspaceDir?: string
     signal?: AbortSignal
@@ -11575,6 +12326,9 @@ export class NodeCliRunner {
       'pdf'
     ]
     if (effectiveRequestId) args.push('--request-id', effectiveRequestId)
+    if (typeof params.taskId === 'string' && params.taskId.trim()) {
+      args.push('--task-id', params.taskId.trim())
+    }
     if (shouldExecute) args.push('--execute')
     return this.runChannelCommand<Record<string, unknown>>('zhilian', args, {
       workspaceDir: params.workspaceDir,
@@ -11917,17 +12671,16 @@ export class NodeCliRunner {
         const existingConv = isPlainRecord(normalizedWriteInput.conversation)
           ? normalizedWriteInput.conversation
           : null
+        const rawWriteSecUnknown =
+          existingCand?.securityId ??
+          normalizedWriteInput.securityId ??
+          existingConv?.securityId
+        const rawWriteRefUnknown =
+          existingCand?.candidateRef ?? normalizedWriteInput.candidateRef
         const rawWriteSec =
-          (typeof existingCand?.securityId === 'string' && existingCand.securityId.trim()) ||
-          (typeof normalizedWriteInput.securityId === 'string' &&
-            normalizedWriteInput.securityId.trim()) ||
-          (typeof existingConv?.securityId === 'string' && existingConv.securityId.trim()) ||
-          ''
+          typeof rawWriteSecUnknown === 'string' ? rawWriteSecUnknown.trim() : ''
         const rawWriteRef =
-          (typeof existingCand?.candidateRef === 'string' && existingCand.candidateRef.trim()) ||
-          (typeof normalizedWriteInput.candidateRef === 'string' &&
-            normalizedWriteInput.candidateRef.trim()) ||
-          ''
+          typeof rawWriteRefUnknown === 'string' ? rawWriteRefUnknown.trim() : ''
         const writeNumericUid = this.extractNumericBossUidFromValues([
           existingCand?.uid,
           existingCand?.friendId,
@@ -11940,11 +12693,22 @@ export class NodeCliRunner {
           rawWriteSec,
           rawWriteRef
         ])
-        if (rawWriteSec || rawWriteRef) {
+        const writeJobId =
+          (typeof existingCand?.encryptJobId === 'string' && existingCand.encryptJobId.trim()) ||
+          (typeof normalizedWriteInput.encryptJobId === 'string' &&
+            normalizedWriteInput.encryptJobId.trim()) ||
+          (typeof normalizedWriteInput.jobId === 'string' && normalizedWriteInput.jobId.trim()) ||
+          null
+        if (
+          rawWriteSecUnknown !== undefined ||
+          rawWriteRefUnknown !== undefined ||
+          writeNumericUid
+        ) {
           const writeTokenCheck = this.resolveAuthoritativeBossSecurityId({
             numericUid: writeNumericUid,
-            callerSecurityId: rawWriteSec || null,
-            callerCandidateRef: rawWriteRef || null,
+            callerSecurityId: rawWriteSecUnknown,
+            callerCandidateRef: rawWriteRefUnknown,
+            jobId: writeJobId,
             mode: 'write',
             preferConversationCache: subcommand !== 'greet'
           })
@@ -11984,6 +12748,11 @@ export class NodeCliRunner {
               durationMs: 0,
               subcommand
             }
+          }
+          // Propagate authoritative verified securityId into write input BEFORE hydrateBossWriteInput
+          if (writeTokenCheck.securityId) {
+            if (existingCand) existingCand.securityId = writeTokenCheck.securityId
+            else normalizedWriteInput.securityId = writeTokenCheck.securityId
           }
         }
       }
@@ -12705,16 +13474,64 @@ export class NodeCliRunner {
         const { code, message, details, errorMeta, lockDetails } = extractErrorFields(payload)
         const ok = signal.category === 'success'
         const resolvedErrorCode = ok ? null : code || signal.code
+        // P1-10: Explicit allowlisted structured error details mapped across data=null,
+        // data=undefined, AND non-null object data without leaking raw stderr/credentials!
+        const allowlistedErrorDetails: Record<string, unknown> = {}
+        if (errorMeta?.field) {
+          allowlistedErrorDetails.field = errorMeta.field
+        }
+        if (errorMeta?.unsupportedFields && errorMeta.unsupportedFields.length > 0) {
+          allowlistedErrorDetails.unsupportedFields = errorMeta.unsupportedFields
+        }
+        if (errorMeta?.allowedFields && errorMeta.allowedFields.length > 0) {
+          allowlistedErrorDetails.allowedFields = errorMeta.allowedFields
+        }
+        if (errorMeta?.missingFields && errorMeta.missingFields.length > 0) {
+          allowlistedErrorDetails.missingFields = errorMeta.missingFields
+        }
+        if (errorMeta?.collisionWarning) {
+          allowlistedErrorDetails.collisionWarning = errorMeta.collisionWarning
+        }
+        if (errorMeta?.stopCategory) {
+          allowlistedErrorDetails.stopCategory = errorMeta.stopCategory
+        }
+        const hasAllowlistedDetails = Object.keys(allowlistedErrorDetails).length > 0
+        const hasPayloadData = payload?.data !== undefined && payload?.data !== null
         const fallbackErrorData =
-          !ok && payload?.data === undefined && (signal.retryable === false || lockDetails)
+          !ok &&
+          !hasPayloadData &&
+          (signal.retryable === false || lockDetails || hasAllowlistedDetails)
             ? {
                 ...(signal.retryable === false ? { retryable: false } : {}),
                 errorCode: resolvedErrorCode,
                 ...(signal.remediation ? { remediation: signal.remediation } : {}),
                 ...(lockDetails ? { lockDetails } : {}),
-                ...(details !== undefined ? { details } : {})
+                ...(hasAllowlistedDetails
+                  ? { details: allowlistedErrorDetails }
+                  : details !== undefined && lockDetails
+                    ? { details }
+                    : {})
               }
             : null
+        const resolvedData: unknown = (() => {
+          if (hasPayloadData) {
+            if (isPlainRecord(payload?.data)) {
+              const baseObj = payload.data as Record<string, unknown>
+              const patch: Record<string, unknown> = {}
+              if (!ok && hasAllowlistedDetails) {
+                const existingDetails = isPlainRecord(baseObj.details) ? baseObj.details : {}
+                patch.details = { ...existingDetails, ...allowlistedErrorDetails }
+              }
+              if (!ok && signal.code === 'READ_INCOMPLETE') {
+                patch.partial = true
+                patch.negativeSelfHealAllowed = false
+              }
+              return Object.keys(patch).length > 0 ? { ...baseObj, ...patch } : baseObj
+            }
+            return payload!.data
+          }
+          return ok ? payload : fallbackErrorData
+        })()
         const transportTag =
           !ok && isTransportErrorCodeOrMeta(resolvedErrorCode, errorMeta)
             ? formatSanitizedTransportTag(errorMeta)
@@ -12729,7 +13546,7 @@ export class NodeCliRunner {
           ok,
           exitCode: res.exitCode,
           category: signal.category,
-          data: (payload?.data ?? (ok ? payload : fallbackErrorData)) as T | null,
+          data: resolvedData as T | null,
           errorCode: resolvedErrorCode,
           errorMessage: enrichedErrorMessage,
           rawStdout: redactSecrets(res.stdout),

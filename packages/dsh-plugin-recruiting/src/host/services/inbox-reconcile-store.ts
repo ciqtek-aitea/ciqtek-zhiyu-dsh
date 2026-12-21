@@ -43,6 +43,8 @@ export interface InboxThreadReconcileRecord {
   lastCheckedAtMs: number
   lastCheckedMsgTimeMs?: number | null
   historyVerifiedNoAttachmentMsgTimeMs?: number | null
+  historyVerifiedNoAttachmentMsgId?: string | null
+  historyVerifiedNoAttachmentMsgIds?: string[]
   updatedAtMs: number
 }
 
@@ -104,10 +106,12 @@ export interface HistoryInspectionSummary {
   jobTitle?: string | null
   latestMsgTimeMs?: number | null
   latestMsgId?: string | null
+  inspectedMsgIds?: readonly string[]
   hasPendingAttachment?: boolean
   pendingResumeAccept?: boolean
   pendingResumeAcceptState?: 'valid' | 'invalid' | 'insufficient_evidence'
   historyComplete?: boolean
+  negativeSelfHealAllowed?: boolean
   hasUnansweredQuestion?: boolean
   needsHrDecision?: boolean
   candidateDeclined?: boolean
@@ -798,21 +802,38 @@ export class InboxReconcileStore {
 
         const key = buildInboxThreadKey(platform, cleanAccount, resolvedUid)
         const prev = state.threads[key]
-        const nextSeenTime =
+        const incomingMsgTimeMs =
           typeof item.lastMsgTimeMs === 'number' && Number.isFinite(item.lastMsgTimeMs) && item.lastMsgTimeMs > 0
-            ? Math.max(prev?.lastSeenMsgTimeMs ?? 0, item.lastMsgTimeMs)
+            ? item.lastMsgTimeMs
+            : null
+        const incomingMsgId = normalizeIdToken(item.lastMsgId)
+        const nextSeenTime =
+          incomingMsgTimeMs !== null
+            ? Math.max(prev?.lastSeenMsgTimeMs ?? 0, incomingMsgTimeMs)
             : (prev?.lastSeenMsgTimeMs ?? null)
-        const nextSeenMsgId = normalizeIdToken(item.lastMsgId) ?? prev?.lastSeenMsgId ?? null
+        const nextSeenMsgId = incomingMsgId ?? prev?.lastSeenMsgId ?? null
 
         let attachmentState: InboxAttachmentState = prev?.attachmentState ?? 'none'
         let attachmentEvidence: InboxAttachmentEvidence | null = prev?.attachmentEvidence ?? null
         let historyVerifiedNoAttachmentMsgTimeMs: number | null =
           prev?.historyVerifiedNoAttachmentMsgTimeMs ?? null
+        let historyVerifiedNoAttachmentMsgId: string | null =
+          prev?.historyVerifiedNoAttachmentMsgId ?? null
+        let historyVerifiedNoAttachmentMsgIds: string[] | undefined =
+          prev?.historyVerifiedNoAttachmentMsgIds
         let healedFalsePositive = false
 
+        const verifiedIdSet = new Set<string>([
+          ...(historyVerifiedNoAttachmentMsgId ? [historyVerifiedNoAttachmentMsgId] : []),
+          ...(historyVerifiedNoAttachmentMsgIds ?? [])
+        ])
+        // Never suppress an observation that lacks a timestamp OR carries a new msgId at the same timestamp!
         const isAlreadyVerifiedNoAttachment = Boolean(
           historyVerifiedNoAttachmentMsgTimeMs !== null &&
-            (nextSeenTime === null || nextSeenTime <= historyVerifiedNoAttachmentMsgTimeMs)
+            incomingMsgTimeMs !== null &&
+            (incomingMsgTimeMs < historyVerifiedNoAttachmentMsgTimeMs ||
+              (incomingMsgTimeMs === historyVerifiedNoAttachmentMsgTimeMs &&
+                (!incomingMsgId || verifiedIdSet.size === 0 || verifiedIdSet.has(incomingMsgId))))
         )
 
         if (attachmentState !== 'downloaded_verified') {
@@ -820,11 +841,15 @@ export class InboxReconcileStore {
             attachmentState = 'pending_accept'
             attachmentEvidence = 'accept'
             historyVerifiedNoAttachmentMsgTimeMs = null
+            historyVerifiedNoAttachmentMsgId = null
+            historyVerifiedNoAttachmentMsgIds = undefined
           } else if (item.hasExplicitAttachmentCard === true && !isAlreadyVerifiedNoAttachment) {
             attachmentState =
               attachmentState === 'pending_accept' ? 'pending_accept' : 'pending_download'
             attachmentEvidence = attachmentEvidence === 'history' ? 'history' : 'card'
             historyVerifiedNoAttachmentMsgTimeMs = null
+            historyVerifiedNoAttachmentMsgId = null
+            historyVerifiedNoAttachmentMsgIds = undefined
           } else if (
             item.hasAttachmentHint === true &&
             item.lastSenderType !== 'STAFF' &&
@@ -841,6 +866,8 @@ export class InboxReconcileStore {
               attachmentEvidence = 'text_hint'
             }
             historyVerifiedNoAttachmentMsgTimeMs = null
+            historyVerifiedNoAttachmentMsgId = null
+            historyVerifiedNoAttachmentMsgIds = undefined
           } else if (
             attachmentState === 'pending_download' &&
             (item.lastSenderType === 'STAFF' || item.lastSenderType === 'SYSTEM') &&
@@ -922,6 +949,12 @@ export class InboxReconcileStore {
           ...(historyVerifiedNoAttachmentMsgTimeMs != null
             ? { historyVerifiedNoAttachmentMsgTimeMs }
             : {}),
+          ...(historyVerifiedNoAttachmentMsgId
+            ? { historyVerifiedNoAttachmentMsgId }
+            : {}),
+          ...(historyVerifiedNoAttachmentMsgIds && historyVerifiedNoAttachmentMsgIds.length > 0
+            ? { historyVerifiedNoAttachmentMsgIds }
+            : {}),
           updatedAtMs: ts
         }
         state.threads[key] = nextRec
@@ -964,22 +997,64 @@ export class InboxReconcileStore {
 
       const key = buildInboxThreadKey(platform, cleanAccount, resolvedUid)
       const prev = state.threads[key]
-      const nextSeenTime =
-        typeof summary.latestMsgTimeMs === 'number' && Number.isFinite(summary.latestMsgTimeMs) && summary.latestMsgTimeMs > 0
-          ? Math.max(prev?.lastSeenMsgTimeMs ?? 0, summary.latestMsgTimeMs)
-          : (prev?.lastSeenMsgTimeMs ?? null)
-      const nextSeenId = normalizeIdToken(summary.latestMsgId) ?? prev?.lastSeenMsgId ?? null
+      const incomingLatestTime =
+        typeof summary.latestMsgTimeMs === 'number' &&
+        Number.isFinite(summary.latestMsgTimeMs) &&
+        summary.latestMsgTimeMs > 0
+          ? summary.latestMsgTimeMs
+          : null
+      const incomingLatestId = normalizeIdToken(summary.latestMsgId)
+      const incomingIds = new Set<string>()
+      if (incomingLatestId) incomingIds.add(incomingLatestId)
+      for (const id of summary.inspectedMsgIds ?? []) {
+        const cleanId = normalizeIdToken(id)
+        if (cleanId) incomingIds.add(cleanId)
+      }
 
+      // Transactional version/coverage verification BEFORE computing Math.max(prev, incoming):
+      // Negative self-heal (clearing pending_accept / pending_download) requires ALL 6 conditions:
+      // 1. Explicitly complete (`historyComplete === true`) and `negativeSelfHealAllowed !== false`
+      // 2. Non-empty inspected history (`historyInspectedMessagesCount > 0`)
+      // 3. Covers current pending evidence (timestamp >= prev.lastSeenMsgTimeMs AND if prev.lastSeenMsgId
+      //    exists, either present in inspected IDs or strictly newer timestamp)
+      // 4. For BOSS / pending_accept, 3-state verdict strictly equals 'invalid'
+      // 5. No pending attachment evidence (`hasPendingAttachment === false`)
+      // 6. Not partial/incomplete
+      const prevSeenTime = prev?.lastSeenMsgTimeMs ?? null
+      const prevSeenId = prev?.lastSeenMsgId ?? null
       const hasVerifiedHistoryMessages =
-        summary.historyInspectedMessagesCount === undefined ||
+        typeof summary.historyInspectedMessagesCount === 'number' &&
         summary.historyInspectedMessagesCount > 0
       const isCompleteVerifiedHistory =
-        summary.historyComplete !== false && hasVerifiedHistoryMessages
+        summary.historyComplete === true &&
+        summary.negativeSelfHealAllowed !== false &&
+        hasVerifiedHistoryMessages
+      const coversPrevTimestamp =
+        prevSeenTime === null || (incomingLatestTime !== null && incomingLatestTime >= prevSeenTime)
+      const coversPrevMessage =
+        !prevSeenId ||
+        incomingIds.has(prevSeenId) ||
+        (incomingLatestTime !== null && prevSeenTime !== null && incomingLatestTime > prevSeenTime)
+      const coversCurrentThreadVersion = coversPrevTimestamp && coversPrevMessage
+
+      const nextSeenTime =
+        incomingLatestTime !== null
+          ? Math.max(prevSeenTime ?? 0, incomingLatestTime)
+          : prevSeenTime
+      const nextSeenId =
+        incomingLatestId &&
+        (prevSeenTime === null || incomingLatestTime === null || incomingLatestTime >= prevSeenTime)
+          ? incomingLatestId
+          : (prevSeenId ?? incomingLatestId ?? null)
 
       let attachmentState: InboxAttachmentState = prev?.attachmentState ?? 'none'
       let attachmentEvidence: InboxAttachmentEvidence | null = prev?.attachmentEvidence ?? null
       let historyVerifiedNoAttachmentMsgTimeMs: number | null =
         prev?.historyVerifiedNoAttachmentMsgTimeMs ?? null
+      let historyVerifiedNoAttachmentMsgId: string | null =
+        prev?.historyVerifiedNoAttachmentMsgId ?? null
+      let historyVerifiedNoAttachmentMsgIds: string[] | undefined =
+        prev?.historyVerifiedNoAttachmentMsgIds
       let healedFromHistory = false
       if (attachmentState !== 'downloaded_verified') {
         if (
@@ -989,12 +1064,22 @@ export class InboxReconcileStore {
           attachmentState = 'pending_accept'
           attachmentEvidence = 'accept'
           historyVerifiedNoAttachmentMsgTimeMs = null
+          historyVerifiedNoAttachmentMsgId = null
+          historyVerifiedNoAttachmentMsgIds = undefined
         } else if (summary.hasPendingAttachment === true) {
           attachmentState = 'pending_download'
           attachmentEvidence = 'history'
           historyVerifiedNoAttachmentMsgTimeMs = null
-        } else if (summary.hasPendingAttachment === false && isCompleteVerifiedHistory) {
-          if (attachmentState === 'pending_download') {
+          historyVerifiedNoAttachmentMsgId = null
+          historyVerifiedNoAttachmentMsgIds = undefined
+        } else if (
+          summary.hasPendingAttachment === false &&
+          isCompleteVerifiedHistory &&
+          coversCurrentThreadVersion
+        ) {
+          const bossAllowsNegativeHeal =
+            platform !== 'boss' || summary.pendingResumeAcceptState === 'invalid'
+          if (attachmentState === 'pending_download' && bossAllowsNegativeHeal) {
             attachmentState = 'none'
             attachmentEvidence = null
             healedFromHistory = true
@@ -1002,17 +1087,26 @@ export class InboxReconcileStore {
             attachmentState === 'pending_accept' &&
             summary.pendingResumeAcceptState === 'invalid'
           ) {
-            // Auto-heal stale legacy `pending_accept` once fresh complete history disproves any valid
-            // `type=2 && aid=41 && resumeId` resume offer (never clears on `insufficient_evidence`).
+            // Auto-heal stale legacy `pending_accept` once fresh complete history covering current
+            // version disproves any valid `type=2 && aid=41 && resumeId` resume offer.
             attachmentState = 'none'
             attachmentEvidence = null
             healedFromHistory = true
           }
-          if (attachmentState === 'none') {
+          if (attachmentState === 'none' && bossAllowsNegativeHeal && incomingLatestTime !== null) {
             historyVerifiedNoAttachmentMsgTimeMs = Math.max(
               historyVerifiedNoAttachmentMsgTimeMs ?? 0,
-              nextSeenTime ?? ts
+              incomingLatestTime
             )
+            historyVerifiedNoAttachmentMsgId = incomingLatestId ?? historyVerifiedNoAttachmentMsgId
+            const mergedVerifiedIds = [
+              ...new Set([
+                ...(historyVerifiedNoAttachmentMsgIds ?? []),
+                ...incomingIds
+              ])
+            ].slice(-20)
+            historyVerifiedNoAttachmentMsgIds =
+              mergedVerifiedIds.length > 0 ? mergedVerifiedIds : undefined
           }
         }
       }
@@ -1071,6 +1165,12 @@ export class InboxReconcileStore {
         ...(nextCheckedMsgTimeMs != null ? { lastCheckedMsgTimeMs: nextCheckedMsgTimeMs } : {}),
         ...(historyVerifiedNoAttachmentMsgTimeMs != null
           ? { historyVerifiedNoAttachmentMsgTimeMs }
+          : {}),
+        ...(historyVerifiedNoAttachmentMsgId
+          ? { historyVerifiedNoAttachmentMsgId }
+          : {}),
+        ...(historyVerifiedNoAttachmentMsgIds && historyVerifiedNoAttachmentMsgIds.length > 0
+          ? { historyVerifiedNoAttachmentMsgIds }
           : {}),
         updatedAtMs: ts
       }

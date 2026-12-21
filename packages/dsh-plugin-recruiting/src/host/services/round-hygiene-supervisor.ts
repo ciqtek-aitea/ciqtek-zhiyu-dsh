@@ -152,8 +152,13 @@ interface StoredBot {
 
 interface StoredTopicCurrent {
   sessionId?: string
+  topicId?: string
   startedAt?: number
   lastActiveAt?: number
+  lastHumanAt?: number
+  lastScheduledDeliveryAt?: number
+  pendingConfirmation?: boolean
+  awaitingUserReply?: boolean
   lastPrompt?: number
   tasks?: number
 }
@@ -177,6 +182,7 @@ function extractTicketReportText(report?: StoredTicketReport | null): string {
 interface StoredTicket {
   id: string
   botId?: string
+  status?: string
   createdAt?: number
   updatedAt?: number
   startedAt?: number
@@ -236,6 +242,12 @@ export class RoundHygieneSupervisor {
     accountId: string
     handle: string
   } | null
+  private readonly humanInteractionAtBySession = new Map<string, number>()
+  private readonly pendingConfirmationBySession = new Map<string, boolean>()
+  private readonly completedScheduledDeliveryByBot = new Map<
+    string,
+    { sessionId: string; topicId?: string | null; completedAtMs: number }
+  >()
 
   private rotationTimer: ReturnType<typeof setInterval> | null = null
   private zombieTimer: ReturnType<typeof setInterval> | null = null
@@ -304,6 +316,41 @@ export class RoundHygieneSupervisor {
     } | null
   ): void {
     this.resolveAccountBot = resolver
+  }
+
+  /** Records a non-scheduled human message/turn on `sessionId` so automatic topic rotation will NEVER interrupt a live HR follow-up. */
+  recordHumanInteraction(sessionId: string, atMs = this.now()): void {
+    const clean = sessionId.trim()
+    if (!clean) return
+    const prev = this.humanInteractionAtBySession.get(clean) ?? 0
+    if (atMs >= prev) {
+      this.humanInteractionAtBySession.set(clean, atMs)
+    }
+  }
+
+  /** Marks whether `sessionId` currently has an unresolved HR confirmation or pending question. */
+  setPendingConfirmation(sessionId: string, pending: boolean): void {
+    const clean = sessionId.trim()
+    if (!clean) return
+    if (pending) this.pendingConfirmationBySession.set(clean, true)
+    else this.pendingConfirmationBySession.delete(clean)
+  }
+
+  /** Records completion of a scheduled delivery bound to `(botId, sessionId, topicId)`. */
+  recordScheduledDeliveryCompleted(
+    botId: string,
+    sessionId: string,
+    atMs = this.now(),
+    topicId?: string | null
+  ): void {
+    const cleanBot = botId.trim()
+    const cleanSession = sessionId.trim()
+    if (!cleanBot || !cleanSession) return
+    this.completedScheduledDeliveryByBot.set(cleanBot, {
+      sessionId: cleanSession,
+      topicId: topicId ?? null,
+      completedAtMs: atMs
+    })
   }
 
   private resolveRecruitingBotTarget(bot: StoredBot | null | undefined): {
@@ -486,27 +533,47 @@ export class RoundHygieneSupervisor {
   }
 
   /**
-   * Sweeps scheduled recruiting specialist bots and rotates idle topics once they exceed
-   * `tasks >= 2` or `lastPrompt >= 80K` (with 60s post-round settle grace and 0 active CLI checks).
+   * Sweeps scheduled recruiting specialist bots and rotates idle topics ONLY when strictly bound
+   * to a completed scheduled delivery on the exact current topic, with confirmed `'idle'` activity,
+   * zero open tickets, zero recent human follow-ups or pending confirmations, and a fresh live
+   * activity + topic re-read immediately before calling `POST topic/new`.
    */
   async sweepTopicRotations(): Promise<HygieneAuditEntry[]> {
     if (this.disposed) return []
-    const [creds, bots, activeSchedules, topicsDoc] = await Promise.all([
+    const [creds, bots, activeSchedules, topicsDoc, ticketsDoc] = await Promise.all([
       this.readMobileCreds(),
       this.readBots(),
       this.listActiveRecruitingSchedules(),
       readJsonSafe<{ bots?: Record<string, { current?: StoredTopicCurrent }> }>(
         path.join(this.botsCacheDir, 'topics.json')
-      )
+      ),
+      readJsonSafe<{ tickets?: StoredTicket[] }>(path.join(this.botsCacheDir, 'tickets.json'))
     ])
     if (!creds || !topicsDoc?.bots) return []
 
-    const scheduledBotIds = new Set(
-      activeSchedules
-        .filter((s) => s.status === 'active' && s.kind !== 'at' && s.botId && s.platform)
-        .map((s) => s.botId!)
-    )
-    if (scheduledBotIds.size === 0) return []
+    const schedulesByBot = new Map<string, ActiveScheduleSummary[]>()
+    for (const s of activeSchedules) {
+      if (s.status !== 'active' || s.kind === 'at' || !s.botId || !s.platform) continue
+      const arr = schedulesByBot.get(s.botId) ?? []
+      arr.push(s)
+      schedulesByBot.set(s.botId, arr)
+    }
+    if (schedulesByBot.size === 0) return []
+
+    const botsWithOpenTickets = new Set<string>()
+    for (const t of ticketsDoc?.tickets ?? []) {
+      const st = String(t.status ?? '').trim().toLowerCase()
+      if (
+        t.botId &&
+        st !== 'closed' &&
+        st !== 'done' &&
+        st !== 'stopped' &&
+        st !== 'resolved' &&
+        st !== 'cancelled'
+      ) {
+        botsWithOpenTickets.add(t.botId)
+      }
+    }
 
     let activityBots: Record<string, { status?: string }> = {}
     try {
@@ -524,16 +591,21 @@ export class RoundHygieneSupervisor {
     const nowMs = this.now()
 
     for (const bot of bots) {
-      if (!scheduledBotIds.has(bot.id)) continue
+      const botSchedules = schedulesByBot.get(bot.id)
+      if (!botSchedules || botSchedules.length === 0) continue
       const resolved = this.resolveRecruitingBotTarget(bot)
       const handle = resolved.handle ?? ''
       const platform = resolved.platform
       if (!platform) continue
 
-      // Precondition 1: bot must be idle (not running)
-      if (activityBots[bot.id]?.status === 'running') continue
+      // Precondition 1 (P1-05): bot activity MUST be explicitly confirmed `'idle'` (unknown/missing entry -> DO NOT rotate!)
+      const activityEntry = activityBots[bot.id]
+      if (!activityEntry || activityEntry.status !== 'idle') continue
 
-      // Precondition 2: target account slot must not be locked in ai_running or running any CLI process
+      // Precondition 2: never rotate a bot that currently has an open ticket
+      if (botsWithOpenTickets.has(bot.id)) continue
+
+      // Precondition 3: target account slot must not be locked in ai_running or running any CLI process
       if (this.coordinator) {
         const slotTarget = resolved.accountId ? (`${platform}:${resolved.accountId}` as const) : platform
         const status = this.coordinator.getStatus(platform, resolved.accountId ?? undefined)
@@ -547,9 +619,61 @@ export class RoundHygieneSupervisor {
       }
       if (this.getActiveCliCount && this.getActiveCliCount(platform) > 0) continue
 
-      // Precondition 3: scheduled specialist topic exceeds single-round/prompt threshold AND settle grace elapsed
+      // Precondition 4 (P1-05): current topic MUST match a scheduled session AND have confirmed completed scheduled delivery on THIS topic
       const currentTopic = topicsDoc.bots[bot.id]?.current
-      if (!currentTopic) continue
+      if (!currentTopic || !currentTopic.sessionId) continue
+      const topicSessionId = currentTopic.sessionId
+      const matchingSchedule = botSchedules.find((s) => s.sessionId === topicSessionId)
+      const recordedCompletion = this.completedScheduledDeliveryByBot.get(bot.id)
+      const hasMatchingCompletion = Boolean(
+        recordedCompletion &&
+          recordedCompletion.sessionId === topicSessionId &&
+          (!recordedCompletion.topicId ||
+            !currentTopic.topicId ||
+            recordedCompletion.topicId === currentTopic.topicId)
+      )
+      if (!matchingSchedule && !hasMatchingCompletion) continue
+
+      const scheduleDeliveredMs = matchingSchedule?.lastDeliveredAt
+        ? Date.parse(matchingSchedule.lastDeliveredAt)
+        : Number.NaN
+      const topicScheduledMs =
+        typeof currentTopic.lastScheduledDeliveryAt === 'number' &&
+        Number.isFinite(currentTopic.lastScheduledDeliveryAt)
+          ? currentTopic.lastScheduledDeliveryAt
+          : Number.NaN
+      const completedScheduledMs = Math.max(
+        Number.isFinite(scheduleDeliveredMs) ? scheduleDeliveredMs : 0,
+        Number.isFinite(topicScheduledMs) ? topicScheduledMs : 0,
+        hasMatchingCompletion ? recordedCompletion!.completedAtMs : 0
+      )
+      if (completedScheduledMs <= 0) {
+        // No confirmed completed scheduled delivery on this topic -> conservative preserve!
+        continue
+      }
+      const topicStartedAt = Number(currentTopic.startedAt ?? 0)
+      if (topicStartedAt > 0 && completedScheduledMs < topicStartedAt) {
+        // Last scheduled delivery happened BEFORE this topic started (current topic is a fresh human topic!) -> preserve!
+        continue
+      }
+
+      // Precondition 5 (P1-05): exclude human follow-ups & pending confirmations
+      if (
+        currentTopic.pendingConfirmation === true ||
+        currentTopic.awaitingUserReply === true ||
+        this.pendingConfirmationBySession.get(topicSessionId) === true
+      ) {
+        continue
+      }
+      const lastHumanMs = Math.max(
+        Number(currentTopic.lastHumanAt ?? 0),
+        this.humanInteractionAtBySession.get(topicSessionId) ?? 0
+      )
+      if (lastHumanMs > 0 && lastHumanMs >= completedScheduledMs) {
+        continue
+      }
+
+      // Precondition 6: scheduled specialist topic exceeds single-round/prompt threshold AND settle grace elapsed
       const tasks = Number(currentTopic.tasks ?? 0)
       const lastPrompt = Number(currentTopic.lastPrompt ?? 0)
       const lastActiveAt = Number(currentTopic.lastActiveAt ?? 0)
@@ -557,6 +681,35 @@ export class RoundHygieneSupervisor {
       const effectiveMinPromptTokens = this.scheduledRotateMinPromptTokens
       if (tasks < effectiveMinTasks && lastPrompt < effectiveMinPromptTokens) continue
       if (lastActiveAt > 0 && nowMs - lastActiveAt < this.rotateSettleGraceMs) continue
+
+      // Precondition 7 (P1-05): Live re-read of `/activity` and `topics.json` right before rotating
+      try {
+        const [liveAct, liveTopics] = await Promise.all([
+          this.callBotsApi<{ bots?: Record<string, { status?: string }> }>(creds, 'GET', 'activity'),
+          readJsonSafe<{ bots?: Record<string, { current?: StoredTopicCurrent }> }>(
+            path.join(this.botsCacheDir, 'topics.json')
+          )
+        ])
+        if (liveAct.bots?.[bot.id]?.status !== 'idle') continue
+        const liveTopic = liveTopics?.bots?.[bot.id]?.current
+        if (
+          !liveTopic ||
+          liveTopic.sessionId !== topicSessionId ||
+          Number(liveTopic.lastActiveAt ?? 0) !== lastActiveAt ||
+          liveTopic.pendingConfirmation === true ||
+          liveTopic.awaitingUserReply === true
+        ) {
+          continue
+        }
+        const liveHumanMs = Math.max(
+          Number(liveTopic.lastHumanAt ?? 0),
+          this.humanInteractionAtBySession.get(topicSessionId) ?? 0
+        )
+        if (liveHumanMs > 0 && liveHumanMs >= completedScheduledMs) continue
+      } catch {
+        // Activity re-check failed -> conservative preserve!
+        continue
+      }
 
       const reason =
         lastPrompt >= effectiveMinPromptTokens

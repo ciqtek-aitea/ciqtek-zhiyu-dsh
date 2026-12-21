@@ -110,7 +110,7 @@ function assert(condition: unknown, message: string): asserts condition {
 async function runE01(): Promise<EvalCaseResult> {
   const started = Date.now()
   return withTempWorkspace(async (ws) => {
-    const configStore = new ConfigStore({ hrWorkspace: ws })
+    const configStore = new ConfigStore({ hrWorkspace: ws, platformStateRoot: path.join(ws, 'state') })
     const cliRunner = new NodeCliRunner({
       recruitingSkillsPath: '/tmp/mock-skills',
       hrWorkspace: ws,
@@ -206,7 +206,7 @@ async function runE01(): Promise<EvalCaseResult> {
 async function runE02(): Promise<EvalCaseResult> {
   const started = Date.now()
   return withTempWorkspace(async (ws) => {
-    const configStore = new ConfigStore({ hrWorkspace: ws })
+    const configStore = new ConfigStore({ hrWorkspace: ws, platformStateRoot: path.join(ws, 'state') })
     const cliRunner = new NodeCliRunner({
       recruitingSkillsPath: '/tmp/mock-skills',
       hrWorkspace: ws,
@@ -384,7 +384,7 @@ async function runE02(): Promise<EvalCaseResult> {
 async function runE03(): Promise<EvalCaseResult> {
   const started = Date.now()
   return withTempWorkspace(async (ws) => {
-    const configStore = new ConfigStore({ hrWorkspace: ws })
+    const configStore = new ConfigStore({ hrWorkspace: ws, platformStateRoot: path.join(ws, 'state') })
     const sessionPath = path.join(ws, 'sessions', 'liepin.json')
     const executedSubcommands: string[] = []
     const lockTransitions: boolean[] = []
@@ -541,7 +541,7 @@ async function runE03(): Promise<EvalCaseResult> {
 async function runE04(): Promise<EvalCaseResult> {
   const started = Date.now()
   return withTempWorkspace(async (ws) => {
-    const configStore = new ConfigStore({ hrWorkspace: ws })
+    const configStore = new ConfigStore({ hrWorkspace: ws, platformStateRoot: path.join(ws, 'state') })
     const cliRunner = new NodeCliRunner({
       recruitingSkillsPath: '/tmp/mock-skills',
       hrWorkspace: ws,
@@ -620,7 +620,7 @@ async function runE04(): Promise<EvalCaseResult> {
 async function runE05(): Promise<EvalCaseResult> {
   const started = Date.now()
   return withTempWorkspace(async (ws) => {
-    const configStore = new ConfigStore({ hrWorkspace: ws })
+    const configStore = new ConfigStore({ hrWorkspace: ws, platformStateRoot: path.join(ws, 'state') })
     const secretStore = new SecretStore({ mode: 'memory' })
     const cliRunner = new NodeCliRunner({
       recruitingSkillsPath: '/tmp/mock-skills',
@@ -789,7 +789,7 @@ async function runE05(): Promise<EvalCaseResult> {
 async function runE06(): Promise<EvalCaseResult> {
   const started = Date.now()
   return withTempWorkspace(async (ws) => {
-    const configStore = new ConfigStore({ hrWorkspace: ws })
+    const configStore = new ConfigStore({ hrWorkspace: ws, platformStateRoot: path.join(ws, 'state') })
     let viewLocked = false
     let mode: 'ok' | 'kick1701' | 'http403' = 'ok'
 
@@ -915,7 +915,7 @@ async function runE06(): Promise<EvalCaseResult> {
 async function runE07(): Promise<EvalCaseResult> {
   const started = Date.now()
   return withTempWorkspace(async (ws) => {
-    const configStore = new ConfigStore({ hrWorkspace: ws })
+    const configStore = new ConfigStore({ hrWorkspace: ws, platformStateRoot: path.join(ws, 'state') })
     const secretStore = new SecretStore({ mode: 'memory' })
     await secretStore.setZhiyuCredential({
       origin: 'https://zhiyu.ciqtek.com',
@@ -1062,7 +1062,7 @@ async function runE07(): Promise<EvalCaseResult> {
 async function runE08(): Promise<EvalCaseResult> {
   const started = Date.now()
   return withTempWorkspace(async (ws) => {
-    const configStore = new ConfigStore({ hrWorkspace: ws })
+    const configStore = new ConfigStore({ hrWorkspace: ws, platformStateRoot: path.join(ws, 'state') })
     const secretStore = new SecretStore({ mode: 'memory' })
     await secretStore.setZhiyuCredential({
       origin: 'https://zhiyu.ciqtek.com',
@@ -1397,7 +1397,7 @@ async function runE10(): Promise<EvalCaseResult> {
     )
 
     // End-to-end tool call with LIEPIN_RESUME_IDENTITY_MISMATCH must NOT pause channel or trigger intervention_required
-    const configStore = new ConfigStore({ hrWorkspace: ws })
+    const configStore = new ConfigStore({ hrWorkspace: ws, platformStateRoot: path.join(ws, 'state') })
     const cliRunner = new NodeCliRunner({
       recruitingSkillsPath: '/tmp/mock-skills',
       hrWorkspace: ws,

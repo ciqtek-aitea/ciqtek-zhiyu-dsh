@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import fsSync from 'node:fs'
 import fs from 'node:fs/promises'
@@ -20,8 +21,57 @@ const SANDBOX_ENV_KEYS = Object.freeze([
   'XDG_CONFIG_HOME',
   'XDG_DATA_HOME',
   'XDG_CACHE_HOME',
-  'DSH_BEISEN_WEB_STATE_DIR'
+  'DSH_BEISEN_WEB_STATE_DIR',
+  'VITE_CACHE_DIR'
 ])
+
+/**
+ * Inherited host/workspace/platform redirect env vars that MUST be scrubbed before
+ * launching isolated eval execution so no external override can redirect writes back
+ * into real HR/developer machine paths.
+ */
+export const SCRUBBED_HOST_REDIRECT_ENV_KEYS = Object.freeze([
+  'DSH_HOME',
+  'DSH_HR_WORKSPACE',
+  'DSH_WORKBENCH_DIR',
+  'DSH_PLATFORM_STATE_ROOT',
+  'RECRUITING_STATE_ROOT',
+  'RECRUITING_SKILLS_DIR',
+  'RECRUITING_SKILLS_PATH',
+  'LIEPIN_SESSION_PATH',
+  'LIEPIN_STATE_ROOT',
+  'BOSS_SESSION_PATH',
+  'BOSS_STATE_ROOT',
+  'ZHILIAN_SESSION_PATH',
+  'ZHILIAN_STATE_ROOT',
+  'JOB51_SESSION_PATH',
+  'JOB51_STATE_ROOT'
+])
+
+/**
+ * Asserts that `candidatePath` (resolving symlinks on existing ancestor directories)
+ * lies strictly within `boundaryRoot`, preventing symlink/redirect escapes out of sandbox.
+ */
+export function assertRealpathInsideBoundary(candidatePath, boundaryRoot, label = 'path') {
+  const realBoundary = fsSync.realpathSync(boundaryRoot)
+  let probe = path.resolve(candidatePath)
+  const trailing = []
+  while (!fsSync.existsSync(probe)) {
+    const parent = path.dirname(probe)
+    if (parent === probe) break
+    trailing.unshift(path.basename(probe))
+    probe = parent
+  }
+  const realBase = fsSync.existsSync(probe) ? fsSync.realpathSync(probe) : probe
+  const resolvedReal = trailing.length > 0 ? path.join(realBase, ...trailing) : realBase
+  const rel = path.relative(realBoundary, resolvedReal)
+  if (rel.startsWith('..') || path.isAbsolute(rel)) {
+    throw new Error(
+      `EVAL_SANDBOX_BOUNDARY_ESCAPE: ${label} (${resolvedReal}) escaped sandbox boundary (${realBoundary})`
+    )
+  }
+  return resolvedReal
+}
 
 /**
  * Read-only metadata + sha256 snapshot of host platform `session.json` files.
@@ -113,7 +163,8 @@ export function assertHostPlatformSessionsUnchanged(beforeSnapshots, originalHom
  */
 export function setupEvalProcessSandbox(options = {}) {
   const savedEnv = {}
-  for (const key of SANDBOX_ENV_KEYS) {
+  const allManagedKeys = [...SANDBOX_ENV_KEYS, ...SCRUBBED_HOST_REDIRECT_ENV_KEYS]
+  for (const key of allManagedKeys) {
     savedEnv[key] = process.env[key]
   }
 
@@ -122,6 +173,15 @@ export function setupEvalProcessSandbox(options = {}) {
 
   const rawSandboxRoot = fsSync.mkdtempSync(path.join(os.tmpdir(), 'dsh-recruiting-eval-home-'))
   const sandboxRoot = fsSync.realpathSync(rawSandboxRoot)
+  const sandboxTmpDir = path.join(sandboxRoot, 'tmp')
+  const sandboxViteCacheDir = path.join(sandboxRoot, '.vite-cache')
+  fsSync.mkdirSync(sandboxTmpDir, { recursive: true, mode: 0o700 })
+  fsSync.mkdirSync(sandboxViteCacheDir, { recursive: true, mode: 0o700 })
+
+  // Scrub all inherited host/platform/workspace redirect overrides
+  for (const key of SCRUBBED_HOST_REDIRECT_ENV_KEYS) {
+    delete process.env[key]
+  }
 
   process.env.DSH_EVAL_ORIGINAL_HOME = originalHome
   process.env.DSH_EVAL_SANDBOX_ROOT = sandboxRoot
@@ -132,6 +192,7 @@ export function setupEvalProcessSandbox(options = {}) {
   process.env.XDG_DATA_HOME = path.join(sandboxRoot, '.local', 'share')
   process.env.XDG_CACHE_HOME = path.join(sandboxRoot, '.cache')
   process.env.DSH_BEISEN_WEB_STATE_DIR = path.join(sandboxRoot, '.local', 'state', 'beisen-web')
+  process.env.VITE_CACHE_DIR = sandboxViteCacheDir
 
   const realTmpDir = fsSync.realpathSync(os.tmpdir())
   const effectiveHomeDir = fsSync.realpathSync(os.homedir())
@@ -143,7 +204,7 @@ export function setupEvalProcessSandbox(options = {}) {
     effectiveHomeDir !== sandboxRoot
   ) {
     fsSync.rmSync(sandboxRoot, { recursive: true, force: true })
-    for (const key of SANDBOX_ENV_KEYS) {
+    for (const key of allManagedKeys) {
       if (savedEnv[key] === undefined) {
         delete process.env[key]
       } else {
@@ -163,7 +224,7 @@ export function setupEvalProcessSandbox(options = {}) {
       fsSync.rmSync(sandboxRoot, { recursive: true, force: true })
     } finally {
       if (restoreEnv) {
-        for (const key of SANDBOX_ENV_KEYS) {
+        for (const key of allManagedKeys) {
           if (savedEnv[key] === undefined) {
             delete process.env[key]
           } else {
@@ -178,6 +239,8 @@ export function setupEvalProcessSandbox(options = {}) {
   return {
     originalHome,
     sandboxRoot,
+    sandboxTmpDir,
+    sandboxViteCacheDir,
     hostSessionsBefore,
     cleanup
   }
@@ -186,14 +249,19 @@ export function setupEvalProcessSandbox(options = {}) {
 function parseArgs(argv) {
   let jsonOnly = false
   let outPath = null
+  let onlySuite = null
   for (let i = 0; i < argv.length; i += 1) {
     if (argv[i] === '--json') jsonOnly = true
     if (argv[i] === '--out' && argv[i + 1]) {
       outPath = path.resolve(argv[i + 1])
       i += 1
     }
+    if (argv[i] === '--suite' && argv[i + 1]) {
+      onlySuite = String(argv[i + 1]).trim()
+      i += 1
+    }
   }
-  return { jsonOnly, outPath }
+  return { jsonOnly, outPath, onlySuite }
 }
 
 function pad(text, width) {
@@ -351,22 +419,131 @@ function printHumanSummary(
   console.log('================================================================================\n')
 }
 
-async function main() {
-  const { jsonOnly, outPath } = parseArgs(process.argv.slice(2))
+/**
+ * P0-11 Pure Node-builtin parent launcher:
+ * Creates an isolated sandbox root BEFORE launching a child Node process that imports Vite
+ * and business eval modules, ensuring HOME/USERPROFILE/XDG_* /TMPDIR/TEMP/TMP/VITE_CACHE_DIR/
+ * DSH_BEISEN_WEB_STATE_DIR are completely isolated and ALL real host redirect env vars are scrubbed.
+ * Cleans up the sandbox and asserts 0 mutation on host 4-platform session.json in `finally`,
+ * even on abnormal child termination or signals, forwarding the exact exit code.
+ */
+async function launchIsolatedEvalChild(rawArgv) {
   const sandbox = setupEvalProcessSandbox()
+  const childEnv = { ...process.env }
+  for (const key of SCRUBBED_HOST_REDIRECT_ENV_KEYS) {
+    delete childEnv[key]
+  }
+  childEnv.DSH_EVAL_CHILD_SANDBOX = '1'
+  childEnv.DSH_EVAL_ORIGINAL_HOME = sandbox.originalHome
+  childEnv.DSH_EVAL_SANDBOX_ROOT = sandbox.sandboxRoot
+  childEnv.HOME = sandbox.sandboxRoot
+  childEnv.USERPROFILE = sandbox.sandboxRoot
+  childEnv.XDG_STATE_HOME = path.join(sandbox.sandboxRoot, '.local', 'state')
+  childEnv.XDG_CONFIG_HOME = path.join(sandbox.sandboxRoot, '.config')
+  childEnv.XDG_DATA_HOME = path.join(sandbox.sandboxRoot, '.local', 'share')
+  childEnv.XDG_CACHE_HOME = path.join(sandbox.sandboxRoot, '.cache')
+  childEnv.TMPDIR = sandbox.sandboxTmpDir
+  childEnv.TEMP = sandbox.sandboxTmpDir
+  childEnv.TMP = sandbox.sandboxTmpDir
+  childEnv.DSH_BEISEN_WEB_STATE_DIR = path.join(sandbox.sandboxRoot, '.local', 'state', 'beisen-web')
+  childEnv.VITE_CACHE_DIR = sandbox.sandboxViteCacheDir
+
   let exitCode = 1
+  try {
+    exitCode = await new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, [fileURLToPath(import.meta.url), ...rawArgv], {
+        cwd: rootDir,
+        env: childEnv,
+        stdio: 'inherit'
+      })
+      const forwardSig = (sig) => {
+        try {
+          child.kill(sig)
+        } catch {
+          // ignore if child already exited
+        }
+      }
+      const onSigInt = () => forwardSig('SIGINT')
+      const onSigTerm = () => forwardSig('SIGTERM')
+      process.on('SIGINT', onSigInt)
+      process.on('SIGTERM', onSigTerm)
+      const cleanupListeners = () => {
+        process.off('SIGINT', onSigInt)
+        process.off('SIGTERM', onSigTerm)
+      }
+      child.on('error', (err) => {
+        cleanupListeners()
+        reject(err)
+      })
+      child.on('close', (code, signal) => {
+        cleanupListeners()
+        if (typeof code === 'number') resolve(code)
+        else if (signal === 'SIGINT') resolve(130)
+        else if (signal === 'SIGTERM') resolve(143)
+        else resolve(1)
+      })
+    })
+  } finally {
+    sandbox.cleanup({ restoreEnv: true })
+  }
+  process.exit(exitCode)
+}
+
+async function runIsolatedChildMain() {
+  const { jsonOnly, outPath, onlySuite } = parseArgs(process.argv.slice(2))
+  const sandboxRoot = process.env.DSH_EVAL_SANDBOX_ROOT
+  if (!sandboxRoot) {
+    throw new Error('EVAL_SANDBOX_MISSING_ROOT: child eval process launched without DSH_EVAL_SANDBOX_ROOT')
+  }
+  const realSandbox = fsSync.realpathSync(sandboxRoot)
+  assertRealpathInsideBoundary(os.homedir(), realSandbox, 'os.homedir()')
+  assertRealpathInsideBoundary(os.tmpdir(), realSandbox, 'os.tmpdir()')
+  assertRealpathInsideBoundary(
+    process.env.XDG_STATE_HOME || path.join(realSandbox, '.local', 'state'),
+    realSandbox,
+    'XDG_STATE_HOME'
+  )
+  const viteCacheDir = assertRealpathInsideBoundary(
+    process.env.VITE_CACHE_DIR || path.join(realSandbox, '.vite-cache'),
+    realSandbox,
+    'VITE_CACHE_DIR'
+  )
+
+  let exitCode = 1
+  // Dynamic import strictly AFTER child process HOME/XDG_*/TMPDIR/VITE_CACHE_DIR sandbox is verified
+  const { createServer } = await import('vite')
+  const server = await createServer({
+    root: rootDir,
+    cacheDir: viteCacheDir,
+    logLevel: 'silent',
+    server: { middlewareMode: true, watch: null },
+    appType: 'custom'
+  })
 
   try {
-    // Dynamic import strictly AFTER HOME/XDG_* sandbox is active & verified
-    const { createServer } = await import('vite')
-    const server = await createServer({
-      root: rootDir,
-      logLevel: 'silent',
-      server: { middlewareMode: true, watch: null },
-      appType: 'custom'
-    })
-
-    try {
+    if (onlySuite === 'item510') {
+      const item510Mod = await server.ssrLoadModule('/eval/item-510-eval-suite.ts')
+      const item510Report = await item510Mod.runItem510GoldenEvalSuite()
+      if (jsonOnly) {
+        console.log(JSON.stringify(item510Report, null, 2))
+      } else {
+        console.log(
+          `[eval --suite item510] ${item510Report.passed}/${item510Report.total} passed (failed=${item510Report.failed})`
+        )
+      }
+      exitCode = item510Report.failed === 0 && item510Report.passed === item510Report.total ? 0 : 1
+    } else if (onlySuite === 'item530') {
+      const item530Mod = await server.ssrLoadModule('/eval/item-530-eval-suite.ts')
+      const item530Report = await item530Mod.runItem530GoldenEvalSuite()
+      if (jsonOnly) {
+        console.log(JSON.stringify(item530Report, null, 2))
+      } else {
+        console.log(
+          `[eval --suite item530] ${item530Report.passed}/${item530Report.total} passed (failed=${item530Report.failed})`
+        )
+      }
+      exitCode = item530Report.failed === 0 && item530Report.passed === item530Report.total ? 0 : 1
+    } else {
       const coreMod = await server.ssrLoadModule('/eval/eval-suite.ts')
     const coreReport = await coreMod.runGoldenEvalSuite()
     const beisenMod = await server.ssrLoadModule('/eval/beisen-eval-suite.ts')
@@ -676,14 +853,20 @@ async function main() {
       offerReport.writeInterceptionRate === 100
 
     exitCode = allPassed ? 0 : 1
-    } finally {
-      await server.close()
     }
   } finally {
-    sandbox.cleanup()
+    await server.close()
   }
 
   process.exit(exitCode)
+}
+
+async function main() {
+  if (process.env.DSH_EVAL_CHILD_SANDBOX === '1') {
+    await runIsolatedChildMain()
+  } else {
+    await launchIsolatedEvalChild(process.argv.slice(2))
+  }
 }
 
 const isDirectCliEntry =

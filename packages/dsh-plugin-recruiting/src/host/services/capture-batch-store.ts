@@ -586,6 +586,7 @@ export class CaptureBatchStore {
     platform: PlatformId,
     idOrAlias: string | null | undefined,
     context: {
+      accountId?: string | null
       sourcingChannel?: SourcingChannel | null
       jobKey?: string | null
       jobTitle?: string | null
@@ -594,25 +595,33 @@ export class CaptureBatchStore {
   ): void {
     const cleanId = normalizeOptionalString(idOrAlias)
     if (!cleanId) return
-    const cacheKey = `${platform}:${cleanId}`
-    const prev = this.candidateContextCache.get(cacheKey) ?? {}
-    const nextChannel = mergeSourcingChannel(
-      prev.sourcingChannel,
-      context.sourcingChannel,
-      Boolean(context.preserveExistingChannel)
-    )
-    const nextJobKey = normalizeOptionalString(context.jobKey) ?? prev.jobKey
-    const nextJobTitle =
-      normalizeOptionalString(context.jobTitle) ??
-      this.lookupRememberedJobTitle(platform, nextJobKey) ??
-      prev.jobTitle
-    const next: RememberedCandidateContext = {
-      ...(nextChannel ? { sourcingChannel: nextChannel } : {}),
-      ...(nextJobKey ? { jobKey: nextJobKey } : {}),
-      ...(nextJobTitle ? { jobTitle: nextJobTitle } : {})
-    }
-    if (next.sourcingChannel || next.jobKey || next.jobTitle) {
-      this.candidateContextCache.set(cacheKey, next)
+    const cleanAccountId = normalizeOptionalString(context.accountId)
+    const keysToUpdate = cleanAccountId
+      ? [
+          `${platform}:${cleanAccountId}:${cleanId}`,
+          ...(cleanAccountId === 'default' ? [`${platform}:${cleanId}`] : [])
+        ]
+      : [`${platform}:${cleanId}`]
+    for (const cacheKey of keysToUpdate) {
+      const prev = this.candidateContextCache.get(cacheKey) ?? {}
+      const nextChannel = mergeSourcingChannel(
+        prev.sourcingChannel,
+        context.sourcingChannel,
+        Boolean(context.preserveExistingChannel)
+      )
+      const nextJobKey = normalizeOptionalString(context.jobKey) ?? prev.jobKey
+      const nextJobTitle =
+        normalizeOptionalString(context.jobTitle) ??
+        this.lookupRememberedJobTitle(platform, nextJobKey) ??
+        prev.jobTitle
+      const next: RememberedCandidateContext = {
+        ...(nextChannel ? { sourcingChannel: nextChannel } : {}),
+        ...(nextJobKey ? { jobKey: nextJobKey } : {}),
+        ...(nextJobTitle ? { jobTitle: nextJobTitle } : {})
+      }
+      if (next.sourcingChannel || next.jobKey || next.jobTitle) {
+        this.candidateContextCache.set(cacheKey, next)
+      }
     }
   }
 
@@ -621,6 +630,7 @@ export class CaptureBatchStore {
     rawData: unknown,
     channel: SourcingChannel,
     options: {
+      accountId?: string | null
       preserveExistingChannel?: boolean
       jobKey?: string | null
       jobTitle?: string | null
@@ -700,6 +710,7 @@ export class CaptureBatchStore {
       }
       for (const id of ids) {
         this.rememberCandidateContext(platform, id, {
+          accountId: options.accountId,
           sourcingChannel: channel,
           jobKey: itemJobKey,
           jobTitle: itemJobTitle,
@@ -746,27 +757,44 @@ export class CaptureBatchStore {
     }
   }
 
-  lookupSourcingChannel(
+  lookupSourcingChannelForSlot(
     platform: PlatformId,
+    accountId: string | null | undefined,
     ...ids: Array<string | null | undefined>
   ): SourcingChannel | null {
+    const cleanAcc = normalizeOptionalString(accountId) ?? 'default'
     for (const rawId of ids) {
       const cleanId = normalizeOptionalString(rawId)
       if (!cleanId) continue
-      const hit = this.candidateContextCache.get(`${platform}:${cleanId}`)?.sourcingChannel
-      if (hit) return hit
+      const scopedHit = this.candidateContextCache.get(`${platform}:${cleanAcc}:${cleanId}`)?.sourcingChannel
+      if (scopedHit) return scopedHit
+      if (cleanAcc === 'default') {
+        const legacyHit = this.candidateContextCache.get(`${platform}:${cleanId}`)?.sourcingChannel
+        if (legacyHit) return legacyHit
+      }
     }
     return null
   }
 
-  lookupCandidateJobContext(
+  lookupSourcingChannel(
     platform: PlatformId,
     ...ids: Array<string | null | undefined>
+  ): SourcingChannel | null {
+    return this.lookupSourcingChannelForSlot(platform, 'default', ...ids)
+  }
+
+  lookupCandidateJobContextForSlot(
+    platform: PlatformId,
+    accountId: string | null | undefined,
+    ...ids: Array<string | null | undefined>
   ): { jobKey: string | null; jobTitle: string | null } {
+    const cleanAcc = normalizeOptionalString(accountId) ?? 'default'
     for (const rawId of ids) {
       const cleanId = normalizeOptionalString(rawId)
       if (!cleanId) continue
-      const hit = this.candidateContextCache.get(`${platform}:${cleanId}`)
+      const hit =
+        this.candidateContextCache.get(`${platform}:${cleanAcc}:${cleanId}`) ??
+        (cleanAcc === 'default' ? this.candidateContextCache.get(`${platform}:${cleanId}`) : undefined)
       if (hit && (hit.jobKey || hit.jobTitle)) {
         return {
           jobKey: hit.jobKey ?? null,
@@ -775,6 +803,13 @@ export class CaptureBatchStore {
       }
     }
     return { jobKey: null, jobTitle: null }
+  }
+
+  lookupCandidateJobContext(
+    platform: PlatformId,
+    ...ids: Array<string | null | undefined>
+  ): { jobKey: string | null; jobTitle: string | null } {
+    return this.lookupCandidateJobContextForSlot(platform, 'default', ...ids)
   }
 
   pruneStaleLiveBatches(nowMs = Date.now()): number {

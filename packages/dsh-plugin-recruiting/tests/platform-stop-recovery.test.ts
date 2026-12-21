@@ -52,9 +52,9 @@ function makeSnapshot(platform: PlatformId): BrowserSessionSnapshot {
 function makeStopAwareWhoamiClient(platform: PlatformId, stateRoot: string): ChannelProtocolClient {
   return {
     platform,
-    async whoami() {
+    async whoami(opts) {
       const stop = await inspectPlatformStopFile(platform, stateRoot)
-      if (stop) {
+      if (stop && !(opts?.probeSessionStop && stop.isSessionExpiryOnly)) {
         const code = platform === 'zhilian' ? 'ZHILIAN_PLATFORM_PAUSED' : 'BOSS_PLATFORM_PAUSED'
         const msg = `检测到平台停止记录（platform-stop.json），已中止请求`
         return {

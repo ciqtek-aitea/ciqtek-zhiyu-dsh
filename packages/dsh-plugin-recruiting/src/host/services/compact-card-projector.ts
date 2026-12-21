@@ -109,6 +109,14 @@ export interface CompactSourcingProjectionResult {
   pendingEvaluationSummary?: SourcingPendingEvaluationSummary
   freshCards: CompactCandidateCard[]
   items: CompactCandidateCard[]
+  /** When `freshCount === 0`, up to 5 already-processed compact samples kept strictly separate from fresh `items`. */
+  processedSampleItems?: CompactCandidateCard[]
+  /** Zero-based offset into the current page's fresh card list (for local continuation of unshown cards). */
+  localOffset?: number
+  /** Next offset to pass as `localOffset` to retrieve remaining unshown fresh cards without network calls. */
+  nextLocalOffset?: number | null
+  /** True when additional fresh cards from this already-fetched page remain unshown locally. */
+  hasMoreLocalUnshown?: boolean
   pagination: Record<string, unknown>
   artifactPath?: string
   jobPrompt?: unknown
@@ -1193,9 +1201,15 @@ export async function projectCompactSourcingOutput(params: {
   ledgerIndex: CandidateLedgerLookup
   maxInlineBytes?: number
   jobId?: string
+  /** Optional zero-based offset into fresh cards to continue evaluating locally unshown cards. */
+  localOffset?: number
 }): Promise<CompactSourcingProjectionResult> {
   const { platform, mode, rawData, workspaceDir, ledgerIndex } = params
   const maxInlineBytes = params.maxInlineBytes ?? DEFAULT_MAX_INLINE_BYTES
+  const startOffset =
+    typeof params.localOffset === 'number' && Number.isFinite(params.localOffset) && params.localOffset > 0
+      ? Math.trunc(params.localOffset)
+      : 0
 
   const { list, artifactPath, artifactJobId } = await loadSavedArtifactListIfNeeded(
     rawData,
@@ -1227,13 +1241,14 @@ export async function projectCompactSourcingOutput(params: {
     }
   }
 
-  // Fit fresh cards strictly inside byte budget so DSH never spills to /tmp/oacp
-  // Both `freshCards` and backward-compatible alias `items` are serialized on the internal result,
-  // so reserve envelope + pendingEvaluationSummary overhead before packing cards.
+  // Fit fresh cards inside single-copy wire byte budget (LLM wire strips duplicate `freshCards` and transmits `items` once).
+  // Supports `localOffset` pagination over unshown fresh cards so large pages (e.g. 147 fresh cards) can be fully evaluated locally.
+  const clampedStartOffset = Math.min(startOffset, freshAll.length)
+  const freshWindow = clampedStartOffset > 0 ? freshAll.slice(clampedStartOffset) : freshAll
   const inlineFresh: CompactCandidateCard[] = []
-  let byteBudget = Math.max(2_000, maxInlineBytes - 1_750)
-  for (const card of freshAll) {
-    const serializedLen = (Buffer.byteLength(JSON.stringify(card), 'utf8') + 2) * 2
+  let byteBudget = Math.max(2_000, maxInlineBytes - 1_500)
+  for (const card of freshWindow) {
+    const serializedLen = Buffer.byteLength(JSON.stringify(card), 'utf8') + 2
     if (inlineFresh.length > 0 && byteBudget - serializedLen < 0) {
       break
     }
@@ -1241,12 +1256,16 @@ export async function projectCompactSourcingOutput(params: {
     byteBudget -= serializedLen
   }
 
-  const inlineTruncatedCount = Math.max(0, freshAll.length - inlineFresh.length)
+  const remainingFreshAfterWindow = freshWindow.slice(inlineFresh.length)
+  const inlineTruncatedCount = remainingFreshAfterWindow.length
+  const nextLocalOffset =
+    inlineTruncatedCount > 0 ? clampedStartOffset + inlineFresh.length : null
+  // P2-02: Only sample short UIDs (never long opaque candidateRef tokens!)
   const unshownSample =
     inlineTruncatedCount > 0
-      ? freshAll
-          .slice(inlineFresh.length, inlineFresh.length + 12)
-          .map((c) => c.uid ?? c.candidateRef ?? '')
+      ? remainingFreshAfterWindow
+          .slice(0, 12)
+          .map((c) => (typeof c.uid === 'string' && c.uid.trim().length > 0 && c.uid.trim().length <= 32 ? c.uid.trim() : ''))
           .filter(Boolean)
       : []
   const pendingEvaluationSummary: SourcingPendingEvaluationSummary = {
@@ -1286,7 +1305,7 @@ export async function projectCompactSourcingOutput(params: {
     ...(hit1000Cap ? { hit1000Cap: true } : {})
   }
 
-  const projected: CompactSourcingProjectionResult = {
+  const projected = {
     platform,
     mode,
     totalReturned: allCompact.length,
@@ -1297,9 +1316,15 @@ export async function projectCompactSourcingOutput(params: {
     inlineTruncatedCount,
     unshownFreshCount: inlineTruncatedCount,
     pendingEvaluationSummary,
-    freshCards: inlineFresh,
-    // Keep `items` aligned with compact cards (fresh first; if all deduped, include up to 5 compact skipped cards for visibility)
-    items: inlineFresh.length > 0 ? inlineFresh : allCompact.slice(0, 5),
+    // P0-08: Strictly separate fresh `items` from already-processed preview samples so freshCount === 0 ALWAYS yields items.length === 0!
+    // `freshCards` is attached below as a non-enumerable compatibility alias so JSON serialization emits ONLY ONE copy (`items`).
+    items: inlineFresh,
+    ...(freshAll.length === 0 && allCompact.length > 0
+      ? { processedSampleItems: allCompact.slice(0, 5) }
+      : {}),
+    ...(clampedStartOffset > 0 ? { localOffset: clampedStartOffset } : {}),
+    nextLocalOffset,
+    hasMoreLocalUnshown: inlineTruncatedCount > 0,
     pagination,
     hasMore,
     hardExhausted,
@@ -1329,8 +1354,14 @@ export async function projectCompactSourcingOutput(params: {
     ...(rawData.continuation !== undefined
       ? { continuation: rawData.continuation as string | null }
       : {}),
-    compactProjected: true
-  }
+    compactProjected: true as const
+  } as CompactSourcingProjectionResult
+  Object.defineProperty(projected, 'freshCards', {
+    value: inlineFresh,
+    enumerable: false,
+    configurable: true,
+    writable: true
+  })
 
   return projected
 }
@@ -1794,9 +1825,19 @@ export async function projectCompactInboxOutputDetailed(
       (candidateRef ? threadStates?.get(candidateRef) : undefined)
 
     const msgTimeMs = parseTimestampMs(lastMsgTime)
+    const verifiedNoAttIds = new Set<string>([
+      ...(threadState?.historyVerifiedNoAttachmentMsgId
+        ? [threadState.historyVerifiedNoAttachmentMsgId]
+        : []),
+      ...(threadState?.historyVerifiedNoAttachmentMsgIds ?? [])
+    ])
+    // P0-03: Never suppress a new item that lacks a timestamp OR carries a new latestMessageId at the same timestamp!
     const isHistoryVerifiedNoAttachment = Boolean(
       threadState?.historyVerifiedNoAttachmentMsgTimeMs != null &&
-        (msgTimeMs === null || msgTimeMs <= threadState.historyVerifiedNoAttachmentMsgTimeMs)
+        msgTimeMs !== null &&
+        (msgTimeMs < threadState.historyVerifiedNoAttachmentMsgTimeMs ||
+          (msgTimeMs === threadState.historyVerifiedNoAttachmentMsgTimeMs &&
+            (!latestMessageId || verifiedNoAttIds.size === 0 || verifiedNoAttIds.has(latestMessageId))))
     )
 
     const isVerifiedInLedger = Boolean(

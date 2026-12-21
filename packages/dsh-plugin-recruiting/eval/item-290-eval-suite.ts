@@ -153,7 +153,7 @@ export async function runItem290GoldenEvalSuite(): Promise<Item290GoldenEvalRepo
         })
 
         const router = createRecruitingHttpRouter({
-          configStore: new ConfigStore({ hrWorkspace: dir }),
+          configStore: new ConfigStore({ hrWorkspace: dir, platformStateRoot: path.join(dir, 'state') }),
           coordinator,
           zhiyuClient: new ZhiyuClient({
             origin: 'https://zhiyu.ciqtek.com',

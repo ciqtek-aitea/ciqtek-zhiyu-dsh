@@ -546,6 +546,8 @@ export async function runItem501GoldenEvalSuite(): Promise<Item501GoldenEvalRepo
             const uid = `66000${String(i).padStart(4, '0')}`
             const rawHistory = {
               identity: { userId: '114500001' },
+              complete: true,
+              historyComplete: true,
               messages: [
                 {
                   id: `m-${i}`,

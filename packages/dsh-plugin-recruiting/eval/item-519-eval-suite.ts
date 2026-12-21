@@ -261,7 +261,7 @@ console.log(JSON.stringify({ ok: true, data: {} }))
       'BOSS 自动推知遇同日双账号/评审背景强隔离 + 确定性 400 单次安全降级 + 退出码 4 严禁重发',
       async () =>
         withTempDir(async (dir) => {
-          const configStore = new ConfigStore({ hrWorkspace: dir })
+          const configStore = new ConfigStore({ hrWorkspace: dir, platformStateRoot: path.join(dir, 'state') })
           const secretStore = new SecretStore({ mode: 'memory' })
           await secretStore.setZhiyuCredential({
             origin: 'https://zhiyu.ciqtek.com',

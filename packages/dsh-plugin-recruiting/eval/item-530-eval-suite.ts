@@ -356,7 +356,12 @@ export async function runItem530GoldenEvalSuite(): Promise<Item530GoldenEvalRepo
               { platform: 'zhilian', jobId: 'CC02', keyword: '磁力仪', input: { filters: { sort: '综合排序' } } },
               { sessionId: 'eval-e02-sort', deliveryId: 'del-e02', deliveryStartedAtMs: Date.now() }
             )) as { ok: boolean; data: { roundProgress: { streamsExhausted: number; totalStreamsObserved: number; allStreamsExhausted: boolean } } }
-            assert(s1.ok && s1.data.roundProgress.allStreamsExhausted === true, '匹配优先 stream should exhaust')
+            assert(
+              s1.ok &&
+                s1.data.roundProgress.streamsExhausted === 1 &&
+                s1.data.roundProgress.allStreamsExhausted === false,
+              '匹配优先 stream should exhaust while keeping allStreamsExhausted=false until complementary 综合排序 is covered'
+            )
             assert(
               s2.ok && s2.data.roundProgress.totalStreamsObserved === 2 && s2.data.roundProgress.allStreamsExhausted === false,
               '综合排序 stream must stay active and distinct from 匹配优先'
@@ -765,10 +770,14 @@ export async function runItem530GoldenEvalSuite(): Promise<Item530GoldenEvalRepo
           for (const item of falseDialogs) {
             const tri = evaluateBossPendingResumeAccept([item.msg], { historyComplete: true })
             assert(tri.status === 'invalid', `Dialog ${item.uid} must be invalid`)
-            const recon = analyzeHistoryMessagesForReconcile('boss', { messages: [item.msg] }, '999999')
+            const recon = analyzeHistoryMessagesForReconcile(
+              'boss',
+              { messages: [item.msg], complete: true },
+              '999999'
+            )
             assert(!recon.pendingResumeAccept && recon.needsHrDecision, `Reconciler failed on ${item.uid}`)
             const wire = projectRecruitingHistoryOutput(
-              { ok: true, data: { platform: 'boss', uid: item.uid, messages: [item.msg] } },
+              { ok: true, data: { platform: 'boss', uid: item.uid, complete: true, messages: [item.msg] } },
               { platform: 'boss' }
             ) as { data: { pendingResumeAcceptState: { status: string }; messages: Array<Record<string, unknown>> } }
             assert(wire.data.pendingResumeAcceptState.status === 'invalid', 'Wire history state must be invalid')
@@ -786,15 +795,15 @@ export async function runItem530GoldenEvalSuite(): Promise<Item530GoldenEvalRepo
             assert(healed?.replyTriageState === 'needs_hr_decision', `Thread ${item.uid} should triage as needs_hr_decision`)
           }
 
-          // Incomplete history must preserve pending_accept; downloaded_verified must remain verified
+          // Incomplete (including NON-EMPTY truncated!) history must preserve pending_accept; downloaded_verified must remain verified
           const incomplete = await store.recordHistoryInspection('boss', 'default', '7104', {
             hasPendingAttachment: false,
             pendingResumeAccept: false,
             pendingResumeAcceptState: 'insufficient_evidence',
             historyComplete: false,
-            historyInspectedMessagesCount: 0
+            historyInspectedMessagesCount: 2
           })
-          assert(incomplete?.attachmentState === 'pending_accept', 'Incomplete history must preserve pending_accept')
+          assert(incomplete?.attachmentState === 'pending_accept', 'Non-empty truncated incomplete history must preserve pending_accept')
           const verified = await store.recordHistoryInspection('boss', 'default', '7105', {
             hasPendingAttachment: false,
             pendingResumeAccept: false,
@@ -1075,8 +1084,12 @@ export async function runItem530GoldenEvalSuite(): Promise<Item530GoldenEvalRepo
             let legacyDoubleCopyBytes = 0
             let singleCopyNoCacheBytes = 0
             let sessionCachedBytes = 0
+            let lastJobId = ''
             for (let page = 0; page < 172; page += 1) {
-              const job = jobs3[page % 3]!
+              // Serial multi-job sourcing (pages 0..57 job 1, 58..115 job 2, 116..171 job 3)
+              const job = jobs3[Math.min(2, Math.floor(page / 58))]!
+              const isFirstOfJob = job.jobId !== lastJobId
+              lastJobId = job.jobId
               const promptBytes = Buffer.byteLength(job.prompt, 'utf8')
               // Legacy baseline emitted full prompt in BOTH prose prefix AND JSON data.jobPrompt.prompt on every page
               legacyDoubleCopyBytes += promptBytes * 2
@@ -1089,7 +1102,7 @@ export async function runItem530GoldenEvalSuite(): Promise<Item530GoldenEvalRepo
               const rendered = recSpec.output.render({ platform: 'boss', jobId: job.jobId }, raw as never)[0]!.text
               // Verify no page ever duplicates prompt text twice
               const hits = rendered.split(job.marker).length - 1
-              if (page < 3) {
+              if (isFirstOfJob) {
                 assert(hits === 1, `First page of ${job.jobId} must emit prompt once, got ${hits}`)
                 sessionCachedBytes += Buffer.byteLength(raw.data?.jobPrompt?.prompt ?? '', 'utf8')
               } else {
@@ -1097,6 +1110,16 @@ export async function runItem530GoldenEvalSuite(): Promise<Item530GoldenEvalRepo
                 assert(hits === 0, `Repeat page ${page + 1} must omit prompt prose`)
               }
             }
+            // P1-03: Re-entering an earlier job (job-e07-1 after job-e07-3) MUST refresh full prompt!
+            const reentryRaw = (await recSpec.execute(
+              { platform: 'boss', jobId: jobs3[0]!.jobId, startPage: 173 },
+              { callId: 'c-reentry', name: 'recruit_channel_recommend', arguments: {}, signal, sessionId: 'eval-e07-sess' } as never
+            )) as { data?: { jobPrompt?: { prompt?: string; unchanged?: boolean } } }
+            assert(
+              reentryRaw.data?.jobPrompt?.unchanged !== true &&
+                Boolean(reentryRaw.data?.jobPrompt?.prompt?.includes(jobs3[0]!.marker)),
+              'P1-03: returning to earlier job after switching away must refresh full prompt'
+            )
 
             const savedVsDoubleBytes = legacyDoubleCopyBytes - sessionCachedBytes
             const savedVsSingleBytes = singleCopyNoCacheBytes - sessionCachedBytes
@@ -1260,8 +1283,18 @@ export async function runItem530GoldenEvalSuite(): Promise<Item530GoldenEvalRepo
             await writeJson(scheduleJsonPath, {
               tables: {
                 tasks: {
-                  'sched-b1': { status: 'active', record: { title: 'BOSS主号寻聘', kind: 'interval' }, target: { sessionId: 'sess-boss-1' } },
-                  'sched-b2': { status: 'active', record: { title: 'BOSS副号寻聘', kind: 'interval' }, target: { sessionId: 'sess-boss-2' } }
+                  'sched-b1': {
+                    status: 'active',
+                    record: { title: 'BOSS主号寻聘', kind: 'interval' },
+                    target: { sessionId: 'sess-boss-1' },
+                    lastDelivery: { deliveredAt: new Date(nowMs - 180_000).toISOString() }
+                  },
+                  'sched-b2': {
+                    status: 'active',
+                    record: { title: 'BOSS副号寻聘', kind: 'interval' },
+                    target: { sessionId: 'sess-boss-2' },
+                    lastDelivery: { deliveredAt: new Date(nowMs - 180_000).toISOString() }
+                  }
                 }
               }
             })
@@ -1424,7 +1457,14 @@ export async function runItem530GoldenEvalSuite(): Promise<Item530GoldenEvalRepo
             expectedUserId: '881122335',
             recruitingSkillsPath: BUNDLED_SKILLS_ROOT
           })
-          assert(prov.ok && prov.status === 'provisioned', 'New slot receipt should provision')
+          assert(
+            prov.ok &&
+              prov.status === 'provisioned' &&
+              prov.allowSend === true &&
+              prov.allowMarkRead === true &&
+              prov.liveSlotVerified === false,
+            'New slot receipt should provision with allowSend=true, allowMarkRead=true, liveSlotVerified=false'
+          )
           const receiptRaw = JSON.parse(await fs.readFile(prov.filePath, 'utf8')) as Record<string, unknown>
           assert(
             receiptRaw.verificationKind === 'dsh_protocol_baseline_allowlist',
@@ -1432,7 +1472,7 @@ export async function runItem530GoldenEvalSuite(): Promise<Item530GoldenEvalRepo
           )
           assert(receiptRaw.liveSlotSelfTested === false, 'Provisioned receipt must set liveSlotSelfTested=false')
 
-          // Real bundled bridge.mjs acceptance check
+          // Real bundled bridge.mjs acceptance check (P1-07: explicitly assert all 3 flags, NEVER Boolean(verified)!)
           const bridgeMod = (await import(
             pathToFileURL(path.join(BUNDLED_SKILLS_ROOT, 'packages', 'boss', 'scripts', 'bridge.mjs')).href
           )) as {
@@ -1442,7 +1482,46 @@ export async function runItem530GoldenEvalSuite(): Promise<Item530GoldenEvalRepo
             path.join(BUNDLED_SKILLS_ROOT, 'packages', 'boss', 'protocol'),
             { ...process.env, RECRUITING_STATE_ROOT: slotNew }
           )
-          assert(Boolean(verified), 'Bundled bridge.mjs must accept provisioned receipt')
+          assert(
+            verified !== false &&
+              typeof verified === 'object' &&
+              verified.sendVerified === true &&
+              verified.markReadVerified === true &&
+              verified.liveSlotSelfTested === false,
+            `Bundled bridge.mjs must return explicit sendVerified=true, markReadVerified=true, liveSlotSelfTested=false; got ${JSON.stringify(verified)}`
+          )
+
+          // P1-07: Incomplete/malformed receipt on disk MUST be preserved and BLOCKED (never already_valid!)
+          const slotIncomplete = path.join(dir, 'boss-incomplete')
+          const incompletePath = path.join(slotIncomplete, 'chat-coexistence-verification.json')
+          await writeJson(incompletePath, {
+            userId: '881122335',
+            protocolSourceSha256: hash.sha256,
+            verificationKind: 'dsh_protocol_baseline_allowlist',
+            dshSingleLaneIsolated: true,
+            platformStopAbsent: true,
+            accountLockAbsent: true,
+            verifiedAt: '2026-12-19T00:00:00.000Z'
+            // Missing baselineVerifiedRequestId!
+          })
+          await fs.chmod(incompletePath, 0o600)
+          const incompleteBefore = await fs.readFile(incompletePath, 'utf8')
+          const incompleteRes = await ensureBossChatCoexistenceReceiptForSlot({
+            stateRoot: slotIncomplete,
+            userId: '881122335',
+            expectedUserId: '881122335',
+            recruitingSkillsPath: BUNDLED_SKILLS_ROOT
+          })
+          assert(
+            !incompleteRes.ok &&
+              incompleteRes.reason === 'RECEIPT_INCOMPLETE_REVIEW_REQUIRED' &&
+              incompleteRes.preservedExisting === true &&
+              incompleteRes.allowSend === false &&
+              incompleteRes.allowMarkRead === false &&
+              incompleteRes.liveSlotVerified === false,
+            `Incomplete receipt must be preserved & blocked, got ${JSON.stringify(incompleteRes)}`
+          )
+          assert((await fs.readFile(incompletePath, 'utf8')) === incompleteBefore, 'Incomplete receipt file must remain preserved untouched')
 
           // Existing live_slot_verified receipt must NEVER be overwritten
           const slotLive = path.join(dir, 'boss-live')

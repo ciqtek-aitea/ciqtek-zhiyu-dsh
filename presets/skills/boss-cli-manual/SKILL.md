@@ -130,7 +130,7 @@ description: BOSS直聘（boss）27 原生工具与 recruit-boss CLI 精确参�
 - 查并下载附件原件（含自动接受候选人发来的待接受邀请）：
   1. `recruit_channel_attachments({ platform: "boss", uid: "<纯数字 uid>" })`（或 `recruit_channel_history` 核查消息与待接受附件请求）；
   2. 若存在待接受的候选人附件简历请求，直接调用 `recruit_channel_accept_attachment({ platform: "boss", execute: true, requestId: "...", uid: "<纯数字 uid>", securityId: "<可选 securityId>", friendSource: 0 })` 自动接受（宿主机自动补全 `securityId`/`friendSource` 并保护幂等与退出码 4）；
-  3. 接受后立即调用 `recruit_channel_download({ platform: "boss", uid: "<纯数字 uid>" })` → 自动校验 SHA-256 与 MIME 并入库「校准台」→ 研读评分落盘 `recruit_round_save_review` → 符合条件按规则 `recruit_zhiyu_push`（已开启定稿自动推则由宿主机自动推送，勿重复调 `recruit_zhiyu_push`）。
+  3. 接受后立即调用 `recruit_channel_download({ platform: "boss", uid: "<纯数字 uid>" })` → 自动校验 SHA-256 与 MIME 并入库「校准台」→ 研读评分落盘 `recruit_round_save_review`（已开启定稿自动推则由宿主机自动推送；如需手工推知遇，带上 `uid`/账号/原件已核状态/面试官与 HR 明确确认上下文转交 `@zp` 统一调用 `recruit_zhiyu_reviewers` 与 `recruit_zhiyu_push`）。
 - **站内沟通补充确认结构化留痕**：在 `recruit_channel_history` 聊天记录中确认了简历未体现的关键实操经历、设备/工艺技能、资格证书（如叉车证）、期望薪资、到岗周期、意向城市或在职状态后，调用 `recruit_round_save_review` 时同步写入 `communicationConfirmations`（必填 `topic`/`label`/`conclusion`/`candidateQuote` 候选人站内原话摘录，严禁脑补、严禁塞入 `evidence` 伪装简历原文、严禁写手机号/邮箱/微信号/身份证号；未证实项放 `gaps`）与 `handoffProfile`（推送知遇时自动携带给面试官，重同步简历或二次评审绝不覆写）。
 - **安全自动标已读护栏**：只读 `history` / `attachments` 与中间步骤 `accept_attachment` **永不提前清未读红点**；仅在 `download` 成功校验 SHA-256 归档且无其他待处理附件/提问、或专员终态结单显式调 `recruit_channel_mark_read` 时才清平台红点。
 
@@ -173,7 +173,7 @@ description: BOSS直聘（boss）27 原生工具与 recruit-boss CLI 精确参�
 - **铁律 d（风控/安全验证 0 重试硬停、严禁自解）**：遇 `ACCOUNT_ON_HOLD` / `BOSS_RISK_CONFIRMATION_REQUIRED` / `BOSS_PLATFORM_PAUSED` / `BOSS_ACCOUNT_RISK_PAUSED` / `*_RISK_BLOCKED` / `PLATFORM_STOPPED` / 验证码 / 滑块 / 登录态失效，**0 重试立即硬停**，**严禁尝试 `clear-hold` / `clear-stop`、删改 `platform-stop.json`、`account-sessions/*.state.json`、`last-request.json` 或操作 SQLite `holds` 表等任何自解命令**；立刻汇报总控，提示去 **Bots 左下角「BOSS」** 确认恢复。
 - **铁律 e（严禁绕过工具节拍器）**：严禁写 bash `sleep` / `for` 循环脚本绕过原生工具节拍器。
 - **高效率零浪费与引擎进度条铁律**：
-  - `recruit_channel_search` / `recommend` / `inbox` 已内建紧凑预去重卡片投影（直接内联 `freshCards`/`items` 与 `ledgerStatus`，严禁调用 `bash python3` 拆文件解析）；
+  - `recruit_channel_search` / `recommend` / `inbox` 已内建紧凑预去重卡片投影（模型侧主数组为 `items`，已处理样本置于 `processedSampleItems`；若 `unshownFreshCount > 0` 可传 `localOffset: nextLocalOffset` 零网络续评，严禁调用 `bash python3` 拆文件解析）；
   - **严禁对尚未打招呼/未建会话的陌生人调用 `recruit_channel_attachments`**（宿主机已内置零网络预检拦截，未建聊或 25 分钟内无新来信将自动 0ms 跳过，仅必要人工复核传 `force: true`）；
   - `recruit_channel_inbox` 默认 `mode: "reconcile"` 统一对账（定时回合须先对账再寻源，否则触发 `INBOX_RECONCILE_REQUIRED_FIRST` 软门禁）；`recruit_channel_whoami` 自动 120 秒内零耗时复用已核身份（需强制重验传 `forceFresh: true`），每轮最多调 1 次；
   - 严格跟随工具返回的 `roundProgress` 与 `[本轮进度]` / `[本轮达标]` 提示条推进，未达标时继续翻页、换单一短词或串行切岗，直到达成目标打招呼数、20 分钟预算或词池硬见底后再汇报，绝不在 5 分钟/2~3 人时提前收摊。

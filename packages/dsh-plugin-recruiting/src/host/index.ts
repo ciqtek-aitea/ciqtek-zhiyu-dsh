@@ -204,6 +204,8 @@ export interface CreateRecruitingHostPluginOptions {
   inboxReconcileOptions?: Partial<Omit<InboxReconcileStoreOptions, 'workbenchDir'>>
   /** Soft-block scheduled/automated sourcing turns until `recruit_channel_inbox` ran in current round (default true). */
   enforceInboxFirstOnScheduledTurns?: boolean
+  /** Optional injectable soft timeout in ms for Zhilian online PDF export (default 45_000). */
+  onlineExportSoftTimeoutMs?: number
   /** Optional overrides for `RoundHygieneSupervisor` (e.g. custom botsCacheDir/fetchImpl in tests). */
   roundHygieneOptions?: Partial<Omit<RoundHygieneSupervisorOptions, 'coordinator'>>
   /** Optional handover cooldown override (`[minMs, maxMs]`, defaults to `[5000, 10000]` in production). */
@@ -470,12 +472,12 @@ export function createRecruitingHostPlugin(
       accountBotService.getBindingBySlotSync(platform, accountId)?.handle ?? null
   })
 
-  coordinator.setOnPlatformRecovered(({ platform, accountId, scope }) => {
-    blockerWatcher.markPlatformRecovered(platform, accountId, { scope })
+  coordinator.setOnPlatformRecovered(({ platform, accountId, scope, incidentId }) => {
+    blockerWatcher.markPlatformRecovered(platform, accountId, { scope, incidentId })
   })
 
   cliRunner.setExecutionObserver(
-    ({ platform, subcommand, result, isAutoMarkRead, isInternalRecoveryProbe }) => {
+    ({ platform, accountSlotId, subcommand, result, isAutoMarkRead, isInternalRecoveryProbe }) => {
       if (result.ok) return
       const parsedEnvelope =
         parseLastJsonObject(result.rawStdout) ?? parseLastJsonObject(result.rawStderr)
@@ -503,6 +505,7 @@ export function createRecruitingHostPlugin(
       })
       blockerWatcher.observeToolOrCliBlocker({
         platform,
+        accountSlotId: accountSlotId ?? 'default',
         errorCode: result.errorCode,
         errorMessage: result.errorMessage,
         lockDetails: result.signal.lockDetails
@@ -622,6 +625,7 @@ export function createRecruitingHostPlugin(
     roundProgressTracker,
     inboxReconcileStore,
     enforceInboxFirstOnScheduledTurns: options.enforceInboxFirstOnScheduledTurns,
+    onlineExportSoftTimeoutMs: options.onlineExportSoftTimeoutMs,
     roundHygieneSupervisor,
     blockerWatcher,
     accountBotService,

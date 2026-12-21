@@ -825,7 +825,13 @@ describe('Item #430 Pillar 2 — Fix STAFF false-positive pending_download & saf
       'zhilian',
       'default',
       'real_user_0',
-      { hasPendingAttachment: false, hasUnansweredQuestion: false },
+      {
+        hasPendingAttachment: false,
+        hasUnansweredQuestion: false,
+        historyComplete: true,
+        historyInspectedMessagesCount: 1,
+        latestMsgTimeMs: nowMs + 1000
+      },
       nowMs + 1000
     )
     expect(cleared?.attachmentState).toBe('none')

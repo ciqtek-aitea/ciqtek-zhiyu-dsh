@@ -394,7 +394,10 @@ describe('Item #313 P0 Hotfix: Zhilian resumeK/resumeT preservation, 4-platform 
                 code: 200,
                 data: {
                   user: { id: '90001001' },
-                  resume: { educationExperiences: [], workExperiences: [] }
+                  resume: {
+                    educationExperiences: [{ schoolName: '测试大学', degreeName: '硕士' }],
+                    workExperiences: [{ companyName: '测试科技', positionName: '硬件工程师' }]
+                  }
                 }
               }
             }
@@ -511,7 +514,18 @@ describe('Item #313 P0 Hotfix: Zhilian resumeK/resumeT preservation, 4-platform 
       }
       return {
         exitCode: 0,
-        stdout: JSON.stringify({ ok: true, status: 'succeeded', data: { response: { code: 200, data: {} } } }),
+        stdout: JSON.stringify({
+          ok: true,
+          status: 'succeeded',
+          data: {
+            response: {
+              code: 200,
+              data: {
+                resume: { workExperiences: [{ companyName: '测试科技', positionName: '研发工程师' }] }
+              }
+            }
+          }
+        }),
         stderr: ''
       }
     }

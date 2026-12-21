@@ -103,31 +103,30 @@ export function extractStrictBossResumeAcceptOfferFromMessage(
   if (Number(dialog.type) !== 2) return null
   const buttons = dialog.buttons
   if (!Array.isArray(buttons)) return null
-  const agree = buttons.find((b) => {
+  const cleanExpected = expectedCandidateUid.trim()
+  for (const b of buttons) {
     const bRec = asRec(b)
-    if (!bRec) return false
+    if (!bRec) continue
     const text = asStr(bRec.text)
     const url = asStr(bRec.url)
-    return text.includes('同意') && url.includes('type=sendaction')
-  })
-  const agreeRec = asRec(agree)
-  if (!agreeRec) return null
-  const action = parseBossSendActionUrl(asStr(agreeRec.url))
-  if (!action || action.aid !== '41') return null
-  const resumeId = asStr(action.extends.resumeId)
-  if (!resumeId) return null
-  const cleanExpected = expectedCandidateUid.trim()
-  if (cleanExpected && action.uid && action.uid !== cleanExpected) return null
-  return {
-    securityId: asStr(m.securityId),
-    uid: action.uid,
-    aid: action.aid,
-    resumeId,
-    annexType: asStr(action.extends.annexType),
-    resumeName: asStr(action.extends.resumeName),
-    mid: asStr(m.mid ?? m.msgId ?? m.messageId),
-    acceptType: 3
+    if (!text.includes('同意') || !url.includes('type=sendaction')) continue
+    const action = parseBossSendActionUrl(url)
+    if (!action || action.aid !== '41') continue
+    const resumeId = asStr(action.extends.resumeId)
+    if (!resumeId) continue
+    if (cleanExpected && action.uid && action.uid !== cleanExpected) continue
+    return {
+      securityId: asStr(m.securityId),
+      uid: action.uid,
+      aid: action.aid,
+      resumeId,
+      annexType: asStr(action.extends.annexType),
+      resumeName: asStr(action.extends.resumeName),
+      mid: asStr(m.mid ?? m.msgId ?? m.messageId),
+      acceptType: 3
+    }
   }
+  return null
 }
 
 /**
@@ -204,21 +203,75 @@ export function evaluateBossPendingResumeAccept(
     rawPayload?: unknown
   } = {}
 ): BossPendingResumeAcceptEvaluation {
+  const expectedUid = asStr(options.candidateUid)
+  const ownUid = asStr(options.ownUid)
   const upstream = options.rawPayload
     ? readUpstreamPendingResumeAcceptState(options.rawPayload)
     : null
-  if (upstream) {
-    return upstream
-  }
 
+  // Check explicit local incompleteness BEFORE trusting an upstream `invalid` verdict:
+  // truncated / incomplete history MUST NEVER authorize negative self-heal as `invalid`.
   if (options.historyComplete === false) {
+    if (upstream?.status === 'valid' && upstream.offer) {
+      const matchedIdx = findExactOfferMessageIndex(messages, upstream.offer, expectedUid)
+      return { ...upstream, matchedMessageIndex: matchedIdx }
+    }
+    // Still scan fetched messages for a positive unsettled resume-accept offer so partial
+    // history NEVER drops a genuine visible card; only negative verdicts become insufficient_evidence.
+    if (Array.isArray(messages) && messages.length > 0) {
+      for (let index = messages.length - 1; index >= 0; index -= 1) {
+        const offer = extractStrictBossResumeAcceptOfferFromMessage(messages[index], expectedUid)
+        if (!offer) continue
+        const peerUid = expectedUid || offer.uid
+        const settled = messages.slice(index + 1).some((laterRaw) => {
+          const later = asRec(laterRaw)
+          if (!later) return false
+          const laterFrom = asRec(later.from)
+          const sender = asStr(laterFrom?.uid ?? later.fromUid)
+          if (!sender) return false
+          const laterBody = asRec(later.body)
+          const laterAction = asRec(laterBody?.action)
+          if (Number(laterAction?.aid) !== 41) return false
+          if (peerUid && sender !== peerUid) return true
+          if (ownUid && sender === ownUid) return true
+          return false
+        })
+        if (!settled) {
+          return {
+            status: 'valid',
+            offer,
+            reason: 'valid_resume_offer',
+            nonResumeExchangeKind: null,
+            matchedMessageIndex: index
+          }
+        }
+      }
+    }
     return {
       status: 'insufficient_evidence',
       offer: null,
       reason: 'history_incomplete',
-      nonResumeExchangeKind: null,
+      nonResumeExchangeKind: upstream?.nonResumeExchangeKind ?? null,
       matchedMessageIndex: null
     }
+  }
+
+  if (upstream) {
+    if (upstream.status === 'valid' && upstream.offer) {
+      const matchedIdx = findExactOfferMessageIndex(messages, upstream.offer, expectedUid)
+      return { ...upstream, matchedMessageIndex: matchedIdx }
+    }
+    if (upstream.status === 'invalid' && (!Array.isArray(messages) || messages.length === 0)) {
+      // Empty history list is never sufficient evidence for negative self-heal
+      return {
+        status: 'insufficient_evidence',
+        offer: null,
+        reason: 'history_incomplete',
+        nonResumeExchangeKind: upstream.nonResumeExchangeKind,
+        matchedMessageIndex: null
+      }
+    }
+    return upstream
   }
 
   if (!Array.isArray(messages) || messages.length === 0) {
@@ -231,8 +284,6 @@ export function evaluateBossPendingResumeAccept(
     }
   }
 
-  const expectedUid = asStr(options.candidateUid)
-  const ownUid = asStr(options.ownUid)
   let detectedExchangeKind: BossNonResumeExchangeKind = null
   let sawSettledOffer = false
   let sawAmbiguousUnstructuredResumeDialog = false
@@ -256,9 +307,13 @@ export function evaluateBossPendingResumeAccept(
         if (!later) return false
         const laterFrom = asRec(later.from)
         const sender = asStr(laterFrom?.uid ?? later.fromUid)
+        if (!sender) return false
         const laterBody = asRec(later.body)
         const laterAction = asRec(laterBody?.action)
-        return Boolean(sender && peerUid && sender !== peerUid && Number(laterAction?.aid) === 41)
+        if (Number(laterAction?.aid) !== 41) return false
+        if (peerUid && sender !== peerUid) return true
+        if (ownUid && sender === ownUid) return true
+        return false
       })
       if (settled) {
         sawSettledOffer = true
@@ -278,15 +333,10 @@ export function evaluateBossPendingResumeAccept(
       if (exchangeKind && !detectedExchangeKind) {
         detectedExchangeKind = exchangeKind
       }
-      // If a message has a dialog with explicit resume-attachment wording, no buttons array at all,
-      // and no raw dialog structure (e.g. truncated/projected message), do NOT force-clear as invalid.
-      if (
-        dialog &&
-        !Array.isArray(dialog.buttons) &&
-        Number(dialog.type) === 2 &&
-        /附件简历|发送.*简历|简历附件/.test(dialogText) &&
-        !exchangeKind
-      ) {
+      // If a message has a dialog.type === 2 without a `buttons` array at all (whether text is
+      // missing or mentions resume), structural button evidence is missing -> `insufficient_evidence`.
+      // Note: explicit empty `buttons: []` IS an array and represents a non-actionable dialog (`invalid`).
+      if (dialog && !Array.isArray(dialog.buttons) && Number(dialog.type) === 2 && !exchangeKind) {
         sawAmbiguousUnstructuredResumeDialog = true
       }
     }
@@ -329,4 +379,29 @@ export function evaluateBossPendingResumeAccept(
     nonResumeExchangeKind: null,
     matchedMessageIndex: null
   }
+}
+
+function findExactOfferMessageIndex(
+  messages: readonly unknown[],
+  offer: BossPendingResumeAcceptOffer,
+  expectedUid: string
+): number | null {
+  if (!Array.isArray(messages) || messages.length === 0) return null
+  const midMatches: number[] = []
+  const resumeIdMatches: number[] = []
+  for (let idx = messages.length - 1; idx >= 0; idx -= 1) {
+    const raw = messages[idx]
+    const extracted = extractStrictBossResumeAcceptOfferFromMessage(raw, expectedUid)
+    if (!extracted) continue
+    if (offer.mid && extracted.mid && extracted.mid === offer.mid) {
+      midMatches.push(idx)
+      continue
+    }
+    if (offer.resumeId && extracted.resumeId === offer.resumeId) {
+      resumeIdMatches.push(idx)
+    }
+  }
+  if (midMatches.length === 1) return midMatches[0]
+  if (midMatches.length === 0 && resumeIdMatches.length === 1) return resumeIdMatches[0]
+  return null
 }

@@ -84,6 +84,19 @@ async function runCase(
   }
 }
 
+function isoPaths(dir: string) {
+  const s = path.join(dir, 'state')
+  return {
+    liepinSessionPath: path.join(s, 'liepin-operations', 'session.json'),
+    platformSessionPaths: {
+      liepin: path.join(s, 'liepin-operations', 'session.json'),
+      boss: path.join(s, 'boss-operations', 'session.json'),
+      zhilian: path.join(s, 'zhilian-operations', 'session.json'),
+      '51job': path.join(s, '51job-operations', 'session.json')
+    }
+  }
+}
+
 async function withTempDir<T>(fn: (dir: string) => Promise<T>): Promise<T> {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'dsh-eval-510-'))
   try {
@@ -103,7 +116,7 @@ export async function runItem510GoldenEvalSuite(): Promise<Item510GoldenEvalRepo
       '单账号旧 platform:jobId 防遮蔽 + 存量双记录即愈 + autoPushConfig 无损继承 + 社招/校招隔离',
       async () =>
         withTempDir(async (dir) => {
-          const cfg = new ConfigStore({ hrWorkspace: dir })
+          const cfg = new ConfigStore({ hrWorkspace: dir, platformStateRoot: path.join(dir, 'state') })
           const store = new JobPromptStore({ configStore: cfg })
 
           const legacy = await store.upsert({
@@ -309,7 +322,9 @@ export async function runItem510GoldenEvalSuite(): Promise<Item510GoldenEvalRepo
             'utf8'
           )
 
-          const store = new JobPromptStore({ configStore: new ConfigStore({ hrWorkspace }) })
+          const store = new JobPromptStore({
+            configStore: new ConfigStore({ hrWorkspace, platformStateRoot: path.join(hrWorkspace, 'state') })
+          })
           await store.upsert({
             jobKey: 'all:title:laser',
             platform: 'all',
@@ -434,9 +449,11 @@ export async function runItem510GoldenEvalSuite(): Promise<Item510GoldenEvalRepo
           const expanded = expandZhilianKeywordsForRead(['数控车床技术员 斜轨 编程'])
           assert(expanded.expandedFromLegacyMultiWord && expanded.keywords.length === 3, 'read expansion failed')
 
+          const stateRoot4 = path.join(dir, 'state')
           const host = createRecruitingHostPlugin({
             hrWorkspace: dir,
-            platformStateRoot: path.join(dir, 'state'),
+            platformStateRoot: stateRoot4,
+            ...isoPaths(dir),
             sleep: async () => undefined,
             cliExecutor: async ({ args }) =>
               args[1] === 'search'
@@ -459,6 +476,34 @@ export async function runItem510GoldenEvalSuite(): Promise<Item510GoldenEvalRepo
                 { name: 'rt', value: 'z-ck-rt', domain: '.zhaopin.com', path: '/' }
               ]
             })
+            // P0-11: Assert realpath of ALL 4 platform session files stays strictly inside `stateRoot4`
+            const realStateBoundary = await fs.realpath(stateRoot4)
+            const resolveRealWithMissingTail = async (target: string): Promise<string> => {
+              let probe = path.resolve(target)
+              const tail: string[] = []
+              while (true) {
+                try {
+                  const realBase = await fs.realpath(probe)
+                  return tail.length > 0 ? path.join(realBase, ...tail) : realBase
+                } catch {
+                  const parent = path.dirname(probe)
+                  if (parent === probe) return path.resolve(target)
+                  tail.unshift(path.basename(probe))
+                  probe = parent
+                }
+              }
+            }
+            for (const plat of ['liepin', 'boss', 'zhilian', '51job'] as const) {
+              const slotPath = host.coordinator.getPlatformAccountSlots(plat)[0]?.sessionPath
+              if (slotPath) {
+                const realTarget = await resolveRealWithMissingTail(slotPath)
+                const rel = path.relative(realStateBoundary, realTarget)
+                assert(
+                  !rel.startsWith('..') && !path.isAbsolute(rel),
+                  `P0-11 realpath escape on ${plat}: ${realTarget} not inside ${realStateBoundary}`
+                )
+              }
+            }
             await host.jobPromptStore.upsert({
               jobKey: 'all:title:cnc-e4',
               platform: 'all',
@@ -506,7 +551,7 @@ export async function runItem510GoldenEvalSuite(): Promise<Item510GoldenEvalRepo
         withTempDir(async (dir) => {
           const host = createRecruitingHostPlugin({
             hrWorkspace: dir,
-            platformStateRoot: path.join(dir, 'state'),
+            platformStateRoot: path.join(dir, 'state'), ...isoPaths(dir),
             sleep: async () => undefined,
             cliExecutor: async () => ({ exitCode: 0, stdout: '{}', stderr: '' })
           })
@@ -578,7 +623,7 @@ export async function runItem510GoldenEvalSuite(): Promise<Item510GoldenEvalRepo
         withTempDir(async (dir) => {
           const host = createRecruitingHostPlugin({
             hrWorkspace: dir,
-            platformStateRoot: path.join(dir, 'state'),
+            platformStateRoot: path.join(dir, 'state'), ...isoPaths(dir),
             sleep: async () => undefined,
             cliExecutor: async () => ({ exitCode: 0, stdout: '{}', stderr: '' })
           })

@@ -482,12 +482,15 @@ export class AccountBotService {
       for (const slot of slots) {
         const liveStatus = this.coordinator.getStatus(platform, slot.accountId)
         const explicit = doc.bindings[slot.slotKey]
-        const activeAccountName =
-          liveStatus.accountName?.trim() || explicit?.lastKnownAccountName?.trim() || null
+        // P1-08: Strictly separate LIVE `activeAccountName` from historical `lastKnownAccountName`!
+        // When live account is unconfirmed/offline, `activeAccountName` MUST remain `null` (never spoofed by history).
+        const activeAccountName = liveStatus.accountName?.trim() || null
+        const lastKnownAccountName = explicit?.lastKnownAccountName?.trim() || null
         const activeAccountId = liveStatus.accountId?.trim() || null
         const buildAccountSeparation = (botDisplayName: string) => ({
           botDisplayName,
           activeAccountName,
+          lastKnownAccountName,
           activeAccountId,
           displayNameMatchesActiveAccount:
             activeAccountName && botDisplayName
@@ -756,6 +759,8 @@ export class AccountBotService {
       let binding = doc.bindings[slotKey]
 
       // For primary slot in multi-account mode, auto-adopt canonical bot into bindings
+      // P1-08: Unknown-origin existing primary Bot names are locked by default so first auto-sync
+      // NEVER overwrites a human custom name (only standard placeholder names may auto-sync).
       if (!binding && accountId === DEFAULT_ACCOUNT_SLOT_ID && slots.length >= 2) {
         const canonicalHandle = PLATFORM_TO_BOT_HANDLE[platform]
         const livePrimary = this.readLiveBotsFromDisk().find(
@@ -763,21 +768,43 @@ export class AccountBotService {
         )
         if (livePrimary) {
           const nowIso = new Date(this.now()).toISOString()
+          const existingPrimaryName = (livePrimary.name ?? '').trim()
+          const platformLabel = PLATFORM_DISPLAY_LABELS[platform]
+          const shortPrefix =
+            platform === 'boss'
+              ? 'BOSS'
+              : platform === 'zhilian'
+                ? '智联'
+                : platform === 'liepin'
+                  ? '猎聘'
+                  : '51job'
+          const knownAutoPlaceholders = new Set<string>([
+            '',
+            `${shortPrefix}专员`,
+            `${shortPrefix}寻聘专员`,
+            `${platformLabel}专员`,
+            `${platformLabel}寻聘专员`,
+            `${shortPrefix}·主号`,
+            `@${canonicalHandle}`
+          ])
+          const isUnknownOriginCustomName =
+            existingPrimaryName.length > 0 && !knownAutoPlaceholders.has(existingPrimaryName)
           binding = {
             slotKey,
             platform,
             accountId: DEFAULT_ACCOUNT_SLOT_ID,
             botId: livePrimary.id,
             handle: canonicalHandle,
-            lastSyncedBotName: livePrimary.name ?? null,
-            lastKnownAccountName: null,
-            customNameLocked: false,
+            lastSyncedBotName: existingPrimaryName || null,
+            lastKnownAccountName: (accountName ?? '').trim() || null,
+            customNameLocked: isUnknownOriginCustomName,
             scopeMode: 'primary_compat',
             state: 'active',
             boundAt: nowIso,
             updatedAt: nowIso
           }
           doc.bindings[slotKey] = binding
+          await this.saveBindings(doc)
         }
       }
 
@@ -793,18 +820,26 @@ export class AccountBotService {
         return { updated: false, customNameLocked: binding.customNameLocked, handle: binding.handle }
       }
 
-      // Detect HR manual rename in DSH UI via `lastSyncedBotName` drift
+      // Detect HR manual rename in DSH UI via `lastSyncedBotName` drift (or locked custom name)
       const liveName = (liveBot.name ?? '').trim()
+      const cleanAccountNameForLock = (accountName ?? '').trim() || null
       if (
         binding.customNameLocked ||
         (binding.lastSyncedBotName !== null &&
           liveName.length > 0 &&
           liveName !== binding.lastSyncedBotName.trim())
       ) {
-        if (!binding.customNameLocked) {
+        const shouldSaveBinding =
+          !binding.customNameLocked ||
+          (cleanAccountNameForLock !== null &&
+            cleanAccountNameForLock !== binding.lastKnownAccountName)
+        if (shouldSaveBinding) {
           doc.bindings[slotKey] = {
             ...binding,
             customNameLocked: true,
+            ...(cleanAccountNameForLock !== null
+              ? { lastKnownAccountName: cleanAccountNameForLock }
+              : {}),
             updatedAt: new Date(this.now()).toISOString()
           }
           await this.saveBindings(doc)

@@ -214,7 +214,8 @@ describe('Item #530 Pillars 1–3 Regression Suite (T-530-01 .. T-530-13)', () =
       expect(relRes.ok).toBe(true)
       expect(relRes.data.roundProgress.streamsExhausted).toBe(1)
       expect(relRes.data.roundProgress.totalStreamsObserved).toBe(1)
-      expect(relRes.data.roundProgress.allStreamsExhausted).toBe(true)
+      // P0-08: Zhilian 匹配优先 declares complementarySort=综合排序, so exhausting 匹配优先 alone MUST NOT prematurely declare allStreamsExhausted!
+      expect(relRes.data.roundProgress.allStreamsExhausted).toBe(false)
 
       const compRes = (await host.toolRegistry.invokeTool(
         'recruit_channel_search',
@@ -525,17 +526,31 @@ describe('Item #530 Pillars 1–3 Regression Suite (T-530-01 .. T-530-13)', () =
       expect(sig.code).not.toBe('PARTIAL_OK')
     }
 
-    // 3 valid resume payloads classify as success
+    // 3 valid substantive resume payloads classify as success (P0-10: identity-only stubs are rejected!)
     for (let i = 0; i < 3; i += 1) {
+      const validPayload = {
+        ok: true,
+        data: {
+          resume: {
+            geekBaseInfo: { name: `候选人${i}` },
+            geekWorkExpList: [{ company: '精密仪器有限公司', positionName: '硬件工程师', workDescription: '负责低温测控与 FPGA 硬件设计' }]
+          }
+        }
+      }
       const sig = classifyPlatformSignal(
         'boss',
-        JSON.stringify({ ok: true, data: { resume: { geekBaseInfo: { name: `候选人${i}` } } } }),
+        JSON.stringify(validPayload),
         0,
-        { ok: true, data: { resume: { geekBaseInfo: { name: `候选人${i}` } } } },
+        validPayload,
         'resume'
       )
       expect(sig.category).toBe('success')
     }
+    // P0-10 counterexample: identity-only stub without work/edu/text MUST be rejected as business_error
+    const stubOnly = { ok: true, data: { resume: { geekBaseInfo: { name: '仅姓名空壳' } } } }
+    const stubSig = classifyPlatformSignal('boss', JSON.stringify(stubOnly), 0, stubOnly, 'resume')
+    expect(stubSig.category).toBe('business_error')
+    expect(stubSig.code).toBe('RESUME_BODY_EMPTY')
 
     // Paginated conversations exitCode=2 status=partial STILL succeeds as PARTIAL_OK
     const convSig = classifyPlatformSignal(
@@ -849,7 +864,11 @@ describe('Item #530 Pillars 1–3 Regression Suite (T-530-01 .. T-530-13)', () =
       expect(evalRes.status).toBe('invalid')
       expect(evalRes.nonResumeExchangeKind).toBeTruthy()
 
-      const recon = analyzeHistoryMessagesForReconcile('boss', { messages: [msg] }, '999999')
+      const recon = analyzeHistoryMessagesForReconcile(
+        'boss',
+        { complete: true, historyComplete: true, messages: [msg] },
+        '999999'
+      )
       expect(recon.pendingResumeAccept).toBe(false)
       expect(recon.hasPendingAttachment).toBe(false)
       expect(recon.pendingResumeAcceptState).toBe('invalid')

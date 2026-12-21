@@ -481,7 +481,7 @@ async function runEbs06(): Promise<BeisenEvalCaseResult> {
     )
     let fetchCalls = 0
     const service = new BeisenWorkflowService({
-      configStore: new ConfigStore({ hrWorkspace: path.join(dir, 'wb') }),
+      configStore: new ConfigStore({ hrWorkspace: path.join(dir, 'wb'), platformStateRoot: path.join(dir, 'state') }),
       envFilePath: envPath,
       envOverride: {},
       fetchImpl: (async (input: string | URL | Request) => {
@@ -538,7 +538,7 @@ async function runEbs07(): Promise<BeisenEvalCaseResult> {
     )
     let fetchCalls = 0
     const service = new BeisenWorkflowService({
-      configStore: new ConfigStore({ hrWorkspace: path.join(dir, 'wb') }),
+      configStore: new ConfigStore({ hrWorkspace: path.join(dir, 'wb'), platformStateRoot: path.join(dir, 'state') }),
       envFilePath: envPath,
       envOverride: {},
       fetchImpl: (async (input: string | URL | Request) => {
@@ -723,7 +723,7 @@ async function runEbs08(): Promise<BeisenEvalCaseResult> {
 async function runEbs09(): Promise<BeisenEvalCaseResult> {
   const started = Date.now()
   return withTempDir(async (dir) => {
-    const host = createRecruitingHostPlugin({ hrWorkspace: path.join(dir, 'wb') })
+    const host = createRecruitingHostPlugin({ hrWorkspace: path.join(dir, 'wb'), platformStateRoot: path.join(dir, 'state') })
     try {
       const registered = buildRecruitingDshToolSpecs(host, createFallbackDshToolsModule().ToolArgsError)
         .map((t) => t.name)

@@ -424,6 +424,8 @@ export interface ChannelSessionStatus {
   lockMode?: ChannelLockMode
   /** Monotonically increasing per-slot snapshot version to prevent out-of-order UI rollbacks. */
   statusVersion?: number
+  /** Unique host process/coordinator instance ID so client resets version watermarks after host restart. */
+  serverInstanceId?: string
   updatedAt: string
 }
 
@@ -482,7 +484,10 @@ export interface AccountSlotBotSummary {
   scopeMode: AccountBotScopeMode
   /** Explicitly separated custom Bot display name vs live executing platform account identity. */
   botDisplayName?: string | null
+  /** Live verified executing account name (`null` when offline/unconfirmed; NEVER falls back to historical name). */
   activeAccountName?: string | null
+  /** Last previously observed account name kept strictly separate from live `activeAccountName`. */
+  lastKnownAccountName?: string | null
   activeAccountId?: string | null
   displayNameMatchesActiveAccount?: boolean | null
 }

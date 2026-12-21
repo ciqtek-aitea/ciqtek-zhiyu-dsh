@@ -1078,7 +1078,9 @@ export function createRecruitingHttpRouter(
               statuses: coordinator.getAllStatuses(),
               slotStatuses: coordinator.getAllSlotStatuses(),
               disabledPlatforms: configStore.getDisabledPlatformsSync(),
-              enabledPlatforms: configStore.getEnabledPlatformsSync()
+              enabledPlatforms: configStore.getEnabledPlatformsSync(),
+              serverInstanceId: coordinator.getServerInstanceId(),
+              snapshotSeq: coordinator.nextSnapshotSeq()
             }
           })
         }
@@ -1489,9 +1491,17 @@ export function createRecruitingHttpRouter(
             !status.workspaceWarning &&
             (Boolean(status.accountId) || Boolean(status.accountName))
           ) {
-            deps.blockerWatcher?.markPlatformRecovered(platform, accountId, {
-              scope: 'session_stop'
-            })
+            const recoveryIncidentId = coordinator.getLastRecoveryIncidentForSync(
+              platform,
+              accountId,
+              status.lastSyncedAt
+            )
+            if (recoveryIncidentId) {
+              deps.blockerWatcher?.markPlatformRecovered(platform, status.slotId ?? accountId, {
+                scope: 'session_stop',
+                incidentId: recoveryIncidentId
+              })
+            }
           }
           return jsonOk({ ok: true, data: status })
         }
@@ -1517,7 +1527,9 @@ export function createRecruitingHttpRouter(
                   ? await coordinator.releaseHumanTakeover(platform, accountId)
                   : await coordinator.switchMode(platform, parsed.mode, accountId)
           if (parsed.mode === 'resume_after_intervention' || parsed.mode === 'ai_running') {
-            deps.blockerWatcher?.markPlatformRecovered(platform, accountId)
+            deps.blockerWatcher?.markPlatformRecovered(platform, status.slotId ?? accountId, {
+              scope: 'stop_only'
+            })
           }
           return jsonOk({ ok: true, data: status })
         }
@@ -1542,7 +1554,9 @@ export function createRecruitingHttpRouter(
             snapshot: parsed.snapshot,
             accountId
           })
-          deps.blockerWatcher?.markPlatformRecovered(platform, accountId)
+          deps.blockerWatcher?.markPlatformRecovered(platform, result.status.slotId ?? accountId, {
+            scope: 'stop_only'
+          })
           return jsonOk({ ok: true, data: result })
         }
 
@@ -1565,7 +1579,9 @@ export function createRecruitingHttpRouter(
             reason: parsed.reason
           })
           if (result.cleared) {
-            deps.blockerWatcher?.markPlatformRecovered(platform, accountId)
+            deps.blockerWatcher?.markPlatformRecovered(platform, accountId, {
+              scope: 'lock_only'
+            })
           }
           return jsonOk({ ok: true, data: result })
         }
