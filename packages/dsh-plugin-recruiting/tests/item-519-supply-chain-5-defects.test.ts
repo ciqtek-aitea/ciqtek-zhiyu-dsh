@@ -540,10 +540,12 @@ describe('Item #519: Supply Chain 5 P0 Defects Regression Suite (T-519-01 .. T-5
       ...process.env,
       RECRUITING_STATE_ROOT: defaultRoot
     })
-    expect(parsedDefault).toEqual({
+    expect(parsedDefault).toMatchObject({
       userId: '768215852',
       sendVerified: true,
-      markReadVerified: true
+      markReadVerified: true,
+      verificationKind: 'dsh_protocol_baseline_allowlist',
+      liveSlotSelfTested: false
     })
 
     // 2. Idempotent protection: existing valid receipt is NEVER overwritten
@@ -596,10 +598,12 @@ describe('Item #519: Supply Chain 5 P0 Defects Regression Suite (T-519-01 .. T-5
       ...process.env,
       RECRUITING_STATE_ROOT: slot2Root
     })
-    expect(parsedSlot2).toEqual({
+    expect(parsedSlot2).toMatchObject({
       userId: '918273645',
       sendVerified: true,
-      markReadVerified: true
+      markReadVerified: true,
+      verificationKind: 'dsh_protocol_baseline_allowlist',
+      liveSlotSelfTested: false
     })
 
     // 4. Fail-closed when chat-mqtt.mjs hash is modified (not in allowlist)
