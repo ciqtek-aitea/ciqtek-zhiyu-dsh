@@ -1,9 +1,10 @@
 import { createHash } from 'node:crypto'
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
+import fsSync from 'node:fs'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { act, createElement } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -1115,6 +1116,13 @@ describe('Item #540: Eval HOME sandbox, Zhilian 401 collision dedup & 0-network 
       const host = createRecruitingHostPlugin({
         hrWorkspace: path.join(dir, 'wb'),
         platformStateRoot: stateRoot,
+        liepinSessionPath: path.join(stateRoot, 'liepin-operations', 'session.json'),
+        platformSessionPaths: {
+          liepin: path.join(stateRoot, 'liepin-operations', 'session.json'),
+          boss: path.join(stateRoot, 'boss-operations', 'session.json'),
+          zhilian: path.join(stateRoot, 'zhilian-operations', 'session.json'),
+          '51job': path.join(stateRoot, '51job-operations', 'session.json')
+        },
         postClearCooldownRangeMs: [600, 600],
         sleep: async () => undefined,
         cliExecutor: async ({ args }) => {
@@ -1231,6 +1239,303 @@ describe('Item #540: Eval HOME sandbox, Zhilian 401 collision dedup & 0-network 
         // Flush timers & microtasks to confirm 0 unhandledRejection events ever fired
         await new Promise((resolve) => setTimeout(resolve, 30))
         expect(unhandledRejections).toEqual([])
+      } finally {
+        host.dispose()
+      }
+    })
+  })
+
+  // -------------------------------------------------------------------------
+  // T-540-08: Dual-repo E2E interop with bundled vendor/recruiting-skills (22ae8356) & DSH Node v24.22.3 smoke
+  // -------------------------------------------------------------------------
+  it('T-540-08: bundled vendor/recruiting-skills account-state.mjs + doctor.mjs interoperate 1:1 with lock-inspector & coordinator (incl. DSH embedded Node smoke)', async () => {
+    const vendorRoot = path.join(PKG_ROOT, 'vendor', 'recruiting-skills')
+    const accountStatePath = path.join(
+      vendorRoot,
+      'packages',
+      'zhilian',
+      'scripts',
+      'account-state.mjs'
+    )
+    const zhilianCliPath = path.join(
+      vendorRoot,
+      'packages',
+      'zhilian',
+      'bin',
+      'recruit-zhilian.mjs'
+    )
+    expect(fsSync.existsSync(accountStatePath)).toBe(true)
+    expect(fsSync.existsSync(zhilianCliPath)).toBe(true)
+
+    const accountState = (await import(pathToFileURL(accountStatePath).href)) as {
+      COLLISION_401_WINDOW_MS: number
+      fingerprintDeviceId: (deviceId: string) => string | null
+      resolveZhilianAccountIdFallback: (opts: Record<string, unknown>) => string | null
+      recordZhilian401Kick: (opts: Record<string, unknown>) => Promise<{
+        count24h: number
+        deduplicated: boolean
+        warning: { code: string; count24h: number } | null
+        record: {
+          at: number
+          lastSeenAt: number
+          repeatCount: number
+          accountId: string | null
+          sessionFileSha256: string | null
+          deviceIdHash: string | null
+        } | null
+      }>
+      recordZhilianAccountDeviceHistory: (opts: Record<string, unknown>) => Promise<unknown>
+      acknowledgeZhilianCollisionWarning: (opts: Record<string, unknown>) => Promise<{
+        acknowledged: boolean
+        collisionAcknowledgedAt: string | null
+        count24h: number
+      }>
+      inspectZhilianCollisionDiagnostics: (opts: Record<string, unknown>) => {
+        kicks401In24h: number
+        knownAccountIds: string[]
+        warnings: Array<{ code: string }>
+        collisionAcknowledgedAt?: string
+      }
+    }
+
+    await withTempDir(async (dir) => {
+      const stateRoot = path.join(dir, 'state')
+      const workspaceDir = path.join(dir, 'wb')
+      let clockMs = Date.parse('2026-12-21T10:00:00.000Z')
+
+      const host = createRecruitingHostPlugin({
+        hrWorkspace: workspaceDir,
+        platformStateRoot: stateRoot,
+        sleep: async () => undefined,
+        cliExecutor: async () => ({ exitCode: 0, stdout: '{}', stderr: '' })
+      })
+      ;(host.coordinator as unknown as { now: () => number }).now = () => clockMs
+
+      try {
+        const slotDir = host.coordinator.getSlotStateDir('zhilian:default')
+        const sessionFile = path.join(slotDir, 'session.json')
+        await writeJson(sessionFile, { cookies: [{ name: 'at', value: 'broken-session-1' }] })
+        const sha1 = await sha256File(sessionFile)
+        const deviceId = 'device-mac-hr-01'
+        const expectedDevHash = accountState.fingerprintDeviceId(deviceId)
+        expect(expectedDevHash).toMatch(/^[0-9a-f]{16}$/)
+
+        // Seed identity-ttl.json so resolveZhilianAccountIdFallback recovers accountId when CLI omits it
+        await writeJson(path.join(slotDir, 'identity-ttl.json'), {
+          accountId: '99887766',
+          sessionFileSha256: sha1,
+          verifiedAt: clockMs - 30_000
+        })
+        expect(
+          accountState.resolveZhilianAccountIdFallback({
+            root: slotDir,
+            sessionFileSha256: sha1
+          })
+        ).toBe('99887766')
+
+        // 1. Same broken sessionFileSha256 hitting 401 4 times -> deduped to count=1 in BOTH repos
+        for (let i = 0; i < 4; i += 1) {
+          clockMs += 10_000
+          const r = await accountState.recordZhilian401Kick({
+            root: slotDir,
+            endpoint: 'resume/detail',
+            sessionFile,
+            deviceId,
+            nowMs: clockMs
+          })
+          expect(r.count24h).toBe(1)
+          expect(r.deduplicated).toBe(i > 0)
+          expect(r.warning).toBeNull()
+          expect(r.record?.repeatCount).toBe(i + 1)
+          expect(r.record?.accountId).toBe('99887766')
+          expect(r.record?.sessionFileSha256).toBe(sha1)
+          expect(r.record?.deviceIdHash).toBe(expectedDevHash)
+        }
+        const dshDedup = await inspectZhilianHealthSignals(slotDir, { now: () => clockMs })
+        expect(dshDedup.collision401Count24h).toBe(1)
+        expect(dshDedup.multiDeviceCollision).toBeNull()
+
+        // 2. Two more distinct session hashes -> count=3 triggers MULTI_DEVICE_COLLISION_SUSPECTED in BOTH repos
+        await writeJson(sessionFile, { cookies: [{ name: 'at', value: 'broken-session-2' }] })
+        clockMs += 10_000
+        const r2 = await accountState.recordZhilian401Kick({
+          root: slotDir,
+          endpoint: 'search',
+          sessionFile,
+          deviceId,
+          nowMs: clockMs
+        })
+        expect(r2.count24h).toBe(2)
+
+        await writeJson(sessionFile, { cookies: [{ name: 'at', value: 'broken-session-3' }] })
+        clockMs += 10_000
+        const r3 = await accountState.recordZhilian401Kick({
+          root: slotDir,
+          endpoint: 'whoami',
+          sessionFile,
+          deviceId,
+          nowMs: clockMs
+        })
+        expect(r3.count24h).toBe(3)
+        expect(r3.warning?.code).toBe(MULTI_DEVICE_COLLISION_SUSPECTED_CODE)
+
+        await host.coordinator.refreshResidualLockWarnings({ platforms: ['zhilian'], force: true })
+        expect(host.coordinator.getStatus('zhilian:default').workspaceWarning?.code).toBe(
+          MULTI_DEVICE_COLLISION_SUSPECTED_CODE
+        )
+
+        // 3. Bidirectional ack Direction A: DSH coordinator.acknowledgeCollisionWarning -> Track B & doctor
+        clockMs += 60_000
+        const dshAck = await host.coordinator.acknowledgeCollisionWarning('zhilian')
+        expect(dshAck.acknowledged).toBe(true)
+        expect(dshAck.status.workspaceWarning).toBeNull()
+
+        const rsDiagAfterDshAck = accountState.inspectZhilianCollisionDiagnostics({
+          root: slotDir,
+          nowMs: clockMs
+        })
+        expect(rsDiagAfterDshAck.kicks401In24h).toBe(0)
+        expect(
+          rsDiagAfterDshAck.warnings.some((w) => w.code === MULTI_DEVICE_COLLISION_SUSPECTED_CODE)
+        ).toBe(false)
+        expect(rsDiagAfterDshAck.collisionAcknowledgedAt).toBe(dshAck.collisionAcknowledgedAt)
+
+        // Re-hitting an ALREADY-acknowledged session hash keeps `at <= ackMs` -> BOTH repos stay count=0
+        clockMs += 15_000
+        const repeatOld = await accountState.recordZhilian401Kick({
+          root: slotDir,
+          endpoint: 'whoami',
+          sessionFileSha256: sha1,
+          deviceId,
+          nowMs: clockMs
+        })
+        expect(repeatOld.deduplicated).toBe(true)
+        expect(repeatOld.count24h).toBe(0)
+        await accountState.recordZhilianAccountDeviceHistory({
+          root: slotDir,
+          accountId: '99887766',
+          deviceId,
+          nowMs: clockMs
+        })
+        const dshAfterRepeatOld = await inspectZhilianHealthSignals(slotDir, {
+          now: () => clockMs
+        })
+        expect(dshAfterRepeatOld.collision401Count24h).toBe(0)
+        expect(dshAfterRepeatOld.multiDeviceCollision).toBeNull()
+
+        // Track B `doctor` CLI surfaces data.diagnostics.collisionAcknowledgedAt
+        await fs.mkdir(workspaceDir, { recursive: true })
+        const doctorProc = spawnSync(
+          process.execPath,
+          [zhilianCliPath, 'doctor', '--workspace', workspaceDir],
+          {
+            env: { ...process.env, RECRUITING_STATE_ROOT: slotDir },
+            encoding: 'utf8',
+            timeout: 15_000
+          }
+        )
+        const doctorOut = JSON.parse((doctorProc.stdout || '').trim()) as {
+          data?: { diagnostics?: { kicks401In24h?: number; collisionAcknowledgedAt?: string } }
+        }
+        expect(doctorOut.data?.diagnostics?.kicks401In24h).toBe(0)
+        expect(doctorOut.data?.diagnostics?.collisionAcknowledgedAt).toBe(
+          dshAck.collisionAcknowledgedAt
+        )
+
+        // 4. Bidirectional ack Direction B: 3 fresh distinct hashes -> re-alert -> Track B ack clears DSH
+        for (const tag of ['fresh-4', 'fresh-5', 'fresh-6']) {
+          clockMs += 10_000
+          await writeJson(sessionFile, { cookies: [{ name: 'at', value: tag }] })
+          await accountState.recordZhilian401Kick({
+            root: slotDir,
+            endpoint: 'search',
+            sessionFile,
+            deviceId,
+            nowMs: clockMs
+          })
+        }
+        const dshReAlert = await inspectZhilianHealthSignals(slotDir, { now: () => clockMs })
+        expect(dshReAlert.collision401Count24h).toBe(3)
+        expect(dshReAlert.multiDeviceCollision?.code).toBe(MULTI_DEVICE_COLLISION_SUSPECTED_CODE)
+
+        clockMs += 30_000
+        const rsAck = await accountState.acknowledgeZhilianCollisionWarning({
+          root: slotDir,
+          nowMs: clockMs
+        })
+        expect(rsAck.acknowledged).toBe(true)
+        expect(rsAck.count24h).toBe(0)
+
+        const dshAfterRsAck = await inspectZhilianHealthSignals(slotDir, { now: () => clockMs })
+        expect(dshAfterRsAck.collision401Count24h).toBe(0)
+        expect(dshAfterRsAck.multiDeviceCollision).toBeNull()
+
+        // Numeric ms collisionAcknowledgedAt compatibility
+        const rawDiagDoc = JSON.parse(
+          await fs.readFile(path.join(slotDir, 'account-diagnostics.json'), 'utf8')
+        ) as Record<string, unknown>
+        await writeJson(path.join(slotDir, 'account-diagnostics.json'), {
+          ...rawDiagDoc,
+          collisionAcknowledgedAt: clockMs
+        })
+        const dshAfterNumericAck = await inspectZhilianHealthSignals(slotDir, {
+          now: () => clockMs + 5_000
+        })
+        expect(dshAfterNumericAck.collision401Count24h).toBe(0)
+        expect(dshAfterNumericAck.multiDeviceCollision).toBeNull()
+
+        // 5. DSH embedded Node (v24.22.3 when present) 4-platform & account-state.mjs smoke check
+        const dshNodeCandidates = [
+          '/Applications/DeepSeek Harness.app/Contents/Resources/runtime/primary-runtime/dependencies/node/bin/node',
+          path.join(
+            process.env.DSH_VITEST_ORIGINAL_HOME || os.homedir(),
+            '.dsh',
+            'dsh-runtimes',
+            'dsh-primary-runtime',
+            'dependencies',
+            'node',
+            'bin',
+            'node'
+          )
+        ]
+        const smokeNodeBin = dshNodeCandidates.find((p) => fsSync.existsSync(p)) ?? process.execPath
+        for (const p of ['liepin', 'boss', 'zhilian', '51job'] as const) {
+          const entry = path.join(vendorRoot, 'packages', p, 'bin', `recruit-${p}.mjs`)
+          const helpOut = execFileSync(smokeNodeBin, [entry, '--help'], {
+            cwd: vendorRoot,
+            encoding: 'utf8',
+            timeout: 15_000
+          })
+          expect(helpOut.length).toBeGreaterThan(20)
+        }
+        const smokeInteropOut = execFileSync(
+          smokeNodeBin,
+          [
+            '--input-type=module',
+            '-e',
+            `import { pathToFileURL } from 'node:url';
+             const m = await import(pathToFileURL(process.env.SMOKE_ACCT_STATE).href);
+             const r = await m.acknowledgeZhilianCollisionWarning({ root: process.env.SMOKE_SLOT_DIR, nowMs: ${clockMs + 10_000} });
+             console.log(JSON.stringify({ nodeVersion: process.version, acknowledged: r.acknowledged, count24h: r.count24h }));`
+          ],
+          {
+            env: {
+              ...process.env,
+              SMOKE_ACCT_STATE: accountStatePath,
+              SMOKE_SLOT_DIR: slotDir
+            },
+            encoding: 'utf8',
+            timeout: 15_000
+          }
+        )
+        const smokeParsed = JSON.parse(smokeInteropOut.trim()) as {
+          nodeVersion: string
+          acknowledged: boolean
+          count24h: number
+        }
+        expect(smokeParsed.acknowledged).toBe(true)
+        expect(smokeParsed.count24h).toBe(0)
+        expect(smokeParsed.nodeVersion.startsWith('v24.')).toBe(true)
       } finally {
         host.dispose()
       }

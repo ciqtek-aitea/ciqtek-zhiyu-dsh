@@ -1563,19 +1563,47 @@ function is401KickRecord(obj: Record<string, unknown>): boolean {
   )
 }
 
-function extractSessionFileSha256(obj: Record<string, unknown>): string | null {
-  const direct = obj.sessionFileSha256
-  if (typeof direct === 'string' && direct.trim()) {
-    return direct.trim().toLowerCase()
+const MAX_COLLISION_TIMESTAMP_MS = 8_640_000_000_000_000
+const SHA256_HEX64_RE = /^[0-9a-f]{64}$/
+
+function parseCollisionTimestampMs(raw: unknown): number | null {
+  if (
+    typeof raw === 'number' &&
+    Number.isFinite(raw) &&
+    raw > 0 &&
+    raw <= MAX_COLLISION_TIMESTAMP_MS
+  ) {
+    return Math.floor(raw)
   }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim()
+    if (!trimmed) return null
+    if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+      const n = Number(trimmed)
+      return Number.isFinite(n) && n > 0 && n <= MAX_COLLISION_TIMESTAMP_MS ? Math.floor(n) : null
+    }
+    const parsed = Date.parse(trimmed)
+    return Number.isFinite(parsed) && parsed > 0 && parsed <= MAX_COLLISION_TIMESTAMP_MS
+      ? parsed
+      : null
+  }
+  return null
+}
+
+function normalizeSafeSha256(value: unknown): string | null {
+  if (typeof value !== 'string') return null
+  const trimmed = value.trim().toLowerCase()
+  return SHA256_HEX64_RE.test(trimmed) ? trimmed : null
+}
+
+function extractSessionFileSha256(obj: Record<string, unknown>): string | null {
+  const direct = normalizeSafeSha256(obj.sessionFileSha256)
+  if (direct) return direct
   const details =
     obj.details && typeof obj.details === 'object' && !Array.isArray(obj.details)
       ? (obj.details as Record<string, unknown>)
       : null
-  if (details && typeof details.sessionFileSha256 === 'string' && details.sessionFileSha256.trim()) {
-    return details.sessionFileSha256.trim().toLowerCase()
-  }
-  return null
+  return details ? normalizeSafeSha256(details.sessionFileSha256) : null
 }
 
 function parseTimestampMsFromStopRecord(
@@ -1583,7 +1611,6 @@ function parseTimestampMsFromStopRecord(
   fallbackMtimeMs?: number
 ): number | null {
   const candidates = [
-    obj.lastSeenAt,
     obj.occurredAt,
     obj.stoppedAt,
     obj.createdAt,
@@ -1593,13 +1620,8 @@ function parseTimestampMsFromStopRecord(
     obj.archivedAt
   ]
   for (const raw of candidates) {
-    if (typeof raw === 'number' && Number.isFinite(raw) && raw > 1_000_000_000_000) {
-      return raw
-    }
-    if (typeof raw === 'string' && raw.trim()) {
-      const parsed = Date.parse(raw.trim())
-      if (Number.isFinite(parsed)) return parsed
-    }
+    const parsed = parseCollisionTimestampMs(raw)
+    if (parsed !== null) return parsed
   }
   return typeof fallbackMtimeMs === 'number' && Number.isFinite(fallbackMtimeMs)
     ? fallbackMtimeMs
@@ -1650,9 +1672,9 @@ export async function inspectZhilianHealthSignals(
     const dStat = await fs.lstat(diagnosticsFile)
     if (!dStat.isSymbolicLink() && dStat.isFile()) {
       diagObj = await readJsonSafe(diagnosticsFile)
-      if (diagObj && typeof diagObj.collisionAcknowledgedAt === 'string') {
-        const parsedAck = Date.parse(diagObj.collisionAcknowledgedAt.trim())
-        if (Number.isFinite(parsedAck) && parsedAck > 0) {
+      if (diagObj && diagObj.collisionAcknowledgedAt !== undefined) {
+        const parsedAck = parseCollisionTimestampMs(diagObj.collisionAcknowledgedAt)
+        if (parsedAck !== null) {
           ackMs = parsedAck
         }
       }

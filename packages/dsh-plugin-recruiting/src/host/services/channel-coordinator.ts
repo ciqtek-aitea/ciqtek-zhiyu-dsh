@@ -5731,12 +5731,16 @@ export class ChannelSessionCoordinator {
       )
     }
 
-    const existing = (await readJsonObjectOrNull(diagnosticsPath)) ?? {}
+    const existing = await readJsonObjectOrNull(diagnosticsPath)
     const collisionAcknowledgedAt = new Date(this.now()).toISOString()
-    const nextDiagnostics: Record<string, unknown> = {
-      ...existing,
-      collisionAcknowledgedAt
-    }
+    const nextDiagnostics: Record<string, unknown> = existing
+      ? { ...existing, collisionAcknowledgedAt }
+      : {
+          version: 1,
+          kicks401: [],
+          accountHistory: {},
+          collisionAcknowledgedAt
+        }
 
     const safeBeforeWrite = await assertNoSymlinkPathChain([slotDir], diagnosticsPath)
     if (!safeBeforeWrite) {
