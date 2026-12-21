@@ -699,6 +699,7 @@ export async function runItem501GoldenEvalSuite(): Promise<Item501GoldenEvalRepo
         withTempDir(async (dir) => {
           const host = createRecruitingHostPlugin({
             hrWorkspace: dir,
+            platformStateRoot: path.join(dir, 'state'),
             secretStoreOptions: { mode: 'memory' },
             cliExecutor: async () => ({ exitCode: 0, stdout: '{"ok":true,"data":{}}', stderr: '' })
           })

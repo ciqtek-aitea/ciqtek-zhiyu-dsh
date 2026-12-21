@@ -99,6 +99,7 @@ export async function runItem294GoldenEvalSuite(): Promise<Item294GoldenEvalRepo
         await writeJson(botsJsonPath, makeFleetBotsDoc())
         const host = createRecruitingHostPlugin({
           hrWorkspace: dir,
+          platformStateRoot: path.join(dir, 'state'),
           botVisibilityOptions: { botsJsonPath },
           blockerWatcherOptions: { ticketPollIntervalMs: 0, platformPollIntervalMs: 0 },
           incidentReporterOptions: { pollIntervalMs: 0 }
@@ -182,6 +183,7 @@ export async function runItem294GoldenEvalSuite(): Promise<Item294GoldenEvalRepo
         await writeJson(botsJsonPath, makeFleetBotsDoc())
         const host = createRecruitingHostPlugin({
           hrWorkspace: dir,
+          platformStateRoot: path.join(dir, 'state'),
           botVisibilityOptions: { botsJsonPath },
           blockerWatcherOptions: { ticketPollIntervalMs: 0, platformPollIntervalMs: 0 },
           incidentReporterOptions: { pollIntervalMs: 0 }

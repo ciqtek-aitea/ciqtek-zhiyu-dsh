@@ -1036,6 +1036,16 @@ export function isPersistentWhoamiTransportFailure(
   return false
 }
 
+function isPostClearCooldownError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false
+  const code = (err as { code?: unknown }).code
+  if (typeof code === 'string' && code.trim().toUpperCase() === 'POST_CLEAR_COOLDOWN_ACTIVE') {
+    return true
+  }
+  const msg = err instanceof Error ? err.message : ''
+  return /\bPOST_CLEAR_COOLDOWN_ACTIVE\b/.test(msg)
+}
+
 function isTransientWhoamiFailure(res: CliExecutionResult<LiepinWhoamiData>): boolean {
   if (res.ok || res.signal.isRiskBlocked || res.signal.isAuthLost) return false
   // Do NOT blindly retry persistent DNS/timeout/proxy/TLS/refused failures after 800ms
@@ -2874,6 +2884,53 @@ export class ChannelSessionCoordinator {
     await this.waitForHandoverCooldown(slotKey)
   }
 
+  private buildPostClearCooldownWhoamiResult(
+    slotKey: ChannelSlotKey,
+    err?: unknown
+  ): CliExecutionResult<LiepinWhoamiData> {
+    const remaining = this.getPostClearCooldownRemainingMs(slotKey)
+    const errDetails =
+      err && typeof err === 'object' && 'details' in err
+        ? ((err as { details?: Record<string, unknown> }).details ?? null)
+        : null
+    const untilMs = this.slotPostClearCooldownUntil.get(slotKey)
+    const postClearCooldownUntil =
+      (typeof errDetails?.postClearCooldownUntil === 'string' &&
+        errDetails.postClearCooldownUntil.trim()) ||
+      (untilMs ? new Date(untilMs).toISOString() : null)
+    const message =
+      err instanceof Error && err.message
+        ? err.message
+        : `风险暂停刚解除，正处于静默冷静期${postClearCooldownUntil ? `（至 ${postClearCooldownUntil}）` : ''}，为防止解封后立即探活撞墙，已跳过本次自动探活。`
+    return {
+      ok: false,
+      exitCode: 3,
+      category: 'workspace_or_config',
+      data: null,
+      errorCode: 'POST_CLEAR_COOLDOWN_ACTIVE',
+      errorMessage: message,
+      errorMeta: {
+        ...(postClearCooldownUntil ? { cooldownUntil: postClearCooldownUntil } : {}),
+        ...(remaining > 0 ? { elapsedMs: remaining } : {})
+      },
+      rawStdout: '',
+      rawStderr: message,
+      signal: {
+        exitCode: 3,
+        category: 'workspace_or_config',
+        kind: 'workspace_or_config',
+        code: 'POST_CLEAR_COOLDOWN_ACTIVE',
+        chineseReason: message,
+        remediation: '请等待静默冷静期结束后再发起探活或恢复操作。',
+        isRiskBlocked: false,
+        isAuthLost: false,
+        retryable: false
+      },
+      durationMs: 0,
+      subcommand: 'whoami'
+    }
+  }
+
   /**
    * Safe background probe helper: while a slot is locked (`ai_running` / active CLI execution) or
    * inside post-clear cooldown, immediately returns cached status without spawning `whoami`/`quota`.
@@ -2889,7 +2946,15 @@ export class ChannelSessionCoordinator {
     }
     const client = this.protocolClients.get(slotKey)
     if (!client?.whoami) return cached
-    const res = await this.runCoalescedWhoamiProbe(slotKey, platform, client)
+    let res: CliExecutionResult<LiepinWhoamiData>
+    try {
+      res = await this.runCoalescedWhoamiProbe(slotKey, platform, client)
+    } catch {
+      return this.getStatus(slotKey)
+    }
+    if (res.errorCode === 'POST_CLEAR_COOLDOWN_ACTIVE') {
+      return this.getStatus(slotKey)
+    }
     if (res.ok) {
       const identity = extractWhoamiIdentity(res.data ?? {})
       const label = platformDisplayName(platform)
@@ -2924,33 +2989,58 @@ export class ChannelSessionCoordinator {
     client: ChannelProtocolClient,
     probeOptions?: { internalRecoveryProbe?: boolean; probeSessionStop?: boolean }
   ): Promise<CliExecutionResult<LiepinWhoamiData>> {
+    if (this.getPostClearCooldownRemainingMs(slotKey) > 0) {
+      return Promise.resolve(this.buildPostClearCooldownWhoamiResult(slotKey))
+    }
+
     const existing = this.inFlightWhoamiProbe.get(slotKey)
     if (existing) return existing
 
-    const invokeWhoami = () => (probeOptions ? client.whoami(probeOptions) : client.whoami())
+    const invokeWhoamiSafe = async (): Promise<CliExecutionResult<LiepinWhoamiData>> => {
+      if (this.getPostClearCooldownRemainingMs(slotKey) > 0) {
+        return this.buildPostClearCooldownWhoamiResult(slotKey)
+      }
+      try {
+        return await (probeOptions ? client.whoami(probeOptions) : client.whoami())
+      } catch (err) {
+        if (isPostClearCooldownError(err)) {
+          return this.buildPostClearCooldownWhoamiResult(slotKey, err)
+        }
+        throw err
+      }
+    }
+
+    const inFlightBox: { ref?: Promise<CliExecutionResult<LiepinWhoamiData>> } = {}
     const probePromise = (async (): Promise<CliExecutionResult<LiepinWhoamiData>> => {
-      let whoamiRes = await invokeWhoami()
-      if (!whoamiRes.ok && isTransientWhoamiFailure(whoamiRes)) {
-        await this.sleepFn(this.whoamiRetryDelayMs)
-        whoamiRes = await invokeWhoami()
+      try {
+        let whoamiRes = await invokeWhoamiSafe()
+        if (
+          !whoamiRes.ok &&
+          whoamiRes.errorCode !== 'POST_CLEAR_COOLDOWN_ACTIVE' &&
+          isTransientWhoamiFailure(whoamiRes)
+        ) {
+          await this.sleepFn(this.whoamiRetryDelayMs)
+          whoamiRes = await invokeWhoamiSafe()
+        }
+        if (whoamiRes.ok) {
+          this.lastWhoamiTransportFailureAt.delete(slotKey)
+        } else if (
+          whoamiRes.errorCode !== 'POST_CLEAR_COOLDOWN_ACTIVE' &&
+          (isPersistentWhoamiTransportFailure(whoamiRes) ||
+            isTransportErrorCodeOrMeta(whoamiRes.errorCode || whoamiRes.signal.code, whoamiRes.errorMeta))
+        ) {
+          this.recordWhoamiTransportFailure(slotKey, platform, whoamiRes)
+        }
+        return whoamiRes
+      } finally {
+        if (inFlightBox.ref && this.inFlightWhoamiProbe.get(slotKey) === inFlightBox.ref) {
+          this.inFlightWhoamiProbe.delete(slotKey)
+        }
       }
-      if (whoamiRes.ok) {
-        this.lastWhoamiTransportFailureAt.delete(slotKey)
-      } else if (
-        isPersistentWhoamiTransportFailure(whoamiRes) ||
-        isTransportErrorCodeOrMeta(whoamiRes.errorCode || whoamiRes.signal.code, whoamiRes.errorMeta)
-      ) {
-        this.recordWhoamiTransportFailure(slotKey, platform, whoamiRes)
-      }
-      return whoamiRes
     })()
 
+    inFlightBox.ref = probePromise
     this.inFlightWhoamiProbe.set(slotKey, probePromise)
-    void probePromise.finally(() => {
-      if (this.inFlightWhoamiProbe.get(slotKey) === probePromise) {
-        this.inFlightWhoamiProbe.delete(slotKey)
-      }
-    })
     return probePromise
   }
 
@@ -2989,7 +3079,7 @@ export class ChannelSessionCoordinator {
         const whoamiRes = await this.runCoalescedWhoamiProbe(slotKey, platform, client).catch(
           () => null
         )
-        if (!whoamiRes) return
+        if (!whoamiRes || whoamiRes.errorCode === 'POST_CLEAR_COOLDOWN_ACTIVE') return
 
         // Re-check latest state so async probe NEVER overwrites an active AI lock or manual sync
         const latest = this.getStatus(slotKey)
@@ -4184,6 +4274,20 @@ export class ChannelSessionCoordinator {
     ).catch(() => null)
     const hadSessionExpiryStop = Boolean(preSyncStopInspection?.isSessionExpiryOnly)
 
+    // Item #540: During post-clear silent cooldown, persist local cookies ONLY (0 CLI / 0 network probes)
+    // before calling ensure*WorkspaceReady / doctor / whoami so cooldown never throws or fires probes.
+    if (this.getPostClearCooldownRemainingMs(slotKey) > 0) {
+      const syncedAt = await this.performOneWayBrowserSync(slotKey, directSnapshot)
+      const until = this.slotPostClearCooldownUntil.get(slotKey)
+      return this.transition(slotKey, {
+        state: 'human_gui',
+        lastSyncedAt: syncedAt,
+        postClearCooldownUntil: until ? new Date(until).toISOString() : null,
+        officialViewLocked: false,
+        protocolAllowed: false
+      })
+    }
+
     let wsReady: EnsureLiepinWorkspaceResult | null = null
     if (platform === 'liepin') {
       wsReady = await this.ensureLiepinWorkspaceReady(slotWorkspace ?? undefined, {
@@ -4356,6 +4460,20 @@ export class ChannelSessionCoordinator {
       client,
       recoveryProbeOptions
     )
+    if (whoamiRes.errorCode === 'POST_CLEAR_COOLDOWN_ACTIVE') {
+      const untilMs = this.slotPostClearCooldownUntil.get(slotKey)
+      const untilIso =
+        (typeof whoamiRes.errorMeta?.cooldownUntil === 'string' &&
+          whoamiRes.errorMeta.cooldownUntil) ||
+        (untilMs ? new Date(untilMs).toISOString() : null)
+      return this.transition(slotKey, {
+        state: 'human_gui',
+        lastSyncedAt: syncedAt,
+        postClearCooldownUntil: untilIso,
+        officialViewLocked: false,
+        protocolAllowed: false
+      })
+    }
     const isStopBlockedWhoami =
       !whoamiRes.ok &&
       hadSessionExpiryStop &&
@@ -4380,6 +4498,20 @@ export class ChannelSessionCoordinator {
       } catch {
         // If staging failed, keep original whoamiRes untouched
       }
+    }
+    if (whoamiRes.errorCode === 'POST_CLEAR_COOLDOWN_ACTIVE') {
+      const untilMs = this.slotPostClearCooldownUntil.get(slotKey)
+      const untilIso =
+        (typeof whoamiRes.errorMeta?.cooldownUntil === 'string' &&
+          whoamiRes.errorMeta.cooldownUntil) ||
+        (untilMs ? new Date(untilMs).toISOString() : null)
+      return this.transition(slotKey, {
+        state: 'human_gui',
+        lastSyncedAt: syncedAt,
+        postClearCooldownUntil: untilIso,
+        officialViewLocked: false,
+        protocolAllowed: false
+      })
     }
     if (whoamiRes.ok) {
       if (stagedStopRawBytes && stagedStopFilePath && !stagedStopRestoredOnFailure) {
@@ -5504,6 +5636,144 @@ export class ChannelSessionCoordinator {
   }
 
   /**
+   * Item #540: Strictly 0-network local acknowledgment of a multi-device 401 collision warning.
+   * Atomically updates `<slotStateRoot>/account-diagnostics.json` (0600, preserving all existing
+   * `accountHistory` / `kicks401` fields) with `collisionAcknowledgedAt`, then refreshes residual
+   * health warnings and monotonically bumps `statusVersion`.
+   */
+  async acknowledgeCollisionWarning(
+    target: ChannelTarget,
+    slotKeyOrOptions?: string | { accountId?: string; slotKey?: string }
+  ): Promise<{
+    acknowledged: boolean
+    collisionAcknowledgedAt: string
+    platform: PlatformId
+    accountId: string
+    slotKey: ChannelSlotKey
+    diagnosticsPath: string
+    status: ChannelSessionStatus
+  }> {
+    let resolvedTarget: ChannelTarget = target
+    let resolvedAccountId: string | undefined
+
+    if (typeof slotKeyOrOptions === 'string' && slotKeyOrOptions.trim()) {
+      const trimmed = slotKeyOrOptions.trim()
+      if (trimmed.includes(':')) {
+        const parsedSlot = parseChannelSlotKey(trimmed)
+        if (!parsedSlot) {
+          throw createCodedError('INVALID_SLOT_KEY', `无效的渠道槽位标识：${trimmed}`)
+        }
+        if (typeof target === 'string' && !target.includes(':') && parsedSlot.platform !== target) {
+          throw createCodedError(
+            'INVALID_SLOT_KEY',
+            `槽位 ${trimmed} 与目标平台 ${target} 不匹配`
+          )
+        }
+        resolvedTarget = parsedSlot.platform
+        resolvedAccountId = parsedSlot.accountId
+      } else {
+        resolvedAccountId = trimmed
+      }
+    } else if (slotKeyOrOptions && typeof slotKeyOrOptions === 'object') {
+      const rawSlotKey =
+        typeof slotKeyOrOptions.slotKey === 'string' ? slotKeyOrOptions.slotKey.trim() : ''
+      const rawAccountId =
+        typeof slotKeyOrOptions.accountId === 'string' ? slotKeyOrOptions.accountId.trim() : ''
+      if (rawSlotKey) {
+        if (rawSlotKey.includes(':')) {
+          const parsedSlot = parseChannelSlotKey(rawSlotKey)
+          if (!parsedSlot) {
+            throw createCodedError('INVALID_SLOT_KEY', `无效的渠道槽位标识：${rawSlotKey}`)
+          }
+          if (typeof target === 'string' && !target.includes(':') && parsedSlot.platform !== target) {
+            throw createCodedError(
+              'INVALID_SLOT_KEY',
+              `槽位 ${rawSlotKey} 与目标平台 ${target} 不匹配`
+            )
+          }
+          resolvedTarget = parsedSlot.platform
+          resolvedAccountId = parsedSlot.accountId
+        } else {
+          resolvedAccountId = rawSlotKey
+        }
+      } else if (rawAccountId) {
+        resolvedAccountId = rawAccountId
+      }
+    }
+
+    const { platform, slotId, slotKey } = this.resolveSlotTarget(resolvedTarget, resolvedAccountId)
+    this.assertPlatformEnabled(platform)
+
+    const slotDir = this.getSlotStateDir(slotKey)
+    const diagnosticsPath = path.join(slotDir, 'account-diagnostics.json')
+
+    if (platform !== 'zhilian') {
+      let hasDiagnosticsFile = false
+      try {
+        const st = await fs.lstat(diagnosticsPath)
+        hasDiagnosticsFile = !st.isSymbolicLink() && st.isFile()
+      } catch {
+        hasDiagnosticsFile = false
+      }
+      if (!hasDiagnosticsFile) {
+        throw createCodedError(
+          'COLLISION_ACKNOWLEDGE_UNSUPPORTED',
+          `平台 ${platform} 当前不支持碰撞诊断消警操作。`
+        )
+      }
+    }
+
+    const safeBeforeRead = await assertNoSymlinkPathChain([slotDir], diagnosticsPath)
+    if (!safeBeforeRead) {
+      throw createCodedError(
+        'COLLISION_DIAGNOSTICS_UNSAFE_PATH',
+        '碰撞诊断文件路径检测到符号链接或非预期文件类型，已拒绝写入。'
+      )
+    }
+
+    const existing = (await readJsonObjectOrNull(diagnosticsPath)) ?? {}
+    const collisionAcknowledgedAt = new Date(this.now()).toISOString()
+    const nextDiagnostics: Record<string, unknown> = {
+      ...existing,
+      collisionAcknowledgedAt
+    }
+
+    const safeBeforeWrite = await assertNoSymlinkPathChain([slotDir], diagnosticsPath)
+    if (!safeBeforeWrite) {
+      throw createCodedError(
+        'COLLISION_DIAGNOSTICS_UNSAFE_PATH',
+        '碰撞诊断文件写入前路径安全复检失败，已中止。'
+      )
+    }
+
+    await writeJsonFileAtomically0600(diagnosticsPath, nextDiagnostics)
+
+    const versionBefore = this.getStatus(slotKey).statusVersion ?? 0
+    await this.refreshResidualLockWarnings({ platforms: [platform], force: true })
+
+    const afterRefresh = this.getStatus(slotKey)
+    if (afterRefresh.workspaceWarning?.code === MULTI_DEVICE_COLLISION_SUSPECTED_CODE) {
+      const recheck = await inspectZhilianHealthSignals(slotDir, { now: this.now }).catch(() => null)
+      if (!recheck?.multiDeviceCollision) {
+        this.transition(slotKey, { workspaceWarning: null })
+      }
+    }
+    if ((this.getStatus(slotKey).statusVersion ?? 0) <= versionBefore) {
+      this.transition(slotKey, {})
+    }
+
+    return {
+      acknowledged: true,
+      collisionAcknowledgedAt,
+      platform,
+      accountId: slotId,
+      slotKey,
+      diagnosticsPath,
+      status: this.getStatus(slotKey)
+    }
+  }
+
+  /**
    * 0-network, read-only disk refresh of residual dead-PID write locks and unresolved intents
    * across enabled channel slots so `ChannelBrowserTab` always surfaces the reconcile button
    * even after subprocess crashes or cold startup hydration.
@@ -5956,8 +6226,56 @@ export class ChannelSessionCoordinator {
       return { status, archived: archiveRes.archived, archivedPath: archiveRes.archivedPath }
     }
 
+    if (this.getPostClearCooldownRemainingMs(slotKey) > 0) {
+      const untilMs = this.slotPostClearCooldownUntil.get(slotKey)!
+      const postClearCooldownUntil = new Date(untilMs).toISOString()
+      const status = this.transition(slotKey, {
+        state: 'human_gui',
+        postClearCooldownUntil,
+        interventionKind: null,
+        interventionCode: null,
+        interventionReason: null,
+        interventionDetails: null,
+        workspaceWarning: null,
+        officialViewLocked: false,
+        protocolAllowed: false
+      })
+      return {
+        status,
+        archived: archiveRes.archived,
+        archivedPath: archiveRes.archivedPath,
+        postClearCooldownUntil
+      }
+    }
+
     this.lastWhoamiTransportFailureAt.delete(slotKey)
-    const whoamiRes = await client.whoami()
+    let whoamiRes: CliExecutionResult<LiepinWhoamiData>
+    try {
+      whoamiRes = await client.whoami()
+    } catch (err) {
+      if (isPostClearCooldownError(err)) {
+        const untilMs = this.slotPostClearCooldownUntil.get(slotKey)
+        const postClearCooldownUntil = untilMs ? new Date(untilMs).toISOString() : null
+        const status = this.transition(slotKey, {
+          state: 'human_gui',
+          postClearCooldownUntil,
+          interventionKind: null,
+          interventionCode: null,
+          interventionReason: null,
+          interventionDetails: null,
+          workspaceWarning: null,
+          officialViewLocked: false,
+          protocolAllowed: false
+        })
+        return {
+          status,
+          archived: archiveRes.archived,
+          archivedPath: archiveRes.archivedPath,
+          postClearCooldownUntil
+        }
+      }
+      throw err
+    }
     if (whoamiRes.ok) {
       const identity = extractWhoamiIdentity(whoamiRes.data ?? {})
       const defaultLabel = `${label}账号`

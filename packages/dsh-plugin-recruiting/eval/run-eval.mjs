@@ -1,11 +1,187 @@
 #!/usr/bin/env node
+import { createHash } from 'node:crypto'
+import fsSync from 'node:fs'
 import fs from 'node:fs/promises'
+import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { createServer } from 'vite'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const rootDir = path.resolve(__dirname, '..')
+
+export const HOST_SESSION_PLATFORMS = Object.freeze(['boss', 'zhilian', 'liepin', '51job'])
+
+const SANDBOX_ENV_KEYS = Object.freeze([
+  'DSH_EVAL_ORIGINAL_HOME',
+  'DSH_EVAL_SANDBOX_ROOT',
+  'HOME',
+  'USERPROFILE',
+  'XDG_STATE_HOME',
+  'XDG_CONFIG_HOME',
+  'XDG_DATA_HOME',
+  'XDG_CACHE_HOME',
+  'DSH_BEISEN_WEB_STATE_DIR'
+])
+
+/**
+ * Read-only metadata + sha256 snapshot of host platform `session.json` files.
+ * Strictly NEVER logs or prints file contents.
+ */
+export function snapshotHostPlatformSessions(originalHome) {
+  return HOST_SESSION_PLATFORMS.map((platform) => {
+    const sessionPath = path.join(
+      originalHome,
+      '.local',
+      'state',
+      `${platform}-operations`,
+      'session.json'
+    )
+    try {
+      const stat = fsSync.lstatSync(sessionPath)
+      if (!stat.isFile()) {
+        return {
+          platform,
+          path: sessionPath,
+          exists: true,
+          isFile: false,
+          mtimeMs: stat.mtimeMs,
+          size: stat.size,
+          sha256: null
+        }
+      }
+      const buf = fsSync.readFileSync(sessionPath)
+      const sha256 = createHash('sha256').update(buf).digest('hex')
+      return {
+        platform,
+        path: sessionPath,
+        exists: true,
+        isFile: true,
+        mtimeMs: stat.mtimeMs,
+        size: stat.size,
+        sha256
+      }
+    } catch (err) {
+      if (err && typeof err === 'object' && 'code' in err && err.code === 'ENOENT') {
+        return {
+          platform,
+          path: sessionPath,
+          exists: false,
+          isFile: false,
+          mtimeMs: null,
+          size: null,
+          sha256: null
+        }
+      }
+      throw err
+    }
+  })
+}
+
+/**
+ * Asserts 100% zero mutation (existence, mtimeMs, size, sha256) on all 4 host platform session files.
+ */
+export function assertHostPlatformSessionsUnchanged(beforeSnapshots, originalHome) {
+  const afterSnapshots = snapshotHostPlatformSessions(originalHome)
+  const afterByPlatform = new Map(afterSnapshots.map((item) => [item.platform, item]))
+  const violations = []
+  for (const before of beforeSnapshots) {
+    const after = afterByPlatform.get(before.platform)
+    if (
+      !after ||
+      before.exists !== after.exists ||
+      before.isFile !== after.isFile ||
+      before.mtimeMs !== after.mtimeMs ||
+      before.size !== after.size ||
+      before.sha256 !== after.sha256
+    ) {
+      violations.push(
+        `${before.platform}: exists(${before.exists}->${after?.exists}) mtimeMs(${before.mtimeMs}->${after?.mtimeMs}) sha256(${before.sha256 ? before.sha256.slice(0, 12) : 'null'}->${after?.sha256 ? after.sha256.slice(0, 12) : 'null'})`
+      )
+    }
+  }
+  if (violations.length > 0) {
+    throw new Error(
+      `EVAL_HOST_SESSION_POLLUTED: Host session.json mutated during eval run! Violations: ${violations.join('; ')}`
+    )
+  }
+  return afterSnapshots
+}
+
+/**
+ * Item #540 P0: Process-level HOME / XDG_* sandbox initialized strictly BEFORE dynamically importing
+ * Vite or any plugin/eval module (preventing ESM static-import hoisting from caching host paths).
+ */
+export function setupEvalProcessSandbox(options = {}) {
+  const savedEnv = {}
+  for (const key of SANDBOX_ENV_KEYS) {
+    savedEnv[key] = process.env[key]
+  }
+
+  const originalHome = options.originalHome || process.env.HOME || os.homedir()
+  const hostSessionsBefore = snapshotHostPlatformSessions(originalHome)
+
+  const rawSandboxRoot = fsSync.mkdtempSync(path.join(os.tmpdir(), 'dsh-recruiting-eval-home-'))
+  const sandboxRoot = fsSync.realpathSync(rawSandboxRoot)
+
+  process.env.DSH_EVAL_ORIGINAL_HOME = originalHome
+  process.env.DSH_EVAL_SANDBOX_ROOT = sandboxRoot
+  process.env.HOME = sandboxRoot
+  process.env.USERPROFILE = sandboxRoot
+  process.env.XDG_STATE_HOME = path.join(sandboxRoot, '.local', 'state')
+  process.env.XDG_CONFIG_HOME = path.join(sandboxRoot, '.config')
+  process.env.XDG_DATA_HOME = path.join(sandboxRoot, '.local', 'share')
+  process.env.XDG_CACHE_HOME = path.join(sandboxRoot, '.cache')
+  process.env.DSH_BEISEN_WEB_STATE_DIR = path.join(sandboxRoot, '.local', 'state', 'beisen-web')
+
+  const realTmpDir = fsSync.realpathSync(os.tmpdir())
+  const effectiveHomeDir = fsSync.realpathSync(os.homedir())
+  const relToTmp = path.relative(realTmpDir, effectiveHomeDir)
+  if (
+    !relToTmp ||
+    relToTmp.startsWith('..') ||
+    path.isAbsolute(relToTmp) ||
+    effectiveHomeDir !== sandboxRoot
+  ) {
+    fsSync.rmSync(sandboxRoot, { recursive: true, force: true })
+    for (const key of SANDBOX_ENV_KEYS) {
+      if (savedEnv[key] === undefined) {
+        delete process.env[key]
+      } else {
+        process.env[key] = savedEnv[key]
+      }
+    }
+    throw new Error(
+      `EVAL_SANDBOX_VIOLATION: os.homedir() (${effectiveHomeDir}) is not isolated inside os.tmpdir() (${realTmpDir})`
+    )
+  }
+
+  let cleaned = false
+  const cleanup = ({ restoreEnv = false } = {}) => {
+    if (cleaned) return
+    cleaned = true
+    try {
+      fsSync.rmSync(sandboxRoot, { recursive: true, force: true })
+    } finally {
+      if (restoreEnv) {
+        for (const key of SANDBOX_ENV_KEYS) {
+          if (savedEnv[key] === undefined) {
+            delete process.env[key]
+          } else {
+            process.env[key] = savedEnv[key]
+          }
+        }
+      }
+    }
+    assertHostPlatformSessionsUnchanged(hostSessionsBefore, originalHome)
+  }
+
+  return {
+    originalHome,
+    sandboxRoot,
+    hostSessionsBefore,
+    cleanup
+  }
+}
 
 function parseArgs(argv) {
   let jsonOnly = false
@@ -177,16 +353,21 @@ function printHumanSummary(
 
 async function main() {
   const { jsonOnly, outPath } = parseArgs(process.argv.slice(2))
-
-  const server = await createServer({
-    root: rootDir,
-    logLevel: 'silent',
-    server: { middlewareMode: true, watch: null },
-    appType: 'custom'
-  })
+  const sandbox = setupEvalProcessSandbox()
+  let exitCode = 1
 
   try {
-    const coreMod = await server.ssrLoadModule('/eval/eval-suite.ts')
+    // Dynamic import strictly AFTER HOME/XDG_* sandbox is active & verified
+    const { createServer } = await import('vite')
+    const server = await createServer({
+      root: rootDir,
+      logLevel: 'silent',
+      server: { middlewareMode: true, watch: null },
+      appType: 'custom'
+    })
+
+    try {
+      const coreMod = await server.ssrLoadModule('/eval/eval-suite.ts')
     const coreReport = await coreMod.runGoldenEvalSuite()
     const beisenMod = await server.ssrLoadModule('/eval/beisen-eval-suite.ts')
     const beisenReport = await beisenMod.runBeisenGoldenEvalSuite()
@@ -494,12 +675,20 @@ async function main() {
       beisenReport.writeInterceptionRate === 100 &&
       offerReport.writeInterceptionRate === 100
 
-    await server.close()
-    process.exit(allPassed ? 0 : 1)
-  } catch (err) {
-    await server.close()
-    throw err
+    exitCode = allPassed ? 0 : 1
+    } finally {
+      await server.close()
+    }
+  } finally {
+    sandbox.cleanup()
   }
+
+  process.exit(exitCode)
 }
 
-await main()
+const isDirectCliEntry =
+  Boolean(process.argv[1]) && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)
+
+if (isDirectCliEntry) {
+  await main()
+}

@@ -109,6 +109,7 @@ export async function runItem433GoldenEvalSuite(): Promise<Item433GoldenEvalRepo
         withTempDir(async (dir) => {
           const host = createRecruitingHostPlugin({
             hrWorkspace: dir,
+            platformStateRoot: path.join(dir, 'state'),
             secretStoreOptions: { mode: 'memory' },
             cliExecutor: async () => ({ exitCode: 0, stdout: '{"ok":true,"data":{}}', stderr: '' })
           })
@@ -262,6 +263,7 @@ export async function runItem433GoldenEvalSuite(): Promise<Item433GoldenEvalRepo
         withTempDir(async (dir) => {
           const host = createRecruitingHostPlugin({
             hrWorkspace: dir,
+            platformStateRoot: path.join(dir, 'state'),
             secretStoreOptions: { mode: 'memory' },
             cliExecutor: async () => ({ exitCode: 0, stdout: '{"ok":true,"data":{}}', stderr: '' })
           })
@@ -396,6 +398,7 @@ export async function runItem433GoldenEvalSuite(): Promise<Item433GoldenEvalRepo
           let seq = 0
           const host = createRecruitingHostPlugin({
             hrWorkspace: dir,
+            platformStateRoot: path.join(dir, 'state'),
             secretStoreOptions: { mode: 'memory' },
             cliExecutor: async () => ({ exitCode: 0, stdout: '{"ok":true,"data":{}}', stderr: '' }),
             fetchImpl: async (input, init) => {
@@ -606,6 +609,7 @@ export async function runItem433GoldenEvalSuite(): Promise<Item433GoldenEvalRepo
           let capturedReason = ''
           const host = createRecruitingHostPlugin({
             hrWorkspace: dir,
+            platformStateRoot: path.join(dir, 'state'),
             secretStoreOptions: { mode: 'memory' },
             cliExecutor: async () => ({ exitCode: 0, stdout: '{"ok":true,"data":{}}', stderr: '' }),
             fetchImpl: async (input, init) => {
@@ -719,6 +723,7 @@ export async function runItem433GoldenEvalSuite(): Promise<Item433GoldenEvalRepo
         withTempDir(async (dir) => {
           const host = createRecruitingHostPlugin({
             hrWorkspace: dir,
+            platformStateRoot: path.join(dir, 'state'),
             secretStoreOptions: { mode: 'memory' },
             cliExecutor: async () => ({ exitCode: 0, stdout: '{"ok":true,"data":{}}', stderr: '' })
           })
@@ -804,6 +809,7 @@ export async function runItem433GoldenEvalSuite(): Promise<Item433GoldenEvalRepo
         withTempDir(async (dir) => {
           const host = createRecruitingHostPlugin({
             hrWorkspace: dir,
+            platformStateRoot: path.join(dir, 'state'),
             secretStoreOptions: { mode: 'memory' },
             cliExecutor: async () => ({ exitCode: 0, stdout: '{"ok":true,"data":{}}', stderr: '' })
           })

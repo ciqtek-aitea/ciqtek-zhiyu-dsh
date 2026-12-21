@@ -1213,7 +1213,10 @@ async function runE09(): Promise<EvalCaseResult> {
     const jobPromptStore = new JobPromptStore({ configStore })
     const secretStore = new SecretStore({ configStore })
     const coordinator = new ChannelSessionCoordinator({
-      sleep: async () => undefined, configStore })
+      platformStateRoot: path.join(dir, 'state'),
+      sleep: async () => undefined,
+      configStore
+    })
     const zhiyuClient = new ZhiyuClient({ configStore, secretStore, origin: 'https://zhiyu.example.com' })
 
     const v1 = await jobPromptStore.upsert({

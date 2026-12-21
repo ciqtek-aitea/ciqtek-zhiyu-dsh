@@ -213,7 +213,9 @@ export async function runItem387GoldenEvalSuite(): Promise<Item387EvalReport> {
 
         const configStore = new ConfigStore({ hrWorkspace })
         const secretStore = new SecretStore({ filePath: path.join(workbenchDir, 'secrets.json') })
-        const coordinator = new ChannelSessionCoordinator({})
+        const coordinator = new ChannelSessionCoordinator({
+          platformStateRoot: path.join(root, 'state')
+        })
         const zhiyuClient = new ZhiyuClient({
           origin: 'https://zhiyu.example.test',
           secretStore,

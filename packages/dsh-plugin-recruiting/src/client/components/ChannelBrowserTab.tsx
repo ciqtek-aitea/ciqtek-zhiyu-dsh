@@ -1624,6 +1624,7 @@ export function ChannelBrowserTab({
   }
 
   const [clearingStop, setClearingStop] = useState(false)
+  const [acknowledgingCollision, setAcknowledgingCollision] = useState(false)
   const [riskUnlockConfirmedBySlot, setRiskUnlockConfirmedBySlot] = useState<
     Record<string, boolean>
   >({})
@@ -1735,6 +1736,24 @@ export function ChannelBrowserTab({
       setActionError((err as Error).message || '一键安全恢复失败，请稍后重试')
     } finally {
       setReconcilingLock(false)
+    }
+  }
+
+  const handleAcknowledgeCollision = async () => {
+    if (acknowledgingCollision || modeSwitching || !apiClient.acknowledgeChannelCollision) return
+    setAcknowledgingCollision(true)
+    setActionError(null)
+    try {
+      const res = await apiClient.acknowledgeChannelCollision(activePlatform, {
+        slotKey: activeSlotKey,
+        ...(activeAccountId !== DEFAULT_ACCOUNT_SLOT_ID ? { accountId: activeAccountId } : {})
+      })
+      setSlotStatusMap((prev) => ({ ...prev, [activeSlotKey]: res.status }))
+      onChannelStatusChanged?.(res.status)
+    } catch (err) {
+      setActionError((err as Error).message || '消除碰撞预警失败，请稍后重试')
+    } finally {
+      setAcknowledgingCollision(false)
     }
   }
 
@@ -2864,6 +2883,8 @@ export function ChannelBrowserTab({
           Boolean(warn.isProtectiveCooldown) || PROTECTIVE_COOLDOWN_CODE_RE.test(warn.code)
         const isMultiDeviceCollision =
           !isProtectiveCooldown && MULTI_DEVICE_COLLISION_CODE_RE.test(warn.code)
+        const isMultiDevice401Collision =
+          !isProtectiveCooldown && /^MULTI_DEVICE_COLLISION_SUSPECTED$/i.test(warn.code)
         const isStopPause =
           !isProtectiveCooldown &&
           !isMultiDeviceCollision &&
@@ -3037,6 +3058,20 @@ export function ChannelBrowserTab({
                 )}
               </div>
             </div>
+            {isMultiDevice401Collision && apiClient.acknowledgeChannelCollision && (
+              <button
+                type="button"
+                data-testid={`${activePlatform}-acknowledge-collision-btn`}
+                disabled={acknowledgingCollision || modeSwitching}
+                onClick={() => void handleAcknowledgeCollision()}
+                className="inline-flex h-[28px] shrink-0 items-center gap-1.5 rounded-md bg-action-primary-bg px-3 text-[11.5px] font-medium text-action-primary-text hover:bg-action-primary-hover disabled:opacity-50"
+              >
+                <RefreshCw className={`h-3 w-3 ${acknowledgingCollision ? 'animate-spin' : ''}`} />
+                <span>
+                  {acknowledgingCollision ? '正在消除预警…' : '已核实单机专用，消除预警'}
+                </span>
+              </button>
+            )}
             {isStopPause && (
               <button
                 type="button"

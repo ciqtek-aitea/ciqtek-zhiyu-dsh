@@ -344,6 +344,14 @@ export function formatChannelSyncStatus(
         title: status.workspaceWarning.message || text
       }
     }
+    if (status.workspaceWarning.code.trim().toUpperCase() === 'MULTI_DEVICE_COLLISION_SUSPECTED') {
+      const text = '碰撞预警 · 待核查'
+      return {
+        synced: false,
+        text,
+        title: status.workspaceWarning.message || text
+      }
+    }
     const isStopPause =
       Boolean(status.workspaceWarning.canClearStop) ||
       /PLATFORM_(?:PAUSED|STOPPED)|ACCOUNT_ON_HOLD|WORKSPACE_ON_HOLD/i.test(

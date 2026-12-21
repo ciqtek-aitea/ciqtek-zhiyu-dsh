@@ -214,6 +214,13 @@ const channelDisconnectWebviewBodySchema = z
   })
   .default({})
 
+const channelAcknowledgeCollisionBodySchema = z
+  .object({
+    accountId: z.string().min(1).max(32).optional(),
+    slotKey: z.string().min(1).max(64).optional()
+  })
+  .default({})
+
 const createAccountSlotBodySchema = z
   .object({
     label: z.string().min(1).max(40).optional(),
@@ -425,9 +432,12 @@ export function mapErrorToResponse(err: unknown): HttpResponseLike {
   if (
     code === 'ACCOUNT_SLOT_LIMIT_EXCEEDED' ||
     code === 'INVALID_ACCOUNT_SLOT_ID' ||
+    code === 'INVALID_SLOT_KEY' ||
     code === 'CANNOT_REMOVE_DEFAULT_ACCOUNT_SLOT' ||
     code === 'STALE_LOCK_REASON_REQUIRED' ||
-    code === 'RECONCILE_REASON_REQUIRED'
+    code === 'RECONCILE_REASON_REQUIRED' ||
+    code === 'COLLISION_ACKNOWLEDGE_UNSUPPORTED' ||
+    code === 'COLLISION_DIAGNOSTICS_UNSAFE_PATH'
   ) {
     return jsonError(400, code, errorObj.message)
   }
@@ -461,6 +471,7 @@ export function mapErrorToResponse(err: unknown): HttpResponseLike {
     code === '51JOB_COOKIES_INCOMPLETE' ||
     code === 'FIFTYONEJOB_LOGIN_REQUIRED' ||
     code === 'FIFTYONEJOB_LOGIN_IDENTITY_UNVERIFIED' ||
+    code === 'POST_CLEAR_COOLDOWN_ACTIVE' ||
     code === 'TARGET_PROMPT_EXISTS_CONFIRM_REQUIRED'
   ) {
     return jsonError(
@@ -1556,6 +1567,23 @@ export function createRecruitingHttpRouter(
           if (result.cleared) {
             deps.blockerWatcher?.markPlatformRecovered(platform, accountId)
           }
+          return jsonOk({ ok: true, data: result })
+        }
+
+        // 4c-2. POST /api/recruiting/channels/:platform/acknowledge-collision (0-network local collision warning ack)
+        const acknowledgeCollisionMatch =
+          /^\/api\/recruiting\/channels\/([^/]+)\/acknowledge-collision$/.exec(cleanPath)
+        if (method === 'POST' && acknowledgeCollisionMatch) {
+          const platform = parsePlatformParam(acknowledgeCollisionMatch[1])
+          const disabledRes = rejectIfPlatformDisabled(platform)
+          if (disabledRes) return disabledRes
+          const parsed = channelAcknowledgeCollisionBodySchema.parse(req.body ?? {})
+          const slotKey = parsed.slotKey?.trim() || query.slotKey?.trim() || undefined
+          const accountId = parsed.accountId?.trim() || query.accountId?.trim() || undefined
+          const result = await coordinator.acknowledgeCollisionWarning(platform, {
+            accountId,
+            slotKey
+          })
           return jsonOk({ ok: true, data: result })
         }
 

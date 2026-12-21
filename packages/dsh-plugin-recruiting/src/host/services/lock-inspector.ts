@@ -1505,7 +1505,7 @@ export const MULTI_DEVICE_COLLISION_SUSPECTED_CODE = 'MULTI_DEVICE_COLLISION_SUS
 export const MULTI_ACCOUNT_STATE_DIR_COLLISION_CODE = 'MULTI_ACCOUNT_STATE_DIR_COLLISION' as const
 export const ZHILIAN_ERROR_CIRCUIT_OPEN_CODE = 'ZHILIAN_ERROR_CIRCUIT_OPEN' as const
 export const DEFAULT_ZHILIAN_401_COLLISION_THRESHOLD_24H = 3 as const
-const MS_24H = 24 * 60 * 60 * 1000
+export const COLLISION_401_WINDOW_MS = 24 * 60 * 60 * 1000
 
 export interface ZhilianMultiDeviceCollisionSignal {
   readonly code: typeof MULTI_DEVICE_COLLISION_SUSPECTED_CODE
@@ -1563,11 +1563,27 @@ function is401KickRecord(obj: Record<string, unknown>): boolean {
   )
 }
 
+function extractSessionFileSha256(obj: Record<string, unknown>): string | null {
+  const direct = obj.sessionFileSha256
+  if (typeof direct === 'string' && direct.trim()) {
+    return direct.trim().toLowerCase()
+  }
+  const details =
+    obj.details && typeof obj.details === 'object' && !Array.isArray(obj.details)
+      ? (obj.details as Record<string, unknown>)
+      : null
+  if (details && typeof details.sessionFileSha256 === 'string' && details.sessionFileSha256.trim()) {
+    return details.sessionFileSha256.trim().toLowerCase()
+  }
+  return null
+}
+
 function parseTimestampMsFromStopRecord(
   obj: Record<string, unknown>,
   fallbackMtimeMs?: number
 ): number | null {
   const candidates = [
+    obj.lastSeenAt,
     obj.occurredAt,
     obj.stoppedAt,
     obj.createdAt,
@@ -1623,10 +1639,33 @@ export async function inspectZhilianHealthSignals(
     1,
     options.collisionThreshold401In24h ?? DEFAULT_ZHILIAN_401_COLLISION_THRESHOLD_24H
   )
-  const windowMs = Math.max(60_000, options.windowMs ?? MS_24H)
-  const cutoffMs = nowMs - windowMs
+  const windowMs = Math.max(60_000, options.windowMs ?? COLLISION_401_WINDOW_MS)
 
-  let collision401Count24h = 0
+  // Read `account-diagnostics.json` FIRST so `collisionAcknowledgedAt` establishes the
+  // effective sliding-window cutoff before scanning `platform-stop.json`, `resolved-stops/*.json`, and `kicks401`.
+  let diagObj: Record<string, unknown> | null = null
+  let ackMs = 0
+  const diagnosticsFile = path.join(slotDir, 'account-diagnostics.json')
+  try {
+    const dStat = await fs.lstat(diagnosticsFile)
+    if (!dStat.isSymbolicLink() && dStat.isFile()) {
+      diagObj = await readJsonSafe(diagnosticsFile)
+      if (diagObj && typeof diagObj.collisionAcknowledgedAt === 'string') {
+        const parsedAck = Date.parse(diagObj.collisionAcknowledgedAt.trim())
+        if (Number.isFinite(parsedAck) && parsedAck > 0) {
+          ackMs = parsedAck
+        }
+      }
+    }
+  } catch {
+    // Missing account-diagnostics.json is normal
+  }
+
+  const effectiveWindowStart = Math.max(nowMs - windowMs, ackMs || 0)
+  const maxAllowedTsMs = nowMs + 5 * 60_000
+
+  const seenStopSessionHashes = new Set<string>()
+  let stopUnkeyed401Count = 0
   let latest401Ms: number | null = null
   let explicitCollisionDetected = false
 
@@ -1637,12 +1676,17 @@ export async function inspectZhilianHealthSignals(
       const obj = await readJsonSafe(filePath)
       if (!obj) return
       const tsMs = parseTimestampMsFromStopRecord(obj, stat.mtimeMs)
-      if (tsMs === null || tsMs < cutoffMs || tsMs > nowMs + 5 * 60_000) return
+      if (tsMs === null || tsMs <= effectiveWindowStart || tsMs > maxAllowedTsMs) return
       if (String(obj.code ?? '').trim().toUpperCase() === MULTI_DEVICE_COLLISION_SUSPECTED_CODE) {
         explicitCollisionDetected = true
       }
       if (is401KickRecord(obj)) {
-        collision401Count24h += 1
+        const sessionHash = extractSessionFileSha256(obj)
+        if (sessionHash) {
+          seenStopSessionHashes.add(sessionHash)
+        } else {
+          stopUnkeyed401Count += 1
+        }
         if (latest401Ms === null || tsMs > latest401Ms) {
           latest401Ms = tsMs
         }
@@ -1667,53 +1711,53 @@ export async function inspectZhilianHealthSignals(
     // Missing resolved-stops dir is normal
   }
 
-  // Also inspect Track 1's `account-diagnostics.json` (rolling 24h `kicks401` + `accountHistory`)
-  let diagnosticsKicks24h = 0
+  // Inspect Track 1's `account-diagnostics.json` (`kicks401` deduped by `sessionFileSha256` + `accountHistory`)
+  const seenDiagSessionHashes = new Set<string>()
+  let diagUnkeyed401Count = 0
   let multiAccountCollision: ZhilianMultiAccountCollisionSignal | null = null
-  const diagnosticsFile = path.join(slotDir, 'account-diagnostics.json')
-  try {
-    const dStat = await fs.lstat(diagnosticsFile)
-    if (!dStat.isSymbolicLink() && dStat.isFile()) {
-      const diagObj = await readJsonSafe(diagnosticsFile)
-      if (diagObj) {
-        if (Array.isArray(diagObj.kicks401)) {
-          for (const rawKick of diagObj.kicks401) {
-            if (!rawKick || typeof rawKick !== 'object' || Array.isArray(rawKick)) continue
-            const tsMs = parseTimestampMsFromStopRecord(rawKick as Record<string, unknown>)
-            if (tsMs === null || tsMs < cutoffMs || tsMs > nowMs + 5 * 60_000) continue
-            diagnosticsKicks24h += 1
-            if (latest401Ms === null || tsMs > latest401Ms) {
-              latest401Ms = tsMs
-            }
-          }
+  if (diagObj) {
+    if (Array.isArray(diagObj.kicks401)) {
+      for (const rawKick of diagObj.kicks401) {
+        if (!rawKick || typeof rawKick !== 'object' || Array.isArray(rawKick)) continue
+        const kickRec = rawKick as Record<string, unknown>
+        const tsMs = parseTimestampMsFromStopRecord(kickRec)
+        if (tsMs === null || tsMs <= effectiveWindowStart || tsMs > maxAllowedTsMs) continue
+        const sessionHash = extractSessionFileSha256(kickRec)
+        if (sessionHash) {
+          seenDiagSessionHashes.add(sessionHash)
+        } else {
+          diagUnkeyed401Count += 1
         }
-        const rawHistory =
-          diagObj.accountHistory &&
-          typeof diagObj.accountHistory === 'object' &&
-          !Array.isArray(diagObj.accountHistory)
-            ? (diagObj.accountHistory as Record<string, unknown>)
-            : null
-        if (rawHistory) {
-          const knownAccountIds = Object.keys(rawHistory)
-            .map((k) => k.trim())
-            .filter(Boolean)
-          if (knownAccountIds.length > 1) {
-            multiAccountCollision = {
-              code: MULTI_ACCOUNT_STATE_DIR_COLLISION_CODE,
-              knownAccountIds,
-              message: `同一非隔离智联状态目录检测到多账号混用历史（共 ${knownAccountIds.length} 个账号：${knownAccountIds.slice(0, 4).join(', ')}），极易触发账号异常风控。`,
-              remediation:
-                '请保持一机一号专用，或在渠道设置中为不同智联账号启用独立槽位隔离目录后再恢复自动寻聘。'
-            }
-          }
+        if (latest401Ms === null || tsMs > latest401Ms) {
+          latest401Ms = tsMs
         }
       }
     }
-  } catch {
-    // Missing account-diagnostics.json is normal
+    const rawHistory =
+      diagObj.accountHistory &&
+      typeof diagObj.accountHistory === 'object' &&
+      !Array.isArray(diagObj.accountHistory)
+        ? (diagObj.accountHistory as Record<string, unknown>)
+        : null
+    if (rawHistory) {
+      const knownAccountIds = Object.keys(rawHistory)
+        .map((k) => k.trim())
+        .filter(Boolean)
+      if (knownAccountIds.length > 1) {
+        multiAccountCollision = {
+          code: MULTI_ACCOUNT_STATE_DIR_COLLISION_CODE,
+          knownAccountIds,
+          message: `同一非隔离智联状态目录检测到多账号混用历史（共 ${knownAccountIds.length} 个账号：${knownAccountIds.slice(0, 4).join(', ')}），极易触发账号异常风控。`,
+          remediation:
+            '请保持一机一号专用，或在渠道设置中为不同智联账号启用独立槽位隔离目录后再恢复自动寻聘。'
+        }
+      }
+    }
   }
 
-  collision401Count24h = Math.max(collision401Count24h, diagnosticsKicks24h)
+  const stopKicks24h = seenStopSessionHashes.size + stopUnkeyed401Count
+  const diagnosticsKicks24h = seenDiagSessionHashes.size + diagUnkeyed401Count
+  const collision401Count24h = Math.max(stopKicks24h, diagnosticsKicks24h)
 
   const multiDeviceCollision: ZhilianMultiDeviceCollisionSignal | null =
     explicitCollisionDetected || collision401Count24h >= threshold

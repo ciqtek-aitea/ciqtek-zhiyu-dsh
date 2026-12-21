@@ -476,7 +476,11 @@ export async function runItem530GoldenEvalSuite(): Promise<Item530GoldenEvalRepo
             input: { candidate: { securityId: 'FORCE_EMPTY_PARTIAL' } }
           })
           assert(!emptyRes.ok, 'Empty exitCode=2 single resume must NEVER be ok=true')
-          const host = createRecruitingHostPlugin({ hrWorkspace: dir, recruitingSkillsPath: path.join(dir, 'skills') })
+          const host = createRecruitingHostPlugin({
+            hrWorkspace: dir,
+            platformStateRoot: path.join(dir, 'state'),
+            recruitingSkillsPath: path.join(dir, 'skills')
+          })
           try {
             const resumeSpec = buildRecruitingDshToolSpecs(host, EvalToolArgsError).find(
               (s) => s.name === 'recruit_channel_resume'
@@ -1115,7 +1119,11 @@ export async function runItem530GoldenEvalSuite(): Promise<Item530GoldenEvalRepo
             }
 
             // (b) 12-job recruit_job_prompt_get (~111 KB full vs single-job query >= 85% reduction)
-            const host12 = createRecruitingHostPlugin({ hrWorkspace: path.join(dir, 'jp12'), recruitingSkillsPath: path.join(dir, 'skills') })
+            const host12 = createRecruitingHostPlugin({
+              hrWorkspace: path.join(dir, 'jp12'),
+              platformStateRoot: path.join(dir, 'state-jp12'),
+              recruitingSkillsPath: path.join(dir, 'skills')
+            })
             try {
               for (let i = 1; i <= 12; i += 1) {
                 await host12.jobPromptStore.upsert({
@@ -1187,7 +1195,11 @@ export async function runItem530GoldenEvalSuite(): Promise<Item530GoldenEvalRepo
       '支柱 5 · 角色工具裁剪 UTF-8 实测 + @liepin 保留 8 兼容工具 + @xs 59/59 零松动 + 定时 1 轮切题',
       async () =>
         withTempDir(async (dir) => {
-          const host = createRecruitingHostPlugin({ hrWorkspace: dir, recruitingSkillsPath: path.join(dir, 'skills') })
+          const host = createRecruitingHostPlugin({
+            hrWorkspace: dir,
+            platformStateRoot: path.join(dir, 'state'),
+            recruitingSkillsPath: path.join(dir, 'skills')
+          })
           try {
             const allSpecs = buildRecruitingDshToolSpecs(host, EvalToolArgsError)
             assert(ALL_RECRUITING_TOOL_NAMES.length === 59, `Expected 59 recruiting tools, got ${ALL_RECRUITING_TOOL_NAMES.length}`)

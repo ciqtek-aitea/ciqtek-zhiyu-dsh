@@ -396,6 +396,21 @@ export interface RecruitingApiClient {
       reason?: string
     }
   ) => Promise<ChannelReconcileStaleLockResult>
+  acknowledgeChannelCollision?: (
+    platform: PlatformId,
+    options?: {
+      accountId?: string
+      slotKey?: string
+    }
+  ) => Promise<{
+    acknowledged: boolean
+    collisionAcknowledgedAt: string
+    platform: PlatformId
+    accountId: string
+    slotKey: ChannelSlotKey
+    diagnosticsPath: string
+    status: ChannelSessionStatus
+  }>
   getChannelEventsUrl?: () => string
   getZhiyuAuth: (verifyRemote?: boolean) => Promise<ZhiyuAuthStatus>
   startZhiyuDeviceAuth: (deviceName?: string) => Promise<ZhiyuDeviceAuthStartResult>
@@ -948,6 +963,23 @@ export function createFetchRecruitingApiClient(
       fetchJsonEnvelope<ChannelReconcileStaleLockResult>(
         fetchImpl,
         `${prefix}/api/recruiting/channels/${encodeURIComponent(platform)}/reconcile-stale-lock`,
+        {
+          method: 'POST',
+          body: JSON.stringify(options)
+        }
+      ),
+    acknowledgeChannelCollision: (platform, options = {}) =>
+      fetchJsonEnvelope<{
+        acknowledged: boolean
+        collisionAcknowledgedAt: string
+        platform: PlatformId
+        accountId: string
+        slotKey: ChannelSlotKey
+        diagnosticsPath: string
+        status: ChannelSessionStatus
+      }>(
+        fetchImpl,
+        `${prefix}/api/recruiting/channels/${encodeURIComponent(platform)}/acknowledge-collision`,
         {
           method: 'POST',
           body: JSON.stringify(options)

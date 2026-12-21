@@ -215,6 +215,7 @@ export async function runItem441GoldenEvalSuite(): Promise<Item441GoldenEvalRepo
           try {
             await applyHostPlugin(ctx, {
               hrWorkspace: path.join(tmpRoot, 'wb'),
+              platformStateRoot: path.join(tmpRoot, 'state'),
               skipStartupHydration: true,
               skipMobileBridge: true,
               dshToolsModule: createFallbackDshToolsModule(),
@@ -415,6 +416,7 @@ export async function runItem441GoldenEvalSuite(): Promise<Item441GoldenEvalRepo
         withTempDir(async (dir) => {
           const host = createRecruitingHostPlugin({
             hrWorkspace: dir,
+            platformStateRoot: path.join(dir, 'state'),
             secretStoreOptions: { mode: 'memory' },
             cliExecutor: async () => ({ exitCode: 0, stdout: '{"ok":true,"data":{}}', stderr: '' })
           })
