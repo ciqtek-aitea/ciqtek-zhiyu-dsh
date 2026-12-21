@@ -3801,6 +3801,83 @@ function mapZhilianEducationToCodes(value: unknown): string[] {
  * flat filter keys (e.g. `education`, `educations`, `schoolTypes`, `schoolType`)
  * with `UNKNOWN_INPUT_FIELD`.
  */
+export interface NormalizedZhilianSearchSort {
+  canonicalKey: string
+  cliValue: string
+  displayLabel: string
+  complementaryKey: 'RELEVANCE' | 'COMPLEX'
+  complementaryCliValue: 'RELEVANCE' | 'COMPLEX'
+  complementaryDisplayLabel: string
+}
+
+/**
+ * B01: Single shared Zhilian search sort normalizer used across request normalization,
+ * cursor stream keys, local batch cache hashing, round progress tracking, and complementary planning.
+ * Always emits upstream-valid protocol strings (`'RELEVANCE'` or `'COMPLEX'`, never `'综合'` / `'comprehensive'`).
+ */
+export function normalizeZhilianSearchSort(raw: unknown): NormalizedZhilianSearchSort {
+  const rawStr =
+    typeof raw === 'object' && raw !== null
+      ? String((raw as Record<string, unknown>).type ?? '').trim()
+      : String(raw ?? '').trim()
+  const upper = rawStr.toUpperCase()
+  if (
+    !rawStr ||
+    upper === 'RELEVANCE' ||
+    upper === 'MATCH' ||
+    upper === 'MATCHING' ||
+    rawStr === '匹配' ||
+    rawStr === '匹配度' ||
+    rawStr === '匹配优先' ||
+    rawStr === '推荐优先'
+  ) {
+    return {
+      canonicalKey: 'RELEVANCE',
+      cliValue: 'RELEVANCE',
+      displayLabel: '匹配优先',
+      complementaryKey: 'COMPLEX',
+      complementaryCliValue: 'COMPLEX',
+      complementaryDisplayLabel: '综合排序'
+    }
+  }
+  if (
+    upper === 'COMPLEX' ||
+    upper === 'COMPREHENSIVE' ||
+    upper === 'DEFAULT' ||
+    upper === '0' ||
+    rawStr === '综合' ||
+    rawStr === '综合排序' ||
+    rawStr === '默认'
+  ) {
+    return {
+      canonicalKey: 'COMPLEX',
+      cliValue: 'COMPLEX',
+      displayLabel: '综合排序',
+      complementaryKey: 'RELEVANCE',
+      complementaryCliValue: 'RELEVANCE',
+      complementaryDisplayLabel: '匹配优先'
+    }
+  }
+  if (upper === 'TIME' || upper === 'DISTANCE') {
+    return {
+      canonicalKey: upper,
+      cliValue: upper,
+      displayLabel: upper,
+      complementaryKey: 'RELEVANCE',
+      complementaryCliValue: 'RELEVANCE',
+      complementaryDisplayLabel: '匹配优先'
+    }
+  }
+  return {
+    canonicalKey: upper,
+    cliValue: rawStr,
+    displayLabel: rawStr,
+    complementaryKey: 'RELEVANCE',
+    complementaryCliValue: 'RELEVANCE',
+    complementaryDisplayLabel: '匹配优先'
+  }
+}
+
 export function normalizeZhilianChannelInput(
   mode: 'search' | 'recommend',
   rawInput: Record<string, unknown> | undefined,
@@ -3901,7 +3978,8 @@ export function normalizeZhilianChannelInput(
   // 4.5 Universal Zhilian zero-miss defaults on search:
   // - Nationwide (`expectedCityIds: []`) unless caller explicitly scoped a city
   // - Unlimited `activeTime` (`'不限'`) unless caller explicitly slices by activity
-  // - Default `sort: '匹配优先'` (RELEVANCE) for channel 1; explicit `'综合排序'` (COMPLEX) supported for channel 2
+  // - B01: Always normalize `sort` via shared `normalizeZhilianSearchSort` to strict upstream
+  //   protocol values (`'RELEVANCE'` for channel 1 / `'COMPLEX'` for channel 2; never `'综合'` or `'comprehensive'`)
   if (mode === 'search') {
     if (mergedFilters['排序'] !== undefined) {
       if (mergedFilters.sort === undefined) {
@@ -3909,13 +3987,7 @@ export function normalizeZhilianChannelInput(
       }
       delete mergedFilters['排序']
     }
-    if (
-      mergedFilters.sort === undefined ||
-      mergedFilters.sort === null ||
-      (typeof mergedFilters.sort === 'string' && !mergedFilters.sort.trim())
-    ) {
-      mergedFilters.sort = '匹配优先'
-    }
+    mergedFilters.sort = normalizeZhilianSearchSort(mergedFilters.sort).cliValue
     if (mergedFilters.expectedCityIds === undefined) {
       mergedFilters.expectedCityIds = []
     }
@@ -10496,28 +10568,9 @@ export class NodeCliRunner {
         baseNormalized.filters && typeof baseNormalized.filters === 'object'
           ? (baseNormalized.filters as Record<string, unknown>)
           : {}
-      const sortRaw = filtersObj.sort
-      const sortType =
-        typeof sortRaw === 'object' && sortRaw !== null
-          ? String((sortRaw as Record<string, unknown>).type ?? '').trim().toUpperCase()
-          : String(sortRaw ?? '匹配优先').trim().toUpperCase()
-      const isComplexSort =
-        sortType === 'COMPLEX' ||
-        sortType === 'COMPREHENSIVE' ||
-        sortType === 'DEFAULT' ||
-        sortType === '0' ||
-        sortType === '综合' ||
-        sortType === '综合排序' ||
-        sortType === '默认'
-      const isRelevanceSort =
-        sortType === 'RELEVANCE' ||
-        sortType === 'MATCH' ||
-        sortType === 'MATCHING' ||
-        sortType === '匹配' ||
-        sortType === '匹配度' ||
-        sortType === '匹配优先'
-      const sortMode = isComplexSort ? '综合排序' : isRelevanceSort ? '匹配优先' : sortType || '匹配优先'
-      const complementarySort = isComplexSort ? '匹配优先' : '综合排序'
+      const sortInfo = normalizeZhilianSearchSort(filtersObj.sort)
+      const sortMode = sortInfo.canonicalKey
+      const complementarySort = sortInfo.complementaryKey
       const streamKey = this.scopedCacheKey(
         'zhilian',
         JSON.stringify([
@@ -10541,7 +10594,7 @@ export class NodeCliRunner {
           prevCursor.hardExhausted &&
           (prevCursor.exhaustedReason === 'platform_hard_end' || !stillHasUnfetchedTotal)
         if (treatAsHardExhausted) {
-          const exhaustedTip = `当前条件（词「${String(baseNormalized.keyword ?? '')}」· ${sortMode}）已硬见底（累计 ${prevCursor.lastPage} 页 / total=${prevCursor.totalCount ?? 0}），无需继续翻页；请补跑互补排序通道（sort: "${complementarySort}"）并按 uid 去重，若双排序均已硬见底则切换下一个独立特殊经验短词。`
+          const exhaustedTip = `当前条件（词「${String(baseNormalized.keyword ?? '')}」· ${sortInfo.displayLabel}/${sortMode}）已硬见底（累计 ${prevCursor.lastPage} 页 / total=${prevCursor.totalCount ?? 0}），无需继续翻页；请补跑互补排序通道（sort: "${complementarySort}"，即${sortInfo.complementaryDisplayLabel}）并按 uid 去重，若双排序均已硬见底则切换下一个独立特殊经验短词。`
           const exhaustedPayload: Record<string, unknown> = {
             platform: 'zhilian',
             items: [],
@@ -10705,11 +10758,11 @@ export class NodeCliRunner {
           }
           if (hardExhausted) {
             tips.push(
-              `当前通道（${sortMode}）已真正翻到平台硬见底（第 ${effectivePageNo} 页 / total=${totalCount ?? rawList.length}）。若尚未跑互补排序通道，请以同一关键词调用 sort: "${complementarySort}" 补捞约 40% 跨专业人选并按 uid 去重；双通道均硬见底后再切下一个单一特殊经验短词。`
+              `当前通道（${sortInfo.displayLabel}/${sortMode}）已真正翻到平台硬见底（第 ${effectivePageNo} 页 / total=${totalCount ?? rawList.length}）。若尚未跑互补排序通道，请以同一关键词调用 sort: "${complementarySort}"（${sortInfo.complementaryDisplayLabel}）补捞约 40% 跨专业人选并按 uid 去重；双通道均硬见底后再切下一个单一特殊经验短词。`
             )
           } else {
             tips.push(
-              `当前第 ${effectivePageNo} 页（${sortMode}，total=${totalCount ?? '未知'}），尚未硬见底；严禁因中间几页相关性低提前停翻，传 resume: true 继续翻至 hardExhausted=true。`
+              `当前第 ${effectivePageNo} 页（${sortInfo.displayLabel}/${sortMode}，total=${totalCount ?? '未知'}），尚未硬见底；严禁因中间几页相关性低提前停翻，传 resume: true 继续翻至 hardExhausted=true。`
             )
           }
           dataRec.searchTip = tips.join(' | ')
@@ -12750,6 +12803,8 @@ export class NodeCliRunner {
     execute?: boolean
     workspaceDir?: string
     signal?: AbortSignal
+    /** A05: Invoked ONLY inside the per-slot mutex immediately before launching the CLI executor. */
+    onDispatched?: () => void
   }): Promise<CliExecutionResult<Record<string, unknown>>> {
     const jobNumber = params.jobNumber.trim()
     const resumeNumber = params.resumeNumber.trim()
@@ -12779,7 +12834,8 @@ export class NodeCliRunner {
     return this.runChannelCommand<Record<string, unknown>>('zhilian', args, {
       workspaceDir: params.workspaceDir,
       timeoutMs: this.resolvePlatformTimeoutMs('zhilian', 60_000),
-      signal: params.signal
+      signal: params.signal,
+      onDispatched: params.onDispatched
     })
   }
 
@@ -13679,6 +13735,8 @@ export class NodeCliRunner {
       strictTimeoutCap?: boolean
       isAutoMarkRead?: boolean
       internalRecoveryProbe?: boolean
+      /** A05: Invoked ONLY inside the per-slot mutex immediately before launching `this.executor`. */
+      onDispatched?: () => void
     } = {}
   ): Promise<CliExecutionResult<T>> {
     const first = (subArgs[0] ?? '').trim().toLowerCase()
@@ -13754,7 +13812,36 @@ export class NodeCliRunner {
     }
 
     // Strict per-(platform, accountId) FIFO serial execution queue to guarantee single-account serialization
+    const buildAbortedBeforeDispatchResult = (startedAtMs: number): CliExecutionResult<T> => {
+      const abortMsg = '命令在每槽互斥队列等待或启动前已取消，未发起平台请求。'
+      const abortSignal = classifyPlatformSignal(
+        platform,
+        `CLI_ABORTED: ${abortMsg}`,
+        130,
+        { ok: false, error: { code: 'CLI_ABORTED', message: abortMsg } },
+        cliSubcommand
+      )
+      return {
+        ok: false,
+        exitCode: 130,
+        category: abortSignal.category,
+        data: null,
+        errorCode: 'CLI_ABORTED',
+        errorMessage: abortMsg,
+        rawStdout: '',
+        rawStderr: abortMsg,
+        signal: abortSignal,
+        durationMs: Math.max(0, Date.now() - startedAtMs),
+        subcommand: cliSubcommand
+      }
+    }
+
     const runTask = async (): Promise<CliExecutionResult<T>> => {
+      const queuedSignal = options.signal ?? this.callerSignalContext.getStore()
+      // A05: Immediately exit after acquiring per-slot mutex if caller aborted while queued!
+      if (queuedSignal?.aborted) {
+        return buildAbortedBeforeDispatchResult(Date.now())
+      }
       if (this.minReadIntervalMs > 0 && THROTTLED_READ_SUBCOMMANDS.has(first)) {
         const lastAt = this.lastThrottledRunByPlatform.get(slotKey) ?? 0
         const elapsed = Date.now() - lastAt
@@ -13903,9 +13990,18 @@ export class NodeCliRunner {
         }
       }
 
+      // A05: Re-check abort signal right before launching executor; invoke `onDispatched()` ONLY here!
+      if (effectiveSignal.aborted) {
+        if (this.activeAbortControllers.get(slotKey) === abortController) {
+          this.activeAbortControllers.delete(slotKey)
+        }
+        return buildAbortedBeforeDispatchResult(startedAt)
+      }
+
       this.activeCliCounts.set(platform, (this.activeCliCounts.get(platform) ?? 0) + 1)
       this.lastCliActivityAt.set(platform, Date.now())
       try {
+        options.onDispatched?.()
         const res = await this.executor({
           binary: resolvedNodeBin,
           args: fullArgs,

@@ -862,21 +862,52 @@ export async function inspectAllPlatformStopFiles(
   )
   const targetAccountId = scope?.targetAccountId?.trim() || ''
   const found: PlatformStopInspection[] = []
+  const seenFilePaths = new Set<string>()
+  const pushIfScoped = (inspected: PlatformStopInspection | null, isCommonDir: boolean) => {
+    if (!inspected) return
+    const resolvedPath = path.resolve(inspected.filePath)
+    if (seenFilePaths.has(resolvedPath)) return
+    seenFilePaths.add(resolvedPath)
+    // Item #540 Round 2 P1-2: Skip common-directory stop records explicitly tagged for another account.
+    if (isCommonDir && targetAccountId) {
+      const stopAccountId = extractStopRecordAccountId(inspected.raw)
+      if (stopAccountId && stopAccountId !== targetAccountId) {
+        return
+      }
+    }
+    found.push(inspected)
+  }
   for (const candidate of candidates) {
     const inspected = await inspectSinglePlatformStopFile(
       candidate.stopFile,
       candidate.archiveDir,
       platform
     )
-    if (!inspected) continue
-    // Item #540 Round 2 P1-2: Skip common-directory stop records explicitly tagged for another account.
-    if (candidate.isCommonDir && targetAccountId) {
-      const stopAccountId = extractStopRecordAccountId(inspected.raw)
-      if (stopAccountId && stopAccountId !== targetAccountId) {
-        continue
+    pushIfScoped(inspected, Boolean(candidate.isCommonDir))
+
+    // A01: Also treat any crash-stranded residual `platform-stop.claiming.*.json` in the stop
+    // directory as an active blocking stop so interrupted archive attempts NEVER drop visibility!
+    const stopDir = path.dirname(candidate.stopFile)
+    let dirEntries: string[] = []
+    try {
+      dirEntries = await fs.readdir(stopDir)
+    } catch (dirErr) {
+      if ((dirErr as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+        throw dirErr
       }
     }
-    found.push(inspected)
+    const residualClaimingFiles = dirEntries
+      .filter((name) => name.startsWith('platform-stop.claiming.') && name.endsWith('.json'))
+      .sort()
+    for (const claimName of residualClaimingFiles) {
+      const claimFile = path.join(stopDir, claimName)
+      const claimInspected = await inspectSinglePlatformStopFile(
+        claimFile,
+        candidate.archiveDir,
+        platform
+      )
+      pushIfScoped(claimInspected, Boolean(candidate.isCommonDir))
+    }
   }
   return found
 }
@@ -1152,22 +1183,38 @@ export async function archivePlatformStopFile(
           }
         }
 
+        // A01: Prepare & validate archive directory BEFORE renaming `platform-stop.json` to `.claiming`!
+        // Any mkdir / non-directory / permission error fails cleanly while leaving the live stop intact.
+        await fs.mkdir(live.archiveDir, { recursive: true, mode: 0o700 })
+        const archiveDirStat = await fs.lstat(live.archiveDir)
+        if (archiveDirStat.isSymbolicLink() || !archiveDirStat.isDirectory()) {
+          throw createCodedError(
+            'PLATFORM_STOP_ARCHIVE_DIR_INVALID',
+            '停机记录归档目录为符号链接或非目录类型，已拒绝归档并保留原停机文件。'
+          )
+        }
+
+        const isResidualClaimingFile = path
+          .basename(live.filePath)
+          .startsWith('platform-stop.claiming.')
         // A01: Atomic claim via same-directory rename BEFORE writing archive file,
         // NEVER blindly unlinking `platform-stop.json` by path after archive write!
-        const claimingPath = path.join(
-          dir,
-          `platform-stop.claiming.${process.pid}.${randomUUID().slice(0, 8)}.json`
-        )
-        try {
-          await fs.rename(live.filePath, claimingPath)
-        } catch (renameErr) {
-          if ((renameErr as NodeJS.ErrnoException)?.code === 'ENOENT') {
-            return
+        const claimingPath = isResidualClaimingFile
+          ? live.filePath
+          : path.join(dir, `platform-stop.claiming.${process.pid}.${randomUUID().slice(0, 8)}.json`)
+        if (!isResidualClaimingFile) {
+          try {
+            await fs.rename(live.filePath, claimingPath)
+          } catch (renameErr) {
+            if ((renameErr as NodeJS.ErrnoException)?.code === 'ENOENT') {
+              return
+            }
+            throw renameErr
           }
-          throw renameErr
         }
 
         const restoreClaimedStop = async () => {
+          if (isResidualClaimingFile) return
           try {
             // Non-destructive link: if a brand-new stop file appeared at `live.filePath` (EEXIST),
             // preserve the newer stop file and drop the superseded claim file.
@@ -1189,112 +1236,116 @@ export async function archivePlatformStopFile(
           }
         }
 
-        let claimed: PlatformStopInspection | null = null
+        let claimedUnlinked = false
         try {
-          claimed = await inspectSinglePlatformStopFile(claimingPath, live.archiveDir, platform)
-        } catch (readErr) {
-          await restoreClaimedStop()
-          throw readErr
-        }
+          const claimed = await inspectSinglePlatformStopFile(
+            claimingPath,
+            live.archiveDir,
+            platform
+          )
+          if (!claimed) {
+            return
+          }
 
-        if (!claimed) {
-          return
-        }
+          // Re-verify claimed snapshot matches exact expected version & category!
+          const claimedChanged =
+            claimed.rawSha256 !== live.rawSha256 ||
+            (options.archivedBy === 'auto-relogin-sync' &&
+              (!claimed.isSessionExpiryOnly ||
+                (Boolean(options.expectedRawSha256) &&
+                  (!claimed.rawSha256 ||
+                    claimed.rawSha256.toLowerCase() !== options.expectedRawSha256!.toLowerCase())) ||
+                (Boolean(options.expectedFingerprint) &&
+                  claimed.fingerprint !== options.expectedFingerprint)))
 
-        // Re-verify claimed snapshot matches exact expected version & category!
-        const claimedChanged =
-          claimed.rawSha256 !== live.rawSha256 ||
-          (options.archivedBy === 'auto-relogin-sync' &&
-            (!claimed.isSessionExpiryOnly ||
-              (Boolean(options.expectedRawSha256) &&
-                (!claimed.rawSha256 ||
-                  claimed.rawSha256.toLowerCase() !== options.expectedRawSha256!.toLowerCase())) ||
-              (Boolean(options.expectedFingerprint) &&
-                claimed.fingerprint !== options.expectedFingerprint)))
+          if (claimedChanged) {
+            await restoreClaimedStop()
+            claimedUnlinked = true
+            blockedInspection = claimed
+            conflictReason = 'stop_changed_during_claim'
+            return
+          }
 
-        if (claimedChanged) {
-          await restoreClaimedStop()
-          blockedInspection = claimed
-          conflictReason = 'stop_changed_during_claim'
-          return
-        }
-
-        await fs.mkdir(claimed.archiveDir, { recursive: true, mode: 0o700 })
-        const stamp = new Date().toISOString().replace(/[:.]/g, '-')
-        const archivedPath = path.join(
-          claimed.archiveDir,
-          `platform-stop-${stamp}-${options.archivedBy}.json`
-        )
-        const raw = claimed.raw
-        const hasOccurrenceTs = Boolean(
-          (typeof raw.observedAt === 'string' && raw.observedAt.trim()) ||
-            typeof raw.observedAt === 'number' ||
-            (typeof raw.at === 'string' && raw.at.trim()) ||
-            typeof raw.at === 'number' ||
-            (typeof raw.stoppedAt === 'string' && raw.stoppedAt.trim()) ||
-            typeof raw.stoppedAt === 'number' ||
-            (typeof raw.createdAt === 'string' && raw.createdAt.trim()) ||
-            typeof raw.createdAt === 'number' ||
-            (typeof raw.occurredAt === 'string' && raw.occurredAt.trim()) ||
-            typeof raw.occurredAt === 'number' ||
-            (typeof raw.timestamp === 'string' && raw.timestamp.trim()) ||
-            typeof raw.timestamp === 'number'
-        )
-        const preservedObservedAt =
-          typeof raw.observedAt === 'string' && raw.observedAt.trim()
-            ? raw.observedAt.trim()
-            : claimed.observedAt ??
-              (!hasOccurrenceTs &&
-              typeof claimed.fileMtimeMs === 'number' &&
-              Number.isFinite(claimed.fileMtimeMs)
-                ? new Date(claimed.fileMtimeMs).toISOString()
-                : null)
-        const archivedRecord: Record<string, unknown> = {
-          ...raw,
-          ...(preservedObservedAt ? { observedAt: preservedObservedAt } : {}),
-          ...(typeof raw.eventId === 'string' && raw.eventId.trim()
-            ? { eventId: raw.eventId.trim() }
-            : {}),
-          ...(typeof raw.credentialFingerprint === 'string' && raw.credentialFingerprint.trim()
-            ? { credentialFingerprint: raw.credentialFingerprint.trim() }
-            : {}),
-          ...(typeof raw.sessionFileSha256 === 'string' && raw.sessionFileSha256.trim()
-            ? { sessionFileSha256: raw.sessionFileSha256.trim() }
-            : {}),
-          archivedAt: new Date().toISOString(),
-          archivedBy: options.archivedBy,
-          archiveReason: options.reason
-        }
-        try {
+          const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+          const archivedPath = path.join(
+            claimed.archiveDir,
+            `platform-stop-${stamp}-${options.archivedBy}.json`
+          )
+          const raw = claimed.raw
+          const hasOccurrenceTs = Boolean(
+            (typeof raw.observedAt === 'string' && raw.observedAt.trim()) ||
+              typeof raw.observedAt === 'number' ||
+              (typeof raw.at === 'string' && raw.at.trim()) ||
+              typeof raw.at === 'number' ||
+              (typeof raw.stoppedAt === 'string' && raw.stoppedAt.trim()) ||
+              typeof raw.stoppedAt === 'number' ||
+              (typeof raw.createdAt === 'string' && raw.createdAt.trim()) ||
+              typeof raw.createdAt === 'number' ||
+              (typeof raw.occurredAt === 'string' && raw.occurredAt.trim()) ||
+              typeof raw.occurredAt === 'number' ||
+              (typeof raw.timestamp === 'string' && raw.timestamp.trim()) ||
+              typeof raw.timestamp === 'number'
+          )
+          const preservedObservedAt =
+            typeof raw.observedAt === 'string' && raw.observedAt.trim()
+              ? raw.observedAt.trim()
+              : claimed.observedAt ??
+                (!hasOccurrenceTs &&
+                typeof claimed.fileMtimeMs === 'number' &&
+                Number.isFinite(claimed.fileMtimeMs)
+                  ? new Date(claimed.fileMtimeMs).toISOString()
+                  : null)
+          const archivedRecord: Record<string, unknown> = {
+            ...raw,
+            ...(preservedObservedAt ? { observedAt: preservedObservedAt } : {}),
+            ...(typeof raw.eventId === 'string' && raw.eventId.trim()
+              ? { eventId: raw.eventId.trim() }
+              : {}),
+            ...(typeof raw.credentialFingerprint === 'string' && raw.credentialFingerprint.trim()
+              ? { credentialFingerprint: raw.credentialFingerprint.trim() }
+              : {}),
+            ...(typeof raw.sessionFileSha256 === 'string' && raw.sessionFileSha256.trim()
+              ? { sessionFileSha256: raw.sessionFileSha256.trim() }
+              : {}),
+            archivedAt: new Date().toISOString(),
+            archivedBy: options.archivedBy,
+            archiveReason: options.reason
+          }
           await writeJsonFileAtomically0600(archivedPath, archivedRecord)
-        } catch (writeErr) {
-          await restoreClaimedStop()
-          throw writeErr
-        }
 
-        // Remove ONLY the claimed temp file — NEVER `unlink(live.filePath)`!
-        await fs.unlink(claimingPath).catch((err) => {
-          if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err
-        })
-        options.onStopArchived?.(claimed)
+          // Remove ONLY the claimed temp file — NEVER `unlink(live.filePath)`!
+          await fs.unlink(claimingPath).catch((err) => {
+            if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err
+          })
+          claimedUnlinked = true
+          options.onStopArchived?.(claimed)
 
-        // Post-archive verification: if a concurrent writer created a brand-new `platform-stop.json`
-        // during archive commit, keep it 100% intact and report `newStopDetected: true` so caller
-        // stays blocked and emits ZERO recovery events!
-        const replacementStop = await inspectSinglePlatformStopFile(
-          live.filePath,
-          live.archiveDir,
-          platform
-        )
-        if (replacementStop) {
-          newStopDetected = true
-          blockedInspection = replacementStop
-          conflictReason = 'new_stop_written_during_archive'
-        }
+          // Post-archive verification: if a concurrent writer created a brand-new `platform-stop.json`
+          // during archive commit, keep it 100% intact and report `newStopDetected: true` so caller
+          // stays blocked and emits ZERO recovery events!
+          const liveStopFilePath = isResidualClaimingFile
+            ? path.join(dir, 'platform-stop.json')
+            : live.filePath
+          const replacementStop = await inspectSinglePlatformStopFile(
+            liveStopFilePath,
+            live.archiveDir,
+            platform
+          )
+          if (replacementStop) {
+            newStopDetected = true
+            blockedInspection = replacementStop
+            conflictReason = 'new_stop_written_during_archive'
+          }
 
-        archivedInspections.push(claimed)
-        if (!primaryArchivedPath) {
-          primaryArchivedPath = archivedPath
+          archivedInspections.push(claimed)
+          if (!primaryArchivedPath) {
+            primaryArchivedPath = archivedPath
+          }
+        } catch (claimFlowErr) {
+          if (!claimedUnlinked) {
+            await restoreClaimedStop()
+          }
+          throw claimFlowErr
         }
       }
     )
@@ -4248,9 +4299,12 @@ export class ChannelSessionCoordinator {
     }
     const client = this.protocolClients.get(slotKey)
     if (!client?.whoami) return cached
+    const probeSnapFp = await this.computeCurrentSlotSessionFingerprint(slotKey, null)
     let res: CliExecutionResult<LiepinWhoamiData>
     try {
-      res = await this.runCoalescedWhoamiProbe(slotKey, platform, client)
+      res = await this.runCoalescedWhoamiProbe(slotKey, platform, client, {
+        snapshotFingerprint: probeSnapFp
+      })
     } catch (err) {
       if (!isPostClearCooldownError(err)) {
         console.warn(
@@ -4320,6 +4374,70 @@ export class ChannelSessionCoordinator {
     return false
   }
 
+  private readonly slotSnapshotFingerprints = new Map<ChannelSlotKey, string>()
+
+  private computeCookiesFingerprint(
+    cookies?: ReadonlyArray<{ name?: unknown; value?: unknown }> | null
+  ): string | null {
+    if (!Array.isArray(cookies) || cookies.length === 0) return null
+    const pairs: string[] = []
+    for (const c of cookies) {
+      if (!c || typeof c !== 'object') continue
+      const name = typeof c.name === 'string' ? c.name.trim() : ''
+      const value = typeof c.value === 'string' ? c.value : ''
+      if (!name) continue
+      pairs.push(`${name}=${value}`)
+    }
+    if (pairs.length === 0) return null
+    pairs.sort()
+    return createHash('sha256').update(pairs.join('\n')).digest('hex').slice(0, 16)
+  }
+
+  private async computeCurrentSlotSessionFingerprint(
+    slotKey: ChannelSlotKey,
+    directSnapshot?: BrowserSessionSnapshot | null
+  ): Promise<string> {
+    const snap = directSnapshot ?? this.lastSnapshots.get(slotKey) ?? null
+    const fromDirect = this.computeCookiesFingerprint(snap?.cookies)
+    if (fromDirect) return `snap:${fromDirect}`
+    const slot = this.slots.get(slotKey)
+    if (slot?.sessionPath) {
+      try {
+        const raw = await fs.readFile(slot.sessionPath, 'utf8')
+        const parsed = JSON.parse(raw) as Record<string, unknown>
+        const jar = Array.isArray(parsed.cookies)
+          ? (parsed.cookies as Array<{ name?: unknown; value?: unknown }>)
+          : Array.isArray(parsed.cookieJar)
+            ? (parsed.cookieJar as Array<{ name?: unknown; value?: unknown }>)
+            : null
+        const fromJar = this.computeCookiesFingerprint(jar)
+        if (fromJar) return `snap:${fromJar}`
+        const header =
+          typeof parsed.cookieHeader === 'string'
+            ? parsed.cookieHeader
+            : typeof parsed.cookie === 'string'
+              ? parsed.cookie
+              : ''
+        if (header.trim()) {
+          const parsedHeader = header
+            .split(';')
+            .map((part) => {
+              const idx = part.indexOf('=')
+              if (idx <= 0) return null
+              return { name: part.slice(0, idx).trim(), value: part.slice(idx + 1).trim() }
+            })
+            .filter((x): x is { name: string; value: string } => Boolean(x && x.name))
+          const fromHeader = this.computeCookiesFingerprint(parsedHeader)
+          if (fromHeader) return `snap:${fromHeader}`
+        }
+        return `raw:${createHash('sha256').update(raw).digest('hex').slice(0, 16)}`
+      } catch {
+        // Fall through to none
+      }
+    }
+    return 'none'
+  }
+
   private runCoalescedWhoamiProbe(
     slotKey: ChannelSlotKey,
     platform: PlatformId,
@@ -4328,6 +4446,7 @@ export class ChannelSessionCoordinator {
       internalRecoveryProbe?: boolean
       probeSessionStop?: boolean
       syncEpoch?: number
+      snapshotFingerprint?: string | null
     }
   ): Promise<CliExecutionResult<LiepinWhoamiData>> {
     const preReadErr = this.getPersistedPostClearReadErrorSync(slotKey)
@@ -4344,7 +4463,14 @@ export class ChannelSessionCoordinator {
       : probeOptions?.internalRecoveryProbe && syncEpoch > 0
         ? 'recovery'
         : 'normal'
-    const probeKey = `${slotKey}|${probeKind}|${syncEpoch}`
+    // A09: ALWAYS include the exact snapshot fingerprint in the coalescing key for BOTH foreground
+    // and background probes! Two concurrent syncs with DIFFERENT snapshots MUST NEVER share a
+    // single whoami probe; identical snapshots on the same slot still coalesce cleanly.
+    const snapTag = probeOptions?.snapshotFingerprint?.trim() || 'none'
+    const probeKey =
+      probeKind === 'recovery_session_stop' || probeKind === 'recovery'
+        ? `${slotKey}|${probeKind}|${snapTag}|${syncEpoch}`
+        : `${slotKey}|${probeKind}|${snapTag}`
 
     const existing = this.inFlightWhoamiProbe.get(probeKey)
     if (existing) return existing
@@ -4452,7 +4578,11 @@ export class ChannelSessionCoordinator {
           return
         }
 
-        const whoamiRes = await this.runCoalescedWhoamiProbe(slotKey, platform, client).catch(
+        const hydratedSyncEpochAtStart = this.slotSyncEpochs.get(slotKey) ?? 0
+        const hydratedSnapFp = await this.computeCurrentSlotSessionFingerprint(slotKey, null)
+        const whoamiRes = await this.runCoalescedWhoamiProbe(slotKey, platform, client, {
+          snapshotFingerprint: hydratedSnapFp
+        }).catch(
           (err) => {
             if (!isPostClearCooldownError(err)) {
               console.warn(
@@ -4463,6 +4593,10 @@ export class ChannelSessionCoordinator {
           }
         )
         if (!whoamiRes || whoamiRes.errorCode === 'POST_CLEAR_COOLDOWN_ACTIVE') return
+        if ((this.slotSyncEpochs.get(slotKey) ?? 0) !== hydratedSyncEpochAtStart) {
+          // A newer browser sync superseded hydration while this probe was in flight!
+          return
+        }
         if (whoamiRes.errorCode === 'POST_CLEAR_COOLDOWN_READ_FAILED') {
           this.transitionPostClearReadErrorPause(slotKey, {
             code: whoamiRes.errorCode,
@@ -5677,11 +5811,21 @@ export class ChannelSessionCoordinator {
     this.assertNotLockedByAiSession(slotKey)
     const slotWorkspace = this.getSlotWorkspaceDir(slotKey)
 
-    // A09: Register monotonic sync generation at entry BEFORE any await so late-arriving
-    // superseded syncs (success OR error) can NEVER overwrite newer account bindings/states.
+    // A09: Register monotonic sync generation + snapshot fingerprint at entry BEFORE any await so
+    // late-arriving superseded syncs (success OR error) and different-snapshot background syncs
+    // can NEVER reuse stale identity or overwrite newer account bindings/states.
     const mySyncGen = (this.slotSyncEpochs.get(slotKey) ?? 0) + 1
     this.slotSyncEpochs.set(slotKey, mySyncGen)
-    const isStaleSync = () => (this.slotSyncEpochs.get(slotKey) ?? 0) !== mySyncGen
+    let mySnapshotFingerprint: string | null = directSnapshot
+      ? await this.computeCurrentSlotSessionFingerprint(slotKey, directSnapshot)
+      : null
+    if (mySnapshotFingerprint) {
+      this.slotSnapshotFingerprints.set(slotKey, mySnapshotFingerprint)
+    }
+    const isStaleSync = () =>
+      (this.slotSyncEpochs.get(slotKey) ?? 0) !== mySyncGen ||
+      (mySnapshotFingerprint !== null &&
+        this.slotSnapshotFingerprints.get(slotKey) !== mySnapshotFingerprint)
 
     const { accountId: stopAccountId, explicitSlotStateRoot } = this.getSlotStopOptions(slotKey)
     const stopScope = await this.resolveSlotStopScope(slotKey)
@@ -5753,6 +5897,15 @@ export class ChannelSessionCoordinator {
 
     if (isStaleSync()) return this.getStatus(slotKey)
     const syncedAt = await this.performOneWayBrowserSync(slotKey, directSnapshot)
+    if (!mySnapshotFingerprint) {
+      mySnapshotFingerprint = await this.computeCurrentSlotSessionFingerprint(
+        slotKey,
+        directSnapshot ?? null
+      )
+      if ((this.slotSyncEpochs.get(slotKey) ?? 0) === mySyncGen) {
+        this.slotSnapshotFingerprints.set(slotKey, mySnapshotFingerprint)
+      }
+    }
     if (isStaleSync()) return this.getStatus(slotKey)
     const afterSyncReadErr = this.getPersistedPostClearReadErrorSync(slotKey)
     if (afterSyncReadErr) {
@@ -5985,13 +6138,18 @@ export class ChannelSessionCoordinator {
     }
 
     const coalesceWithBackgroundProbe = Boolean(options?.background && !hadSessionExpiryStop)
+    const effectiveSnapshotFp =
+      mySnapshotFingerprint ??
+      (await this.computeCurrentSlotSessionFingerprint(slotKey, directSnapshot ?? null))
     const recoveryProbeOptions: {
       internalRecoveryProbe: boolean
       probeSessionStop?: boolean
       syncEpoch: number
+      snapshotFingerprint: string
     } = {
       internalRecoveryProbe: !coalesceWithBackgroundProbe,
       syncEpoch: coalesceWithBackgroundProbe ? 0 : syncEpoch,
+      snapshotFingerprint: effectiveSnapshotFp,
       ...(hadSessionExpiryStop ? { probeSessionStop: true } : {})
     }
     let whoamiRes: CliExecutionResult<LiepinWhoamiData>
@@ -6217,18 +6375,20 @@ export class ChannelSessionCoordinator {
     const whoamiIdentity = extractWhoamiIdentity(whoamiRes.data ?? {})
 
     // A01: When recovering a Zhilian session-expiry stop tagged with a specific accountId,
-    // verify the controlled probe's authenticated identity matches the stop record's accountId.
+    // verify the controlled probe's authenticated identity is PRESENT AND matches the stop record's
+    // accountId (missing identity MUST also fail closed — never skipped!).
     if (platform === 'zhilian' && hadSessionExpiryStop && preSyncStopInspection) {
       const stopRecordAccountId = extractStopRecordAccountId(preSyncStopInspection.raw)
       if (
         stopRecordAccountId &&
-        whoamiIdentity.accountId &&
-        stopRecordAccountId !== whoamiIdentity.accountId
+        (!whoamiIdentity.accountId || stopRecordAccountId !== whoamiIdentity.accountId)
       ) {
         return this.enterInterventionRequired(
           slotKey,
-          'RECOVERY_ACCOUNT_MISMATCH',
-          `智联受控验活返回账号（${whoamiIdentity.accountId}）与停机记录归属账号（${stopRecordAccountId}）不一致，已保留原停机保护记录并禁止自动归档。`,
+          whoamiIdentity.accountId ? 'RECOVERY_ACCOUNT_MISMATCH' : 'RECOVERY_ACCOUNT_IDENTITY_MISSING',
+          whoamiIdentity.accountId
+            ? `智联受控验活返回账号（${whoamiIdentity.accountId}）与停机记录归属账号（${stopRecordAccountId}）不一致，已保留原停机保护记录并禁止自动归档。`
+            : `智联受控验活未返回账号身份，无法核验停机记录归属账号（${stopRecordAccountId}），已保留原停机保护记录并禁止自动归档。`,
           'risk_or_auth',
           { lastSyncedAt: syncedAt }
         )
@@ -9378,21 +9538,53 @@ export class ChannelSessionCoordinator {
             }
           }
 
-          // Belt-and-suspenders check before non-risk exit: if a late hard risk stop arrived on disk
-          // during clear-stop (either reported by CLI NEW_RISK_STOP_DETECTED or seen on disk now),
-          // NEVER fall through to 200 zero-cooldown whoami!
-          if (!isRiskClear && !newRiskDetectedFromCli) {
-            const lateDiskStop = await inspectPlatformStopFile(
-              platform,
-              this.platformStateRoot,
-              accountId,
-              explicitSlotStateRoot,
-              stopScope
-            ).catch(() => null)
-            if (lateDiskStop && !lateDiskStop.isSessionExpiryOnly) {
+          // A07: UNCONDITIONALLY re-inspect ALL stop sources for this slot BEFORE committing recovery
+          // (regardless of whether the initial stop was 401 or ALREADY a hard risk stop like 100715!).
+          // Any late-arriving risk stop, changed stop version, or unreadable stop file MUST fail
+          // closed with `NEW_RISK_STOP_DETECTED` / read error, keeping `intervention_required` and
+          // preventing HTTP-side watcher alert clearing!
+          if (!newRiskDetectedFromCli) {
+            let remainingStopsAfterClear: PlatformStopInspection[] = []
+            try {
+              remainingStopsAfterClear = await inspectAllPlatformStopFiles(
+                platform,
+                this.platformStateRoot,
+                accountId,
+                explicitSlotStateRoot,
+                stopScope
+              )
+            } catch (recheckErr) {
+              const errMsg =
+                recheckErr instanceof Error && recheckErr.message
+                  ? recheckErr.message
+                  : '解除暂停后复检磁盘停机记录失败，已 fail-closed 维持人工介入状态。'
+              const errCode =
+                (recheckErr as { code?: string })?.code || 'PLATFORM_STOP_RECHECK_FAILED'
+              this.transition(slotKey, {
+                state: 'intervention_required',
+                interventionKind: 'risk_or_auth',
+                interventionCode: errCode,
+                interventionReason: errMsg,
+                workspaceWarning: {
+                  code: errCode,
+                  message: errMsg,
+                  remediation: '请检查平台状态目录权限与停机文件完整性后重试解除暂停。',
+                  canClearStop: true,
+                  isRiskHold: true
+                },
+                officialViewLocked: false,
+                protocolAllowed: false
+              })
+              throw createCodedError(errCode, errMsg)
+            }
+            const lateRiskStop =
+              remainingStopsAfterClear.find((item) => !item.isSessionExpiryOnly) ??
+              remainingStopsAfterClear[0] ??
+              null
+            if (lateRiskStop) {
               newRiskDetectedFromCli = {
-                code: lateDiskStop.code || lateDiskStop.signal || 'NEW_RISK_STOP_DETECTED',
-                message: `清除过程中检测到新到达的平台风控/拦截停机记录（${lateDiskStop.code || lateDiskStop.signal || 'RISK_STOP'}），已中止本次普通恢复并转入人工介入保护。`
+                code: lateRiskStop.code || lateRiskStop.signal || 'NEW_RISK_STOP_DETECTED',
+                message: `解除暂停期间检测到新到达或尚未清除的平台风控/停机记录（${lateRiskStop.code || lateRiskStop.signal || 'RISK_STOP'}），已中止恢复并维持人工介入保护。`
               }
             }
           }

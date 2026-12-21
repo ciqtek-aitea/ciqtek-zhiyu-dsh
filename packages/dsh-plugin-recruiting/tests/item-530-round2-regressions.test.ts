@@ -1691,10 +1691,27 @@ describe('Item #530 Round 2 Counterexample Regressions (P0-01..P0-11, P1-01..P1-
           { isDispatcherSession: false, isTicketSession: false, isRecruitingSpecialist: false }
         ).allowed
       ).toBe(true)
+      // B11: Legacy untouched manual roles MUST NOT bypass non-ticket `status` prohibition;
+      // guide `{ to: "zp" }` omitting `status`, while `{ to: "zp", message }` passes!
+      const legacyWithStatus = evaluateScheduledBriefingMessageGuard(
+        'bot_send_message',
+        { to: 'zp', status: 'blocked', message: '猎聘滑块验证' },
+        {
+          isDispatcherSession: false,
+          isTicketSession: false,
+          isRecruitingSpecialist: true,
+          isLegacyUntouchedManualRole: true
+        }
+      )
+      expect(legacyWithStatus.allowed).toBe(false)
+      if (!legacyWithStatus.allowed) {
+        expect(legacyWithStatus.code).toBe('NON_TICKET_BLOCKER_REQUIRES_EXPLICIT_ZP_TARGET')
+        expect(legacyWithStatus.reason).not.toContain('猎聘滑块验证')
+      }
       expect(
         evaluateScheduledBriefingMessageGuard(
           'bot_send_message',
-          { to: 'zp', status: 'blocked', message: '猎聘滑块验证' },
+          { to: 'zp', message: '猎聘滑块验证' },
           {
             isDispatcherSession: false,
             isTicketSession: false,

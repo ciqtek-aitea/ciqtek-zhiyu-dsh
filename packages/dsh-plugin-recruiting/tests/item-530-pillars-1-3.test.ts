@@ -140,7 +140,7 @@ describe('Item #530 Pillars 1–3 Regression Suite (T-530-01 .. T-530-13)', () =
         inputIdx >= 0 ? (JSON.parse(await fs.readFile(args[inputIdx + 1]!, 'utf8')) as Record<string, unknown>) : {}
       seenPayloads.push(payload)
       const sortVal = String((payload.filters as Record<string, unknown> | undefined)?.sort ?? '')
-      if (sortVal === '匹配优先') {
+      if (sortVal === 'RELEVANCE') {
         return {
           exitCode: 0,
           stdout: JSON.stringify({

@@ -1209,8 +1209,8 @@ describe('Item #530 Round 3 Counterexample Regressions (A01–A09, B01–B13, C0
       }
     })
     const p1 = await runner.channelSearch('zhilian', { jobId: 'J1', input: { keyword: '超导', sort: '综合' } })
-    expect(p1.data?.sortMode).toBe('综合排序')
-    expect(p1.data?.complementarySort).toBe('匹配优先')
+    expect(p1.data?.sortMode).toBe('COMPLEX')
+    expect(p1.data?.complementarySort).toBe('RELEVANCE')
     await runner.channelSearch('zhilian', { jobId: 'J1', input: { keyword: '超导', sort: 'comprehensive' }, resume: true })
     const p3 = await runner.channelSearch('zhilian', { jobId: 'J1', input: { keyword: '超导', sort: 'COMPLEX' }, resume: true })
     expect(execCalls).toBe(2)

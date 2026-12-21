@@ -1663,12 +1663,21 @@ export class SpecialistBlockerWatcher {
           fileVersion: stop.fileVersion ?? ''
         })
 
-        const shouldSchedule =
-          !wasStopPresent ||
-          categoryChanged ||
-          (contentChanged &&
-            stopCategory === 'risk' &&
-            !this.graceTimers.has(`grace:stop:${slotKey}:risk`))
+        // A02: When the same-category stop file is replaced in-place during its grace window
+        // (e.g. 401 #1 -> new 401 #2 with a new eventId/stopHash), cancel the old timer bound to
+        // the superseded hash and immediately schedule a fresh timer bound to the new hash!
+        const sameCategoryReplaced = Boolean(contentChanged && !categoryChanged)
+        if (sameCategoryReplaced) {
+          const existingKey = `grace:stop:${slotKey}:${stopCategory}`
+          const existingEntry = this.graceTimers.get(existingKey)
+          if (existingEntry) {
+            clearTimeout(existingEntry.timer)
+            this.graceTimers.delete(existingKey)
+            this.suppressedStaleGraceCount += 1
+          }
+        }
+
+        const shouldSchedule = !wasStopPresent || categoryChanged || sameCategoryReplaced
 
         if (shouldSchedule) {
           if (categoryChanged || (contentChanged && stop.eventId !== prevObserved?.eventId)) {

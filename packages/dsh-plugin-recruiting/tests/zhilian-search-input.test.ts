@@ -37,7 +37,7 @@ describe('normalizeZhilianChannelInput (prevents UNKNOWN_INPUT_FIELD on zhilian 
       isUnified: true,
       expectedCityIds: [664],
       activeTime: '不限',
-      sort: '匹配优先'
+      sort: 'RELEVANCE'
     })
   })
 
@@ -58,7 +58,7 @@ describe('normalizeZhilianChannelInput (prevents UNKNOWN_INPUT_FIELD on zhilian 
       schoolNatures: ['SCHOOL985', 'DOUBLE_FIRST_CLASS'],
       expectedCityIds: [],
       activeTime: '不限',
-      sort: '匹配优先'
+      sort: 'RELEVANCE'
     })
   })
 
@@ -83,7 +83,7 @@ describe('normalizeZhilianChannelInput (prevents UNKNOWN_INPUT_FIELD on zhilian 
         schoolKeywords: ['清华大学'],
         expectedCityIds: [],
         activeTime: '不限',
-        sort: '匹配优先'
+        sort: 'RELEVANCE'
       }
     })
   })
@@ -109,7 +109,7 @@ describe('normalizeZhilianChannelInput (prevents UNKNOWN_INPUT_FIELD on zhilian 
       schoolTypes: ['双一流', '统招'],
       expectedCityIds: [],
       activeTime: '不限',
-      sort: '匹配优先'
+      sort: 'RELEVANCE'
     })
   })
 
@@ -151,7 +151,7 @@ describe('normalizeZhilianChannelInput (prevents UNKNOWN_INPUT_FIELD on zhilian 
     )
     expect(withCustomSort.keyword).toBe('低温')
     expect(withCustomSort.filters).toEqual({
-      sort: '综合排序',
+      sort: 'COMPLEX',
       activeTime: 180,
       expectedCityIds: [],
       workYears: [{ minGraduationYear: 2027, maxGraduationYear: 2027 }]
@@ -259,12 +259,12 @@ describe('normalizeZhilianChannelInput (prevents UNKNOWN_INPUT_FIELD on zhilian 
       expect(sentInputs[0]?.keyword).toBe('低温')
       expect(sentInputs[0]?.pageSize).toBe(50)
       expect(sentInputs[0]?.pageNo).toBe(1)
-      expect((sentInputs[0]?.filters as Record<string, unknown>)?.sort).toBe('匹配优先')
+      expect((sentInputs[0]?.filters as Record<string, unknown>)?.sort).toBe('RELEVANCE')
       expect((sentInputs[0]?.filters as Record<string, unknown>)?.expectedCityIds).toEqual([])
       expect((sentInputs[0]?.filters as Record<string, unknown>)?.activeTime).toBe('不限')
       expect(p1.data?.hardExhausted).toBe(false)
       expect(p1.data?.hasMore).toBe(true)
-      expect(p1.data?.complementarySort).toBe('综合排序')
+      expect(p1.data?.complementarySort).toBe('COMPLEX')
       expect(String(p1.data?.searchTip ?? '')).toContain('严禁因中间几页相关性低提前停翻')
 
       // Page 2 via resume=true reaches hard exhaustion (2 * 50 >= 80) and prompts complementary 综合排序
@@ -299,7 +299,7 @@ describe('normalizeZhilianChannelInput (prevents UNKNOWN_INPUT_FIELD on zhilian 
       })
       expect(comp.ok).toBe(true)
       expect(comp.data?.hit1000Cap).toBe(true)
-      expect(comp.data?.complementarySort).toBe('匹配优先')
+      expect(comp.data?.complementarySort).toBe('RELEVANCE')
       expect(String(comp.data?.searchTip ?? '')).toContain('1000')
       expect(String(comp.data?.searchTip ?? '')).toContain('学历')
     } finally {

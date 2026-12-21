@@ -1,3 +1,4 @@
+import fsSync from 'node:fs'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -56,6 +57,8 @@ export interface ActiveScheduleSummary {
   sessionId: string | null
   nextScheduledAt?: string | null
   lastDeliveredAt: string | null
+  /** B08: Original topicId recorded on `lastDelivery`, required whenever current topic has a topicId. */
+  lastDeliveryTopicId?: string | null
   promptPreview?: string | null
 }
 
@@ -348,9 +351,34 @@ export class RoundHygieneSupervisor {
     if (!cleanBot || !cleanSession) return
     this.completedScheduledDeliveryByBot.set(cleanBot, {
       sessionId: cleanSession,
-      topicId: topicId ?? null,
+      topicId: typeof topicId === 'string' && topicId.trim() ? topicId.trim() : null,
       completedAtMs: atMs
     })
+  }
+
+  /** B08: Reads the bot's current `topicId` from `topics.json` so turn start/end capture exact topic identity. */
+  async readCurrentTopicIdForBot(botId: string): Promise<string | null> {
+    const cleanBot = botId.trim()
+    if (!cleanBot) return null
+    const topicsDoc = await readJsonSafe<{ bots?: Record<string, { current?: StoredTopicCurrent }> }>(
+      path.join(this.botsCacheDir, 'topics.json')
+    )
+    const rawTopicId = topicsDoc?.bots?.[cleanBot]?.current?.topicId
+    return typeof rawTopicId === 'string' && rawTopicId.trim() ? rawTopicId.trim() : null
+  }
+
+  /** B08: Synchronous variant for synchronous `turn/start` listeners when event lacks explicit `topicId`. */
+  readCurrentTopicIdForBotSync(botId: string): string | null {
+    const cleanBot = botId.trim()
+    if (!cleanBot) return null
+    try {
+      const raw = fsSync.readFileSync(path.join(this.botsCacheDir, 'topics.json'), 'utf8')
+      const topicsDoc = JSON.parse(raw) as { bots?: Record<string, { current?: StoredTopicCurrent }> }
+      const rawTopicId = topicsDoc?.bots?.[cleanBot]?.current?.topicId
+      return typeof rawTopicId === 'string' && rawTopicId.trim() ? rawTopicId.trim() : null
+    } catch {
+      return null
+    }
   }
 
   private resolveRecruitingBotTarget(bot: StoredBot | null | undefined): {
@@ -520,6 +548,13 @@ export class RoundHygieneSupervisor {
         lastDelivery.completedAt.trim()
           ? lastDelivery.completedAt.trim()
           : null
+      const lastDeliveryTopicObj = asRecord(lastDelivery?.topic)
+      const explicitDeliveryTopicId =
+        typeof lastDelivery?.topicId === 'string' && lastDelivery.topicId.trim()
+          ? lastDelivery.topicId.trim()
+          : typeof lastDeliveryTopicObj?.id === 'string' && lastDeliveryTopicObj.id.trim()
+            ? lastDeliveryTopicObj.id.trim()
+            : null
       out.push({
         scheduleId,
         title: typeof record?.title === 'string' ? record.title : scheduleId,
@@ -530,7 +565,8 @@ export class RoundHygieneSupervisor {
         platform,
         ...(resolved.accountId ? { accountId: resolved.accountId } : {}),
         sessionId,
-        lastDeliveredAt: explicitCompletedAt
+        lastDeliveredAt: explicitCompletedAt,
+        ...(explicitDeliveryTopicId ? { lastDeliveryTopicId: explicitDeliveryTopicId } : {})
       })
     }
     return out
@@ -625,24 +661,34 @@ export class RoundHygieneSupervisor {
 
       // Precondition 4 (P1-05 & B08): current topic MUST match an active schedule AND have a
       // VERIFIED completion event bound to THIS exact topic! Bare `scheduledAt` or `deliveredAt`
-      // (or failed deliveries) MUST NEVER trigger `topic/new`!
+      // (or failed deliveries), OR any completion with missing/mismatched `topicId` when the
+      // current topic has a `topicId`, MUST NEVER trigger `topic/new`!
       const currentTopic = topicsDoc.bots[bot.id]?.current
       if (!currentTopic || !currentTopic.sessionId) continue
       const topicSessionId = currentTopic.sessionId
+      const currentTopicId =
+        typeof currentTopic.topicId === 'string' && currentTopic.topicId.trim()
+          ? currentTopic.topicId.trim()
+          : null
+      const completionTopicMatches = (candidateTopicId?: string | null): boolean => {
+        if (!currentTopicId) return true
+        const clean = typeof candidateTopicId === 'string' ? candidateTopicId.trim() : ''
+        return clean.length > 0 && clean === currentTopicId
+      }
       const matchingSchedule = botSchedules.find((s) => s.sessionId === topicSessionId)
       const recordedCompletion = this.completedScheduledDeliveryByBot.get(bot.id)
       const hasMatchingCompletion = Boolean(
         recordedCompletion &&
           recordedCompletion.sessionId === topicSessionId &&
-          (!currentTopic.topicId ||
-            !recordedCompletion.topicId ||
-            recordedCompletion.topicId === currentTopic.topicId)
+          completionTopicMatches(recordedCompletion.topicId)
       )
       if (!matchingSchedule && !hasMatchingCompletion) continue
 
-      const verifiedScheduleCompletedMs = matchingSchedule?.lastDeliveredAt
-        ? Date.parse(matchingSchedule.lastDeliveredAt)
-        : Number.NaN
+      const verifiedScheduleCompletedMs =
+        matchingSchedule?.lastDeliveredAt &&
+        completionTopicMatches(matchingSchedule.lastDeliveryTopicId)
+          ? Date.parse(matchingSchedule.lastDeliveredAt)
+          : Number.NaN
       const completedScheduledMs = Math.max(
         Number.isFinite(verifiedScheduleCompletedMs) ? verifiedScheduleCompletedMs : 0,
         hasMatchingCompletion ? recordedCompletion!.completedAtMs : 0

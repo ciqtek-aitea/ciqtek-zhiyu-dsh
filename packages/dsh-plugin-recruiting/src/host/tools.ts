@@ -138,6 +138,7 @@ import {
   buildOutboundMessagePolicyBlockedCliResult,
   inspectSingleResumePayloadValidity,
   loadOptionalZhilianJobRoleKeyMap,
+  normalizeZhilianSearchSort,
   sanitizeZhilianSearchKeyword,
   type CliExecutionResult,
   type NodeCliRunner
@@ -2297,7 +2298,16 @@ export function createRecruitingToolRegistry(
     keys: readonly string[]
   ): Promise<void> => {
     const dir = path.join(configStore.getWorkbenchDir(), 'zhilian-export-intents')
-    await fs.mkdir(dir, { recursive: true, mode: 0o700 }).catch(() => undefined)
+    try {
+      await fs.mkdir(dir, { recursive: true, mode: 0o700 })
+    } catch (err) {
+      const wrapped = new Error(
+        `持久化智联导出意图目录失败：${err instanceof Error ? err.message : String(err)}`
+      ) as Error & { code?: string; cause?: unknown }
+      wrapped.code = 'EXPORT_INTENT_PERSIST_FAILED'
+      wrapped.cause = err
+      throw wrapped
+    }
     const payload = JSON.stringify(
       {
         requestId: task.requestId,
@@ -2322,8 +2332,14 @@ export function createRecruitingToolRegistry(
       try {
         await fs.writeFile(tmp, `${payload}\n`, { encoding: 'utf8', mode: 0o600 })
         await fs.rename(tmp, target)
-      } catch {
+      } catch (err) {
         await fs.unlink(tmp).catch(() => undefined)
+        const wrapped = new Error(
+          `持久化智联导出意图失败：${err instanceof Error ? err.message : String(err)}`
+        ) as Error & { code?: string; cause?: unknown }
+        wrapped.code = 'EXPORT_INTENT_PERSIST_FAILED'
+        wrapped.cause = err
+        throw wrapped
       }
     }
   }
@@ -2378,38 +2394,83 @@ export function createRecruitingToolRegistry(
     if (!trimmed || /^\d+$/.test(trimmed)) return undefined
     return trimmed
   }
-  // P0-08 & A06: Bounded in-memory local sourcing batch cache storing an IMMUTABLE ordered
-  // fresh card snapshot + opaque `batchToken` bound to `(platform, accountId, sessionId, mode, jobKey, queryHash)`.
-  // Archiving earlier windows into TalentPoolStore NEVER shifts indices or drops candidates!
+  // P0-08 & A06: Bounded in-memory local sourcing batch cache indexed strictly by opaque `batchToken`
+  // (storing an IMMUTABLE ordered fresh card snapshot, allowed continuation offsets, and delivered
+  // index coverage bound to `(platform, accountId, sessionId, mode, jobKey, queryHash)`).
+  // Multiple fetched pages for the same query coexist independently; archiving earlier windows
+  // into TalentPoolStore NEVER shifts indices or drops candidates!
   interface CachedSourcingBatch {
     batchToken: string
+    platform: PlatformId
     accountId: string
     sessionId: string
     mode: 'recommend' | 'search'
     jobKey: string
     queryHash: string
+    scopeKeys: Set<string>
     rawData: Record<string, unknown>
     immutableFreshSnapshot: CompactCandidateCard[]
+    deliveredIndices: Set<number>
+    allowedContinuationOffsets: Set<number>
     totalFetchedCount: number
     alreadyProcessedAtFetchCount: number
     streamKey: string
     plannedStreams?: string[]
     savedAtMs: number
   }
-  const MAX_SOURCING_BATCH_CACHE = 40
+  const MAX_SOURCING_BATCH_CACHE = 80
   const sourcingBatchCache = new Map<string, CachedSourcingBatch>()
-  const setCachedSourcingBatch = (cacheKey: string, entry: CachedSourcingBatch): void => {
-    if (sourcingBatchCache.has(cacheKey)) {
-      sourcingBatchCache.delete(cacheKey)
+  const setCachedSourcingBatch = (entry: CachedSourcingBatch): void => {
+    if (sourcingBatchCache.has(entry.batchToken)) {
+      sourcingBatchCache.delete(entry.batchToken)
     }
-    sourcingBatchCache.set(cacheKey, entry)
+    sourcingBatchCache.set(entry.batchToken, entry)
     while (sourcingBatchCache.size > MAX_SOURCING_BATCH_CACHE) {
       const oldest = sourcingBatchCache.keys().next().value
       if (!oldest) break
       sourcingBatchCache.delete(oldest)
     }
   }
-  const normalizeSearchSortMode = (raw: unknown): string => {
+  const resolveCachedSourcingBatch = (
+    scopeKey: string,
+    requestedBatchToken?: string
+  ):
+    | { kind: 'hit'; batch: CachedSourcingBatch }
+    | { kind: 'expired' }
+    | { kind: 'ambiguous'; availableBatchTokens: string[] } => {
+    const cleanToken = typeof requestedBatchToken === 'string' ? requestedBatchToken.trim() : ''
+    if (cleanToken) {
+      const exact = sourcingBatchCache.get(cleanToken)
+      if (!exact || !exact.scopeKeys.has(scopeKey)) {
+        return { kind: 'expired' }
+      }
+      return { kind: 'hit', batch: exact }
+    }
+    const matching: CachedSourcingBatch[] = []
+    for (const entry of sourcingBatchCache.values()) {
+      if (entry.scopeKeys.has(scopeKey)) matching.push(entry)
+    }
+    if (matching.length === 0) return { kind: 'expired' }
+    if (matching.length > 1) {
+      return { kind: 'ambiguous', availableBatchTokens: matching.map((b) => b.batchToken) }
+    }
+    return { kind: 'hit', batch: matching[0]! }
+  }
+  const omitRawSortFromFiltersForHash = (
+    filtersObj: Record<string, unknown> | null | undefined
+  ): Record<string, unknown> | null => {
+    if (!filtersObj) return null
+    const copy: Record<string, unknown> = {}
+    for (const [k, v] of Object.entries(filtersObj)) {
+      if (k === 'sort' || k === '排序') continue
+      copy[k] = v
+    }
+    return Object.keys(copy).length > 0 ? copy : null
+  }
+  const normalizeSearchSortMode = (raw: unknown, platform?: PlatformId): string => {
+    if (platform === 'zhilian') {
+      return normalizeZhilianSearchSort(raw).canonicalKey
+    }
     const s =
       typeof raw === 'object' && raw !== null
         ? String((raw as Record<string, unknown>).type ?? '').trim()
@@ -2417,9 +2478,19 @@ export function createRecruitingToolRegistry(
     if (!s) return 'comprehensive'
     const lower = s.toLowerCase()
     if (
+      lower === 'relevance' ||
+      lower === 'match' ||
+      lower === 'matching' ||
+      s === '匹配' ||
+      s === '匹配度' ||
+      s === '匹配优先' ||
+      s === '推荐优先'
+    ) {
+      return 'relevance'
+    }
+    if (
       lower === 'default' ||
       lower === 'comprehensive' ||
-      lower === 'relevance' ||
       lower === 'complex' ||
       lower === '0' ||
       s === '综合' ||
@@ -2441,13 +2512,204 @@ export function createRecruitingToolRegistry(
     ) {
       return 'active'
     }
-    if (lower === 'match' || lower === 'matching' || s === '匹配' || s === '匹配度') {
-      return 'match'
-    }
     if (lower === 'latest' || lower === 'time' || lower === 'newest' || s === '最新') {
       return 'latest'
     }
     return lower
+  }
+  const executeLocalBatchContinuation = async (params: {
+    platform: PlatformId
+    mode: 'recommend' | 'search'
+    resolved: ResolvedAccountInfo
+    jobId?: string
+    scopeKey: string
+    localOffset: number
+    batchToken?: string
+  }): Promise<Record<string, unknown>> => {
+    const lookup = resolveCachedSourcingBatch(params.scopeKey, params.batchToken)
+    if (lookup.kind === 'expired') {
+      const modeZh = params.mode === 'recommend' ? '推荐' : '搜索'
+      return formatAccountCliToolResult(
+        {
+          ok: false,
+          exitCode: 1,
+          category: 'business_error',
+          data: {
+            ok: false,
+            needsRefresh: true,
+            localBatchExpired: true,
+            errorCode: 'LOCAL_BATCH_CACHE_EXPIRED'
+          },
+          errorCode: 'LOCAL_BATCH_CACHE_EXPIRED',
+          errorMessage: `本地${modeZh}批次快照已失效或与当前账号/会话/岗位/查询不匹配，请省略 localOffset 重新拉取最新${modeZh}页（本次未发起平台网络请求）。`,
+          rawStdout: '',
+          rawStderr: '',
+          signal: {
+            exitCode: 1,
+            category: 'business_error',
+            kind: 'business_error',
+            isRiskBlocked: false,
+            isAuthLost: false,
+            retryable: true,
+            code: 'LOCAL_BATCH_CACHE_EXPIRED',
+            chineseReason: '本地批次快照已失效，请刷新当前页'
+          },
+          durationMs: 0
+        },
+        params.resolved
+      )
+    }
+    if (lookup.kind === 'ambiguous') {
+      return formatAccountCliToolResult(
+        {
+          ok: false,
+          exitCode: 1,
+          category: 'business_error',
+          data: {
+            ok: false,
+            needsBatchToken: true,
+            availableBatchTokens: lookup.availableBatchTokens,
+            errorCode: 'LOCAL_BATCH_TOKEN_REQUIRED'
+          },
+          errorCode: 'LOCAL_BATCH_TOKEN_REQUIRED',
+          errorMessage: `当前查询存在多个本地已缓存批次（${lookup.availableBatchTokens.length} 批），禁止省略 batchToken 隐式选取最新批；请显式传入目标批次的 batchToken（可选：${lookup.availableBatchTokens.join(', ')}）继续续评（本次未发起平台网络请求）。`,
+          rawStdout: '',
+          rawStderr: '',
+          signal: {
+            exitCode: 1,
+            category: 'business_error',
+            kind: 'business_error',
+            isRiskBlocked: false,
+            isAuthLost: false,
+            retryable: true,
+            code: 'LOCAL_BATCH_TOKEN_REQUIRED',
+            chineseReason: '多批并存，必须显式传 batchToken'
+          },
+          durationMs: 0
+        },
+        params.resolved
+      )
+    }
+
+    const cachedBatch = lookup.batch
+    const snapshotLen = cachedBatch.immutableFreshSnapshot.length
+    const reqOffset = Math.trunc(params.localOffset)
+    const remainingUndelivered = Math.max(0, snapshotLen - cachedBatch.deliveredIndices.size)
+    const isValidOffset =
+      Number.isInteger(params.localOffset) &&
+      reqOffset > 0 &&
+      reqOffset < snapshotLen &&
+      cachedBatch.allowedContinuationOffsets.has(reqOffset)
+    if (!isValidOffset) {
+      const allowedList = [...cachedBatch.allowedContinuationOffsets].sort((a, b) => a - b)
+      return formatAccountCliToolResult(
+        {
+          ok: false,
+          exitCode: 1,
+          category: 'business_error',
+          data: {
+            ok: false,
+            batchToken: cachedBatch.batchToken,
+            requestedLocalOffset: params.localOffset,
+            freshTotal: snapshotLen,
+            unshownFreshCount: remainingUndelivered,
+            allowedContinuationOffsets: allowedList,
+            errorCode: 'LOCAL_BATCH_OFFSET_OUT_OF_RANGE'
+          },
+          errorCode: 'LOCAL_BATCH_OFFSET_OUT_OF_RANGE',
+          errorMessage: `非法的本地续评偏移 localOffset=${params.localOffset}（当前批次共 ${snapshotLen} 条新卡、剩余 ${remainingUndelivered} 条未展示，合法续取偏移：${allowedList.length > 0 ? allowedList.join(', ') : '无'}），已保留未展示计数且未发起平台请求。`,
+          rawStdout: '',
+          rawStderr: '',
+          signal: {
+            exitCode: 1,
+            category: 'business_error',
+            kind: 'business_error',
+            isRiskBlocked: false,
+            isAuthLost: false,
+            retryable: true,
+            code: 'LOCAL_BATCH_OFFSET_OUT_OF_RANGE',
+            chineseReason: '本地续评偏移越界或未经下发'
+          },
+          durationMs: 0
+        },
+        params.resolved
+      )
+    }
+
+    const ledgerIndex = await inspectLocalCandidateLedger(
+      params.platform,
+      params.resolved.slot.workspaceDir,
+      effectiveTalentPoolStore,
+      params.resolved.accountId
+    )
+    const compact = await projectCompactSourcingOutput({
+      platform: params.platform,
+      mode: params.mode,
+      rawData: cachedBatch.rawData,
+      workspaceDir: params.resolved.slot.workspaceDir,
+      ledgerIndex,
+      jobId: params.jobId || undefined,
+      localOffset: reqOffset,
+      frozenFreshSnapshot: cachedBatch.immutableFreshSnapshot,
+      frozenTotalReturned: cachedBatch.totalFetchedCount,
+      frozenAlreadyProcessedCount: cachedBatch.alreadyProcessedAtFetchCount,
+      deliveredIndices: cachedBatch.deliveredIndices,
+      batchToken: cachedBatch.batchToken
+    })
+    for (let idx = reqOffset; idx < Math.min(snapshotLen, reqOffset + compact.visibleCount); idx += 1) {
+      cachedBatch.deliveredIndices.add(idx)
+    }
+    if (
+      typeof compact.nextLocalOffset === 'number' &&
+      compact.nextLocalOffset > 0 &&
+      compact.nextLocalOffset < snapshotLen
+    ) {
+      cachedBatch.allowedContinuationOffsets.add(compact.nextLocalOffset)
+    }
+    const roundProgress = recordRoundEvent(params.platform, params.resolved.accountId, {
+      kind: 'sourcing_page',
+      streamKey: cachedBatch.streamKey,
+      pageId: cachedBatch.batchToken,
+      windowOffset: reqOffset,
+      freshCards: compact.freshCount,
+      visibleCards: compact.visibleCount,
+      unshownFreshCards: compact.unshownFreshCount,
+      exhausted: compact.hardExhausted === true,
+      localContinuation: true,
+      ...(cachedBatch.plannedStreams ? { plannedStreams: cachedBatch.plannedStreams } : {})
+    })
+    return formatAccountCliToolResult(
+      {
+        ok: true,
+        exitCode: 0,
+        category: 'success',
+        data: withFreshCardsCompatAlias(
+          {
+            ...compact,
+            localBatchContinuation: true,
+            roundProgress,
+            progressBanner: roundProgress.progressBanner
+          },
+          compact.freshCards
+        ),
+        errorCode: null,
+        errorMessage: null,
+        rawStdout: '',
+        rawStderr: '',
+        signal: {
+          exitCode: 0,
+          category: 'success',
+          kind: 'none',
+          isRiskBlocked: false,
+          isAuthLost: false,
+          retryable: false,
+          code: 'LOCAL_BATCH_CONTINUATION',
+          chineseReason: '本地批次续评未展示新卡'
+        },
+        durationMs: 0
+      },
+      params.resolved
+    )
   }
   const computeBatchQueryHash = (obj: unknown): string => {
     const canonicalize = (v: unknown): unknown => {
@@ -2756,7 +3018,7 @@ export function createRecruitingToolRegistry(
     // Shared in-flight lock + background settlement runner for BOTH initial create AND taskId re-fetch (A05)!
     const runExportThroughSharedPipeline = async (
       task: ZhilianOnlineExportTaskState,
-      runExportFn: () => Promise<CliExecutionResult<Record<string, unknown>>>,
+      runExportFn: (onDispatched: () => void) => Promise<CliExecutionResult<Record<string, unknown>>>,
       opts: {
         isRefetchByTaskId: boolean
         latestResumeSha?: string | null
@@ -2769,9 +3031,21 @@ export function createRecruitingToolRegistry(
             code: 'ZHILIAN_ONLINE_EXPORT_CANCELLED'
           })
         }
-        // A05: Mark `dispatched = true` ONLY when actually starting execution inside the slot lane!
-        task.dispatched = true
-        return runExportFn()
+        // A05: `task.dispatched` is ONLY set when `onDispatched()` fires inside `NodeCliRunner`'s
+        // per-slot FIFO mutex immediately before launching `this.executor`!
+        const res = await runExportFn(() => {
+          task.dispatched = true
+        })
+        if (res.errorCode === 'CLI_ABORTED' && !task.dispatched) {
+          throw Object.assign(new Error('导出任务在排队期间已取消，未发起平台请求。'), {
+            code: 'ZHILIAN_ONLINE_EXPORT_CANCELLED'
+          })
+        }
+        if (!task.dispatched) {
+          // Mock/stub runners that return a real response without calling `onDispatched` still ran the call
+          task.dispatched = true
+        }
+        return res
       }
       const rawPromise =
         typeof cliRunner.runWithAccountSlot === 'function'
@@ -2978,7 +3252,7 @@ export function createRecruitingToolRegistry(
           existingPrelim.dispatched = false
           return runExportThroughSharedPipeline(
             existingPrelim,
-            () =>
+            (onDispatched) =>
               cliRunner.exportZhilianOnlineResume({
                 jobNumber: existingPrelim!.jobNumber,
                 resumeNumber: existingPrelim!.resumeNumber,
@@ -2988,7 +3262,8 @@ export function createRecruitingToolRegistry(
                 requestId: existingPrelim!.requestId,
                 taskId: existingPrelim!.taskId!,
                 workspaceDir: candidateWorkspaceDir,
-                signal: existingPrelim!.abortController.signal
+                signal: existingPrelim!.abortController.signal,
+                onDispatched
               }),
             {
               isRefetchByTaskId: true,
@@ -3242,7 +3517,7 @@ export function createRecruitingToolRegistry(
 
       return await runExportThroughSharedPipeline(
         taskState,
-        () =>
+        (onDispatched) =>
           cliRunner.exportZhilianOnlineResume({
             jobNumber: jobNumber!,
             resumeNumber: resumeNumber!,
@@ -3251,7 +3526,8 @@ export function createRecruitingToolRegistry(
             format: 'pdf',
             requestId: taskState.requestId,
             workspaceDir: candidateWorkspaceDir,
-            signal: taskAbort.signal
+            signal: taskAbort.signal,
+            onDispatched
           }),
         {
           isRefetchByTaskId: false,
@@ -4918,11 +5194,6 @@ export function createRecruitingToolRegistry(
         jobTitle: extractJobTitleHint(input.extraInput),
         isWriteAction: false
       })
-      const inboxGuard = await evaluateInboxBeforeSourcingGuard(input.platform, resolved.accountId)
-      if (inboxGuard.blocked && inboxGuard.blockedResult) {
-        return formatAccountCliToolResult(inboxGuard.blockedResult, resolved)
-      }
-      const displayLabel = resolved.accountName || resolved.label
       // P0-07: Deep-merge input.filters and extraInput.filters (`extraInput.filters` wins on same key,
       // preserving all non-overlapping filters from both objects instead of clobbering!)
       const mergedRecommendInput =
@@ -4941,6 +5212,30 @@ export function createRecruitingToolRegistry(
               }
             })()
           : undefined
+      const activeSessionKey = getAmbientSessionKey()
+      const recQueryHash = computeBatchQueryHash({
+        jobId: input.jobId,
+        input: mergedRecommendInput
+      })
+      const recommendBatchScopeKey = `${input.platform}::${resolved.accountId}::${activeSessionKey}::recommend::${input.jobId}::${recQueryHash}`
+      // A06: Local continuation MUST execute FIRST right after account+session resolution —
+      // ZERO inbox guard, ZERO quota probes, ZERO platform network requests!
+      if (typeof input.localOffset === 'number' && input.localOffset > 0) {
+        return executeLocalBatchContinuation({
+          platform: input.platform,
+          mode: 'recommend',
+          resolved,
+          jobId: input.jobId,
+          scopeKey: recommendBatchScopeKey,
+          localOffset: input.localOffset,
+          batchToken: input.batchToken
+        })
+      }
+      const inboxGuard = await evaluateInboxBeforeSourcingGuard(input.platform, resolved.accountId)
+      if (inboxGuard.blocked && inboxGuard.blockedResult) {
+        return formatAccountCliToolResult(inboxGuard.blockedResult, resolved)
+      }
+      const displayLabel = resolved.accountName || resolved.label
       const activity = captureBatchStore?.beginSourcingActivity({
         platform: input.platform,
         accountId: resolved.accountId,
@@ -4952,113 +5247,6 @@ export function createRecruitingToolRegistry(
         sourcingChannel: 'recommend'
       })
       try {
-        const activeSessionKey = getAmbientSessionKey()
-        const recQueryHash = computeBatchQueryHash({
-          jobId: input.jobId,
-          input: mergedRecommendInput
-        })
-        const recommendBatchCacheKey = `${input.platform}::${resolved.accountId}::${activeSessionKey}::recommend::${input.jobId}::${recQueryHash}`
-        if (typeof input.localOffset === 'number' && input.localOffset > 0) {
-          const cachedBatch = sourcingBatchCache.get(recommendBatchCacheKey)
-          const batchTokenMatches =
-            !input.batchToken || (cachedBatch && cachedBatch.batchToken === input.batchToken)
-          // A06: NEVER fall through to a live platform request when `localOffset > 0` misses or mismatches!
-          if (!cachedBatch || !batchTokenMatches) {
-            return formatAccountCliToolResult(
-              {
-                ok: false,
-                exitCode: 1,
-                category: 'business_error',
-                data: {
-                  ok: false,
-                  needsRefresh: true,
-                  localBatchExpired: true,
-                  errorCode: 'LOCAL_BATCH_CACHE_EXPIRED'
-                },
-                errorCode: 'LOCAL_BATCH_CACHE_EXPIRED',
-                errorMessage:
-                  '本地推荐批次快照已失效或与当前账号/会话/岗位/查询不匹配，请省略 localOffset 重新拉取最新推荐页（本次未发起平台网络请求）。',
-                rawStdout: '',
-                rawStderr: '',
-                signal: {
-                  exitCode: 1,
-                  category: 'business_error',
-                  kind: 'business_error',
-                  isRiskBlocked: false,
-                  isAuthLost: false,
-                  retryable: true,
-                  code: 'LOCAL_BATCH_CACHE_EXPIRED',
-                  chineseReason: '本地批次快照已失效，请刷新当前页'
-                },
-                durationMs: 0
-              },
-              resolved
-            )
-          }
-          const ledgerIndex = await inspectLocalCandidateLedger(
-            input.platform,
-            resolved.slot.workspaceDir,
-            effectiveTalentPoolStore,
-            resolved.accountId
-          )
-          const compact = await projectCompactSourcingOutput({
-            platform: input.platform,
-            mode: 'recommend',
-            rawData: cachedBatch.rawData,
-            workspaceDir: resolved.slot.workspaceDir,
-            ledgerIndex,
-            jobId: input.jobId,
-            localOffset: input.localOffset,
-            frozenFreshSnapshot: cachedBatch.immutableFreshSnapshot,
-            frozenTotalReturned: cachedBatch.totalFetchedCount,
-            frozenAlreadyProcessedCount: cachedBatch.alreadyProcessedAtFetchCount,
-            batchToken: cachedBatch.batchToken
-          })
-          const roundProgress = recordRoundEvent(input.platform, resolved.accountId, {
-            kind: 'sourcing_page',
-            streamKey: cachedBatch.streamKey,
-            pageId: cachedBatch.batchToken,
-            windowOffset: input.localOffset,
-            freshCards: compact.freshCount,
-            visibleCards: compact.visibleCount,
-            unshownFreshCards: compact.unshownFreshCount,
-            exhausted: compact.hardExhausted === true,
-            localContinuation: true,
-            ...(cachedBatch.plannedStreams ? { plannedStreams: cachedBatch.plannedStreams } : {})
-          })
-          return formatAccountCliToolResult(
-            {
-              ok: true,
-              exitCode: 0,
-              category: 'success',
-              data: withFreshCardsCompatAlias(
-                {
-                  ...compact,
-                  localBatchContinuation: true,
-                  roundProgress,
-                  progressBanner: roundProgress.progressBanner
-                },
-                compact.freshCards
-              ),
-              errorCode: null,
-              errorMessage: null,
-              rawStdout: '',
-              rawStderr: '',
-              signal: {
-                exitCode: 0,
-                category: 'success',
-                kind: 'none',
-                isRiskBlocked: false,
-                isAuthLost: false,
-                retryable: false,
-                code: 'LOCAL_BATCH_CONTINUATION',
-                chineseReason: '本地批次续评未展示新卡'
-              },
-              durationMs: 0
-            },
-            resolved
-          )
-        }
         const { result } = await runForResolvedAccount(
           'recruit_channel_recommend',
           input as unknown as Record<string, unknown>,
@@ -5116,15 +5304,32 @@ export function createRecruitingToolRegistry(
             batchToken
           })
           const streamKey = `recommend:${input.jobId}`
-          setCachedSourcingBatch(recommendBatchCacheKey, {
+          const recSnapshot = [...(compact.freshCardsSnapshot ?? compact.items)]
+          const recDelivered = new Set<number>()
+          for (let idx = 0; idx < Math.min(recSnapshot.length, compact.visibleCount); idx += 1) {
+            recDelivered.add(idx)
+          }
+          const recAllowedOffsets = new Set<number>()
+          if (
+            typeof compact.nextLocalOffset === 'number' &&
+            compact.nextLocalOffset > 0 &&
+            compact.nextLocalOffset < recSnapshot.length
+          ) {
+            recAllowedOffsets.add(compact.nextLocalOffset)
+          }
+          setCachedSourcingBatch({
             batchToken,
+            platform: input.platform,
             accountId: resolved.accountId,
             sessionId: activeSessionKey,
             mode: 'recommend',
             jobKey: input.jobId,
             queryHash: recQueryHash,
+            scopeKeys: new Set([recommendBatchScopeKey]),
             rawData: rawObj,
-            immutableFreshSnapshot: [...(compact.freshCardsSnapshot ?? compact.items)],
+            immutableFreshSnapshot: recSnapshot,
+            deliveredIndices: recDelivered,
+            allowedContinuationOffsets: recAllowedOffsets,
             totalFetchedCount: compact.totalReturned,
             alreadyProcessedAtFetchCount: compact.alreadyContactedOrReviewedCount,
             streamKey,
@@ -5184,6 +5389,38 @@ export function createRecruitingToolRegistry(
         jobTitle: extractJobTitleHint(input.input),
         isWriteAction: false
       })
+      const preInputFiltersObj = asPlainObject(input.input?.filters)
+      const preRawSortVal =
+        input.input?.sort ??
+        preInputFiltersObj?.sort ??
+        input.input?.['排序'] ??
+        preInputFiltersObj?.['排序'] ??
+        ''
+      const preSearchSort = normalizeSearchSortMode(preRawSortVal, input.platform)
+      const preSearchKeyword =
+        input.keyword?.trim() ||
+        readFirstNonEmptyString(input.input, ['keyword', 'keywords', 'query', 'q']) ||
+        ''
+      const activeSessionKey = getAmbientSessionKey()
+      const preSearchQueryHash = computeBatchQueryHash({
+        keyword: preSearchKeyword,
+        sort: preSearchSort,
+        filters: omitRawSortFromFiltersForHash(preInputFiltersObj)
+      })
+      const preSearchBatchScopeKey = `${input.platform}::${resolved.accountId}::${activeSessionKey}::search::${effectiveInputJobId ?? ''}::${preSearchQueryHash}`
+      // A06: Local continuation MUST execute FIRST right after account+session resolution —
+      // BEFORE inbox guard AND BEFORE BOSS paid-search policy / quota checks (0 quota & 0 platform calls)!
+      if (typeof input.localOffset === 'number' && input.localOffset > 0 && !input.schemaOnly) {
+        return executeLocalBatchContinuation({
+          platform: input.platform,
+          mode: 'search',
+          resolved,
+          jobId: effectiveInputJobId,
+          scopeKey: preSearchBatchScopeKey,
+          localOffset: input.localOffset,
+          batchToken: input.batchToken
+        })
+      }
       const inboxGuard =
         input.schemaOnly === true
           ? { blocked: false }
@@ -5351,121 +5588,6 @@ export function createRecruitingToolRegistry(
               sourcingChannel: 'search'
             })
       try {
-        const preInputFiltersObj = asPlainObject(input.input?.filters)
-        const preRawSortVal = input.input?.sort ?? preInputFiltersObj?.sort ?? ''
-        const preSearchSort = normalizeSearchSortMode(preRawSortVal)
-        const preSearchKeyword =
-          input.keyword?.trim() ||
-          readFirstNonEmptyString(input.input, ['keyword', 'keywords', 'query', 'q']) ||
-          ''
-        const activeSessionKey = getAmbientSessionKey()
-        const preSearchQueryHash = computeBatchQueryHash({
-          keyword: preSearchKeyword,
-          sort: preSearchSort,
-          filters: preInputFiltersObj ?? null
-        })
-        const preSearchBatchCacheKey = `${input.platform}::${resolved.accountId}::${activeSessionKey}::search::${effectiveInputJobId ?? ''}::${preSearchQueryHash}`
-        if (typeof input.localOffset === 'number' && input.localOffset > 0 && !input.schemaOnly) {
-          const cachedBatch = sourcingBatchCache.get(preSearchBatchCacheKey)
-          const batchTokenMatches =
-            !input.batchToken || (cachedBatch && cachedBatch.batchToken === input.batchToken)
-          // A06: NEVER fall through to a live platform search request on cache miss/mismatch!
-          if (!cachedBatch || !batchTokenMatches) {
-            return formatAccountCliToolResult(
-              {
-                ok: false,
-                exitCode: 1,
-                category: 'business_error',
-                data: {
-                  ok: false,
-                  needsRefresh: true,
-                  localBatchExpired: true,
-                  errorCode: 'LOCAL_BATCH_CACHE_EXPIRED'
-                },
-                errorCode: 'LOCAL_BATCH_CACHE_EXPIRED',
-                errorMessage:
-                  '本地搜索批次快照已失效或与当前账号/会话/岗位/查询不匹配，请省略 localOffset 重新拉取平台搜索页（本次未发起平台网络请求）。',
-                rawStdout: '',
-                rawStderr: '',
-                signal: {
-                  exitCode: 1,
-                  category: 'business_error',
-                  kind: 'business_error',
-                  isRiskBlocked: false,
-                  isAuthLost: false,
-                  retryable: true,
-                  code: 'LOCAL_BATCH_CACHE_EXPIRED',
-                  chineseReason: '本地批次快照已失效，请刷新当前页'
-                },
-                durationMs: 0
-              },
-              resolved
-            )
-          }
-          const ledgerIndex = await inspectLocalCandidateLedger(
-            input.platform,
-            resolved.slot.workspaceDir,
-            effectiveTalentPoolStore,
-            resolved.accountId
-          )
-          const compact = await projectCompactSourcingOutput({
-            platform: input.platform,
-            mode: 'search',
-            rawData: cachedBatch.rawData,
-            workspaceDir: resolved.slot.workspaceDir,
-            ledgerIndex,
-            jobId: effectiveInputJobId || undefined,
-            localOffset: input.localOffset,
-            frozenFreshSnapshot: cachedBatch.immutableFreshSnapshot,
-            frozenTotalReturned: cachedBatch.totalFetchedCount,
-            frozenAlreadyProcessedCount: cachedBatch.alreadyProcessedAtFetchCount,
-            batchToken: cachedBatch.batchToken
-          })
-          const roundProgress = recordRoundEvent(input.platform, resolved.accountId, {
-            kind: 'sourcing_page',
-            streamKey: cachedBatch.streamKey,
-            pageId: cachedBatch.batchToken,
-            windowOffset: input.localOffset,
-            freshCards: compact.freshCount,
-            visibleCards: compact.visibleCount,
-            unshownFreshCards: compact.unshownFreshCount,
-            exhausted: compact.hardExhausted === true,
-            localContinuation: true,
-            ...(cachedBatch.plannedStreams ? { plannedStreams: cachedBatch.plannedStreams } : {})
-          })
-          return formatAccountCliToolResult(
-            {
-              ok: true,
-              exitCode: 0,
-              category: 'success',
-              data: withFreshCardsCompatAlias(
-                {
-                  ...compact,
-                  localBatchContinuation: true,
-                  roundProgress,
-                  progressBanner: roundProgress.progressBanner
-                },
-                compact.freshCards
-              ),
-              errorCode: null,
-              errorMessage: null,
-              rawStdout: '',
-              rawStderr: '',
-              signal: {
-                exitCode: 0,
-                category: 'success',
-                kind: 'none',
-                isRiskBlocked: false,
-                isAuthLost: false,
-                retryable: false,
-                code: 'LOCAL_BATCH_CONTINUATION',
-                chineseReason: '本地批次续评未展示新卡'
-              },
-              durationMs: 0
-            },
-            resolved
-          )
-        }
         const { result } = await runForResolvedAccount(
           'recruit_channel_search',
           input as unknown as Record<string, unknown>,
@@ -5543,17 +5665,22 @@ export function createRecruitingToolRegistry(
           const rawSortVal =
             input.input?.sort ??
             inputFiltersObj?.sort ??
+            input.input?.['排序'] ??
+            inputFiltersObj?.['排序'] ??
             rawObj.sortMode ??
             ''
-          // B01: Canonicalize Chinese & English sort names so complementary streams always align!
-          const effectiveSearchSort = normalizeSearchSortMode(rawSortVal)
+          // B01: Share the exact Zhilian sort normalizer (`RELEVANCE` vs `COMPLEX`) across
+          // request params, cursor keys, batch cache, round tracking, and complementary planning!
+          const effectiveSearchSort = normalizeSearchSortMode(rawSortVal, input.platform)
           const streamKey = `search:${effectiveSearchJobId}:${effectiveSearchKeyword}:${effectiveSearchSort}`
           const plannedStreams: string[] = []
           const rawCompSort =
             typeof compact.complementarySort === 'string' && compact.complementarySort.trim()
               ? compact.complementarySort.trim()
-              : ''
-          const compSort = rawCompSort ? normalizeSearchSortMode(rawCompSort) : ''
+              : input.platform === 'zhilian'
+                ? normalizeZhilianSearchSort(rawSortVal).complementaryKey
+                : ''
+          const compSort = rawCompSort ? normalizeSearchSortMode(rawCompSort, input.platform) : ''
           if (compSort && compSort !== effectiveSearchSort) {
             plannedStreams.push(
               `search:${effectiveSearchJobId}:${effectiveSearchKeyword}:${compSort}`
@@ -5562,28 +5689,42 @@ export function createRecruitingToolRegistry(
           const postSearchQueryHash = computeBatchQueryHash({
             keyword: effectiveSearchKeyword,
             sort: effectiveSearchSort,
-            filters: inputFiltersObj ?? null
+            filters: omitRawSortFromFiltersForHash(inputFiltersObj)
           })
-          const searchBatchKey = `${input.platform}::${resolved.accountId}::${activeSessionKey}::search::${effectiveSearchJobId}::${postSearchQueryHash}`
-          const batchEntry: CachedSourcingBatch = {
+          const searchBatchScopeKey = `${input.platform}::${resolved.accountId}::${activeSessionKey}::search::${effectiveSearchJobId}::${postSearchQueryHash}`
+          const searchSnapshot = [...(compact.freshCardsSnapshot ?? compact.items)]
+          const searchDelivered = new Set<number>()
+          for (let idx = 0; idx < Math.min(searchSnapshot.length, compact.visibleCount); idx += 1) {
+            searchDelivered.add(idx)
+          }
+          const searchAllowedOffsets = new Set<number>()
+          if (
+            typeof compact.nextLocalOffset === 'number' &&
+            compact.nextLocalOffset > 0 &&
+            compact.nextLocalOffset < searchSnapshot.length
+          ) {
+            searchAllowedOffsets.add(compact.nextLocalOffset)
+          }
+          const batchScopeKeys = new Set<string>([searchBatchScopeKey, preSearchBatchScopeKey])
+          setCachedSourcingBatch({
             batchToken,
+            platform: input.platform,
             accountId: resolved.accountId,
             sessionId: activeSessionKey,
             mode: 'search',
             jobKey: effectiveSearchJobId,
             queryHash: postSearchQueryHash,
+            scopeKeys: batchScopeKeys,
             rawData: rawObj,
-            immutableFreshSnapshot: [...(compact.freshCardsSnapshot ?? compact.items)],
+            immutableFreshSnapshot: searchSnapshot,
+            deliveredIndices: searchDelivered,
+            allowedContinuationOffsets: searchAllowedOffsets,
             totalFetchedCount: compact.totalReturned,
             alreadyProcessedAtFetchCount: compact.alreadyContactedOrReviewedCount,
             streamKey,
             ...(plannedStreams.length > 0 ? { plannedStreams } : {}),
             savedAtMs: Date.now()
-          }
-          setCachedSourcingBatch(searchBatchKey, batchEntry)
-          if (preSearchBatchCacheKey !== searchBatchKey) {
-            setCachedSourcingBatch(preSearchBatchCacheKey, batchEntry)
-          }
+          })
           const roundProgress = recordRoundEvent(input.platform, resolved.accountId, {
             kind: 'sourcing_page',
             streamKey,

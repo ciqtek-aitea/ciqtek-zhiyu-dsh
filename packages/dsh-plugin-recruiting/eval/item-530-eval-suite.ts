@@ -327,7 +327,7 @@ export async function runItem530GoldenEvalSuite(): Promise<Item530GoldenEvalRepo
               const payload =
                 idx >= 0 ? (JSON.parse(await fs.readFile(args[idx + 1]!, 'utf8')) as Record<string, unknown>) : {}
               const sort = String((payload.filters as Record<string, unknown> | undefined)?.sort ?? '')
-              if (sort === '匹配优先') {
+              if (sort === 'RELEVANCE') {
                 return {
                   exitCode: 0,
                   stdout: JSON.stringify({ ok: true, data: { items: [], hasMore: false, exhausted: true, hardExhausted: true } }),
@@ -1099,10 +1099,12 @@ export async function runItem530GoldenEvalSuite(): Promise<Item530GoldenEvalRepo
             let singleCopyNoCacheBytes = 0
             let sessionCachedBytes = 0
             let lastJobId = ''
+            let pageIndexInJob = 0
             for (let page = 0; page < 172; page += 1) {
               // Serial multi-job sourcing (pages 0..57 job 1, 58..115 job 2, 116..171 job 3)
               const job = jobs3[Math.min(2, Math.floor(page / 58))]!
               const isFirstOfJob = job.jobId !== lastJobId
+              pageIndexInJob = isFirstOfJob ? 0 : pageIndexInJob + 1
               lastJobId = job.jobId
               const promptBytes = Buffer.byteLength(job.prompt, 'utf8')
               // Legacy baseline emitted full prompt in BOTH prose prefix AND JSON data.jobPrompt.prompt on every page
@@ -1116,8 +1118,10 @@ export async function runItem530GoldenEvalSuite(): Promise<Item530GoldenEvalRepo
               const rendered = recSpec.output.render({ platform: 'boss', jobId: job.jobId }, raw as never)[0]!.text
               // Verify no page ever duplicates prompt text twice
               const hits = rendered.split(job.marker).length - 1
-              if (isFirstOfJob) {
-                assert(hits === 1, `First page of ${job.jobId} must emit prompt once, got ${hits}`)
+              // B07: Full prompt emits on first page of job AND on bounded fallback refresh every 13th page (12 omissions max)
+              const expectFullRefresh = pageIndexInJob % 13 === 0
+              if (expectFullRefresh) {
+                assert(hits === 1, `Full/refresh page ${page + 1} of ${job.jobId} must emit prompt once, got ${hits}`)
                 sessionCachedBytes += Buffer.byteLength(raw.data?.jobPrompt?.prompt ?? '', 'utf8')
               } else {
                 assert(raw.data?.jobPrompt?.unchanged === true, `Repeat page ${page + 1} must set unchanged=true`)

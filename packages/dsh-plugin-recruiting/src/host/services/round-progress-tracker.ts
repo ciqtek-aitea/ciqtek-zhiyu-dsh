@@ -136,6 +136,10 @@ interface ActiveRoundState {
   observedStreams: Map<string, boolean>
   /** A06: Independent per-page unshown backlog so a new page never clears an earlier page's backlog! */
   unshownByPage: Map<string, number>
+  /** A06: Total fresh cards captured for each page so remaining unshown count derives from exact delivered index coverage. */
+  pageFreshTotalByPage: Map<string, number>
+  /** A06: Exact set of zero-based snapshot indices delivered per page (prevents out-of-range offsets from clearing backlog). */
+  deliveredIndicesByPage: Map<string, Set<number>>
   /** Tracks which localOffset windows were already counted per page to prevent duplicate double-counting. */
   seenWindowsByPage: Map<string, Set<number>>
   /** Most recent pageKey per streamKey for localContinuation calls omitting explicit pageId. */
@@ -628,6 +632,8 @@ export class RoundProgressTracker {
         invalidAttachBlocked: 0,
         observedStreams: new Map<string, boolean>(),
         unshownByPage: new Map<string, number>(),
+        pageFreshTotalByPage: new Map<string, number>(),
+        deliveredIndicesByPage: new Map<string, Set<number>>(),
         seenWindowsByPage: new Map<string, Set<number>>(),
         latestPageKeyByStream: new Map<string, string>(),
         plannedStreams: new Set<string>(),
@@ -693,6 +699,8 @@ export class RoundProgressTracker {
       invalidAttachBlocked: 0,
       observedStreams: new Map<string, boolean>(),
       unshownByPage: new Map<string, number>(),
+      pageFreshTotalByPage: new Map<string, number>(),
+      deliveredIndicesByPage: new Map<string, Set<number>>(),
       seenWindowsByPage: new Map<string, Set<number>>(),
       latestPageKeyByStream: new Map<string, string>(),
       plannedStreams: new Set<string>(),
@@ -813,7 +821,8 @@ export class RoundProgressTracker {
             ? Math.max(0, Math.trunc(event.unshownFreshCards))
             : Math.max(0, pageFresh - pageVisible)
         if (event.localContinuation) {
-          // A06: Update ONLY this specific page's unshown backlog & deduplicate repeated window offsets!
+          // A06: Update ONLY this specific page's delivered index set & unshown backlog;
+          // reject out-of-range offsets so bogus offsets NEVER zero out remaining unshown cards!
           const pageKey = event.pageId?.trim()
             ? `${streamKey}::${event.pageId.trim()}`
             : state.latestPageKeyByStream.get(streamKey) ?? `${streamKey}::p1`
@@ -826,29 +835,61 @@ export class RoundProgressTracker {
             typeof event.windowOffset === 'number' && Number.isFinite(event.windowOffset)
               ? Math.trunc(event.windowOffset)
               : null
+          const knownTotal = state.pageFreshTotalByPage.get(pageKey)
+          const effectiveTotal =
+            knownTotal !== undefined ? knownTotal : pageFresh > 0 ? pageFresh : undefined
+          const isOutOfRange =
+            winOffset !== null &&
+            (winOffset < 0 ||
+              (effectiveTotal !== undefined && effectiveTotal > 0 && winOffset >= effectiveTotal))
           const isDuplicateWindow = winOffset !== null && seenOffsets.has(winOffset)
-          if (!isDuplicateWindow) {
+          if (!isOutOfRange && !isDuplicateWindow) {
             if (winOffset !== null) seenOffsets.add(winOffset)
-            state.visibleCards += pageVisible
-            state.unshownByPage.set(pageKey, pageUnshown)
+            let deliveredSet = state.deliveredIndicesByPage.get(pageKey)
+            if (!deliveredSet) {
+              deliveredSet = new Set<number>()
+              state.deliveredIndicesByPage.set(pageKey, deliveredSet)
+            }
+            if (winOffset !== null && effectiveTotal !== undefined) {
+              const beforeSize = deliveredSet.size
+              const upper = Math.min(effectiveTotal, winOffset + pageVisible)
+              for (let idx = winOffset; idx < upper; idx += 1) {
+                deliveredSet.add(idx)
+              }
+              const newlyAdded = deliveredSet.size - beforeSize
+              state.visibleCards += newlyAdded
+              state.unshownByPage.set(pageKey, Math.max(0, effectiveTotal - deliveredSet.size))
+            } else {
+              state.visibleCards += pageVisible
+              state.unshownByPage.set(pageKey, pageUnshown)
+            }
           }
         } else {
-          // A06: Each newly fetched page gets its OWN independent backlog entry so fetching
-          // a subsequent page with 1 card NEVER zeroes out an earlier page's 20 unshown cards!
+          // A06: Each newly fetched page gets its OWN independent backlog & delivered-index set so
+          // fetching a subsequent page with 1 card NEVER zeroes out an earlier page's 20 unshown cards!
           state.pagesScanned += 1
           state.freshCards += pageFresh
           state.visibleCards += pageVisible
           const pageKey = `${streamKey}::${event.pageId?.trim() || `p${state.pagesScanned}`}`
-          state.unshownByPage.set(pageKey, pageUnshown)
-          state.latestPageKeyByStream.set(streamKey, pageKey)
-          state.seenWindowsByPage.set(
+          const initialOffset =
+            typeof event.windowOffset === 'number' && Number.isFinite(event.windowOffset)
+              ? Math.max(0, Math.trunc(event.windowOffset))
+              : 0
+          const deliveredSet = new Set<number>()
+          const upper = Math.min(pageFresh, initialOffset + pageVisible)
+          for (let idx = initialOffset; idx < upper; idx += 1) {
+            deliveredSet.add(idx)
+          }
+          state.pageFreshTotalByPage.set(pageKey, pageFresh)
+          state.deliveredIndicesByPage.set(pageKey, deliveredSet)
+          state.unshownByPage.set(
             pageKey,
-            new Set<number>([
-              typeof event.windowOffset === 'number' && Number.isFinite(event.windowOffset)
-                ? Math.trunc(event.windowOffset)
-                : 0
-            ])
+            typeof event.unshownFreshCards === 'number' && Number.isFinite(event.unshownFreshCards)
+              ? Math.max(pageUnshown, Math.max(0, pageFresh - deliveredSet.size))
+              : Math.max(0, pageFresh - deliveredSet.size)
           )
+          state.latestPageKeyByStream.set(streamKey, pageKey)
+          state.seenWindowsByPage.set(pageKey, new Set<number>([initialOffset]))
         }
         let totalUnshown = 0
         for (const rem of state.unshownByPage.values()) {

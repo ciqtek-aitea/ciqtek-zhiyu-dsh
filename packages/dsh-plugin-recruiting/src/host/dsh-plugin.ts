@@ -327,6 +327,8 @@ export interface RecruitingDshPluginConfig extends CreateRecruitingHostPluginOpt
   dshToolsModule?: DshToolsModuleLike
   /** Fallback timeout (ms) to release `auto_turn` browser lock if no `turn/end` arrives (default 60000ms). */
   turnLockFallbackMs?: number
+  /** Optional lifecycle hook invoked with the constructed host plugin instance once mounted. */
+  onHostReady?: (host: RecruitingHostPlugin) => void
 }
 
 export interface DshToolsModuleLike {
@@ -840,10 +842,6 @@ export function evaluateScheduledBriefingMessageGuard(
   const to = typeof args.to === 'string' ? args.to.trim() : ''
   const status = typeof args.status === 'string' ? args.status.trim().toLowerCase() : ''
   const isUrgentBlockerStatus = status === 'blocked' || status === 'question'
-  // Preserve compatibility with untouched Liepin / 51job legacy manuals when reporting a real blocker with explicit recipient
-  if (options.isLegacyUntouchedManualRole && isUrgentBlockerStatus && to) {
-    return { allowed: true }
-  }
   // In confirmed interactive (non-scheduled) sessions, allow directed messages without non-ticket status
   if (options.isScheduledTurn === false && to && !status) {
     return { allowed: true }
@@ -4709,6 +4707,7 @@ export function projectRecruitingSourcingOutput(
       'processedSampleItems',
       'localOffset',
       'nextLocalOffset',
+      'batchToken',
       'hasMoreLocalUnshown',
       'localBatchContinuation',
       'alreadyHandledCount',
@@ -4791,6 +4790,8 @@ export function projectRecruitingSourcingOutput(
  * `recruit_job_prompt_get`, `recruit_liepin_cursors`, and `recruit_channel_cursors` are local zero-network tools and marked `isConcurrencySafe: () => true`.
  * All 18 tools declare strict `output.schema` with explicit `additionalProperties: false`.
  */
+export const DEFAULT_MAX_JOB_PROMPT_OMISSIONS_PER_DELIVERY = 12
+
 export function buildRecruitingDshToolSpecs(
   host: RecruitingHostPlugin,
   ToolArgsErrorCtor: DshToolsModuleLike['ToolArgsError'],
@@ -4798,15 +4799,27 @@ export function buildRecruitingDshToolSpecs(
     sessionJobPromptDigestCache?: Map<string, string>
     /** B07: Shared last-visible (accountSlotId, jobKey) map keyed by session+epoch+platform (cleared on dispose!). */
     lastRenderedJobKeyByScope?: Map<string, string>
+    /** B07: Shared per-key omission counter for bounded fallback refresh when host compaction is silent. */
+    jobPromptOmissionCountByKey?: Map<string, number>
+    /** B07: Maximum consecutive omissions per delivery before forcing a full prompt refresh fallback (default 12). */
+    maxJobPromptOmissionsPerDelivery?: number
     /** Optional resolver returning the current context/compaction epoch for a session (forces full prompt refresh on new delivery/compaction). */
     resolveContextEpoch?: (sessionId: string) => string
   }
 ): DshDefineToolOptions[] {
   const MAX_JOB_PROMPT_DIGEST_CACHE_ENTRIES = 200
+  const maxJobPromptOmissionsPerDelivery =
+    typeof specOptions?.maxJobPromptOmissionsPerDelivery === 'number' &&
+    Number.isFinite(specOptions.maxJobPromptOmissionsPerDelivery) &&
+    specOptions.maxJobPromptOmissionsPerDelivery >= 1
+      ? Math.trunc(specOptions.maxJobPromptOmissionsPerDelivery)
+      : DEFAULT_MAX_JOB_PROMPT_OMISSIONS_PER_DELIVERY
   const sessionJobPromptDigestCache =
     specOptions?.sessionJobPromptDigestCache ?? new Map<string, string>()
   const lastRenderedJobKeyByScope =
     specOptions?.lastRenderedJobKeyByScope ?? new Map<string, string>()
+  const jobPromptOmissionCountByKey =
+    specOptions?.jobPromptOmissionCountByKey ?? new Map<string, number>()
   interface PendingJobPromptRenderMark {
     cacheKey: string
     sessionScopeKey: string
@@ -4882,7 +4895,13 @@ export function buildRecruitingDshToolSpecs(
     const visibleSlotJobMarker = `${accountSlotId}::${jobKey}`
     const prevDigest = sessionJobPromptDigestCache.get(cacheKey)
     const lastVisibleMarker = lastRenderedJobKeyByScope.get(sessionScopeKey)
-    if (prevDigest === digest && lastVisibleMarker === visibleSlotJobMarker) {
+    const priorOmissions = jobPromptOmissionCountByKey.get(cacheKey) ?? 0
+    if (
+      prevDigest === digest &&
+      lastVisibleMarker === visibleSlotJobMarker &&
+      priorOmissions < maxJobPromptOmissionsPerDelivery
+    ) {
+      jobPromptOmissionCountByKey.set(cacheKey, priorOmissions + 1)
       const compactJobPrompt: Record<string, DshJsonValue> = {
         hasPrompt: true,
         jobKey,
@@ -5136,9 +5155,15 @@ export function buildRecruitingDshToolSpecs(
           typeof dataObj.nextLocalOffset === 'number' && Number.isFinite(dataObj.nextLocalOffset)
             ? Math.trunc(dataObj.nextLocalOffset)
             : null
+        const batchTokenStr =
+          typeof dataObj.batchToken === 'string' && dataObj.batchToken.trim()
+            ? dataObj.batchToken.trim()
+            : null
         const continueHint =
           nextLocalOffset !== null
-            ? `；可传 localOffset: ${nextLocalOffset} 零网络续评剩余未展示新卡`
+            ? batchTokenStr
+              ? `；可传 localOffset: ${nextLocalOffset}, batchToken: "${batchTokenStr}" 零网络续评剩余未展示新卡`
+              : `；可传 localOffset: ${nextLocalOffset} 零网络续评剩余未展示新卡`
             : ''
         blocks.push(
           `【本页三账核对】取回 ${totalRet} 人 / 净新增 ${freshCnt} 人 / 当前展示 ${visCnt} 人 / 待评估未展示新卡 ${unshownFreshCount} 人（摘要见 data.pendingEvaluationSummary${continueHint}，严禁误判本页只有 ${visCnt} 位新候选人）。`
@@ -5177,6 +5202,7 @@ export function buildRecruitingDshToolSpecs(
               pendingMark.sessionScopeKey,
               pendingMark.visibleSlotJobMarker
             )
+            jobPromptOmissionCountByKey.set(pendingMark.cacheKey, 0)
             pendingJobPromptRenderByValue.delete(value as object)
           }
         }
@@ -6497,6 +6523,10 @@ export function buildRecruitingDshToolSpecs(
           type: 'integer',
           description: '可选：当上页存在未展示新卡（unshownFreshCount > 0）时，传入返回的 nextLocalOffset 零网络续评本页剩余新卡。'
         },
+        batchToken: {
+          type: 'string',
+          description: '可选：与 localOffset 搭配传入的批次令牌（来自上一次返回结果的 data.batchToken），用于在同查询多页并存时精确续评指定批次。'
+        },
         input: {
           type: 'object',
           additionalProperties: true,
@@ -6583,6 +6613,10 @@ export function buildRecruitingDshToolSpecs(
         localOffset: {
           type: 'integer',
           description: '可选：当上页存在未展示新卡（unshownFreshCount > 0）时，传入返回的 nextLocalOffset 零网络续评本页剩余新卡。'
+        },
+        batchToken: {
+          type: 'string',
+          description: '可选：与 localOffset 搭配传入的批次令牌（来自上一次返回结果的 data.batchToken），用于在同查询多页并存时精确续评指定批次。'
         },
         schemaOnly: {
           type: 'boolean',
@@ -10972,6 +11006,7 @@ export function extractSessionEventPayload(listenerArgs: unknown[]): {
   eventType: string | null
   sessionId: string | null
   turnId: string | null
+  topicId?: string
 } {
   const first = listenerArgs[0]
   const second = listenerArgs[1]
@@ -10989,8 +11024,16 @@ export function extractSessionEventPayload(listenerArgs: unknown[]): {
         sessionId?: unknown
         turnId?: unknown
         turn?: unknown
-        data?: { turn?: unknown; turnId?: unknown; sessionId?: unknown }
-        session?: { id?: unknown; header?: { id?: unknown } }
+        topicId?: unknown
+        topic?: { id?: unknown }
+        data?: {
+          turn?: unknown
+          turnId?: unknown
+          sessionId?: unknown
+          topicId?: unknown
+          topic?: { id?: unknown }
+        }
+        session?: { id?: unknown; topicId?: unknown; header?: { id?: unknown; topicId?: unknown } }
         agent?: { id?: unknown; session?: { id?: unknown; header?: { id?: unknown } } }
       }
     | undefined
@@ -11048,7 +11091,18 @@ export function extractSessionEventPayload(listenerArgs: unknown[]): {
     readTurn(event?.turn) ??
     null
   const eventType = typeof event?.type === 'string' ? event.type : null
-  return { eventType, sessionId, turnId }
+  const topicId =
+    readStr(event?.topicId) ??
+    readStr(event?.topic?.id) ??
+    readStr(event?.data?.topicId) ??
+    readStr(event?.data?.topic?.id) ??
+    readStr(event?.session?.topicId) ??
+    readStr(event?.session?.header?.topicId) ??
+    readStr(sessionObj?.topicId) ??
+    readStr(sessionHeader?.topicId) ??
+    readStr(firstObj?.topicId) ??
+    null
+  return topicId ? { eventType, sessionId, turnId, topicId } : { eventType, sessionId, turnId }
 }
 
 /**
@@ -11062,6 +11116,7 @@ export function createRecruitingDshTools(
   options?: {
     sessionJobPromptDigestCache?: Map<string, string>
     lastRenderedJobKeyByScope?: Map<string, string>
+    jobPromptOmissionCountByKey?: Map<string, number>
     resolveContextEpoch?: (sessionId: string) => string
     resolveSessionGuardFlags?: (
       sessionId: string | null,
@@ -11076,6 +11131,7 @@ export function createRecruitingDshTools(
   const specs = buildRecruitingDshToolSpecs(host, dshTools.ToolArgsError, {
     sessionJobPromptDigestCache: options?.sessionJobPromptDigestCache,
     lastRenderedJobKeyByScope: options?.lastRenderedJobKeyByScope,
+    jobPromptOmissionCountByKey: options?.jobPromptOmissionCountByKey,
     resolveContextEpoch: options?.resolveContextEpoch
   })
   return specs.map((spec) => {
@@ -11423,6 +11479,7 @@ export async function apply(
   host.coordinator.setPlatformMutexQueuedHook((event) => {
     ctx.logger?.warn?.(event.message)
   })
+  config.onHostReady?.(host)
 
   // Item #418: Ensure DSH Host process PATH includes fixed commission venv, uv, and standalone DSH node
   // so `dsh-bash-local` (`bash -c` via `scrubbedParentEnv()`) resolves `uv`/`python3`/`node` even on
@@ -11569,12 +11626,37 @@ export async function apply(
 
   const sessionJobPromptDigestCache = new Map<string, string>()
   const lastRenderedJobKeyByScope = new Map<string, string>()
+  const jobPromptOmissionCountByKey = new Map<string, number>()
   const sessionContextEpochCounter = new Map<string, number>()
+  const activeTurnTopicIdBySession = new Map<string, string | null>()
   const bumpSessionContextEpoch = (sessionId?: string | null): string => {
     const key = normalizeTrackerSessionKey(sessionId)
     const next = (sessionContextEpochCounter.get(key) ?? 0) + 1
     sessionContextEpochCounter.set(key, next)
     return `ep${next}`
+  }
+  const invalidateSessionJobPromptCache = (sessionId?: string | null): void => {
+    bumpSessionContextEpoch(sessionId)
+    if (sessionId && sessionId.trim()) {
+      const clean = sessionId.trim()
+      const sessionNeedle = `::${clean}::`
+      const sessionPrefix = `${clean}::`
+      for (const k of [...sessionJobPromptDigestCache.keys()]) {
+        if (k.includes(sessionNeedle)) sessionJobPromptDigestCache.delete(k)
+      }
+      for (const k of [...jobPromptOmissionCountByKey.keys()]) {
+        if (k.includes(sessionNeedle)) jobPromptOmissionCountByKey.delete(k)
+      }
+      for (const k of [...lastRenderedJobKeyByScope.keys()]) {
+        if (k.startsWith(sessionPrefix) || k.includes(sessionNeedle)) {
+          lastRenderedJobKeyByScope.delete(k)
+        }
+      }
+    } else {
+      sessionJobPromptDigestCache.clear()
+      lastRenderedJobKeyByScope.clear()
+      jobPromptOmissionCountByKey.clear()
+    }
   }
   const resolveSessionContextEpoch = (sessionId: string): string => {
     const key = normalizeTrackerSessionKey(sessionId)
@@ -11588,6 +11670,7 @@ export async function apply(
       host.jobPromptStore.onChange(() => {
         sessionJobPromptDigestCache.clear()
         lastRenderedJobKeyByScope.clear()
+        jobPromptOmissionCountByKey.clear()
       }),
     'recruiting.job-prompt-digest-cache.sync'
   )
@@ -11595,6 +11678,7 @@ export async function apply(
   const dshTools = createRecruitingDshTools(host, resolvedTools.module, {
     sessionJobPromptDigestCache,
     lastRenderedJobKeyByScope,
+    jobPromptOmissionCountByKey,
     resolveContextEpoch: resolveSessionContextEpoch,
     resolveSessionGuardFlags: (sessionId, exec) => {
       const canonicalSession = normalizeTrackerSessionKey(sessionId)
@@ -13162,16 +13246,36 @@ export async function apply(
     'recruiting.tools.result'
   )
 
+  const isScheduledTurnSource = (source?: string | null): boolean =>
+    Boolean(source && /schedule|cron/i.test(source))
+
+  const SESSION_COMPACTION_EVENT_TYPE_RE =
+    /(?:^|\/|\.)(compact|compacted|compaction|context_compact|reset|topic\/new|topic\/switch|topic\/rotated|history\/reset)(?:$|\/|\.)/i
+
   ctx.effect(
     () =>
       ctx.on('session/event', (...listenerArgs: unknown[]) => {
-        const { eventType, sessionId, turnId } = extractSessionEventPayload(listenerArgs)
+        const { eventType, sessionId, turnId, topicId } = extractSessionEventPayload(listenerArgs)
         const rawSessionEvent =
           listenerArgs[1] && typeof listenerArgs[1] === 'object' && !Array.isArray(listenerArgs[1])
             ? (listenerArgs[1] as Record<string, unknown>)
             : listenerArgs[0] && typeof listenerArgs[0] === 'object' && !Array.isArray(listenerArgs[0])
               ? (listenerArgs[0] as Record<string, unknown>)
               : null
+        const rawEventData =
+          rawSessionEvent?.data &&
+          typeof rawSessionEvent.data === 'object' &&
+          !Array.isArray(rawSessionEvent.data)
+            ? (rawSessionEvent.data as Record<string, unknown>)
+            : null
+        if (
+          (eventType && SESSION_COMPACTION_EVENT_TYPE_RE.test(eventType)) ||
+          rawSessionEvent?.compacted === true ||
+          rawSessionEvent?.contextCompacted === true ||
+          rawEventData?.compacted === true
+        ) {
+          invalidateSessionJobPromptCache(sessionId)
+        }
         const hmKey = normalizeTrackerSessionKey(sessionId)
         if (hasDingTalkHmSessionMarker(listenerArgs)) {
           const alreadyMarked = activeDingTalkHmSessions.has(hmKey)
@@ -13218,12 +13322,27 @@ export async function apply(
           }
           // P1-03: Bump context epoch on every new turn/delivery so jobPrompt cache is conservatively delivery-scoped
           bumpSessionContextEpoch(turnKey)
+          // B08: Capture original topicId at turn/start so scheduled completion binds strictly to THIS topic!
+          let capturedTopicId: string | null = topicId ?? null
+          if (!capturedTopicId && sessionId) {
+            const botForTopic = domainResolver.resolveBotForSession(sessionId)
+            if (botForTopic?.id) {
+              capturedTopicId = host.roundHygieneSupervisor.readCurrentTopicIdForBotSync(
+                botForTopic.id
+              )
+            }
+          }
+          if (capturedTopicId) {
+            activeTurnTopicIdBySession.set(turnKey, capturedTopicId)
+          } else {
+            activeTurnTopicIdBySession.delete(turnKey)
+          }
           // P2-02: Generate opaque random deliveryId (NEVER embed full session key!)
           const deliveryId = turnId?.trim() || generateOpaqueDeliveryId()
           activeTurnDeliveryBySession.set(turnKey, deliveryId)
           host.roundProgressTracker.beginTurnDelivery(turnKey, deliveryId, Date.now())
           host.captureBatchStore.beginTurn(turnKey, turnId)
-          if (sessionId && activeAutomatedTurnsBySession.get(turnKey) !== 'schedule') {
+          if (sessionId && !isScheduledTurnSource(activeAutomatedTurnsBySession.get(turnKey))) {
             host.roundHygieneSupervisor.recordHumanInteraction(sessionId, Date.now())
           }
           clearTurnFallbackTimer()
@@ -13253,7 +13372,9 @@ export async function apply(
           if (targetDeliveryId && activeDeliveryId === targetDeliveryId) {
             activeTurnDeliveryBySession.delete(turnKey)
           }
-          const wasScheduledTurn = activeAutomatedTurnsBySession.get(turnKey) === 'schedule'
+          const wasScheduledTurn = isScheduledTurnSource(activeAutomatedTurnsBySession.get(turnKey))
+          const capturedTurnTopicId = topicId ?? activeTurnTopicIdBySession.get(turnKey) ?? null
+          activeTurnTopicIdBySession.delete(turnKey)
           if (sessionId) {
             const hadHm = activeDingTalkHmSessions.delete(turnKey)
             activeAutomatedTurnsBySession.delete(turnKey)
@@ -13263,10 +13384,13 @@ export async function apply(
             if (wasScheduledTurn && eventType === 'turn/end') {
               const bot = domainResolver.resolveBotForSession(sessionId)
               if (bot?.id) {
+                // B08: Strictly bind completion to the topicId captured at turn/start (or carried on turn/end);
+                // NEVER re-read topics.json at turn/end because a newer human topic may already have replaced it!
                 host.roundHygieneSupervisor.recordScheduledDeliveryCompleted(
                   bot.id,
                   sessionId,
-                  Date.now()
+                  Date.now(),
+                  capturedTurnTopicId
                 )
               }
             }
@@ -13335,6 +13459,7 @@ export async function apply(
       activeDingTalkHmSessions.delete(turnKey)
       activeAutomatedTurnsBySession.delete(turnKey)
       activeSessionTurns.delete(turnKey)
+      activeTurnTopicIdBySession.delete(turnKey)
       if (!targetDeliveryId || activeTurnDeliveryBySession.get(turnKey) === targetDeliveryId) {
         activeTurnDeliveryBySession.delete(turnKey)
       }
@@ -13354,6 +13479,9 @@ export async function apply(
       for (const k of [...sessionJobPromptDigestCache.keys()]) {
         if (k.includes(sessionNeedle)) sessionJobPromptDigestCache.delete(k)
       }
+      for (const k of [...jobPromptOmissionCountByKey.keys()]) {
+        if (k.includes(sessionNeedle)) jobPromptOmissionCountByKey.delete(k)
+      }
       // B07: Also clean last-visible job scope and context epoch counter on session dispose!
       for (const k of [...lastRenderedJobKeyByScope.keys()]) {
         if (k.startsWith(sessionPrefix) || k.includes(sessionNeedle)) {
@@ -13365,6 +13493,7 @@ export async function apply(
       activeDingTalkHmSessions.clear()
       activeAutomatedTurnsBySession.clear()
       activeSessionTurns.clear()
+      activeTurnTopicIdBySession.clear()
       activeTurnDeliveryBySession.delete('default')
       host.coordinator.clearAllPlatformTasks()
       host.captureBatchStore.clearAllTurns()
@@ -13460,6 +13589,23 @@ export async function apply(
     () => ctx.on('session/disposed', handleDisposedSession),
     'recruiting.session.disposed'
   )
+
+  // B07: Subscribe to host compaction/context-reset/topic-new events so jobPrompt cache refreshes immediately!
+  const handleSessionContextReset = (...listenerArgs: unknown[]) => {
+    const { sessionId } = extractSessionEventPayload(listenerArgs)
+    invalidateSessionJobPromptCache(sessionId)
+  }
+  for (const compactEventName of [
+    'session/compact',
+    'context/compact',
+    'topic/new',
+    'session/reset'
+  ] as const) {
+    ctx.effect(
+      () => ctx.on(compactEventName, handleSessionContextReset),
+      `recruiting.${compactEventName.replace('/', '.')}`
+    )
+  }
 
   // 4. Optional `webServer` injection: expose `/api/recruiting/*` (including SSE `/channels/events`) strictly to owner Peer
   const activeSseCleanups = new Set<() => void>()

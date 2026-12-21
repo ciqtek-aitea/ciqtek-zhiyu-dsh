@@ -992,7 +992,13 @@ describe('Item #215: ChannelSessionCoordinator whoami single-flight, transport c
   it('coalesces concurrent background whoami probes via single-flight and cleans up in finally', async () => {
     const dir = await makeTempDir()
     const liepinSession = path.join(dir, 'liepin-session.json')
-    await fs.writeFile(liepinSession, JSON.stringify({ cookieJar: [{ name: 'lt_auth', value: 'v' }] }), 'utf8')
+    await fs.writeFile(
+      liepinSession,
+      JSON.stringify({
+        cookieJar: VALID_SNAPSHOT.cookies.map((c) => ({ name: c.name, value: c.value }))
+      }),
+      'utf8'
+    )
 
     let resolveWhoami!: (v: CliExecutionResult<{ accountName?: string; accountId?: string }>) => void
     const whoamiMock = vi.fn(

@@ -121,6 +121,8 @@ export interface CompactSourcingProjectionResult {
   nextLocalOffset?: number | null
   /** True when additional fresh cards from this already-fetched page remain unshown locally. */
   hasMoreLocalUnshown?: boolean
+  /** A06: True when a caller requested a `localOffset` beyond the immutable fresh snapshot length. */
+  offsetOutOfRange?: boolean
   pagination: Record<string, unknown>
   artifactPath?: string
   jobPrompt?: unknown
@@ -1211,6 +1213,8 @@ export async function projectCompactSourcingOutput(params: {
   frozenFreshSnapshot?: readonly CompactCandidateCard[]
   frozenTotalReturned?: number
   frozenAlreadyProcessedCount?: number
+  /** A06: Set of snapshot indices already delivered to the model so remaining undelivered count is exact. */
+  deliveredIndices?: ReadonlySet<number>
   batchToken?: string
 }): Promise<CompactSourcingProjectionResult> {
   const { platform, mode, rawData, workspaceDir, ledgerIndex } = params
@@ -1261,8 +1265,14 @@ export async function projectCompactSourcingOutput(params: {
 
   // Fit fresh cards inside single-copy wire byte budget (LLM wire strips duplicate `freshCards` and transmits `items` once).
   // Supports `localOffset` pagination over unshown fresh cards so large pages (e.g. 147 fresh cards) can be fully evaluated locally.
-  const clampedStartOffset = Math.min(startOffset, freshAll.length)
-  const freshWindow = clampedStartOffset > 0 ? freshAll.slice(clampedStartOffset) : freshAll
+  // A06: Out-of-range offsets MUST NOT clamp and silently zero out remaining unshown fresh cards!
+  const isOffsetOutOfRange = startOffset > 0 && freshAll.length > 0 && startOffset >= freshAll.length
+  const clampedStartOffset = isOffsetOutOfRange ? startOffset : Math.min(startOffset, freshAll.length)
+  const freshWindow = isOffsetOutOfRange
+    ? []
+    : clampedStartOffset > 0
+      ? freshAll.slice(clampedStartOffset)
+      : freshAll
   const inlineFresh: CompactCandidateCard[] = []
   let byteBudget = Math.max(2_000, maxInlineBytes - 1_500)
   for (const card of freshWindow) {
@@ -1274,14 +1284,33 @@ export async function projectCompactSourcingOutput(params: {
     byteBudget -= serializedLen
   }
 
-  const remainingFreshAfterWindow = freshWindow.slice(inlineFresh.length)
-  const inlineTruncatedCount = remainingFreshAfterWindow.length
-  const nextLocalOffset =
-    inlineTruncatedCount > 0 ? clampedStartOffset + inlineFresh.length : null
+  let remainingFreshCards: CompactCandidateCard[]
+  if (params.deliveredIndices) {
+    const deliveredAfter = new Set<number>(params.deliveredIndices)
+    if (!isOffsetOutOfRange) {
+      for (let idx = clampedStartOffset; idx < clampedStartOffset + inlineFresh.length; idx += 1) {
+        if (idx >= 0 && idx < freshAll.length) deliveredAfter.add(idx)
+      }
+    }
+    remainingFreshCards = []
+    for (let idx = 0; idx < freshAll.length; idx += 1) {
+      if (!deliveredAfter.has(idx)) remainingFreshCards.push(freshAll[idx]!)
+    }
+  } else if (isOffsetOutOfRange) {
+    remainingFreshCards = [...freshAll]
+  } else {
+    remainingFreshCards = freshWindow.slice(inlineFresh.length)
+  }
+  const inlineTruncatedCount = remainingFreshCards.length
+  const nextLocalOffset = isOffsetOutOfRange
+    ? null
+    : clampedStartOffset + inlineFresh.length < freshAll.length
+      ? clampedStartOffset + inlineFresh.length
+      : null
   // P2-02: Only sample short UIDs (never long opaque candidateRef tokens!)
   const unshownSample =
     inlineTruncatedCount > 0
-      ? remainingFreshAfterWindow
+      ? remainingFreshCards
           .slice(0, 12)
           .map((c) => (typeof c.uid === 'string' && c.uid.trim().length > 0 && c.uid.trim().length <= 32 ? c.uid.trim() : ''))
           .filter(Boolean)
@@ -1344,6 +1373,7 @@ export async function projectCompactSourcingOutput(params: {
     ...(clampedStartOffset > 0 ? { localOffset: clampedStartOffset } : {}),
     nextLocalOffset,
     hasMoreLocalUnshown: inlineTruncatedCount > 0,
+    ...(isOffsetOutOfRange ? { offsetOutOfRange: true } : {}),
     pagination,
     hasMore,
     hardExhausted,

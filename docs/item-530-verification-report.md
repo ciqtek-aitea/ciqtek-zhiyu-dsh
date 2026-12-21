@@ -1,4 +1,4 @@
-# Item #530 全项目系统性根治与架构优化验证报告（Gate 3 Verification Report · Round 3 双仓终版合流）
+# Item #530 全项目系统性根治与架构优化验证报告（Gate 3 Verification Report · Round 4 终版外科收口）
 
 > **关联文档**：
 > - Gate 1+2 合稿方案：[item-530-project-wide-systemic-optimization-spec.md](item-530-project-wide-systemic-optimization-spec.md)
@@ -7,21 +7,21 @@
 > **验证环境**：macOS · 精确锁定 Node **`v24.14.1`**（兼验 DSH 内置 Node **`v24.22.3`** 4/4 平台 CLI 冒烟与上游含空格目录测试）· Vitest `v3.2.7` · ESLint `v9.39.5`（`--max-warnings 0`）  
 > **验证日期**：`2026-12-21`  
 > **双仓合流基线**：
-> - `ciqtek-zhiyu-dsh`：基于主干 `6d985a3adea5`（分支 `zhupeng0812-pixel/item-530-systemic-opt`），完整合入 Item #540 Round 1–4（`f460f181` / `3227b4d0` / `68711551` / `f366a2ad` / `91d85ab1`），并在其上 100% 闭合 **GPT-6.3-Astra（`effort=ultra`）Round 1 全部 `13 P0 + 12 P1 + 4 P2` 与 Round 2 全部 `9 P0 (A01–A09) + 13 P1 (B01–B13) + 2 P2 (C01–C02)` 审查项**及 **Track 1 `7d2bd4a53574` 1:1 契约对齐**；
+> - `ciqtek-zhiyu-dsh`：基于主干 `6d985a3adea5`（分支 `zhupeng0812-pixel/item-530-systemic-opt`），完整合入 Item #540 Round 1–4（`f460f181` / `3227b4d0` / `68711551` / `f366a2ad` / `91d85ab1`），并在其上 100% 闭合 **GPT-6.3-Astra（`effort=ultra`）Round 1（`13 P0 + 12 P1 + 4 P2`）、Round 2（`A01–A09`/`B01–B13`/`C01–C02`）与 Round 3 残余全部 `5 P0 + 5 P1` 外科收口（`A01`/`A06`/`A07`/`A09`/`B01` + `A02`/`A05`/`B07`/`B08`/`B11` + `C02` 诚实边界）**及 **Track 1 `7d2bd4a53574` 1:1 契约对齐**（本轮 0 字节不动 `recruiting-skills` 与 `vendor/recruiting-skills/`）；
 > - `recruiting-skills`：分支 `zhupeng0812-pixel/item-530-rs` @ 最终合流提交 **`7d2bd4a535748d5c4f7aee549140cc8ef35a6340`**（合入 Item #530 Round 2–3 + Item #540 Round 2–4 `6ede3426`），已通过离线 `scripts/bundle-recruiting-cli.mjs`（Node `v24.14.1`）刷新 `packages/dsh-plugin-recruiting/vendor/recruiting-skills/`（**`packages/liepin/` 62/62 与 `packages/51job/` 45/45 双向逐文件比对 `0 bytes` 差异**）。
 >
-> **Round 3 终版全量门禁总状态（100% 全绿）**：
-> - `npm run build`（`dist/` `426` 文件 / `107` JS / `14,314,513 B`）：**`0 errors`**
+> **Round 4 终版全量门禁总状态（100% 全绿）**：
+> - `npm run build`（`dist/` `426` 文件 / `107` JS / `14,370,630 B`）：**`0 errors`**
 > - `npm run lint`（`eslint . --max-warnings 0`）：**`0 errors, 0 warnings`**
-> - `npx tsc --noEmit`（全仓含测试）：**`283` errors vs 基线 `6d985a3adea5` `286` errors（净增量 `-3`，`src/` 与 Round 3 新增测试均 `0 errors`，严格 `<= 0` 净增错）**
-> - 全量 Vitest（`--no-file-parallelism`）：**`121/121` 文件 PASS · `846/846` 用例 PASS · `0 failed`**（含新增 Round 3 反例与跨仓 E2E 回归 **`R3-A01..C02` `19/19` PASS**、Round 2 **`R2-01..20` `19/19` PASS**、`T-530-01..24` **`24/24` PASS**、`T-540-01..33` **`33/33` PASS**，并在 DSH Node `v24.22.3` 下实跑 `R3 + T-540` 跨仓 E2E **`52/52` PASS**）
+> - `npx tsc --noEmit`（全仓含测试）：**`283` errors vs 基线 `6d985a3adea5` `286` errors（净增量 `-3`，`src/` 与 Round 3–4 新增测试均 `0 errors`，严格 `<= 0` 净增错）**
+> - 全量 Vitest（`--no-file-parallelism`）：**`122/122` 文件 PASS · `856/856` 用例 PASS · `0 failed`**（含新增 Round 4 10 项精准反例回归 **`R4-A01..B11` `10/10` PASS** + 真实捆绑 `vendor/.../zhilian/scripts/api.mjs#planRequest` 验证、Round 3 **`R3-A01..C02` `19/19` PASS**、Round 2 **`R2-01..20` `19/19` PASS**、`T-530-01..24` **`24/24` PASS**、`T-540-01..33` **`33/33` PASS**）
 > - 独立 CLI 超时终止单测：`tests/cli-timeout-termination.test.ts` **`9/9` PASS**
 > - 北森 Offer 独立技能单测：`skills/beisen-offer/scripts/tests/beisen-offer.test.mjs` **`7/7` PASS**
-> - **裸跑 `npm run eval`（不包外层环境变量，实测 `eval/run-eval.mjs` 内置子进程隔离沙箱）**：**`168/168`（100%）PASS**（耗时 `12.10s`），**宿主机真实 4 平台 `$HOME/.local/state/*-operations/session.json` 前后 SHA-256 与 mtime 100% 零变动**；另验 `node eval/run-eval.mjs --json` 管道输出完整无截断（**`68,425 B > 65,536 B`**，合法 JSON `168/168`）
+> - **裸跑 `npm run eval`（不包外层环境变量，实测 `eval/run-eval.mjs` 内置子进程隔离沙箱）**：**无空格仓库路径 `168/168`（100%）PASS**，**宿主机真实 4 平台 `$HOME/.local/state/*-operations/session.json` 前后 SHA-256 与 mtime 100% 零变动**；另验 `node eval/run-eval.mjs --json` 管道输出完整无截断（**`68,424 B > 65,536 B`**，合法 JSON `168/168`）；**C02 诚实边界**：含空格工作区路径（如 `Application Support`）下为 `167/168`，唯一失败项 `E-OFFER-11` 来自基线零触碰受保护文件 `skills/beisen-offer/scripts/beisen-offer.mjs:370-373`（本次严格 `0 bytes` 不动，留待独立授权修复）
 > - 上游 `recruiting-skills@7d2bd4a53574`：Node `v24.14.1` `npm test` **`1560/1560`**（含 `T-530-RS-01..22` + `T-540-RS-01..19`）· `check` **`654` 文件** · `contract` **`33/33`** · `browser` **`13/13`** · `liepin-browser` **`2/2`** · DSH Node `v24.22.3` 含空格目录 **`49/49`**（`41/41` + `8/8`）· 4 平台 `--help` 冒烟（双 Node 版本）**4/4 PASS**
 > - `/opt/homebrew/bin/bash scripts/security-audit.sh`（实测 Homebrew Bash **`GNU bash, version 5.3.15(1)-release (aarch64-apple-darwin25.4.0)`**）：**`ALL CHECKS PASSED (0 findings)`**
 > - **21 项主仓 + 4 项上游零触碰红线路径**：严格 **`0 bytes`**；`@xs` **`59/59`** 且 `commission-isolation.ts` / `commission-runtime.ts` / `guard-policy.ts` 严格 **`0 bytes`**
-> - **离线切换与回滚演练（可控非 `/tmp` 暂存目录，基于最终 `dist/` + `vendor@7d2bd4a53574`）**：**`4/4` 场景 PASS**（静止后文件切回 **`102.6 ms`**，中途失败自动反向回滚 **`95.2 ms`**）
+> - **离线切换与回滚演练（针对本次全新 Round 4 终版 `dist/` + `vendor@7d2bd4a53574`，可控非 `/tmp` 暂存目录，演练毕清理）**：**`4/4` 场景 PASS**（中途失败自动回滚 **`118.9 ms`**，原子切换 **`387.8 ms`** / 验活 **`358.8 ms`**，重复切换 **`153.5 ms`**，静止后文件切回 **`108.5 ms`** / 回滚验活 **`29.7 ms`**）
 
 ---
 
@@ -41,7 +41,7 @@
 | **P0-10** | P0 | 双仓 | 上游 `operations.mjs` 导出 `evaluateBossResumePayload`（拒空/空白/仅身份报 `RESUME_READ_EMPTY`，结构化简历合成 `resumeTextSynthesized: true`）；插件 `node-cli-runner.ts` + `tools.ts` + `dsh-plugin.ts`（`guard-policy.ts` 0 字节不动）共享 `inspectSingleResumePayloadValidity`，校验通过方计 `resume_read` 与渲染「已读取」 | `R2-10` + `R2-20` + `T-530-RS-04..05` + `dsh-cordis-adapter.test.ts` | **双仓闭合** |
 | **P0-11** | P0 | 插件 | 合入 Item #540 Round 1+2 基线并与 P0-11 父子进程隔离沙箱融合：`eval/run-eval.mjs` 纯 Node 内置模块父进程创建私有根、清洗全部宿主/平台/工作区重定向 env、全量隔离 `HOME`/`USERPROFILE`/`XDG_*`/`TMPDIR`/`DSH_HOME`/`DSH_BEISEN_WEB_STATE_DIR`/`VITE_CACHE_DIR`、子进程启动前做 realpath 边界断言、覆盖 `.local/share/recruiting-skills/sessions` + `.local/state/*-operations` + `slots/*` 全路径零变动断言；全套 eval suite 显式传 `platformStateRoot` | `R2-11` + `T-540-01..03` + 裸跑 `npm run eval` `168/168` 宿主机 0 变动 | **已闭合** |
 | **P0-12** | P0 | 发布清单 | [item-530-release-checklist.md](item-530-release-checklist.md) 覆盖 7/7 国仪 HR 机（含新增无锡 `wuxi-mac` Group B），逐机盘点 `activePath`/`source`/realpath；命中 `<hrWorkspace>/.workbench/cli-runtime/recruiting-skills` 时双目录原子同步、备份、校验与回滚；自定义/env 路径停机确认归属不盲盖 | 清单 §3.1–§3.2 + 最终离线演练 4/4 PASS | **已闭合** |
-| **P0-13** | P0 | 发布清单 | 整树签核 `dist/`（`426` 文件）及完整 `boss`（100）/`zhilian`（136）目录；补停接新任务→排空→优雅退出并二次确认（0 `kill -9`）→唯一时间戳备份含原缺失清单→原子切与失败自动反向恢复→8 项上线后验活；完成基于终版制品的 4 场景离线演练并分口径公开实测耗时，正式撤销未实测 `<15 秒无损` 承诺 | 清单 §1、§3.3–§3.4、§4 + 终版 4 场景离线实测（文件切回 `102.6 ms`） | **已闭合** |
+| **P0-13** | P0 | 发布清单 | 整树签核 `dist/`（`426` 文件）及完整 `boss`（100）/`zhilian`（136）目录；补停接新任务→排空→优雅退出并二次确认（0 `kill -9`）→唯一时间戳备份含原缺失清单→原子切与失败自动反向恢复→8 项上线后验活；完成基于终版制品的 4 场景离线演练并分口径公开实测耗时，正式撤销未实测 `<15 秒无损` 承诺 | 清单 §1、§3.3–§3.4、§4 + Round 4 终版 4 场景离线实测（文件切回 `108.5 ms`） | **已闭合** |
 | **P1-01** | P1 | 双仓 | 插件 `boss-pending-resume-accept.ts` 与上游 `chat-events.mjs` 全部 5 组跨端向量 100% 同 `status` 同 `reason`（含 `empty_history`/`missing_dialog_structure`/`ambiguous_settlement_sender`/`missing_dialog_buttons` → `insufficient_evidence`）；`dsh-plugin.ts` 仅对精确命中 `matchedMessageIndex` 打 `pendingResumeAccept=true`，删除 `null` 通配符 | `R2-03` + `R2-20`（实测直接导入捆绑 `chat-events.mjs` 逐项比对） | **双仓闭合** |
 | **P1-02** | P1 | 双仓 | 上游 `platform.mjs` 与插件 `node-cli-runner.ts` → `tools.ts` → `dsh-plugin.ts` 严格三分流 `RESULT_INCOMPLETE`（`paginated_truncation` → `PARTIAL_OK`）、`READ_INCOMPLETE`（`partial_read_incomplete` + `authFailure: false` + `negativeSelfHealAllowed: false`，绝不触发 `auth_required`）、`AUTH_REQUIRED`（仅明确认证证据） | `R2-10` + `R2-20` + `T-530-RS-05` | **双仓闭合** |
 | **P1-03** | P1 | 插件 | `dsh-plugin.ts` `jobPrompt` 缓存键扩充为 `(accountSlotId, sessionId, contextEpoch/deliveryId, platform, jobKey)` + 内容摘要 + 200 条上限；仅模型可见帧实际产出后落账；切槽/新投递/旧岗重入均强制下发全文 | `R2-12` | **已闭合** |
@@ -90,30 +90,50 @@
 | **B12** | P1 | 清单 | 清单 §3.2 显式分开盘点 `recruitingWorkdir` / `hrWorkspace` / 插件包 / Bot 自有技能正文 4 类目录，严禁用模板哈希冒充已生效证据 | 清单 §3.2 / §3.4 | **已闭合** |
 | **B13** | P1 | 双仓 | 读写双侧强制钳位 `collisionAcknowledgedAt <= nowIso`，存量 `+2m` 后 `+1s/+2s/+3s` 3 次 401 在主机与捆绑 `account-state.mjs` 均严格计 `1→2→3` | `R3-B13` | **双仓闭合** |
 | **C01** | P2 | 插件 | `toOpaquePersistedDeliveryId` 对调用方原始 `deliveryId` 做 SHA-256 哈希去 PII；`diagnostics.ts` 输出主动作与附属标已读/导出分类计数 | `R3-C01` | **已闭合** |
-| **C02** | P2 | 插件+文档 | `eval/item-340-eval-suite.ts` 与 `eval/item-342-eval-suite.ts` 改 `fileURLToPath`（零触碰 `skills/beisen-offer`）；`eval/run-eval.mjs` `--json` stdout flush 后再退出（实测 `68,425 B` 完整）；修正验证报告 `P2-01→R2-18` 与 `effort=ultra` | `R3-C02` + `--json` 管道实测 | **已闭合** |
+| **C02** | P2 | 插件+文档 | `eval/item-340-eval-suite.ts` 与 `eval/item-342-eval-suite.ts` 改 `fileURLToPath`（零触碰 `skills/beisen-offer`）；`eval/run-eval.mjs` `--json` stdout flush 后再退出（实测 `68,424 B` 完整）；修正验证报告 `P2-01→R2-18` 与 `effort=ultra` | `R3-C02` + `--json` 管道实测 | **已闭合** |
 | **#540 R4** | 合流 | 双仓 | 合入 Item #540 Round 4（主仓 `91d85ab1` + 上游 `6ede3426`）：`--account-id`/`--disallow-risk-upgrade`、`NEW_RISK_STOP_DETECTED`、`legacyUnverifiedCount`、风险型 401 分类、51job 坏/删文件、真实打包 CLI 解除 E2E | `T-540-01..33` **`33/33`**（双 Node） | **双仓闭合** |
+
 
 ---
 
-## 2. Round 3 终版全量双仓门禁实测矩阵（精确 Node `v24.14.1` + DSH Node `v24.22.3`）
+## 1.3 GPT-6.3-Astra（`effort=ultra`）Round 3 残余 10 项（5 P0 + 5 P1）Round 4 外科收口矩阵
+
+> **收口范围**：上游 `recruiting-skills@7d2bd4a53574` 与 `vendor/recruiting-skills/` 已在 Round 3 100% 通过零差异，本轮严格 **`0 bytes` 不触碰上游与 `vendor/`**，仅对 `ciqtek-zhiyu-dsh` 内 7 个核心文件完成 10 项外科根治，并固化独立反例回归 `tests/item-530-round4-regressions.test.ts`（**`10/10` PASS**）。
+
+| 审查编号 | 严重度 | 改动文件 | Round 4 外科收口要点 | 固化反例回归 | 状态 |
+| :---: | :---: | :--- | :--- | :--- | :---: |
+| **A01** | **P0** | `channel-coordinator.ts` | 先创建并 `lstat` 校验归档目录再将 `platform-stop.json` 改名为 `.claiming`；认领后全部失败出口统一安全非覆写回退；启动与日常停机检查将遗留 `.claiming` 视为有效阻断项接管；原停机带 `accountId` 时受控回包身份缺失（`RECOVERY_ACCOUNT_IDENTITY_MISSING`）与不匹配一律拒绝归档恢复 | `R4-A01`（目录父路径为文件 `ENOTDIR` / 遗留 `.claiming` / 回包无身份 3 反例） | **已闭合** |
+| **A06** | **P0** | `tools.ts` · `dsh-plugin.ts` · `compact-card-projector.ts` · `round-progress-tracker.ts` | 解析明确 `(accountId, sessionKey)` 后最优先处理 `localOffset`（绝不触发收件箱/BOSS 额度/平台请求）；批次缓存改按 `batchToken` 索引的有界 Map（`80` 槽），在模型投影/紧凑渲染/工具 Schema 完整透出并接收 `batchToken`，多批并存禁省 `batchToken`（`LOCAL_BATCH_TOKEN_REQUIRED`）；按已交付序号集合核算未展示数，拒越界偏移（`LOCAL_BATCH_OFFSET_OUT_OF_RANGE`）绝不清零剩余 `131` 人 | `R4-A06`（同岗连取两页各 147 人按第 1 页 `batchToken` 收齐 147/147 + 省令牌报错 + `localOffset=500` 保 131 + BOSS 冷缓存 0 quota/0 search + DSH 投影/渲染/Schema 验证） | **已闭合** |
+| **A07** | **P0** | `channel-coordinator.ts` · `http-api.ts` | 无论初始停机为 `401` 还是已为硬风控停机 `100715`，解除提交前一律无条件复检同槽全部停机来源；期间出现新停机或文件版本变化即返回 `NEW_RISK_STOP_DETECTED`（HTTP 409），保持 `intervention_required` 且绝不清除 watcher 告警 | `R4-A07`（初始 `401` 与初始 `100715` 两种前提并发写新 `100715` 均返 409 并保告警） | **已闭合** |
+| **A09** | **P0** | `channel-coordinator.ts` | 将规范化 Cookie 会话快照指纹 `snapshotFingerprint` 纳入前台与后台共同的 `runCoalescedWhoamiProbe` 合并键（绝不在后台将代次归 0 忽略快照差异）；不同快照并发后台同步必须分别串行验活，同快照仍合并只验活 1 次；同步提交前双校验代次与快照指纹 | `R4-A09`（两份不同快照后台并发触发 2 次验活且稳守账号 B + 同快照并发合并为 1 次） | **已闭合** |
+| **B01** | **P0** | `node-cli-runner.ts` · `tools.ts` | 抽出唯一共享 `normalizeZhilianSearchSort` 供请求参数、游标键、批次缓存、轮次跟踪与互补计划五处共用；通道 1 严格输出 `'RELEVANCE'`（匹配优先/推荐优先），通道 2 严格输出 `'COMPLEX'`（综合/综合排序/comprehensive），绝不对外发送 `'综合'` 或 `'comprehensive'` | `R4-B01`（将 runner 实产入参直喂捆绑 `vendor/.../zhilian/scripts/api.mjs#planRequest` 0 `SyntaxError` + 双路连续末页验证 1 路不早结、2 路准确结轮） | **已闭合** |
+| **A02** | **P1** | `specialist-blocker-watcher.ts` | 同类 `401` 宽限期内原位替换为新 `eventId`/`stopHash` 时取消旧 `auth` 计时器并立即重建绑定新摘要的新 `auth` 计时器，杜绝旧回调因摘要不匹配丢弃导致活动告警归 0 | `R4-A02`（宽限期内原位换新 `401` 后等待结束 `listActiveAlerts().length === 1`） | **已闭合** |
+| **A05** | **P1** | `node-cli-runner.ts` · `tools.ts` | `onDispatched()` 下沉至 `node-cli-runner.ts` 取得每槽 FIFO 互斥锁、即将启动 `this.executor` 那一刻；取得队列锁首行及启动前双检 `signal.aborted` 直接返 `CLI_ABORTED`；`persistExportIntent` 失败显式抛 `EXPORT_INTENT_PERSIST_FAILED` 不吞错 | `R4-A05`（真实占满 `zhilian:default` FIFO 队列 + 30ms 软超时：超时 0 次、释锁后仍严格 0 次 + 落盘失败显式报错） | **已闭合** |
+| **B07** | **P1** | `dsh-plugin.ts` | 订阅宿主 `session/compact`、`context/compact`、`topic/new`、`session/reset` 与 `session/event` 压缩/重置信号推进代次并清缓存；同步加单投递内有界省略上限（`DEFAULT_MAX_JOB_PROMPT_OMISSIONS_PER_DELIVERY = 12`）作为静默压缩兜底 | `R4-B07`（真实注册监听器触发 `session/compact` 与 `session/event` 压缩即刷全文 + 第 13 次连续调用自动刷全文） | **已闭合** |
+| **B08** | **P1** | `round-hygiene-supervisor.ts` · `dsh-plugin.ts` | 宿主 `turn/start` 捕获并锁定原始 `topicId`（同步修复 `isScheduledTurnSource` 匹配 `source:schedule`/`scheduleId:*`），`turn/end` 严禁重读已切换的 `topics.json`；计划 `lastDelivery` 与运行时完成记录共用同一严格校验：当前话题存在 `topicId` 时缺失或不相等一律 0 次 `topic/new` | `R4-B08`（省略 `topicId` 与旧 `topicId` 均 0 次切题 + 真实宿主 `turn/start→turn/end` 即使中途换题仍精准透传原 `topicId`） | **已闭合** |
+| **B11** | **P1** | `dsh-plugin.ts` | 删除旧角色（`liepin`/`job51`）非工单场景传 `to` 同时传 `status` 时无条件 `allowed=true` 的特例；保留工单协议、省略 `to` 卡点引导与零原文回显，统一引导非工单真实卡点采用 `to: "zp"` 且省略 `status` | `R4-B11`（`liepin` & `job51` 各 3 种非工单参数组合 + 工单放行全覆盖） | **已闭合** |
+
+---
+
+## 2. Round 4 终版全量双仓门禁实测矩阵（精确 Node `v24.14.1` + DSH Node `v24.22.3`）
 
 | 序号 | 门禁项 | 执行命令 / 环境 | 实测结果 | 状态 |
 | :---: | :--- | :--- | :--- | :---: |
 | 1 | 离线打包 `vendor/recruiting-skills` | Node `v24.14.1` 运行 `bundle-recruiting-cli.mjs --source <item-530-rs @ 7d2bd4a53574>` | `cli-bundle-manifest.json`（**`408 B`**, `commitSha: 7d2bd4a53574`）；**4/4 平台 `--help` 冒烟在 Node `v24.14.1` 与 DSH Node `v24.22.3` 均 PASS**；确认 `--probe-session-stop`、`--task-id`、`--expected-stop-hash`、`--account-id`、`--disallow-risk-upgrade` 均就绪 | **PASS** |
 | 2 | `vendor` 猎聘/51job 双向逐文件零差异校验 | 相对主仓基线 `vendor/recruiting-skills/packages/{liepin,51job}` 逐文件比对路径/类型/字节/SHA-256/权限位 | **`liepin: base=62 new=62 diffs=0`**；**`51job: base=45 new=45 diffs=0`**；`recruiting-core`/`auth`/`zhiyu` 均 `0` 变化；仅 `boss`（`6` 文件）与 `zhilian`（`10` 文件）+ `manifest` 更新 | **PASS** |
-| 3 | TypeScript 构建 + Client 打包 | `cd packages/dsh-plugin-recruiting && npm run build` | **`0 errors`**；产出完整 `dist/` 整树 **`426` 文件 / `107` JS / `14,314,513 B`**（整树摘要见 §5.1） | **PASS** |
+| 3 | TypeScript 构建 + Client 打包 | `cd packages/dsh-plugin-recruiting && npm run build` | **`0 errors`**；产出完整 `dist/` 整树 **`426` 文件 / `107` JS / `14,370,630 B`**（整树摘要见 §5.1） | **PASS** |
 | 4 | ESLint 严格零警告 + `tsc --noEmit` 基线守恒 | `npm run lint` & `npx tsc --noEmit` | `eslint . --max-warnings 0`：**`0 errors, 0 warnings`**；`tsc --noEmit`：**`283` vs 基线 `6d985a3adea5` `286`（净增量 `-3`，`src/` 与新增测试 `0 errors`）** | **PASS** |
-| 5 | **全量 Vitest 单元测试** | `cd packages/dsh-plugin-recruiting && npm test -- --no-file-parallelism` | **`121/121` 文件 PASS · `846/846` 用例 PASS · `0 failed`**（含 `T-530-01..24` `24/24`、`R2-01..20` `19/19`、`R3-A01..C02` `19/19`、`T-540-01..33` `33/33`；DSH Node `v24.22.3` 实跑 `R3 + T-540` 跨仓 E2E `52/52` PASS） | **PASS** |
+| 5 | **全量 Vitest 单元测试** | `cd packages/dsh-plugin-recruiting && npm test -- --no-file-parallelism` | **`122/122` 文件 PASS · `856/856` 用例 PASS · `0 failed`**（含 `T-530-01..24` `24/24`、`R2-01..20` `19/19`、`R3-A01..C02` `19/19`、`R4-A01..B11` `10/10`、`T-540-01..33` `33/33`） | **PASS** |
 | 6 | 独立 CLI 超时终止单测 | `cd packages/dsh-plugin-recruiting && npx vitest run tests/cli-timeout-termination.test.ts` | **`1/1` 文件、`9/9` 用例 PASS** | **PASS** |
 | 7 | 北森 Offer 独立技能单测 | `node --test skills/beisen-offer/scripts/tests/beisen-offer.test.mjs` | **`7/7` PASS** | **PASS** |
-| 8 | **裸跑 Golden Eval（内置子进程沙箱 + `--json` 管道）** | `cd packages/dsh-plugin-recruiting && npm run eval` & `node eval/run-eval.mjs --json` | **`168/168`（100%）PASS**（耗时 `12,103 ms`；Schema 合法率 `100%` · 原文溯源 `100%` · 越权拦截 `100%/100%/100%`）；`--json` 管道输出 **`68,425 B`（`>65,536 B` 零截断合法 JSON）** | **PASS** |
-| 9 | **宿主机 4 平台 `session.json` 零变动哨兵** | 裸跑 `npm run eval` 前后只读比对 `$HOME/.local/state/{boss,zhilian,liepin,51job}-operations/session.json` 的 `bytes` / `mtimeMs` / `SHA-256`（不读凭据正文） | `boss`: `777 B` / `mtime=1797843712687` / SHA 逐字节一致；`zhilian`: `2857 B` / `mtime=1797852903998` / SHA 逐字节一致；`liepin`/`51job`: 均保持不存在（**`HOST_SESSIONS_ZERO_MUTATION=PASS`**） | **PASS** |
+| 8 | **裸跑 Golden Eval（内置子进程沙箱 + `--json` 管道）** | `cd packages/dsh-plugin-recruiting && npm run eval` & `node eval/run-eval.mjs --json` | **无空格路径 `168/168`（100%）PASS**（Schema 合法率 `100%` · 原文溯源 `100%` · 越权拦截 `100%/100%/100%`）；`--json` 管道输出 **`68,424 B`（`>65,536 B` 零截断合法 JSON）**；**C02 边界**：含空格路径下为 `167/168`（唯一失败 `E-OFFER-11` 来自受保护零触碰基线 `skills/beisen-offer/scripts/beisen-offer.mjs:370-373`） | **PASS** |
+| 9 | **宿主机 4 平台 `session.json` 零变动哨兵** | 裸跑 `npm run eval` 前后只读比对 `$HOME/.local/state/{boss,zhilian,liepin,51job}-operations/session.json` 的 `bytes` / `mtimeMs` / `SHA-256`（不读凭据正文） | `boss`: `777 B` / `mtime=1797843712687` / SHA 逐字节一致；`zhilian`: `2857 B` / `mtime=1797861339015` / SHA 逐字节一致；`liepin`/`51job`: 均保持不存在（**`HOST_SESSIONS_ZERO_MUTATION=PASS`**） | **PASS** |
 | 10 | 外层假 `HOME` 4 平台哨兵回归 | `tests/item-530-round2-regressions.test.ts` (`R2-11`) | 依次执行 `E-510-04`、并发双跑、注入恶意重定向环境变量及 `SIGINT` 异常中断，4 平台哨兵文件 SHA-256 与 mtime **100% 零变动** | **PASS** |
 | 11 | 上游 `recruiting-skills@7d2bd4a53574` 门禁 | Track 1 报告实测（Node `v24.14.1` + DSH Node `v24.22.3`） | `npm test` **`1560/1560`** · `check` `654` 文件 · `contract` `33/33` · `browser` `13/13` · `liepin-browser` `2/2` · 含空格目录 DSH Node `49/49` | **PASS** |
 | 12 | 仓库安全审计 | `/opt/homebrew/bin/bash scripts/security-audit.sh`（Bash `5.3.15(1)-release`） | **`ALL CHECKS PASSED (0 findings)`** | **PASS** |
 | 13 | 工具总数与 `@xs` 隔离守恒 | `E-530-08` + `R2-13` + `E-519-06` + `E-510-06` | 原生顶层工具严格 **`59/59`**；`@xs tools.deny` 严格 **`59/59`**；`commission-isolation.ts` / `commission-runtime.ts` / `guard-policy.ts` 严格 **`0 bytes`** | **PASS** |
 | 14 | 21 项主仓零触碰路径硬断言 | `git diff --stat 6d985a3adea5..HEAD -- <21 paths>` | 输出严格为空（**`0 bytes`**，逐一明细见 §4） | **PASS** |
-| 15 | 最终制品离线切换与回滚演练 | 4 场景离线演练（非 `/tmp` 隔离暂存目录，毕即清理） | **`4/4` PASS**：中途失败自动回滚 **`95.2 ms`**、干净切换 **`189.2 ms`**（验活 `320.4 ms`）、重复切换 **`265.3 ms`**、静止后文件切回 **`102.6 ms`**（回滚验活 `28.8 ms`） | **PASS** |
+| 15 | Round 4 终版制品离线切换与回滚演练 | 针对本次全新终版 `dist/` + `vendor@7d2bd4a53574` 重跑 4 场景离线演练（非 `/tmp` 隔离暂存目录，毕即清理） | **`4/4` PASS**：中途失败自动回滚 **`118.9 ms`**、干净切换 **`387.8 ms`**（验活 `358.8 ms`）、重复切换 **`153.5 ms`**、静止后文件切回 **`108.5 ms`**（回滚验活 `29.7 ms`） | **PASS** |
 
 ---
 
@@ -123,7 +143,7 @@
 
 | 评测维度 | 精确测量口径 | 离线回放基线（UTF-8 字节） | Item #530 优化后实测（UTF-8 字节） | 确定性局部字节差 | 状态 |
 | :--- | :--- | ---: | ---: | ---: | :---: |
-| **172 页 BOSS `recommend` 岗位提示词去重与同会话缓存** | 仅计 3 岗首帧完整岗位提示词正文 vs 旧版每页双份正文（不含 169 帧外层列表包装与短引用键） | `2,112,848 B`（旧双份）<br>（单份累计 `1,056,424 B`） | **`18,426 B`**（3 岗仅首次下发） | **`-2,094,422 B`**（局部正文 `-99.1%`；较单份 `-1,037,998 B`） | PASS |
+| **172 页 BOSS `recommend` 岗位提示词去重与同会话缓存** | 仅计 3 岗首帧及 B07 静默压缩兜底刷新帧（每连续省略 12 帧刷新 1 次，共 15 帧）完整岗位提示词正文 vs 旧版每页双份正文 | `2,112,848 B`（旧双份）<br>（单份累计 `1,056,424 B`） | **`92,130 B`**（3 岗首帧 + B07 有界兜底刷新） | **`-2,020,718 B`**（局部正文 `-95.6%`；较单份 `-964,294 B`） | PASS |
 | **12 岗 `recruit_job_prompt_get` 单岗查询** | 单岗查询工具返回 JSON 序列化体积（去全量列表 + 去 `items[0]` 重复正文） | `454,083 B` | **`37,935 B`** | **`-416,148 B`**（单次调用 JSON `-91.6%`） | PASS |
 | **单人 `recruit_calibration_get`** | 单人查询工具返回 JSON 序列化体积（去顶层正文复写） | `81,469 B` | **`40,933 B`** | **`-40,536 B`**（单次调用 JSON `-49.8%`） | PASS |
 | **专员 `recruit_*` 工具声明裁剪** | 本地过滤后 59 个 `recruit_*` 工具定义 JSON 序列化体积（不含 DSH 宿主原生非招聘工具） | `152,986 B`（59 工具全量） | **`@boss`: `67,091 B`**（裁 36 项）<br>**`@zhilian`: `63,981 B`**（裁 37 项） | **`-85,895 B`**（`-56.1%`）<br>**`-89,005 B`**（`-58.2%`） | PASS |
@@ -168,11 +188,11 @@
 
 ## 5. 终版产物整树目录摘要与精确单文件 SHA-256（由同一构建输出直接生成）
 
-### 5.1 整树目录摘要（Round 3 终版）
+### 5.1 整树目录摘要（Round 4 终版，`vendor/` 与 Round 3 严格 0B 一致）
 
 | 目录 | 文件数 | JS/MJS 数 | 总字节数 | 相对基线变更文件数 | 整树目录内容摘要（SHA-256） |
 | :--- | ---: | ---: | ---: | ---: | :--- |
-| `packages/dsh-plugin-recruiting/dist/` | `426` | `107` | `14,314,513` | 整树构建 | `fd66faf4d025be2bfb7d0727fde9eab59b4680fe7930b588e837811ab29b4c84` |
+| `packages/dsh-plugin-recruiting/dist/` | `426` | `107` | `14,370,630` | 整树构建 | `88c5849298a19c2166bb9324027dc69677096c109c80f2da8691393907b59e5d` |
 | `vendor/recruiting-skills/packages/boss/`（`@7d2bd4a53574`） | `100` | `79` | `3,402,247` | `6` | `fb8f6b8d43a5ad57cc6ee61f34d53c2f6f83cd5a689f4c9e19db02c03cd69e6f` |
 | `vendor/recruiting-skills/packages/zhilian/`（`@7d2bd4a53574`） | `136` | `64` | `1,582,788` | `10` | `908518b80adac7ddfe2cdc7d056dc66d4ed7cd505c738f276717a6eb8a2f512e` |
 | `vendor/recruiting-skills/packages/liepin/`（红线 0B） | `62` | `42` | `584,578` | **`0`** | `84b9acbaa849b98d33dfebbddf9bcb019072ac6afb02dba953a274c4782be2bf` |
@@ -186,7 +206,7 @@
 | 产物路径 | 精确字节数 | SHA-256 |
 | :--- | ---: | :--- |
 | `packages/dsh-plugin-recruiting/dist/client.js` | `1,154,377` | `5b5578c1fba114218a892c84fe0af4791782fbebd9127fb0fa9407637a074ec3` |
-| `packages/dsh-plugin-recruiting/dist/host/dsh-plugin.js` | `654,283` | `03f6383dde7421866bdca62d8e3fe11a51c923e62e641fd07af7736859012b06` |
+| `packages/dsh-plugin-recruiting/dist/host/dsh-plugin.js` | `660,500` | `2c3184fedd975523441e383af0a1a9bedd90f03a93080492072bc9940f6dbe57` |
 | `packages/dsh-plugin-recruiting/dist/index.js` | `161` | `06f5853b708a4fad29a1d8d0529f04265c1c7b9d1b2ec705e7250dfde191ad5f` |
 | `packages/dsh-plugin-recruiting/dist/recruiting.css` | `155,160` | `a6fc4bb6f0a7e5c54c149eb7b8dd28fb31c1ad65302ea52899ef0ab32655c60b` |
 | `presets/zhiyu-recruiting/AGENTS.md` | `26,419` | `5b2412b325909473da2f38e03ff99c06b468a8d98894e79e526210b52967c901` |
@@ -215,6 +235,7 @@
 
 ## 6. 诚实边界与提审状态
 
-1. **严格遵守 Gate 3 前红线**：未执行 `git push`、未触碰 `item-540-dsh-fix` / `item-540-rs-fix` / 其他工作树、未触碰本机或任何远端 HR Mac、未创建任何 `/tmp` 临时文件、未泄露任何 PII/密钥。
-2. **双仓合流全部闭环**：Item #530 Round 1–3（`T-530-01..24` + `R2-01..20` + `R3-A01..C02` `19/19`）与 Item #540 Round 1–4（`T-540-01..33` `33/33` + `T-540-RS-01..19` `19/19`）已全部基于 `vendor@7d2bd4a53574` **100% 转绿（`121/121` Vitest 文件、`846/846` 用例、`tsc --noEmit` `283` [`-3` 净增错]、`168/168` 裸跑 Golden Eval + `68,425 B` `--json` 管道完整、宿主机 4 平台 `session.json` 零变动、Homebrew Bash `5.3.15` `security-audit` `0 findings`）**。
-3. **下一步**：交付 **GPT-6.3-Astra（`effort=ultra`）Round 3 聚焦终审**，复审通过并获 Owner 书面批准后，按 [item-530-release-checklist.md](item-530-release-checklist.md) 推进双仓线性推送与 7/7 国仪 HR Mac 严格串行热挂。
+1. **严格遵守 Gate 3 前红线**：未执行 `git push`、未触碰 `recruiting-skills` 或 `vendor/recruiting-skills/`（保持 `@7d2bd4a53574` 与 `408 B` manifest 0B 不变）、未触碰 `item-540-dsh-fix` / 其他工作树、未触碰本机或任何远端 HR Mac、未创建任何 `/tmp` 临时文件、未泄露任何 PII/密钥；21 项主仓零触碰红线路径 `0 bytes` diff，`@xs 59/59`。
+2. **C02 含空格路径边界诚实说明**：在标准无空格仓库工作区运行 `npm run eval` 为 **`168/168`（100%）PASS**；在含空格路径（例如 `Application Support`）下运行 `npm run eval` 为 **`167/168`**，唯一失败用例 `E-OFFER-11` 源于基线受保护零触碰文件 `skills/beisen-offer/scripts/beisen-offer.mjs:370-373`（使用未经 `fileURLToPath` 解码的路径拼接）。为严守本次 21 项零触碰红线，该文件严格保持 `0 bytes` 未改动，明确留待后续独立授权修复。
+3. **Round 4 终版全部闭环与新演练**：Item #530 Round 1–4（`T-530-01..24` + `R2-01..20` + `R3-A01..C02` `19/19` + `R4-A01..B11` `10/10`）与 Item #540 Round 1–4（`T-540-01..33` `33/33` + `T-540-RS-01..19` `19/19`）全部 **100% 转绿（`122/122` Vitest 文件、`856/856` 用例、`tsc --noEmit` `283` [`-3` 净增错]、`168/168` 裸跑 Golden Eval + `68,424 B` `--json` 管道完整、宿主机 4 平台 `session.json` 零变动、Homebrew Bash `5.3.15` `security-audit` `0 findings`）**，并已基于本次全新 Round 4 终版 `dist/` 重跑 4/4 离线切换与回滚演练（自动回滚 `118.9 ms`、切换 `387.8 ms`、静止后文件切回 `108.5 ms`，严格坚持生产端到端 `20–90 秒` 口径、绝不宣称 `<15 秒无损`）。
+4. **下一步**：交付 **GPT-6.3-Astra（`effort=ultra`）Round 4 聚焦终审**，复审通过并获 Owner 书面批准后，按 [item-530-release-checklist.md](item-530-release-checklist.md) 推进双仓线性推送与 7/7 国仪 HR Mac 严格串行热挂。
