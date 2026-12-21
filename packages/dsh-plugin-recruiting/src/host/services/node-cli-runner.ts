@@ -560,6 +560,11 @@ export interface CliErrorMeta {
   previousStopHash?: string | null
   stopEscalated?: boolean | null
   eventId?: string | null
+  diagnosticsUnavailable?: boolean | null
+  diagnosticsError?: {
+    code?: string | null
+    message?: string | null
+  } | null
   taskId?: string | null
   exportState?: string | null
   accepted?: boolean | null
@@ -1926,6 +1931,25 @@ export function extractErrorFields(payload: Record<string, unknown> | null): {
   const previousStopHash = sanitizeCliShortToken(pickRaw('previousStopHash'), 96)
   const stopEscalated = typeof pickRaw('stopEscalated') === 'boolean' ? (pickRaw('stopEscalated') as boolean) : null
   const eventId = sanitizeCliShortToken(pickRaw('eventId'), 96)
+  const diagnosticsUnavailable =
+    typeof pickRaw('diagnosticsUnavailable') === 'boolean'
+      ? (pickRaw('diagnosticsUnavailable') as boolean)
+      : null
+  const rawDiagErr = pickRaw('diagnosticsError')
+  const diagnosticsError = (() => {
+    if (!rawDiagErr || typeof rawDiagErr !== 'object' || Array.isArray(rawDiagErr)) return null
+    const rec = rawDiagErr as Record<string, unknown>
+    const dCode = sanitizeCliShortToken(rec.code, 64)
+    const dMsg =
+      typeof rec.message === 'string' && rec.message.trim()
+        ? redactSecrets(rec.message.trim()).slice(0, 240)
+        : null
+    if (!dCode && !dMsg) return null
+    return {
+      ...(dCode ? { code: dCode } : {}),
+      ...(dMsg ? { message: dMsg } : {})
+    }
+  })()
   const taskId = sanitizeCliShortToken(pickRaw('taskId'), 128)
   const exportState = sanitizeCliShortToken(pickRaw('exportState'), 48)
   const accepted = typeof pickRaw('accepted') === 'boolean' ? (pickRaw('accepted') as boolean) : null
@@ -2025,6 +2049,8 @@ export function extractErrorFields(payload: Record<string, unknown> | null): {
   if (previousStopHash !== null) errorMeta.previousStopHash = previousStopHash
   if (stopEscalated !== null) errorMeta.stopEscalated = stopEscalated
   if (eventId !== null) errorMeta.eventId = eventId
+  if (diagnosticsUnavailable !== null) errorMeta.diagnosticsUnavailable = diagnosticsUnavailable
+  if (diagnosticsError) errorMeta.diagnosticsError = diagnosticsError
   if (taskId !== null) errorMeta.taskId = taskId
   if (exportState !== null) errorMeta.exportState = exportState
   if (accepted !== null) errorMeta.accepted = accepted
@@ -13591,6 +13617,12 @@ export class NodeCliRunner {
         }
         if (errorMeta?.eventId) {
           allowlistedErrorDetails.eventId = errorMeta.eventId
+        }
+        if (typeof errorMeta?.diagnosticsUnavailable === 'boolean') {
+          allowlistedErrorDetails.diagnosticsUnavailable = errorMeta.diagnosticsUnavailable
+        }
+        if (errorMeta?.diagnosticsError) {
+          allowlistedErrorDetails.diagnosticsError = errorMeta.diagnosticsError
         }
         if (errorMeta?.taskId) {
           allowlistedErrorDetails.taskId = errorMeta.taskId

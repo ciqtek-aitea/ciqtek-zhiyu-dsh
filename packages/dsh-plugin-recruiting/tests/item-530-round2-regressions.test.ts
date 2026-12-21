@@ -1840,13 +1840,13 @@ describe('Item #530 Round 2 Counterexample Regressions (P0-01..P0-11, P1-01..P1-
   })
 
   // =========================================================================
-  // Phase 3C-2: Real Dual-Repo E2E Contract Parity with Bundled vendor@ee12009311ae
+  // Phase 3C-3B: Real Dual-Repo E2E Contract Parity with Bundled vendor@19909cb070b8
   // =========================================================================
-  it('R2-20 (Phase 3C-2): verifies 1:1 dual-repo E2E contract parity against bundled vendor/recruiting-skills@ee12009311ae', async () => {
+  it('R2-20 (Phase 3C-3B): verifies 1:1 dual-repo E2E contract parity against bundled vendor/recruiting-skills@19909cb070b8', async () => {
     const manifest = JSON.parse(
       await fs.readFile(path.join(BUNDLED_SKILLS_ROOT, 'cli-bundle-manifest.json'), 'utf8')
     ) as { commitSha?: string }
-    expect(manifest.commitSha).toBe('ee12009311ae')
+    expect(manifest.commitSha).toBe('19909cb070b8')
 
     // 1. P0-03 & P1-01: 5-vector 1:1 parity between bundled chat-events.mjs and plugin evaluateBossPendingResumeAccept
     const chatEventsMod = (await import(

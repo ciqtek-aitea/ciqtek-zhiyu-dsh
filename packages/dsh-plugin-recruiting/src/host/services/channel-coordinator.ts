@@ -1702,8 +1702,9 @@ const POST_CLEAR_COOLDOWN_FILENAME = 'post-clear-cooldown.json'
 const CLEARING_IN_PROGRESS_TTL_MS = 120_000
 const ACCOUNT_DIAGNOSTICS_LOCK_FILENAME = 'account-diagnostics.lock'
 const DIAGNOSTICS_LOCK_STALE_MS = 15_000
+const DIAGNOSTICS_LOCK_REMOTE_STALE_MS = 60_000
 const DIAGNOSTICS_LOCK_TIMEOUT_MS = 5_000
-const MAX_ACKNOWLEDGED_EVENT_IDS = 200
+const MAX_ACKNOWLEDGED_EVENT_IDS = 500
 const MAX_COLLISION_CLOCK_SKEW_MS = 5 * 60_000
 const MAX_PERSISTED_POST_CLEAR_COOLDOWN_MS = 24 * 60 * 60 * 1000
 const MAX_SAFE_EPOCH_MS = 8_640_000_000_000_000
@@ -6709,12 +6710,13 @@ export class ChannelSessionCoordinator {
       }
       const nowWall = Date.now()
       const lockHost =
-        typeof owner?.hostname === 'string'
-          ? owner.hostname
-          : typeof owner?.host === 'string'
-            ? owner.host
+        typeof owner?.hostname === 'string' && owner.hostname.trim()
+          ? owner.hostname.trim()
+          : typeof owner?.host === 'string' && owner.host.trim()
+            ? owner.host.trim()
             : null
       const sameHost = lockHost !== null && lockHost === os.hostname()
+      const foreignHost = lockHost !== null && lockHost !== os.hostname()
       const lockPid = typeof owner?.pid === 'number' ? owner.pid : null
       const validPid = lockPid !== null && Number.isSafeInteger(lockPid) && lockPid > 0
       if (sameHost && validPid) {
@@ -6730,7 +6732,12 @@ export class ChannelSessionCoordinator {
           ? parsedCreated
           : null
       const refMs = boundedCreated !== null ? Math.min(boundedCreated, stat.mtimeMs) : stat.mtimeMs
-      const effectiveStaleMs = owner ? DIAGNOSTICS_LOCK_STALE_MS : Math.min(DIAGNOSTICS_LOCK_STALE_MS, 5_000)
+      // Aligned 1:1 with upstream `isDiagnosticsLockReclaimable`:
+      // foreign host + valid PID -> >=60s; corrupt/unreadable or missing PID/hostname -> >=15s.
+      const effectiveStaleMs =
+        foreignHost && validPid
+          ? Math.max(DIAGNOSTICS_LOCK_STALE_MS, DIAGNOSTICS_LOCK_REMOTE_STALE_MS)
+          : DIAGNOSTICS_LOCK_STALE_MS
       return Number.isFinite(refMs) && nowWall - refMs >= effectiveStaleMs
     }
 
@@ -7064,6 +7071,15 @@ export class ChannelSessionCoordinator {
               )
             }
             const obj = parsed as Record<string, unknown>
+            if (
+              obj.version !== undefined &&
+              (typeof obj.version !== 'number' || !Number.isSafeInteger(obj.version) || obj.version < 1)
+            ) {
+              throw createCodedError(
+                'ACCOUNT_DIAGNOSTICS_CORRUPT',
+                '碰撞诊断文件 version 字段结构异常（非正整数），为防止清空历史记录已拒绝覆盖。'
+              )
+            }
             if (obj.kicks401 !== undefined && !Array.isArray(obj.kicks401)) {
               throw createCodedError(
                 'ACCOUNT_DIAGNOSTICS_CORRUPT',
@@ -7088,6 +7104,28 @@ export class ChannelSessionCoordinator {
               throw createCodedError(
                 'ACCOUNT_DIAGNOSTICS_CORRUPT',
                 '碰撞诊断文件 acknowledgedEventIds 字段结构异常（非数组），为防止清空历史记录已拒绝覆盖。'
+              )
+            }
+            if (
+              obj.lastVerifiedOnlineByFingerprint !== undefined &&
+              (!obj.lastVerifiedOnlineByFingerprint ||
+                typeof obj.lastVerifiedOnlineByFingerprint !== 'object' ||
+                Array.isArray(obj.lastVerifiedOnlineByFingerprint))
+            ) {
+              throw createCodedError(
+                'ACCOUNT_DIAGNOSTICS_CORRUPT',
+                '碰撞诊断文件 lastVerifiedOnlineByFingerprint 字段结构异常（非对象），为防止清空历史记录已拒绝覆盖。'
+              )
+            }
+            if (
+              obj.lastVerifiedOnlineByAccount !== undefined &&
+              (!obj.lastVerifiedOnlineByAccount ||
+                typeof obj.lastVerifiedOnlineByAccount !== 'object' ||
+                Array.isArray(obj.lastVerifiedOnlineByAccount))
+            ) {
+              throw createCodedError(
+                'ACCOUNT_DIAGNOSTICS_CORRUPT',
+                '碰撞诊断文件 lastVerifiedOnlineByAccount 字段结构异常（非对象），为防止清空历史记录已拒绝覆盖。'
               )
             }
             existing = obj
@@ -7121,8 +7159,10 @@ export class ChannelSessionCoordinator {
           const ackIso = new Date(nextAckMs).toISOString()
 
           // Item #540 Round 2 P1-3: Merge all currently seen active event IDs (including events within
-          // +5m local clock skew) into `acknowledgedEventIds` so ack clears them immediately without
-          // advancing `collisionAcknowledgedAt` into the future.
+          // +5m local clock skew) into `acknowledgedEventIds` (24h pruned, <=500, aligned with upstream)
+          // so ack clears them immediately without advancing `collisionAcknowledgedAt` into the future.
+          const cutoff24hMs = nowMs - 24 * 60 * 60 * 1000
+          const activeKickIdSet = new Set<string>()
           const mergedAckIds: string[] = []
           const seenAckIds = new Set<string>()
           const pushAckId = (raw: unknown) => {
@@ -7132,21 +7172,40 @@ export class ChannelSessionCoordinator {
             seenAckIds.add(trimmed)
             mergedAckIds.push(trimmed)
           }
-          if (Array.isArray(existing?.acknowledgedEventIds)) {
-            for (const id of existing.acknowledgedEventIds) pushAckId(id)
-          }
           if (Array.isArray(existing?.kicks401)) {
-            const effectiveStart = Math.max(nowMs - 24 * 60 * 60 * 1000, validExistingAckMs)
+            const effectiveStart = Math.max(cutoff24hMs, validExistingAckMs)
             for (const rawKick of existing.kicks401) {
               if (!rawKick || typeof rawKick !== 'object' || Array.isArray(rawKick)) continue
               const kickRec = rawKick as Record<string, unknown>
               const kickTs =
                 parseSafeTimestampMs(kickRec.observedAt) ??
-                parseSafeTimestampMs(kickRec.at) ??
+                parseSafeTimestampMs(kickRec.occurredAt) ??
                 parseSafeTimestampMs(kickRec.stoppedAt) ??
-                parseSafeTimestampMs(kickRec.createdAt)
-              if (kickTs === null || kickTs <= effectiveStart || kickTs > maxAllowedTsMs) continue
-              pushAckId(kickRec.eventId)
+                parseSafeTimestampMs(kickRec.at) ??
+                parseSafeTimestampMs(kickRec.createdAt) ??
+                parseSafeTimestampMs(kickRec.lastSeenAt)
+              if (kickTs === null || kickTs <= cutoff24hMs || kickTs > maxAllowedTsMs) continue
+              if (typeof kickRec.eventId === 'string' && kickRec.eventId.trim()) {
+                activeKickIdSet.add(kickRec.eventId.trim())
+              }
+              if (kickTs > effectiveStart) {
+                pushAckId(kickRec.eventId)
+              }
+            }
+          }
+          if (Array.isArray(existing?.acknowledgedEventIds)) {
+            for (const rawId of existing.acknowledgedEventIds) {
+              if (typeof rawId !== 'string') continue
+              const trimmed = rawId.trim()
+              if (!trimmed) continue
+              if (!activeKickIdSet.has(trimmed)) {
+                const m = /^zh401_(\d+)_/.exec(trimmed)
+                if (m) {
+                  const tsMs = Number(m[1])
+                  if (Number.isFinite(tsMs) && tsMs <= cutoff24hMs) continue
+                }
+              }
+              pushAckId(trimmed)
             }
           }
           const preWriteHealth = await inspectZhilianHealthSignals(slotDir, {
@@ -7163,6 +7222,10 @@ export class ChannelSessionCoordinator {
           const nextDiagnostics: Record<string, unknown> = existing
             ? {
                 ...existing,
+                version:
+                  typeof existing.version === 'number' && Number.isSafeInteger(existing.version) && existing.version >= 1
+                    ? existing.version
+                    : 1,
                 collisionAcknowledgedAt: ackIso,
                 ...(boundedAckIds.length > 0 ? { acknowledgedEventIds: boundedAckIds } : {})
               }

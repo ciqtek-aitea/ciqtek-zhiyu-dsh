@@ -1646,8 +1646,9 @@ function extractEventId(obj: Record<string, unknown>): string | null {
 
 /**
  * Extracts the actual occurrence timestamp of a stop/kick record.
- * Strictly prioritizes `observedAt -> at -> stoppedAt -> createdAt -> occurredAt -> timestamp -> updatedAt`
- * and NEVER lets `archivedAt` (or archive file mtime when `archivedAt` is present) overwrite an earlier occurrence time.
+ * Strictly prioritizes `observedAt -> occurredAt -> stoppedAt -> at -> createdAt -> timestamp -> lastSeenAt -> updatedAt`
+ * (aligned 1:1 with upstream `account-state.mjs`) and NEVER lets `archivedAt` (or archive file mtime when
+ * `archivedAt` is present) overwrite an earlier occurrence time.
  */
 function parseTimestampMsFromStopRecord(
   obj: Record<string, unknown>,
@@ -1655,11 +1656,12 @@ function parseTimestampMsFromStopRecord(
 ): number | null {
   const candidates = [
     obj.observedAt,
-    obj.at,
-    obj.stoppedAt,
-    obj.createdAt,
     obj.occurredAt,
+    obj.stoppedAt,
+    obj.at,
+    obj.createdAt,
     obj.timestamp,
+    obj.lastSeenAt,
     obj.updatedAt
   ]
   for (const raw of candidates) {
@@ -1675,11 +1677,74 @@ function parseTimestampMsFromStopRecord(
     : null
 }
 
+function resolveRelevantOnlineRecoveryMs(
+  diagObj: Record<string, unknown> | null,
+  params: {
+    credentialFingerprint: string | null
+    accountId: string | null
+    nowMs: number
+  }
+): number | null {
+  if (!diagObj) return null
+  const maxAllowedTsMs = params.nowMs + MAX_CLOCK_SKEW_MS
+  const parseBounded = (raw: unknown): number | null => {
+    const parsed = parseCollisionTimestampMs(raw)
+    return parsed !== null && parsed <= maxAllowedTsMs ? parsed : null
+  }
+  const byFp =
+    diagObj.lastVerifiedOnlineByFingerprint &&
+    typeof diagObj.lastVerifiedOnlineByFingerprint === 'object' &&
+    !Array.isArray(diagObj.lastVerifiedOnlineByFingerprint)
+      ? (diagObj.lastVerifiedOnlineByFingerprint as Record<string, unknown>)
+      : null
+  const byAcct =
+    diagObj.lastVerifiedOnlineByAccount &&
+    typeof diagObj.lastVerifiedOnlineByAccount === 'object' &&
+    !Array.isArray(diagObj.lastVerifiedOnlineByAccount)
+      ? (diagObj.lastVerifiedOnlineByAccount as Record<string, unknown>)
+      : null
+  const hasScopedMaps = Boolean(
+    (byFp && Object.keys(byFp).length > 0) || (byAcct && Object.keys(byAcct).length > 0)
+  )
+
+  let bestMs = 0
+  if (params.credentialFingerprint && byFp && byFp[params.credentialFingerprint] !== undefined) {
+    const rawEntry = byFp[params.credentialFingerprint]
+    if (rawEntry && typeof rawEntry === 'object' && !Array.isArray(rawEntry)) {
+      const rec = rawEntry as Record<string, unknown>
+      const recAcc =
+        rec.accountId !== undefined && rec.accountId !== null ? String(rec.accountId).trim() : ''
+      const accountsConflict = Boolean(params.accountId && recAcc && recAcc !== params.accountId)
+      if (!accountsConflict) {
+        const fpMs = parseBounded(rec.at)
+        if (fpMs !== null && fpMs > bestMs) bestMs = fpMs
+      }
+    } else {
+      const fpMs = parseBounded(rawEntry)
+      if (fpMs !== null && fpMs > bestMs) bestMs = fpMs
+    }
+  }
+  if (params.accountId && byAcct && byAcct[params.accountId] !== undefined) {
+    const rawEntry = byAcct[params.accountId]
+    const acctMs =
+      rawEntry && typeof rawEntry === 'object' && !Array.isArray(rawEntry)
+        ? parseBounded((rawEntry as Record<string, unknown>).at)
+        : parseBounded(rawEntry)
+    if (acctMs !== null && acctMs > bestMs) bestMs = acctMs
+  }
+  if (!hasScopedMaps && diagObj.lastVerifiedOnlineAt !== undefined) {
+    const legacyMs = parseBounded(diagObj.lastVerifiedOnlineAt)
+    if (legacyMs !== null && legacyMs > bestMs) bestMs = legacyMs
+  }
+  return bestMs > 0 ? bestMs : null
+}
+
 interface Normalized401CollisionRecord {
   source: 'diagnostics' | 'stop'
   tsMs: number
   lastSeenAtMs: number
   eventId: string | null
+  accountId: string | null
   credentialFingerprint: string | null
   sessionFileSha256: string | null
   degraded?: boolean
@@ -1697,7 +1762,7 @@ interface Merged401CollisionEvent {
 
 function mergeCollision401Records(
   records: readonly Normalized401CollisionRecord[],
-  lastVerifiedOnlineMs: number | null,
+  resolveOnlineMs: (rec: Normalized401CollisionRecord) => number | null,
   options: { separateUnkeyedStops?: boolean } = {}
 ): { events: Merged401CollisionEvent[]; legacyUnverifiedStopsCount: number } {
   const events: Merged401CollisionEvent[] = []
@@ -1711,9 +1776,10 @@ function mergeCollision401Records(
   ]
 
   for (const rec of ordered) {
+    const relevantOnlineMs = resolveOnlineMs(rec)
     const bucket =
-      lastVerifiedOnlineMs !== null
-        ? rec.tsMs <= lastVerifiedOnlineMs
+      relevantOnlineMs !== null
+        ? rec.tsMs <= relevantOnlineMs
           ? 'pre'
           : 'post'
         : 'default'
@@ -1876,7 +1942,6 @@ export async function inspectZhilianHealthSignals(
   let diagnosticsUnavailable = false
   let diagnosticsError: ZhilianDiagnosticsErrorSignal | null = null
   let ackMs = 0
-  let lastVerifiedOnlineMs: number | null = null
   const acknowledgedEventIdSet = new Set<string>()
   const diagnosticsFile = path.join(slotDir, 'account-diagnostics.json')
   try {
@@ -1917,6 +1982,9 @@ export async function inspectZhilianHealthSignals(
           }
         } else {
           const obj = parsed as Record<string, unknown>
+          const badVersion =
+            obj.version !== undefined &&
+            (typeof obj.version !== 'number' || !Number.isSafeInteger(obj.version) || obj.version < 1)
           const badKicks = obj.kicks401 !== undefined && !Array.isArray(obj.kicks401)
           const badHistory =
             obj.accountHistory !== undefined &&
@@ -1925,13 +1993,30 @@ export async function inspectZhilianHealthSignals(
               Array.isArray(obj.accountHistory))
           const badAckIds =
             obj.acknowledgedEventIds !== undefined && !Array.isArray(obj.acknowledgedEventIds)
-          if (badKicks || badHistory || badAckIds) {
+          const badOnlineByFp =
+            obj.lastVerifiedOnlineByFingerprint !== undefined &&
+            (!obj.lastVerifiedOnlineByFingerprint ||
+              typeof obj.lastVerifiedOnlineByFingerprint !== 'object' ||
+              Array.isArray(obj.lastVerifiedOnlineByFingerprint))
+          const badOnlineByAcct =
+            obj.lastVerifiedOnlineByAccount !== undefined &&
+            (!obj.lastVerifiedOnlineByAccount ||
+              typeof obj.lastVerifiedOnlineByAccount !== 'object' ||
+              Array.isArray(obj.lastVerifiedOnlineByAccount))
+          if (
+            badVersion ||
+            badKicks ||
+            badHistory ||
+            badAckIds ||
+            badOnlineByFp ||
+            badOnlineByAcct
+          ) {
             diagFileCorrupt = true
             diagnosticsUnavailable = true
             diagnosticsError = {
               code: 'ACCOUNT_DIAGNOSTICS_CORRUPT',
               message:
-                '碰撞诊断文件 account-diagnostics.json 字段结构异常（kicks401/accountHistory/acknowledgedEventIds），已暂停自动碰撞计次以防误报。'
+                '碰撞诊断文件 account-diagnostics.json 字段结构异常（version/kicks401/accountHistory/acknowledgedEventIds/lastVerifiedOnlineBy*），已暂停自动碰撞计次以防误报。'
             }
           } else {
             diagObj = obj
@@ -1940,12 +2025,6 @@ export async function inspectZhilianHealthSignals(
               // Reject abnormal future acknowledgment timestamps beyond clock skew ceiling
               if (parsedAck !== null && parsedAck <= maxAllowedTsMs) {
                 ackMs = parsedAck
-              }
-            }
-            if (diagObj.lastVerifiedOnlineAt !== undefined) {
-              const parsedVerified = parseCollisionTimestampMs(diagObj.lastVerifiedOnlineAt)
-              if (parsedVerified !== null && parsedVerified <= maxAllowedTsMs) {
-                lastVerifiedOnlineMs = parsedVerified
               }
             }
             if (Array.isArray(diagObj.acknowledgedEventIds)) {
@@ -1992,11 +2071,25 @@ export async function inspectZhilianHealthSignals(
       if (stopDiagnosticsUnavailable) {
         diagnosticsUnavailable = true
         if (!diagnosticsError) {
-          diagnosticsError = {
-            code: 'ACCOUNT_DIAGNOSTICS_UNAVAILABLE',
-            message:
-              '检测到诊断文件不可用降级停机记录（diagnosticsUnavailable），已按凭据指纹去重并暂停基于降级停机触发多端碰撞误报。'
-          }
+          const rawDiagErr =
+            obj.diagnosticsError &&
+            typeof obj.diagnosticsError === 'object' &&
+            !Array.isArray(obj.diagnosticsError)
+              ? (obj.diagnosticsError as Record<string, unknown>)
+              : detailsObj?.diagnosticsError &&
+                  typeof detailsObj.diagnosticsError === 'object' &&
+                  !Array.isArray(detailsObj.diagnosticsError)
+                ? (detailsObj.diagnosticsError as Record<string, unknown>)
+                : null
+          const errCode =
+            typeof rawDiagErr?.code === 'string' && rawDiagErr.code.trim()
+              ? rawDiagErr.code.trim()
+              : 'ACCOUNT_DIAGNOSTICS_UNAVAILABLE'
+          const errMessage =
+            typeof rawDiagErr?.message === 'string' && rawDiagErr.message.trim()
+              ? rawDiagErr.message.trim()
+              : '检测到诊断文件不可用降级停机记录（diagnosticsUnavailable），已按凭据指纹去重并暂停基于降级停机触发多端碰撞误报。'
+          diagnosticsError = { code: errCode, message: errMessage }
         }
       }
       if (
@@ -2020,11 +2113,18 @@ export async function inspectZhilianHealthSignals(
         // split retries sharing the same credentialFingerprint/sessionFileSha256 into separate events.
         const effectiveEventId =
           isDegradedStop && (credentialFingerprint || sessionFileSha256) ? null : rawEventId
+        const rawStopAcc = obj.accountId ?? detailsObj?.accountId
+        const stopAccountId =
+          (typeof rawStopAcc === 'string' || typeof rawStopAcc === 'number') &&
+          String(rawStopAcc).trim()
+            ? String(rawStopAcc).trim()
+            : null
         collectedRecords.push({
           source: 'stop',
           tsMs,
           lastSeenAtMs,
           eventId: effectiveEventId,
+          accountId: stopAccountId,
           credentialFingerprint,
           sessionFileSha256,
           degraded: isDegradedStop
@@ -2069,11 +2169,18 @@ export async function inspectZhilianHealthSignals(
           parsedLastSeen !== null && parsedLastSeen <= maxAllowedTsMs
             ? Math.max(tsMs, parsedLastSeen)
             : tsMs
+        const rawKickAcc = kickRec.accountId
+        const kickAccountId =
+          (typeof rawKickAcc === 'string' || typeof rawKickAcc === 'number') &&
+          String(rawKickAcc).trim()
+            ? String(rawKickAcc).trim()
+            : null
         collectedRecords.push({
           source: 'diagnostics',
           tsMs,
           lastSeenAtMs,
           eventId,
+          accountId: kickAccountId,
           credentialFingerprint: extractCredentialFingerprint(kickRec),
           sessionFileSha256: extractSessionFileSha256(kickRec)
         })
@@ -2113,7 +2220,12 @@ export async function inspectZhilianHealthSignals(
   const separateUnkeyedStops = hasModernKeyedRecords || diagObj !== null || diagFileCorrupt
   const { events: mergedEvents, legacyUnverifiedStopsCount } = mergeCollision401Records(
     collectedRecords,
-    lastVerifiedOnlineMs,
+    (rec) =>
+      resolveRelevantOnlineRecoveryMs(diagObj, {
+        credentialFingerprint: rec.credentialFingerprint,
+        accountId: rec.accountId,
+        nowMs
+      }),
     { separateUnkeyedStops }
   )
   const collision401Count24h = mergedEvents.length

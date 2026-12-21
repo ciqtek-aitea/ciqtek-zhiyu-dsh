@@ -2928,7 +2928,7 @@ describe('Item #540: Eval HOME sandbox, Zhilian 401 collision dedup & 0-network 
       commitSha?: string
       lockHash?: string
     }
-    expect(['aa1bbfadddef', 'ee12009311ae']).toContain(manifest.commitSha)
+    expect(['aa1bbfadddef', 'ee12009311ae', '975fcb94c64f', '19909cb070b8']).toContain(manifest.commitSha)
 
     const accountState = (await import(pathToFileURL(accountStatePath).href)) as {
       computeZhilianCredentialFingerprint: (input: unknown) => string | null
@@ -3096,6 +3096,7 @@ describe('Item #540: Eval HOME sandbox, Zhilian 401 collision dedup & 0-network 
         clockMs += 10_000
         const k = await accountState.recordZhilian401Kick({
           root: slotDir,
+          accountId: '99887766',
           credentialFingerprint: reuseFp,
           nowMs: clockMs
         })
@@ -3105,6 +3106,7 @@ describe('Item #540: Eval HOME sandbox, Zhilian 401 collision dedup & 0-network 
           const ok200 = await accountState.recordZhilianOnlineSuccess({
             root: slotDir,
             accountId: '99887766',
+            credentialFingerprint: reuseFp,
             nowMs: clockMs
           })
           expect(ok200.recorded).toBe(true)
@@ -4326,6 +4328,538 @@ describe('Item #540: Eval HOME sandbox, Zhilian 401 collision dedup & 0-network 
         } finally {
           warnSpy.mockRestore()
         }
+      } finally {
+        host.dispose()
+      }
+    })
+  })
+
+  // -------------------------------------------------------------------------
+  // T-540-27 (Round 3 Phase 2 Real Dual-Repo E2E with vendor/recruiting-skills@975fcb9):
+  //   - P0-A: 3x same snapshot + 401 with interleaved IDENTITY_UNVERIFIED & IDENTITY_MISMATCH -> both count 1
+  //   - P0-B: corrupt diagnostics + 3x CLI 401 -> diagnosticsUnavailable:true, eventId:null, no false collision,
+  //           raw corrupt file preserved; plus Round 1 sha-only upgrade merges to 1 across both repos
+  //   - P1-1: live two-process lock contention (CLI recordZhilian401Kick vs DSH HTTP acknowledge-collision)
+  //           + live PID never stolen even past staleMs -> 0 lost ack, 0 lost kicks
+  //   - P1-3 & P1-7: +2m skew events acked via HTTP acknowledgedEventIds (preserving lastVerifiedOnlineBy*)
+  //           -> both repos immediately count 0 & 1s-later new events count 3; kicks401:{} rejected by both
+  // -------------------------------------------------------------------------
+  it('T-540-27: real dual-repo E2E with bundled vendor/recruiting-skills@975fcb9 verifies P0-A, P0-B, P1-1, and P1-3/P1-7 end-to-end', async () => {
+    const vendorRoot = path.join(PKG_ROOT, 'vendor', 'recruiting-skills')
+    const accountStatePath = path.join(
+      vendorRoot,
+      'packages',
+      'zhilian',
+      'scripts',
+      'account-state.mjs'
+    )
+    const zhilianScriptPath = path.join(
+      vendorRoot,
+      'packages',
+      'zhilian',
+      'scripts',
+      'zhilian.mjs'
+    )
+    const manifestPath = path.join(vendorRoot, 'cli-bundle-manifest.json')
+    expect(fsSync.existsSync(accountStatePath)).toBe(true)
+    expect(fsSync.existsSync(zhilianScriptPath)).toBe(true)
+    const manifest = JSON.parse(await fs.readFile(manifestPath, 'utf8')) as { commitSha?: string }
+    expect(['975fcb94c64f', '19909cb070b8']).toContain(manifest.commitSha)
+
+    const accountState = (await import(pathToFileURL(accountStatePath).href)) as {
+      computeZhilianCredentialFingerprint: (input: unknown) => string | null
+      recordZhilian401Kick: (opts: Record<string, unknown>) => Promise<{
+        recorded: boolean
+        eventId: string | null
+        count24h: number
+        warning: { code: string } | null
+      }>
+      recordZhilianOnlineSuccess: (opts: Record<string, unknown>) => Promise<{
+        recorded: boolean
+        lastVerifiedOnlineAt: string | null
+      }>
+      inspectZhilianCollisionDiagnostics: (opts: { root: string; nowMs?: number }) => {
+        kicks401In24h: number
+        warnings: Array<{ code: string }>
+        acknowledgedEventIds?: string[]
+        collisionAcknowledgedAt?: string | null
+      }
+    }
+    const zhilianMod = (await import(pathToFileURL(zhilianScriptPath).href)) as {
+      guardedRequest: (opts: Record<string, unknown>) => Promise<Record<string, unknown>>
+    }
+
+    await withTempDir(async (dir) => {
+      const stateRoot = path.join(dir, 'state')
+      const workspaceDir = path.join(dir, 'wb')
+      const slotDir = path.join(stateRoot, 'zhilian-operations')
+      const sessionFile = path.join(slotDir, 'session.json')
+      let clockMs = Date.now()
+
+      const makeJsonResp = (status: number, body: unknown) =>
+        new Response(JSON.stringify(body), {
+          status,
+          headers: { 'content-type': 'application/json' }
+        })
+
+      // ---------------------------------------------------------------------
+      // 1. P0-A Cross-Repo: writeZhilianSessionAtomically 3x same snapshot + bundled CLI 401
+      //    interleaved with IDENTITY_UNVERIFIED & IDENTITY_MISMATCH 200 /api/session responses
+      //    -> BOTH upstream & DSH strictly count 1 (NEVER inflated to 3!)
+      // ---------------------------------------------------------------------
+      const sameCookies = [
+        { name: 'at', value: 'p0a-same-at-975fcb9', domain: '.zhaopin.com', path: '/' },
+        { name: 'rt', value: 'p0a-same-rt-975fcb9', domain: '.zhaopin.com', path: '/' },
+        { name: 'x-zp-device-id', value: 'mac-hr-p0a', domain: '.zhaopin.com', path: '/' }
+      ]
+      let p0aCredFp = ''
+
+      for (let i = 0; i < 3; i += 1) {
+        clockMs += 5_000
+        const wRes = await writeZhilianSessionAtomically({
+          filePath: sessionFile,
+          cookies: sameCookies,
+          userAgent: 'Chrome/134',
+          nowMs: clockMs
+        })
+        const credFp = accountState.computeZhilianCredentialFingerprint(sessionFile)!
+        expect(credFp).toMatch(/^[0-9a-f]{64}$/)
+        if (!p0aCredFp) p0aCredFp = credFp
+        expect(credFp).toBe(p0aCredFp)
+
+        let caughtErr: { code?: string; eventId?: string } | null = null
+        try {
+          await zhilianMod.guardedRequest({
+            client: {
+              cookie: 'at=p0a-same-at-975fcb9; rt=p0a-same-rt-975fcb9',
+              deviceId: 'mac-hr-p0a',
+              userAgent: 'Chrome/134',
+              credentialFingerprint: credFp
+            },
+            spec: { method: 'GET', pathname: 'session', pageCode: '4206' },
+            buildHeaders: () => ({ 'user-agent': 'Chrome/134' }),
+            root: slotDir,
+            accountId: 'expected-acc-1001',
+            fetchImpl: async () => makeJsonResp(401, { code: 401, message: 'unauthorized' }),
+            minInterval: 0,
+            sleepFn: async () => undefined,
+            nowFn: () => clockMs,
+            sessionFile,
+            sessionFileSha256: wRes.sha256,
+            credentialFingerprint: credFp,
+            deviceId: 'mac-hr-p0a'
+          })
+        } catch (err) {
+          caughtErr = err as { code?: string; eventId?: string }
+        }
+        expect(caughtErr).not.toBeNull()
+        expect(caughtErr?.eventId).toMatch(/^zh401_/)
+
+        await archivePlatformStopFile('zhilian', {
+          archivedBy: 'auto-relogin-sync',
+          reason: `p0a-archive-${i}`,
+          stateRootOverride: stateRoot
+        })
+
+        // Between kicks, simulate HTTP 200 /api/session returning IDENTITY_UNVERIFIED (i=0)
+        // and IDENTITY_MISMATCH (i=1, wrong staffId) -> MUST NOT poison online recovery!
+        if (i === 0) {
+          clockMs += 2_000
+          await zhilianMod.guardedRequest({
+            client: {
+              cookie: 'at=p0a-same-at-975fcb9; rt=p0a-same-rt-975fcb9',
+              deviceId: 'mac-hr-p0a',
+              userAgent: 'Chrome/134',
+              credentialFingerprint: credFp
+            },
+            spec: { method: 'GET', pathname: 'session', pageCode: '4206' },
+            buildHeaders: () => ({ 'user-agent': 'Chrome/134' }),
+            root: slotDir,
+            accountId: 'expected-acc-1001',
+            fetchImpl: async () =>
+              makeJsonResp(200, { code: 200, data: { isLoggedIn: true, staff: {}, org: {} } }),
+            minInterval: 0,
+            sleepFn: async () => undefined,
+            nowFn: () => clockMs,
+            sessionFile,
+            credentialFingerprint: credFp
+          })
+        } else if (i === 1) {
+          clockMs += 2_000
+          await zhilianMod.guardedRequest({
+            client: {
+              cookie: 'at=p0a-same-at-975fcb9; rt=p0a-same-rt-975fcb9',
+              deviceId: 'mac-hr-p0a',
+              userAgent: 'Chrome/134',
+              credentialFingerprint: credFp
+            },
+            spec: { method: 'GET', pathname: 'session', pageCode: '4206' },
+            buildHeaders: () => ({ 'user-agent': 'Chrome/134' }),
+            root: slotDir,
+            accountId: 'expected-acc-1001',
+            fetchImpl: async () =>
+              makeJsonResp(200, {
+                code: 200,
+                data: {
+                  isLoggedIn: true,
+                  staff: { staffId: 'wrong-other-acc-9999' },
+                  org: { orgId: 'org-other' }
+                }
+              }),
+            minInterval: 0,
+            sleepFn: async () => undefined,
+            nowFn: () => clockMs,
+            sessionFile,
+            credentialFingerprint: credFp
+          })
+        }
+      }
+
+      const rsP0A = accountState.inspectZhilianCollisionDiagnostics({ root: slotDir, nowMs: clockMs })
+      const dshP0A = await inspectZhilianHealthSignals(slotDir, { now: () => clockMs })
+      expect(rsP0A.kicks401In24h).toBe(1)
+      expect(rsP0A.warnings.some((w) => w.code === MULTI_DEVICE_COLLISION_SUSPECTED_CODE)).toBe(false)
+      expect(dshP0A.collision401Count24h).toBe(1)
+      expect(dshP0A.multiDeviceCollision).toBeNull()
+
+      // ---------------------------------------------------------------------
+      // 2. P0-B Cross-Repo:
+      //    (a) Corrupt account-diagnostics.json + bundled CLI 3x 401 -> stops have
+      //        diagnosticsUnavailable: true, eventId: null; DSH does NOT false-alert & preserves bytes
+      //    (b) Round 1 legacy sha-only kick upgraded by new bundled CLI -> BOTH repos count 1
+      // ---------------------------------------------------------------------
+      const corruptStateRoot = path.join(dir, 'state-p0b-corrupt')
+      const corruptDir = path.join(corruptStateRoot, 'zhilian-operations')
+      await fs.mkdir(corruptDir, { recursive: true, mode: 0o700 })
+      const corruptDiagPath = path.join(corruptDir, 'account-diagnostics.json')
+      const rawCorruptBytes = '{corrupt-p0b-preserve-me'
+      await fs.writeFile(corruptDiagPath, rawCorruptBytes, { encoding: 'utf8', mode: 0o600 })
+
+      for (let i = 0; i < 3; i += 1) {
+        clockMs += 5_000
+        let errObj: {
+          diagnosticsUnavailable?: boolean
+          diagnosticsError?: { code?: string }
+          eventId?: string
+        } | null = null
+        try {
+          await zhilianMod.guardedRequest({
+            client: {
+              cookie: 'at=p0a-same-at-975fcb9; rt=p0a-same-rt-975fcb9',
+              deviceId: 'mac-hr-p0a',
+              userAgent: 'Chrome/134',
+              credentialFingerprint: p0aCredFp
+            },
+            spec: { method: 'GET', pathname: 'session', pageCode: '4206' },
+            buildHeaders: () => ({ 'user-agent': 'Chrome/134' }),
+            root: corruptDir,
+            fetchImpl: async () => makeJsonResp(401, { code: 401, message: 'unauthorized' }),
+            minInterval: 0,
+            sleepFn: async () => undefined,
+            nowFn: () => clockMs,
+            credentialFingerprint: p0aCredFp,
+            deviceId: 'mac-hr-p0a'
+          })
+        } catch (err) {
+          errObj = err as {
+            diagnosticsUnavailable?: boolean
+            diagnosticsError?: { code?: string }
+            eventId?: string
+          }
+        }
+        expect(errObj?.diagnosticsUnavailable).toBe(true)
+        expect(errObj?.diagnosticsError?.code).toBe('ACCOUNT_DIAGNOSTICS_CORRUPT')
+        expect(errObj?.eventId).toBeUndefined()
+
+        const stopRaw = JSON.parse(
+          await fs.readFile(path.join(corruptDir, 'platform-stop.json'), 'utf8')
+        ) as { diagnosticsUnavailable?: boolean; eventId?: unknown; diagnosticsError?: { code?: string } }
+        expect(stopRaw.diagnosticsUnavailable).toBe(true)
+        expect(stopRaw.eventId).toBeNull()
+        expect(stopRaw.diagnosticsError?.code).toBe('ACCOUNT_DIAGNOSTICS_CORRUPT')
+
+        if (i < 2) {
+          await archivePlatformStopFile('zhilian', {
+            archivedBy: 'auto-relogin-sync',
+            reason: `p0b-corrupt-arch-${i}`,
+            stateRootOverride: corruptStateRoot
+          })
+        }
+      }
+
+      // Corrupt original bytes preserved untouched & DSH reports count=1 with NO false collision!
+      expect(await fs.readFile(corruptDiagPath, 'utf8')).toBe(rawCorruptBytes)
+      const dshCorruptP0B = await inspectZhilianHealthSignals(corruptDir, { now: () => clockMs })
+      expect(dshCorruptP0B.collision401Count24h).toBe(1)
+      expect(dshCorruptP0B.multiDeviceCollision).toBeNull()
+      expect(dshCorruptP0B.diagnosticsUnavailable).toBe(true)
+      expect(dshCorruptP0B.diagnosticsError?.code).toBe('ACCOUNT_DIAGNOSTICS_CORRUPT')
+
+      // (b) Round 1 legacy sha-only kick upgraded by new bundled CLI + 2 unkeyed stops 1h apart -> count=1 in BOTH repos
+      const upgradeDir = path.join(dir, 'state-p0b-upgrade', 'zhilian-operations')
+      const legacySha = 'ef'.repeat(32)
+      await writeJson(path.join(upgradeDir, 'account-diagnostics.json'), {
+        version: 1,
+        kicks401: [
+          { at: clockMs - 600_000, sessionFileSha256: legacySha },
+          { at: clockMs - 500_000, sessionFileSha256: legacySha }
+        ]
+      })
+      await writeJson(path.join(upgradeDir, 'resolved-stops', 'old-unkeyed-1.json'), {
+        code: 'ZHILIAN_SESSION_INVALID',
+        httpStatus: 401,
+        stoppedAt: new Date(clockMs - 7_200_000).toISOString()
+      })
+      await writeJson(path.join(upgradeDir, 'resolved-stops', 'old-unkeyed-2.json'), {
+        code: 'ZHILIAN_SESSION_INVALID',
+        httpStatus: 401,
+        stoppedAt: new Date(clockMs - 3_600_000).toISOString()
+      })
+      await accountState.recordZhilian401Kick({
+        root: upgradeDir,
+        credentialFingerprint: p0aCredFp,
+        sessionFileSha256: legacySha,
+        endpoint: 'session',
+        nowMs: clockMs
+      })
+      const rsUpgrade = accountState.inspectZhilianCollisionDiagnostics({
+        root: upgradeDir,
+        nowMs: clockMs
+      })
+      const dshUpgrade = await inspectZhilianHealthSignals(upgradeDir, { now: () => clockMs })
+      expect(rsUpgrade.kicks401In24h).toBe(1)
+      expect(dshUpgrade.collision401Count24h).toBe(1)
+      expect(dshUpgrade.multiDeviceCollision).toBeNull()
+      expect(dshUpgrade.legacyUnverifiedStopsCount).toBe(2)
+
+      // ---------------------------------------------------------------------
+      // 3. P1-1 + P1-3 + P1-7 Cross-Repo:
+      //    Real dual-process lock contention (child CLI recordZhilian401Kick vs DSH HTTP acknowledge-collision)
+      //    + live PID never stolen past staleMs + +2m skew ack preserving lastVerifiedOnlineBy* + kicks401:{} 409
+      // ---------------------------------------------------------------------
+      const raceStateRoot = path.join(dir, 'state-p1-race')
+      const raceSlotDir = path.join(raceStateRoot, 'zhilian-operations')
+      let raceClockMs = Date.now()
+      const host = createRecruitingHostPlugin({
+        hrWorkspace: workspaceDir,
+        platformStateRoot: raceStateRoot,
+        now: () => raceClockMs,
+        sleep: async () => undefined,
+        cliExecutor: async () => ({ exitCode: 0, stdout: '{}', stderr: '' })
+      })
+      const router = createRecruitingHttpRouter({
+        configStore: host.configStore,
+        coordinator: host.coordinator,
+        zhiyuClient: host.zhiyuClient,
+        talentPoolStore: host.talentPoolStore,
+        captureBatchStore: host.captureBatchStore,
+        jobPromptStore: host.jobPromptStore
+      })
+
+      try {
+        // Seed scoped online recovery records (P0-A fields) via bundled account-state.mjs
+        const onlineFp = '99'.repeat(32)
+        await accountState.recordZhilianOnlineSuccess({
+          root: raceSlotDir,
+          accountId: 'acc-975',
+          credentialFingerprint: onlineFp,
+          nowMs: raceClockMs - 30_000
+        })
+        await accountState.recordZhilianOnlineSuccess({
+          root: raceSlotDir,
+          accountId: 'acc-975-only',
+          nowMs: raceClockMs - 20_000
+        })
+
+        // P1-1: Verify bundled CLI NEVER steals a live-PID lock even when staleMs=10ms and lock is 100ms old!
+        const raceLockPath = path.join(raceSlotDir, 'account-diagnostics.lock')
+        await writeJson(raceLockPath, {
+          pid: process.pid,
+          hostname: os.hostname(),
+          token: 'live-dsh-lock-token',
+          createdAt: new Date(Date.now() - 100).toISOString(),
+          createdAtMs: Date.now() - 100
+        })
+        await expect(
+          accountState.recordZhilian401Kick({
+            root: raceSlotDir,
+            credentialFingerprint: 'aa'.repeat(32),
+            endpoint: 'live-lock-guard',
+            nowMs: raceClockMs,
+            lockOptions: { staleMs: 10, timeoutMs: 120 }
+          })
+        ).rejects.toMatchObject({ code: 'ACCOUNT_DIAGNOSTICS_LOCK_TIMEOUT' })
+        // Lock owned by live process MUST still be intact!
+        expect(
+          (JSON.parse(await fs.readFile(raceLockPath, 'utf8')) as { token?: string }).token
+        ).toBe('live-dsh-lock-token')
+        await fs.unlink(raceLockPath)
+
+        // Real two-process lock contention: child Node runs 4 bundled recordZhilian401Kick calls
+        // while main process sends HTTP POST /api/recruiting/channels/zhilian/acknowledge-collision!
+        const childFps = Array.from({ length: 4 }, (_, idx) =>
+          createHash('sha256').update(`r3-child-fp-${idx}`).digest('hex')
+        )
+        const childProc = spawn(
+          process.execPath,
+          [
+            '--input-type=module',
+            '-e',
+            `import { pathToFileURL } from 'node:url';
+             const m = await import(pathToFileURL(process.env.ACCT_STATE_MOD).href);
+             const fps = JSON.parse(process.env.CHILD_FPS);
+             const baseMs = Number(process.env.BASE_MS);
+             for (let i = 0; i < fps.length; i += 1) {
+               await m.recordZhilian401Kick({
+                 root: process.env.SLOT_DIR,
+                 credentialFingerprint: fps[i],
+                 endpoint: 'r3-child-race-' + i,
+                 nowMs: baseMs + i * 50
+               });
+             }`
+          ],
+          {
+            env: {
+              ...process.env,
+              ACCT_STATE_MOD: accountStatePath,
+              SLOT_DIR: raceSlotDir,
+              CHILD_FPS: JSON.stringify(childFps),
+              BASE_MS: String(raceClockMs)
+            },
+            stdio: ['ignore', 'pipe', 'pipe']
+          }
+        )
+        const childDone = new Promise<{ code: number | null; stderr: string }>((resolve) => {
+          let stderr = ''
+          childProc.stderr.on('data', (c) => {
+            stderr += String(c)
+          })
+          childProc.once('exit', (code) => resolve({ code, stderr }))
+        })
+
+        const [childRes, httpAckRes] = await Promise.all([
+          childDone,
+          router.handleRequest({
+            method: 'POST',
+            path: '/api/recruiting/channels/zhilian/acknowledge-collision',
+            body: { slotKey: 'zhilian:default' }
+          })
+        ])
+        expect(childRes.code, `child stderr: ${childRes.stderr}`).toBe(0)
+        expect(httpAckRes.status).toBe(200)
+
+        const raceDoc = JSON.parse(
+          await fs.readFile(path.join(raceSlotDir, 'account-diagnostics.json'), 'utf8')
+        ) as {
+          collisionAcknowledgedAt?: string
+          lastVerifiedOnlineByFingerprint?: Record<string, { at?: string; accountId?: string }>
+          lastVerifiedOnlineByAccount?: Record<string, string>
+          kicks401?: Array<{ credentialFingerprint?: string }>
+        }
+        expect(raceDoc.collisionAcknowledgedAt).toBeTruthy()
+        // P0-A fields MUST be preserved across DSH HTTP ack!
+        expect(raceDoc.lastVerifiedOnlineByFingerprint?.[onlineFp]?.accountId).toBe('acc-975')
+        expect(raceDoc.lastVerifiedOnlineByAccount?.['acc-975-only']).toBeTruthy()
+        const seenChildFps = new Set((raceDoc.kicks401 ?? []).map((k) => k.credentialFingerprint))
+        for (const fp of childFps) {
+          expect(seenChildFps.has(fp)).toBe(true)
+        }
+
+        // P1-3 Cross-Repo: Establish clean baseline via HTTP ack after the concurrent race,
+        // then bundled CLI produces 3x +2m skewed kicks -> DSH HTTP ack writes
+        // acknowledgedEventIds -> BOTH repos immediately count 0, and 3 brand-new kicks 1s later count 3!
+        raceClockMs += 10_000
+        const baselineAckResp = await router.handleRequest({
+          method: 'POST',
+          path: '/api/recruiting/channels/zhilian/acknowledge-collision',
+          body: { slotKey: 'zhilian:default' }
+        })
+        expect(baselineAckResp.status).toBe(200)
+        expect(
+          accountState.inspectZhilianCollisionDiagnostics({ root: raceSlotDir, nowMs: raceClockMs })
+            .kicks401In24h
+        ).toBe(0)
+
+        const skewStartMs = raceClockMs + 60_000
+        raceClockMs = skewStartMs
+        for (let i = 0; i < 3; i += 1) {
+          await accountState.recordZhilian401Kick({
+            root: raceSlotDir,
+            credentialFingerprint: createHash('sha256').update(`skew-fp-${i}`).digest('hex'),
+            endpoint: 'skew-test',
+            nowMs: skewStartMs + 120_000 + i * 1_000
+          })
+        }
+        expect(
+          accountState.inspectZhilianCollisionDiagnostics({ root: raceSlotDir, nowMs: raceClockMs })
+            .kicks401In24h
+        ).toBe(3)
+        expect(
+          (await inspectZhilianHealthSignals(raceSlotDir, { now: () => raceClockMs }))
+            .collision401Count24h
+        ).toBe(3)
+
+        const skewAckResp = await router.handleRequest({
+          method: 'POST',
+          path: '/api/recruiting/channels/zhilian/acknowledge-collision',
+          body: { slotKey: 'zhilian:default' }
+        })
+        expect(skewAckResp.status).toBe(200)
+        const skewAckData = (skewAckResp.body as {
+          data?: { remainingCount?: number; stillActive?: boolean }
+        }).data
+        expect(skewAckData?.remainingCount).toBe(0)
+        expect(skewAckData?.stillActive).toBe(false)
+        expect(
+          accountState.inspectZhilianCollisionDiagnostics({ root: raceSlotDir, nowMs: raceClockMs })
+            .kicks401In24h
+        ).toBe(0)
+        expect(
+          (await inspectZhilianHealthSignals(raceSlotDir, { now: () => raceClockMs }))
+            .collision401Count24h
+        ).toBe(0)
+
+        // 1s later: 3 brand-new kicks MUST NOT be swallowed in EITHER repo!
+        for (let i = 0; i < 3; i += 1) {
+          await accountState.recordZhilian401Kick({
+            root: raceSlotDir,
+            credentialFingerprint: createHash('sha256').update(`post-skew-fp-${i}`).digest('hex'),
+            endpoint: 'post-skew',
+            nowMs: skewStartMs + 1_000 + i * 500
+          })
+        }
+        raceClockMs = skewStartMs + 5_000
+        expect(
+          accountState.inspectZhilianCollisionDiagnostics({ root: raceSlotDir, nowMs: raceClockMs })
+            .kicks401In24h
+        ).toBe(3)
+        const dshPostSkew = await inspectZhilianHealthSignals(raceSlotDir, {
+          now: () => raceClockMs
+        })
+        expect(dshPostSkew.collision401Count24h).toBe(3)
+        expect(dshPostSkew.multiDeviceCollision?.code).toBe(MULTI_DEVICE_COLLISION_SUSPECTED_CODE)
+
+        // P1-7 Cross-Repo: kicks401: {} rejected by BOTH bundled CLI and DSH HTTP route with original bytes preserved!
+        const raceDiagPath = path.join(raceSlotDir, 'account-diagnostics.json')
+        const badStruct = JSON.stringify({ version: 1, kicks401: {}, accountHistory: {} })
+        await fs.writeFile(raceDiagPath, badStruct, { encoding: 'utf8', mode: 0o600 })
+        await expect(
+          accountState.recordZhilian401Kick({
+            root: raceSlotDir,
+            credentialFingerprint: 'bb'.repeat(32),
+            nowMs: raceClockMs
+          })
+        ).rejects.toMatchObject({ code: 'ACCOUNT_DIAGNOSTICS_CORRUPT' })
+        const badHttpResp = await router.handleRequest({
+          method: 'POST',
+          path: '/api/recruiting/channels/zhilian/acknowledge-collision',
+          body: { slotKey: 'zhilian:default' }
+        })
+        expect(badHttpResp.status).toBe(409)
+        expect((badHttpResp.body as { error?: { code?: string } }).error?.code).toBe(
+          'ACCOUNT_DIAGNOSTICS_CORRUPT'
+        )
+        expect(await fs.readFile(raceDiagPath, 'utf8')).toBe(badStruct)
       } finally {
         host.dispose()
       }
