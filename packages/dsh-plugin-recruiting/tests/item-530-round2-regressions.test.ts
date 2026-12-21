@@ -151,9 +151,12 @@ describe('Item #530 Round 2 Counterexample Regressions (P0-01..P0-11, P1-01..P1-
     let whoamiCalls = 0
     const recoveredEvents: unknown[] = []
     const coord1 = new ChannelSessionCoordinator({
+      liepinSessionPath: path.join(stateRoot, 'liepin-operations', 'session.json'),
       platformStateRoot: stateRoot,
       whoamiRetryDelayMs: 0,
-      onPlatformRecovered: (ev) => recoveredEvents.push(ev),
+      onPlatformRecovered: (ev) => {
+        recoveredEvents.push(ev)
+      },
       protocolClients: {
         zhilian: {
           whoami: async (opts) => {
@@ -219,9 +222,12 @@ describe('Item #530 Round 2 Counterexample Regressions (P0-01..P0-11, P1-01..P1-
     await writeSessionStop('before-probe')
     const recoveredMid: unknown[] = []
     const coord2 = new ChannelSessionCoordinator({
+      liepinSessionPath: path.join(stateRoot, 'liepin-operations', 'session.json'),
       platformStateRoot: stateRoot,
       whoamiRetryDelayMs: 0,
-      onPlatformRecovered: (ev) => recoveredMid.push(ev),
+      onPlatformRecovered: (ev) => {
+        recoveredMid.push(ev)
+      },
       protocolClients: {
         zhilian: {
           whoami: async () => {
@@ -1430,12 +1436,19 @@ describe('Item #530 Round 2 Counterexample Regressions (P0-01..P0-11, P1-01..P1-
       accountName: '主号',
       accountId: 'u1',
       companyName: '国仪',
-      activeTask: null,
+      quotaSummary: null,
       lastSyncedAt: '2026-12-21T08:00:00.000Z',
-      lastVerifiedAt: '2026-12-21T08:00:00.000Z',
+      interventionKind: null,
       interventionCode: null,
       interventionReason: null,
+      workspaceWarning: null,
+      aiStartedAt: null,
+      officialViewLocked: false,
       protocolAllowed: true,
+      sessionTurnActive: false,
+      activeActionLabel: null,
+      activeToolName: null,
+      updatedAt: '2026-12-21T08:00:00.000Z',
       serverInstanceId: 'srv-1',
       statusVersion: 42,
       ...overrides
@@ -1577,12 +1590,19 @@ describe('Item #530 Round 2 Counterexample Regressions (P0-01..P0-11, P1-01..P1-
         accountName,
         accountId: accountName ? 'acc-live-1' : null,
         companyName: '国仪量子',
-        activeTask: null,
+        quotaSummary: null,
         lastSyncedAt: '2026-12-21T08:00:00.000Z',
-        lastVerifiedAt: '2026-12-21T08:00:00.000Z',
+        interventionKind: null,
         interventionCode: null,
         interventionReason: null,
-        protocolAllowed: Boolean(accountName)
+        workspaceWarning: null,
+        aiStartedAt: null,
+        officialViewLocked: false,
+        protocolAllowed: Boolean(accountName),
+        sessionTurnActive: false,
+        activeActionLabel: null,
+        activeToolName: null,
+        updatedAt: '2026-12-21T08:00:00.000Z'
       })
       const makeHtml = (liveAccName: string | null, state: ChannelSessionStatus['state']) =>
         renderToStaticMarkup(

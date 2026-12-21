@@ -1535,11 +1535,20 @@ export interface ZhilianErrorCircuitSignal {
   readonly remediation: string
 }
 
+export interface ZhilianDiagnosticsErrorSignal {
+  readonly code: string
+  readonly message: string
+}
+
 export interface ZhilianHealthSignals {
   readonly collision401Count24h: number
   readonly multiDeviceCollision: ZhilianMultiDeviceCollisionSignal | null
   readonly multiAccountCollision: ZhilianMultiAccountCollisionSignal | null
   readonly errorCircuitOpen: ZhilianErrorCircuitSignal | null
+  readonly diagnosticsUnavailable?: boolean
+  readonly diagnosticsError?: ZhilianDiagnosticsErrorSignal | null
+  readonly legacyUnverifiedStopsCount?: number
+  readonly activeEventIds?: ReadonlyArray<string>
 }
 
 function is401KickRecord(obj: Record<string, unknown>): boolean {
@@ -1673,6 +1682,7 @@ interface Normalized401CollisionRecord {
   eventId: string | null
   credentialFingerprint: string | null
   sessionFileSha256: string | null
+  degraded?: boolean
 }
 
 interface Merged401CollisionEvent {
@@ -1682,16 +1692,19 @@ interface Merged401CollisionEvent {
   credentialKeys: Set<string>
   sessionKeys: Set<string>
   fromDiagnostics: boolean
+  hasConfirmedEvidence: boolean
 }
 
 function mergeCollision401Records(
   records: readonly Normalized401CollisionRecord[],
-  lastVerifiedOnlineMs: number | null
-): Merged401CollisionEvent[] {
+  lastVerifiedOnlineMs: number | null,
+  options: { separateUnkeyedStops?: boolean } = {}
+): { events: Merged401CollisionEvent[]; legacyUnverifiedStopsCount: number } {
   const events: Merged401CollisionEvent[] = []
+  let legacyUnverifiedStopsCount = 0
 
-  // Process diagnostics records before stop archives so legacy unkeyed stop archives
-  // can fold cleanly into overlapping modern diagnostics events.
+  // Process diagnostics records before stop archives so keyed & legacy stop archives
+  // fold cleanly into overlapping modern diagnostics events.
   const ordered = [
     ...records.filter((r) => r.source === 'diagnostics'),
     ...records.filter((r) => r.source === 'stop')
@@ -1708,10 +1721,18 @@ function mergeCollision401Records(
     const sessionKey = rec.sessionFileSha256 ? `${rec.sessionFileSha256}@${bucket}` : null
 
     const isUnkeyedStop = rec.source === 'stop' && !rec.eventId && !credentialKey && !sessionKey
+    if (isUnkeyedStop && options.separateUnkeyedStops) {
+      legacyUnverifiedStopsCount += 1
+      continue
+    }
+    if (isUnkeyedStop) {
+      legacyUnverifiedStopsCount += 1
+    }
+
     const matchingIndices: number[] = []
     if (isUnkeyedStop) {
-      // Legacy unkeyed stop archive folds into AT MOST ONE closest overlapping diagnostics event
-      // and must NEVER transitively collapse distinct keyed diagnostics events together.
+      // Pure legacy mode (no diagnostics file & no modern keyed events):
+      // unkeyed stop archives stay independent unless they overlap an existing diagnostics event.
       let bestIdx = -1
       let bestDist = Infinity
       for (let i = 0; i < events.length; i += 1) {
@@ -1737,7 +1758,7 @@ function mergeCollision401Records(
         let matched = false
 
         if (rec.eventId && ev.eventIds.size > 0) {
-          // When both sides carry explicit eventIds, NEVER merge distinct eventIds
+          // When both sides carry trusted explicit eventIds, NEVER merge distinct eventIds
           matched = ev.eventIds.has(rec.eventId)
         } else if (rec.eventId && ev.eventIds.size === 0) {
           if (credentialKey && ev.credentialKeys.has(credentialKey)) {
@@ -1774,7 +1795,8 @@ function mergeCollision401Records(
         eventIds: new Set(rec.eventId ? [rec.eventId] : []),
         credentialKeys: new Set(credentialKey ? [credentialKey] : []),
         sessionKeys: new Set(sessionKey ? [sessionKey] : []),
-        fromDiagnostics: rec.source === 'diagnostics'
+        fromDiagnostics: rec.source === 'diagnostics',
+        hasConfirmedEvidence: !rec.degraded
       }
       events.push(created)
     } else {
@@ -1785,6 +1807,7 @@ function mergeCollision401Records(
       if (credentialKey) primary.credentialKeys.add(credentialKey)
       if (sessionKey) primary.sessionKeys.add(sessionKey)
       if (rec.source === 'diagnostics') primary.fromDiagnostics = true
+      if (!rec.degraded) primary.hasConfirmedEvidence = true
 
       // Fold any additional transitively matched events in reverse index order
       for (let k = matchingIndices.length - 1; k >= 1; k -= 1) {
@@ -1800,12 +1823,13 @@ function mergeCollision401Records(
         for (const ck of secondary.credentialKeys) primary.credentialKeys.add(ck)
         for (const sk of secondary.sessionKeys) primary.sessionKeys.add(sk)
         if (secondary.fromDiagnostics) primary.fromDiagnostics = true
+        if (secondary.hasConfirmedEvidence) primary.hasConfirmedEvidence = true
         events.splice(matchingIndices[k], 1)
       }
     }
   }
 
-  return events
+  return { events, legacyUnverifiedStopsCount }
 }
 
 function parseFutureIsoMs(raw: unknown, nowMs: number): { iso: string; ms: number } | null {
@@ -1845,37 +1869,110 @@ export async function inspectZhilianHealthSignals(
 
   const maxAllowedTsMs = nowMs + MAX_CLOCK_SKEW_MS
 
-  // Read `account-diagnostics.json` FIRST so `collisionAcknowledgedAt` establishes the
-  // effective sliding-window cutoff before scanning `platform-stop.json`, `resolved-stops/*.json`, and `kicks401`.
+  // Read `account-diagnostics.json` FIRST so `collisionAcknowledgedAt`, `acknowledgedEventIds`,
+  // and corrupt-file status are established before scanning `platform-stop.json` & `resolved-stops/*.json`.
   let diagObj: Record<string, unknown> | null = null
+  let diagFileCorrupt = false
+  let diagnosticsUnavailable = false
+  let diagnosticsError: ZhilianDiagnosticsErrorSignal | null = null
   let ackMs = 0
   let lastVerifiedOnlineMs: number | null = null
+  const acknowledgedEventIdSet = new Set<string>()
   const diagnosticsFile = path.join(slotDir, 'account-diagnostics.json')
   try {
     const dStat = await fs.lstat(diagnosticsFile)
-    if (!dStat.isSymbolicLink() && dStat.isFile()) {
-      diagObj = await readJsonSafe(diagnosticsFile)
-      if (diagObj && diagObj.collisionAcknowledgedAt !== undefined) {
-        const parsedAck = parseCollisionTimestampMs(diagObj.collisionAcknowledgedAt)
-        // Reject abnormal future acknowledgment timestamps beyond clock skew ceiling
-        if (parsedAck !== null && parsedAck <= maxAllowedTsMs) {
-          ackMs = parsedAck
+    if (dStat.isSymbolicLink() || !dStat.isFile()) {
+      diagFileCorrupt = true
+      diagnosticsUnavailable = true
+      diagnosticsError = {
+        code: 'ACCOUNT_DIAGNOSTICS_UNSAFE_PATH',
+        message: '碰撞诊断文件路径为符号链接或非普通文件，已暂停自动碰撞计次以防误报。'
+      }
+    } else {
+      let rawText: string | null = null
+      try {
+        rawText = await fs.readFile(diagnosticsFile, 'utf8')
+      } catch {
+        diagFileCorrupt = true
+        diagnosticsUnavailable = true
+        diagnosticsError = {
+          code: 'ACCOUNT_DIAGNOSTICS_READ_FAILED',
+          message: '无法读取碰撞诊断文件 account-diagnostics.json，已暂停自动碰撞计次以防误报。'
         }
       }
-      if (diagObj && diagObj.lastVerifiedOnlineAt !== undefined) {
-        const parsedVerified = parseCollisionTimestampMs(diagObj.lastVerifiedOnlineAt)
-        if (parsedVerified !== null && parsedVerified <= maxAllowedTsMs) {
-          lastVerifiedOnlineMs = parsedVerified
+      if (rawText !== null) {
+        let parsed: unknown = null
+        let parseFailed = false
+        try {
+          parsed = JSON.parse(rawText)
+        } catch {
+          parseFailed = true
+        }
+        if (parseFailed || !parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          diagFileCorrupt = true
+          diagnosticsUnavailable = true
+          diagnosticsError = {
+            code: 'ACCOUNT_DIAGNOSTICS_CORRUPT',
+            message: '碰撞诊断文件 account-diagnostics.json 已损坏或非 JSON 对象，已暂停自动碰撞计次以防误报。'
+          }
+        } else {
+          const obj = parsed as Record<string, unknown>
+          const badKicks = obj.kicks401 !== undefined && !Array.isArray(obj.kicks401)
+          const badHistory =
+            obj.accountHistory !== undefined &&
+            (!obj.accountHistory ||
+              typeof obj.accountHistory !== 'object' ||
+              Array.isArray(obj.accountHistory))
+          const badAckIds =
+            obj.acknowledgedEventIds !== undefined && !Array.isArray(obj.acknowledgedEventIds)
+          if (badKicks || badHistory || badAckIds) {
+            diagFileCorrupt = true
+            diagnosticsUnavailable = true
+            diagnosticsError = {
+              code: 'ACCOUNT_DIAGNOSTICS_CORRUPT',
+              message:
+                '碰撞诊断文件 account-diagnostics.json 字段结构异常（kicks401/accountHistory/acknowledgedEventIds），已暂停自动碰撞计次以防误报。'
+            }
+          } else {
+            diagObj = obj
+            if (diagObj.collisionAcknowledgedAt !== undefined) {
+              const parsedAck = parseCollisionTimestampMs(diagObj.collisionAcknowledgedAt)
+              // Reject abnormal future acknowledgment timestamps beyond clock skew ceiling
+              if (parsedAck !== null && parsedAck <= maxAllowedTsMs) {
+                ackMs = parsedAck
+              }
+            }
+            if (diagObj.lastVerifiedOnlineAt !== undefined) {
+              const parsedVerified = parseCollisionTimestampMs(diagObj.lastVerifiedOnlineAt)
+              if (parsedVerified !== null && parsedVerified <= maxAllowedTsMs) {
+                lastVerifiedOnlineMs = parsedVerified
+              }
+            }
+            if (Array.isArray(diagObj.acknowledgedEventIds)) {
+              for (const rawId of diagObj.acknowledgedEventIds) {
+                const safeId = normalizeSafeEventId(rawId)
+                if (safeId) acknowledgedEventIdSet.add(safeId)
+              }
+            }
+          }
         }
       }
     }
-  } catch {
-    // Missing account-diagnostics.json is normal
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+      diagFileCorrupt = true
+      diagnosticsUnavailable = true
+      diagnosticsError = {
+        code: 'ACCOUNT_DIAGNOSTICS_READ_FAILED',
+        message: '检查碰撞诊断文件失败，已暂停自动碰撞计次以防误报。'
+      }
+    }
   }
 
   const effectiveWindowStart = Math.max(nowMs - windowMs, ackMs || 0)
 
   const collectedRecords: Normalized401CollisionRecord[] = []
+  const explicitCollisionEventIds = new Set<string>()
   let latest401Ms: number | null = null
   let explicitCollisionDetected = false
 
@@ -1887,8 +1984,28 @@ export async function inspectZhilianHealthSignals(
       if (!obj) return
       const tsMs = parseTimestampMsFromStopRecord(obj, stat.mtimeMs)
       if (tsMs === null || tsMs <= effectiveWindowStart || tsMs > maxAllowedTsMs) return
-      if (String(obj.code ?? '').trim().toUpperCase() === MULTI_DEVICE_COLLISION_SUSPECTED_CODE) {
+      const rawEventId = extractEventId(obj)
+      if (rawEventId && acknowledgedEventIdSet.has(rawEventId)) return
+      const detailsObj = extractNestedDetails(obj)
+      const stopDiagnosticsUnavailable =
+        obj.diagnosticsUnavailable === true || detailsObj?.diagnosticsUnavailable === true
+      if (stopDiagnosticsUnavailable) {
+        diagnosticsUnavailable = true
+        if (!diagnosticsError) {
+          diagnosticsError = {
+            code: 'ACCOUNT_DIAGNOSTICS_UNAVAILABLE',
+            message:
+              '检测到诊断文件不可用降级停机记录（diagnosticsUnavailable），已按凭据指纹去重并暂停基于降级停机触发多端碰撞误报。'
+          }
+        }
+      }
+      if (
+        !stopDiagnosticsUnavailable &&
+        !diagFileCorrupt &&
+        String(obj.code ?? '').trim().toUpperCase() === MULTI_DEVICE_COLLISION_SUSPECTED_CODE
+      ) {
         explicitCollisionDetected = true
+        if (rawEventId) explicitCollisionEventIds.add(rawEventId)
       }
       if (is401KickRecord(obj)) {
         const parsedLastSeen = parseCollisionTimestampMs(obj.lastSeenAt)
@@ -1896,13 +2013,21 @@ export async function inspectZhilianHealthSignals(
           parsedLastSeen !== null && parsedLastSeen <= maxAllowedTsMs
             ? Math.max(tsMs, parsedLastSeen)
             : tsMs
+        const credentialFingerprint = extractCredentialFingerprint(obj)
+        const sessionFileSha256 = extractSessionFileSha256(obj)
+        const isDegradedStop = stopDiagnosticsUnavailable || diagFileCorrupt
+        // When diagnostics are corrupt/unavailable, per-retry fallback stop eventIds MUST NOT
+        // split retries sharing the same credentialFingerprint/sessionFileSha256 into separate events.
+        const effectiveEventId =
+          isDegradedStop && (credentialFingerprint || sessionFileSha256) ? null : rawEventId
         collectedRecords.push({
           source: 'stop',
           tsMs,
           lastSeenAtMs,
-          eventId: extractEventId(obj),
-          credentialFingerprint: extractCredentialFingerprint(obj),
-          sessionFileSha256: extractSessionFileSha256(obj)
+          eventId: effectiveEventId,
+          credentialFingerprint,
+          sessionFileSha256,
+          degraded: isDegradedStop
         })
         if (latest401Ms === null || tsMs > latest401Ms) {
           latest401Ms = tsMs
@@ -1937,6 +2062,8 @@ export async function inspectZhilianHealthSignals(
         const kickRec = rawKick as Record<string, unknown>
         const tsMs = parseTimestampMsFromStopRecord(kickRec)
         if (tsMs === null || tsMs <= effectiveWindowStart || tsMs > maxAllowedTsMs) continue
+        const eventId = extractEventId(kickRec)
+        if (eventId && acknowledgedEventIdSet.has(eventId)) continue
         const parsedLastSeen = parseCollisionTimestampMs(kickRec.lastSeenAt)
         const lastSeenAtMs =
           parsedLastSeen !== null && parsedLastSeen <= maxAllowedTsMs
@@ -1946,7 +2073,7 @@ export async function inspectZhilianHealthSignals(
           source: 'diagnostics',
           tsMs,
           lastSeenAtMs,
-          eventId: extractEventId(kickRec),
+          eventId,
           credentialFingerprint: extractCredentialFingerprint(kickRec),
           sessionFileSha256: extractSessionFileSha256(kickRec)
         })
@@ -1977,17 +2104,38 @@ export async function inspectZhilianHealthSignals(
     }
   }
 
-  const mergedEvents = mergeCollision401Records(collectedRecords, lastVerifiedOnlineMs)
+  const hasModernKeyedRecords = collectedRecords.some(
+    (r) => Boolean(r.eventId || r.credentialFingerprint || r.sessionFileSha256)
+  )
+  // Item #540 P0-B: Whenever modern diagnostics or keyed records exist, legacy stop archives lacking
+  // ALL identifying evidence (`eventId`, `credentialFingerprint`, `sessionFileSha256`) are tracked
+  // separately in `legacyUnverifiedStopsCount` instead of inflating confirmed collision counts.
+  const separateUnkeyedStops = hasModernKeyedRecords || diagObj !== null || diagFileCorrupt
+  const { events: mergedEvents, legacyUnverifiedStopsCount } = mergeCollision401Records(
+    collectedRecords,
+    lastVerifiedOnlineMs,
+    { separateUnkeyedStops }
+  )
   const collision401Count24h = mergedEvents.length
+  const confirmedCollisionCount24h = mergedEvents.filter((ev) => ev.hasConfirmedEvidence).length
+  const activeEventIdSet = new Set<string>(explicitCollisionEventIds)
+  for (const ev of mergedEvents) {
+    for (const id of ev.eventIds) {
+      activeEventIdSet.add(id)
+    }
+  }
 
   const multiDeviceCollision: ZhilianMultiDeviceCollisionSignal | null =
-    explicitCollisionDetected || collision401Count24h >= threshold
+    !diagFileCorrupt && (explicitCollisionDetected || confirmedCollisionCount24h >= threshold)
       ? {
           code: MULTI_DEVICE_COLLISION_SUSPECTED_CODE,
-          count24h: Math.max(collision401Count24h, explicitCollisionDetected ? threshold : 0),
+          count24h: Math.max(
+            confirmedCollisionCount24h,
+            explicitCollisionDetected ? threshold : 0
+          ),
           threshold,
           latestAt: latest401Ms !== null ? new Date(latest401Ms).toISOString() : null,
-          message: `近 24 小时内检测到 ${Math.max(collision401Count24h, explicitCollisionDetected ? threshold : 0)} 次智联 401 强制踢线（阈值 ${threshold} 次），疑似存在多设备/多端同时登录同一账号碰撞，极易触发账号异常风控（100715）。`,
+          message: `近 24 小时内检测到 ${Math.max(confirmedCollisionCount24h, explicitCollisionDetected ? threshold : 0)} 次智联 401 强制踢线（阈值 ${threshold} 次），疑似存在多设备/多端同时登录同一账号碰撞，极易触发账号异常风控（100715）。`,
           remediation:
             '请立即排查是否在其他电脑、手机或旧自动化脚本登录了同一智联账号，保持一机一号专用并稳定后再恢复自动寻聘。'
         }
@@ -2094,7 +2242,10 @@ export async function inspectZhilianHealthSignals(
     collision401Count24h,
     multiDeviceCollision,
     multiAccountCollision,
-    errorCircuitOpen
+    errorCircuitOpen,
+    ...(diagnosticsUnavailable ? { diagnosticsUnavailable, diagnosticsError } : {}),
+    ...(legacyUnverifiedStopsCount > 0 ? { legacyUnverifiedStopsCount } : {}),
+    ...(activeEventIdSet.size > 0 ? { activeEventIds: [...activeEventIdSet] } : {})
   }
 }
 

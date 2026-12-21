@@ -407,6 +407,8 @@ export interface RecruitingApiClient {
   ) => Promise<{
     acknowledged: boolean
     collisionAcknowledgedAt: string
+    remainingCount?: number
+    stillActive?: boolean
     platform: PlatformId
     accountId: string
     slotKey: ChannelSlotKey

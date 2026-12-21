@@ -448,6 +448,14 @@ export function mapErrorToResponse(err: unknown): HttpResponseLike {
   if (code === PLATFORM_DISABLED_ON_DEVICE_CODE) {
     return jsonError(403, code, errorObj.message)
   }
+  if (code === 'ACCOUNT_DIAGNOSTICS_LOCK_TIMEOUT') {
+    return jsonError(
+      503,
+      code,
+      errorObj.message,
+      errorObj.details ? { details: errorObj.details } : {}
+    )
+  }
   if (
     code === 'ACCOUNT_LOCK_ACTIVE_PID' ||
     code === 'RECONCILE_SUBMISSION_EXISTS' ||
@@ -473,6 +481,8 @@ export function mapErrorToResponse(err: unknown): HttpResponseLike {
     code === 'FIFTYONEJOB_LOGIN_REQUIRED' ||
     code === 'FIFTYONEJOB_LOGIN_IDENTITY_UNVERIFIED' ||
     code === 'POST_CLEAR_COOLDOWN_ACTIVE' ||
+    code === 'ACCOUNT_DIAGNOSTICS_CORRUPT' ||
+    code === 'ACCOUNT_DIAGNOSTICS_LOCK_LOST' ||
     code === 'COLLISION_DIAGNOSTICS_CORRUPT' ||
     code === 'COLLISION_DIAGNOSTICS_LOCK_BUSY' ||
     code === 'COLLISION_DIAGNOSTICS_AMBIGUOUS_STATE_DIR' ||

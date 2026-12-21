@@ -119,10 +119,10 @@ export function isAutoSyncEligibleLiepinUrl(rawUrl: string | null | undefined): 
 }
 
 const AUTH_EXPIRED_INTERVENTION_CODE_RE =
-  /(?:AUTH_EXPIRED|AUTH_REQUIRED|LOGIN_REQUIRED|LOGIN_EXPIRED|LOGIN_TOKEN_MISSING|SESSION_EXPIRED|SESSION_INVALID|SESSION_KICKED|COOKIE_EXPIRED|NOT_LOGGED_IN|LOGGED_OUT)/i
+  /(?:AUTH_EXPIRED|AUTH_REQUIRED|LOGIN_REQUIRED|LOGIN_EXPIRED|LOGIN_TOKEN_MISSING|SESSION_EXPIRED|SESSION_INVALID|SESSION_KICKED|COOKIE_EXPIRED|NOT_LOGGED_IN|LOGGED_OUT|UNAUTHORIZED)|^401$/i
 
 const AUTH_EXPIRED_INTERVENTION_REASON_RE =
-  /登录(?:态)?(?:已)?失效|登录(?:态)?(?:已)?过期|重新登录|扫码登录|被踢下线/
+  /登录(?:态)?(?:已)?失效|登录(?:态)?(?:已)?过期|会话(?:已)?失效|会话(?:已)?过期|重新登录|扫码登录|被踢下线/
 
 export function isAuthExpiredChannelStatus(
   status?:
@@ -331,12 +331,12 @@ export function shouldAcceptIncomingSlotStatus(
   }
   const prevVer = prev.statusVersion
   const nextVer = incoming.statusVersion
-  if (
-    typeof prevVer === 'number' &&
-    Number.isFinite(prevVer) &&
-    typeof nextVer === 'number' &&
-    Number.isFinite(nextVer)
-  ) {
+  const hasPrevVer = typeof prevVer === 'number' && Number.isFinite(prevVer) && prevVer > 0
+  const hasNextVer = typeof nextVer === 'number' && Number.isFinite(nextVer) && nextVer > 0
+  if (hasPrevVer) {
+    // Item #540 Round 2 P1-5: Once a slot holds a versioned status, NEVER let a versionless
+    // initial/stale snapshot overwrite it, and strictly enforce monotonic statusVersion.
+    if (!hasNextVer) return false
     return nextVer >= prevVer
   }
   return true
@@ -389,12 +389,12 @@ const PROTECTIVE_COOLDOWN_WARN_CODE_RE =
   /^(?:LIEPIN_SAFETY_BUDGET_REACHED|LIEPIN_TRANSPORT_COOLDOWN|ZHILIAN_SAFETY_BUDGET_REACHED|ZHILIAN_TRANSPORT_COOLDOWN|ZHILIAN_ERROR_CIRCUIT_OPEN)$/i
 
 /**
- * Formats the top-bar sync status pill in strict safety-priority order (Item #540 P1-9):
- *   1. Active sync (`单向同步中…`)
- *   2. Hard stop / risk intervention (`100715`, `PLATFORM_PAUSED`, `ACCOUNT_ON_HOLD`, non-auth `intervention_required`)
- *   3. Auth expired / logged out
- *   4. Active protective cooldown or post-clear silent cooldown
- *   5. Multi-device collision warning (`碰撞预警 · 待核查`)
+ * Formats the top-bar sync status pill in strict safety-priority order (Item #540 P1-9 & Round 2 P1-4):
+ *   1. Hard stop / risk intervention (`100715`, `PLATFORM_PAUSED`, `ACCOUNT_ON_HOLD`, non-auth `intervention_required`)
+ *   2. Auth expired / logged out (incl. active unarchived 401 stop)
+ *   3. Active protective cooldown or post-clear silent cooldown
+ *   4. Multi-device collision warning (`碰撞预警 · 待核查`)
+ *   5. Active sync (`单向同步中…`) — NEVER masks intervention, auth expiry, cooldown, or collision!
  *   6. Other workspace configuration warning
  *   7. Synced (`已同步 · ...`)
  *   8. Unsynced / error hint fallback
@@ -414,13 +414,6 @@ export function formatChannelSyncStatus(
         : platform === '51job'
           ? '51job账号'
           : '猎聘账号'
-  if (syncing) {
-    return {
-      synced: false,
-      text: '单向同步中…',
-      title: '正在严格单向读取浏览器 Cookie + UA 写入 0600 会话文件'
-    }
-  }
 
   const warn = status?.workspaceWarning ?? null
   const isAuthExpired = isAuthExpiredChannelStatus(status)
@@ -431,7 +424,7 @@ export function formatChannelSyncStatus(
   )
   const isNonAuthIntervention = status?.state === 'intervention_required' && !isAuthExpired
 
-  // Priority 1: Hard stop / risk intervention ALWAYS wins over collision, cooldown, or synced
+  // Priority 1: Hard stop / risk intervention ALWAYS wins over syncing, collision, cooldown, or synced
   if (isStopPauseWarn || isNonAuthIntervention) {
     const isRiskOrStop =
       isStopPauseWarn || HARD_STOP_OR_RISK_CODE_RE.test(status?.interventionCode || '')
@@ -448,7 +441,7 @@ export function formatChannelSyncStatus(
     }
   }
 
-  // Priority 2: Auth expired / logged out outranks cooldown, collision, and synced
+  // Priority 2: Auth expired / logged out outranks syncing, cooldown, collision, and synced
   if (status?.state === 'intervention_required' && isAuthExpired) {
     const text = '登录已失效 · 请重新扫码'
     return {
@@ -474,7 +467,7 @@ export function formatChannelSyncStatus(
     }
   }
 
-  // Priority 3: Active protective cooldown or post-clear silent cooldown outranks collision & synced
+  // Priority 3: Active protective cooldown or post-clear silent cooldown outranks syncing, collision & synced
   if (warn) {
     const isProtectiveCooldown =
       Boolean(warn.isProtectiveCooldown) || PROTECTIVE_COOLDOWN_WARN_CODE_RE.test(warn.code)
@@ -501,16 +494,27 @@ export function formatChannelSyncStatus(
     }
   }
 
-  // Priority 4: Multi-device collision warning & other non-stop warnings
-  if (warn) {
-    if (warn.code.trim().toUpperCase() === 'MULTI_DEVICE_COLLISION_SUSPECTED') {
-      const text = '碰撞预警 · 待核查'
-      return {
-        synced: false,
-        text,
-        title: warn.message || text
-      }
+  // Priority 4: Multi-device collision warning outranks syncing & synced
+  if (warn && warn.code.trim().toUpperCase() === 'MULTI_DEVICE_COLLISION_SUSPECTED') {
+    const text = '碰撞预警 · 待核查'
+    return {
+      synced: false,
+      text,
+      title: warn.message || text
     }
+  }
+
+  // Priority 5: Active one-way browser sync indicator (only when no higher-priority safety alert exists)
+  if (syncing) {
+    return {
+      synced: false,
+      text: '单向同步中…',
+      title: '正在严格单向读取浏览器 Cookie + UA 写入 0600 会话文件'
+    }
+  }
+
+  // Priority 6: Other workspace warnings
+  if (warn) {
     const text = `配置待处理 · ${warn.code}`
     return {
       synced: false,
@@ -519,7 +523,7 @@ export function formatChannelSyncStatus(
     }
   }
 
-  // Priority 5: Synced
+  // Priority 7: Synced
   if (status?.lastSyncedAt) {
     const accountLabel = status.accountName?.trim() || status.accountId?.trim() || defaultAccountName
     const timeLabel = formatSyncTimeHms(status.lastSyncedAt)
