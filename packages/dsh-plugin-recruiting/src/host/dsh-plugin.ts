@@ -387,7 +387,7 @@ export const RECRUITING_SCHEDULED_ROUND_SOP_V3 = [
   '2. **站内沟通补证必带原话落盘**：在站内沟通或读取聊天记录中确认到简历未体现的关键实操经历、核心技能/设备工艺、资格证书（如叉车证）、期望薪资、到岗时间、意向城市或在职状态时，调 `recruit_round_save_review` 同步写入 `communicationConfirmations`（必填 `topic`/`label`/`conclusion`/`candidateQuote` 候选人原话摘录，严禁脑补、严禁写手机号/邮箱/微信/身份证）与 `handoffProfile`，推知遇时自动随 `profile + reason` 呈现给面试官；',
   '3. **BOSS 搜索畅聊卡真实查余量 + 零空转请示**：BOSS 搜索池未授权时绝不空翻，调 `recruit_channel_quota({ platform: "boss" })` 查真实 `search-chat` 余量——`0` 张直接走免费推荐池，`>0` 张一次性报出真实余量请示 HR 对话同意（严禁提不存在的「BOSS 页签预算开关」），由 `@zp` 获批后一键解锁不限单轮上限；',
   '4. **跨岗积压主动诉说 & 停招老岗一次性归档**：收到 `crossJobBacklogNotice` / `crossJobBacklogNotices`（含定时进展汇报调用 `recruit_local_ledger_summary`）时，在汇报末尾用 1–2 行业务人话主动告知其他在招岗真实积压，并对未询问过的已下线停招老岗一次性问 HR 是否归档静音；',
-  '5. **定时轮简报与工单汇报通道分离**：普通定时寻聘轮（非工单会话）完成后直接在本回合输出精简中文业务简报即可结束，**严禁调用省略 `to` 或携带 `status` 的 `bot_send_message`**；仅当遇到真实阻断卡点（风控验证/登录失效/残留写锁/配额耗尽）确需通知总控介入时，才显式传 `to: "zp"` 且省略 `status` 上报。'
+  '5. **定时轮简报与工单汇报通道分离（最高优先级，覆盖旧手册旧语法）**：普通定时寻聘轮（非工单会话）完成后直接在本回合输出精简中文业务简报即可结束，**严禁调用省略 `to` 或携带 `status` 的 `bot_send_message`**；若在非工单定时轮遇到真实阻断卡点（风控验证/登录失效/残留写锁/配额耗尽）确需通知总控介入，**必须覆盖旧手册 `status: "blocked"`（省略 `to`）写法**，改为显式传 `bot_send_message({ to: "zp", message: "..." })` 且省略 `status` 上报，切勿丢弃待报卡点。'
 ].join('\n')
 
 export const RECRUITING_CALIBRATION_TRUTH_SECTION_NAME = 'recruiting:calibration-truth' as const
@@ -848,15 +848,24 @@ export function evaluateScheduledBriefingMessageGuard(
   if (options.isScheduledTurn === false && to && !status) {
     return { allowed: true }
   }
+  // B11: NEVER echo raw `args.message` content in error reasons!
+  // Preserve pending blocker report state clearly and guide exact non-silent retry contract.
   if (options.sessionOriginUnknown && (!to || status)) {
-    const preservedSnippet =
-      typeof args.message === 'string' && args.message.trim()
-        ? `（请完整保留待报内容，切勿丢弃：${args.message.trim().slice(0, 120)}）`
-        : '（请完整保留待报内容，切勿丢弃）'
     return {
       allowed: false,
       code: 'SESSION_ORIGIN_UNKNOWN_PRESERVE_REPORT',
-      reason: `当前会话工单来源尚未确认，已拦截不明确的 bot_send_message 调用且绝不静默改投${preservedSnippet}；若为常规定时轮简报请直接输出正文，若确需向总控上报真实卡点请显式传 to: "zp" 并省略 status。`
+      reason:
+        '当前会话工单来源尚未确认，本次消息未投递且绝不静默改投（请保留待报内容勿丢弃）；若为常规定时轮简报请直接输出正文，若确需向总控上报真实卡点请显式传 to: "zp" 并省略 status 重新发送。'
+    }
+  }
+  // B11: Real blocker / question reported via legacy syntax (`status: "blocked"|"question"` omitting `to`)
+  // on a non-ticket scheduled turn MUST NOT be misclassified as an ordinary routine briefing!
+  if (!to && isUrgentBlockerStatus) {
+    return {
+      allowed: false,
+      code: 'NON_TICKET_BLOCKER_REQUIRES_EXPLICIT_ZP_TARGET',
+      reason:
+        '检测到非工单会话下的真实卡点/待确认上报（旧手册 status="blocked"/"question" 且未指定收件人），本次卡点尚未送达总控（状态仍为待报，切勿按普通简报丢弃且系统绝不静默改投）；请立即改用 bot_send_message({ to: "zp", message: "<原卡点报告>" }) 显式指定 to: "zp" 且省略 status 重新上报。'
     }
   }
   if (!to) {
@@ -870,9 +879,12 @@ export function evaluateScheduledBriefingMessageGuard(
   if (status) {
     return {
       allowed: false,
-      code: 'NON_TICKET_STATUS_FIELD_FORBIDDEN',
-      reason:
-        '当前为非工单会话，bot_send_message 不支持 status 字段；普通定时轮简报请直接输出正文结束，若需向 @zp 上报真实阻断卡点请传 to: "zp" 并省略 status 字段。'
+      code: isUrgentBlockerStatus
+        ? 'NON_TICKET_BLOCKER_REQUIRES_EXPLICIT_ZP_TARGET'
+        : 'NON_TICKET_STATUS_FIELD_FORBIDDEN',
+      reason: isUrgentBlockerStatus
+        ? '检测到非工单会话下附带 status 的真实卡点上报，本次尚未送达总控（请保留待报内容，切勿丢弃）；请省略 status 字段并显式传 to: "zp" 重试调用 bot_send_message。'
+        : '当前为非工单会话，bot_send_message 不支持 status 字段；普通定时轮简报请直接输出正文结束，若需向 @zp 上报真实阻断卡点请传 to: "zp" 并省略 status 字段。'
     }
   }
   return { allowed: true }
@@ -4784,18 +4796,21 @@ export function buildRecruitingDshToolSpecs(
   ToolArgsErrorCtor: DshToolsModuleLike['ToolArgsError'],
   specOptions?: {
     sessionJobPromptDigestCache?: Map<string, string>
-    /** Optional resolver returning the current context/delivery epoch for a session (forces full prompt refresh on new delivery/compaction). */
+    /** B07: Shared last-visible (accountSlotId, jobKey) map keyed by session+epoch+platform (cleared on dispose!). */
+    lastRenderedJobKeyByScope?: Map<string, string>
+    /** Optional resolver returning the current context/compaction epoch for a session (forces full prompt refresh on new delivery/compaction). */
     resolveContextEpoch?: (sessionId: string) => string
   }
 ): DshDefineToolOptions[] {
   const MAX_JOB_PROMPT_DIGEST_CACHE_ENTRIES = 200
   const sessionJobPromptDigestCache =
     specOptions?.sessionJobPromptDigestCache ?? new Map<string, string>()
-  const lastRenderedJobKeyByScope = new Map<string, string>()
+  const lastRenderedJobKeyByScope =
+    specOptions?.lastRenderedJobKeyByScope ?? new Map<string, string>()
   interface PendingJobPromptRenderMark {
     cacheKey: string
-    scopeKey: string
-    jobKey: string
+    sessionScopeKey: string
+    visibleSlotJobMarker: string
     digest: string
   }
   const pendingJobPromptRenderByValue = new WeakMap<object, PendingJobPromptRenderMark>()
@@ -4828,17 +4843,22 @@ export function buildRecruitingDshToolSpecs(
       return formatted
     }
     const plat = typeof dataObj.platform === 'string' ? dataObj.platform.trim() : 'all'
-    // P1-03: Key includes accountSlotId + sessionId + contextEpoch (delivery/compaction) + platform + jobKey!
+    // P1-03 & B07: Combine BOTH deliveryId AND live context/compaction epoch, and track the
+    // session-wide last visible `(accountSlotId, jobKey)` so:
+    //  1. Context compaction inside an active delivery ALWAYS refreshes the full prompt!
+    //  2. Switching `default -> slot-2 -> default` on the same job ALWAYS refreshes the full prompt!
     const accountSlotId =
       (typeof explicitAccountSlotId === 'string' && explicitAccountSlotId.trim()) ||
       (typeof dataObj.accountId === 'string' && dataObj.accountId.trim()) ||
       (typeof rootObj.accountId === 'string' && rootObj.accountId.trim()) ||
       (typeof dataObj.accountSlotId === 'string' && dataObj.accountSlotId.trim()) ||
       DEFAULT_ACCOUNT_SLOT_ID
+    const liveEpoch = specOptions?.resolveContextEpoch?.(sessionId)?.trim() || ''
+    const delEpoch = deliveryContextEpoch?.trim() || ''
     const contextEpoch =
-      (deliveryContextEpoch && deliveryContextEpoch.trim()) ||
-      specOptions?.resolveContextEpoch?.(sessionId) ||
-      'ep0'
+      delEpoch && liveEpoch && !delEpoch.includes(liveEpoch) && !liveEpoch.includes(delEpoch)
+        ? `${delEpoch}|${liveEpoch}`
+        : delEpoch || liveEpoch || 'ep0'
     const jobKey = String(jp.jobKey ?? jp.jobId ?? dataObj.jobId ?? dataObj.jobNumber ?? '').trim()
     if (!jobKey) return formatted
     const ver =
@@ -4857,14 +4877,12 @@ export function buildRecruitingDshToolSpecs(
       )
       .digest('hex')
       .slice(0, 12)
-    const scopeKey = `${accountSlotId}::${sessionId}::${contextEpoch}::${plat}`
-    const cacheKey = `${scopeKey}::${jobKey}`
+    const sessionScopeKey = `${sessionId}::${contextEpoch}::${plat}`
+    const cacheKey = `${accountSlotId}::${sessionScopeKey}::${jobKey}`
+    const visibleSlotJobMarker = `${accountSlotId}::${jobKey}`
     const prevDigest = sessionJobPromptDigestCache.get(cacheKey)
-    const lastRenderedJobKey = lastRenderedJobKeyByScope.get(scopeKey)
-    // Only reuse cached prompt if:
-    //  1. Exact same (accountSlotId, sessionId, contextEpoch, plat, jobKey) AND same digest was ALREADY confirmed rendered, AND
-    //  2. The model did NOT switch away to another job and return back to this old job (prevents cross-job drift!).
-    if (prevDigest === digest && lastRenderedJobKey === jobKey) {
+    const lastVisibleMarker = lastRenderedJobKeyByScope.get(sessionScopeKey)
+    if (prevDigest === digest && lastVisibleMarker === visibleSlotJobMarker) {
       const compactJobPrompt: Record<string, DshJsonValue> = {
         hasPrompt: true,
         jobKey,
@@ -4890,8 +4908,8 @@ export function buildRecruitingDshToolSpecs(
     if (formatted && typeof formatted === 'object') {
       pendingJobPromptRenderByValue.set(formatted as object, {
         cacheKey,
-        scopeKey,
-        jobKey,
+        sessionScopeKey,
+        visibleSlotJobMarker,
         digest
       })
     }
@@ -5155,7 +5173,10 @@ export function buildRecruitingDshToolSpecs(
           const pendingMark = pendingJobPromptRenderByValue.get(value as object)
           if (pendingMark) {
             setBoundedDigestEntry(pendingMark.cacheKey, pendingMark.digest)
-            lastRenderedJobKeyByScope.set(pendingMark.scopeKey, pendingMark.jobKey)
+            lastRenderedJobKeyByScope.set(
+              pendingMark.sessionScopeKey,
+              pendingMark.visibleSlotJobMarker
+            )
             pendingJobPromptRenderByValue.delete(value as object)
           }
         }
@@ -5380,9 +5401,12 @@ export function buildRecruitingDshToolSpecs(
       toolName === 'recruit_liepin_recommend' ||
       toolName === 'recruit_liepin_search'
     ) {
+      const externalContextEpoch = specOptions?.resolveContextEpoch?.(canonicalSession)?.trim() || ''
       const deliveryEpochTag = activeDelivery
-        ? `del:${activeDelivery.deliveryId}`
-        : specOptions?.resolveContextEpoch?.(canonicalSession) ?? 'ep0'
+        ? externalContextEpoch && !externalContextEpoch.includes(`del:${activeDelivery.deliveryId}`)
+          ? `del:${activeDelivery.deliveryId}|${externalContextEpoch}`
+          : externalContextEpoch || `del:${activeDelivery.deliveryId}`
+        : externalContextEpoch || 'ep0'
       const rawAccountArg =
         typeof rawArgs.account === 'string' && rawArgs.account.trim() ? rawArgs.account.trim() : null
       const resultAccountId =
@@ -11037,6 +11061,7 @@ export function createRecruitingDshTools(
   dshTools: DshToolsModuleLike,
   options?: {
     sessionJobPromptDigestCache?: Map<string, string>
+    lastRenderedJobKeyByScope?: Map<string, string>
     resolveContextEpoch?: (sessionId: string) => string
     resolveSessionGuardFlags?: (
       sessionId: string | null,
@@ -11050,6 +11075,7 @@ export function createRecruitingDshTools(
 ): DshToolDefinition[] {
   const specs = buildRecruitingDshToolSpecs(host, dshTools.ToolArgsError, {
     sessionJobPromptDigestCache: options?.sessionJobPromptDigestCache,
+    lastRenderedJobKeyByScope: options?.lastRenderedJobKeyByScope,
     resolveContextEpoch: options?.resolveContextEpoch
   })
   return specs.map((spec) => {
@@ -11542,6 +11568,7 @@ export async function apply(
     : await resolveDshToolsModule()
 
   const sessionJobPromptDigestCache = new Map<string, string>()
+  const lastRenderedJobKeyByScope = new Map<string, string>()
   const sessionContextEpochCounter = new Map<string, number>()
   const bumpSessionContextEpoch = (sessionId?: string | null): string => {
     const key = normalizeTrackerSessionKey(sessionId)
@@ -11552,19 +11579,22 @@ export async function apply(
   const resolveSessionContextEpoch = (sessionId: string): string => {
     const key = normalizeTrackerSessionKey(sessionId)
     const delivery = host.roundProgressTracker.getActiveDeliveryForSession(key)
-    if (delivery) return `del:${delivery.deliveryId}`
-    return `ep${sessionContextEpochCounter.get(key) ?? 0}`
+    const compactionTag = `ep${sessionContextEpochCounter.get(key) ?? 0}`
+    if (delivery) return `del:${delivery.deliveryId}|${compactionTag}`
+    return compactionTag
   }
   ctx.effect(
     () =>
       host.jobPromptStore.onChange(() => {
         sessionJobPromptDigestCache.clear()
+        lastRenderedJobKeyByScope.clear()
       }),
     'recruiting.job-prompt-digest-cache.sync'
   )
 
   const dshTools = createRecruitingDshTools(host, resolvedTools.module, {
     sessionJobPromptDigestCache,
+    lastRenderedJobKeyByScope,
     resolveContextEpoch: resolveSessionContextEpoch,
     resolveSessionGuardFlags: (sessionId, exec) => {
       const canonicalSession = normalizeTrackerSessionKey(sessionId)
@@ -13209,8 +13239,18 @@ export async function apply(
         ) {
           const hadTrackedTurns = activeSessionTurns.size > 0
           const turnKey = hmKey
-          const targetDeliveryId = turnId?.trim() || activeTurnDeliveryBySession.get(turnKey) || null
-          if (targetDeliveryId && activeTurnDeliveryBySession.get(turnKey) === targetDeliveryId) {
+          const activeDeliveryId = activeTurnDeliveryBySession.get(turnKey) ?? null
+          const incomingTurnId = turnId?.trim() || null
+          // B02: REJECT stale end/abort/error for older delivery A AFTER newer delivery B started
+          // BEFORE executing ANY task-release, lock-release, or state-clearing side effects!
+          if (incomingTurnId && activeDeliveryId && incomingTurnId !== activeDeliveryId) {
+            void host.roundProgressTracker
+              .endTurnDelivery(turnKey, incomingTurnId)
+              .catch(() => undefined)
+            return
+          }
+          const targetDeliveryId = incomingTurnId || activeDeliveryId || null
+          if (targetDeliveryId && activeDeliveryId === targetDeliveryId) {
             activeTurnDeliveryBySession.delete(turnKey)
           }
           const wasScheduledTurn = activeAutomatedTurnsBySession.get(turnKey) === 'schedule'
@@ -13281,7 +13321,16 @@ export async function apply(
   const handleDisposedSession = (...listenerArgs: unknown[]) => {
     const { sessionId, turnId } = extractSessionEventPayload(listenerArgs)
     const turnKey = normalizeTrackerSessionKey(sessionId)
-    const targetDeliveryId = turnId?.trim() || activeTurnDeliveryBySession.get(turnKey) || null
+    const activeDeliveryId = activeTurnDeliveryBySession.get(turnKey) ?? null
+    const incomingTurnId = turnId?.trim() || null
+    // B02: Never let a stale turnId dispose/error callback release tasks belonging to newer active delivery B!
+    if (incomingTurnId && activeDeliveryId && incomingTurnId !== activeDeliveryId) {
+      void host.roundProgressTracker
+        .endTurnDelivery(turnKey, incomingTurnId)
+        .catch(() => undefined)
+      return
+    }
+    const targetDeliveryId = incomingTurnId || activeDeliveryId || null
     if (sessionId) {
       activeDingTalkHmSessions.delete(turnKey)
       activeAutomatedTurnsBySession.delete(turnKey)
@@ -13301,9 +13350,17 @@ export async function apply(
         .endTurnDelivery(turnKey, targetDeliveryId)
         .catch(() => undefined)
       const sessionNeedle = `::${sessionId}::`
+      const sessionPrefix = `${sessionId}::`
       for (const k of [...sessionJobPromptDigestCache.keys()]) {
         if (k.includes(sessionNeedle)) sessionJobPromptDigestCache.delete(k)
       }
+      // B07: Also clean last-visible job scope and context epoch counter on session dispose!
+      for (const k of [...lastRenderedJobKeyByScope.keys()]) {
+        if (k.startsWith(sessionPrefix) || k.includes(sessionNeedle)) {
+          lastRenderedJobKeyByScope.delete(k)
+        }
+      }
+      sessionContextEpochCounter.delete(turnKey)
     } else {
       activeDingTalkHmSessions.clear()
       activeAutomatedTurnsBySession.clear()
@@ -13344,7 +13401,20 @@ export async function apply(
       const { sessionId, turnId } = extractSessionEventPayload(listenerArgs)
       if (sessionId) {
         const turnKey = normalizeTrackerSessionKey(sessionId)
-        const targetDeliveryId = turnId?.trim() || activeTurnDeliveryBySession.get(turnKey) || null
+        const activeDeliveryId = activeTurnDeliveryBySession.get(turnKey) ?? null
+        const incomingTurnId = turnId?.trim() || null
+        // B02: Stale turnId OR ID-less `idle` callback while a tracked active delivery is in flight
+        // MUST NOT release the newer active delivery's platform tasks or locks!
+        if (incomingTurnId && activeDeliveryId && incomingTurnId !== activeDeliveryId) {
+          void host.roundProgressTracker
+            .endTurnDelivery(turnKey, incomingTurnId)
+            .catch(() => undefined)
+          return
+        }
+        if (statusKind === 'idle' && !incomingTurnId && activeDeliveryId) {
+          return
+        }
+        const targetDeliveryId = incomingTurnId || activeDeliveryId || null
         activeSessionTurns.delete(turnKey)
         if (!targetDeliveryId || activeTurnDeliveryBySession.get(turnKey) === targetDeliveryId) {
           activeTurnDeliveryBySession.delete(turnKey)

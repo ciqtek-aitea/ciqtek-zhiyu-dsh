@@ -179,12 +179,26 @@ describe('Item #530 Pillars 4–6 Regression Suite (T-530-14 .. T-530-24)', () =
           }
         }
         // Verify platform-stop.json is STILL on disk while probe runs!
-        expect(await inspectPlatformStopFile('zhilian', stateRoot)).not.toBeNull()
+        const liveStop = await inspectPlatformStopFile('zhilian', stateRoot)
+        expect(liveStop).not.toBeNull()
         return {
           ok: true,
           exitCode: 0,
           category: 'success',
-          data: { accountName: '张*', accountId: '10086', companyName: '国仪量子' },
+          data: {
+            accountName: '张*',
+            accountId: '10086',
+            companyName: '国仪量子',
+            ...(opts?.probeSessionStop && liveStop
+              ? {
+                  probedSessionStop: true,
+                  platformStopPreserved: true,
+                  stopCategory: 'session_expired',
+                  observedStopHash: liveStop.rawSha256,
+                  stopFileFingerprint: `sha256:${liveStop.rawSha256}`
+                }
+              : {})
+          },
           errorCode: null,
           errorMessage: null,
           rawStdout: '{}',
@@ -600,7 +614,11 @@ describe('Item #530 Pillars 4–6 Regression Suite (T-530-14 .. T-530-24)', () =
             status: 'active',
             record: { title: 'BOSS 副号寻聘', kind: 'interval' },
             target: { sessionId: 'sess-s2' },
-            lastDelivery: { deliveredAt: new Date(nowMs - 180_000).toISOString() }
+            lastDelivery: {
+              status: 'completed',
+              completedAt: new Date(nowMs - 180_000).toISOString(),
+              deliveredAt: new Date(nowMs - 180_000).toISOString()
+            }
           }
         }
       }

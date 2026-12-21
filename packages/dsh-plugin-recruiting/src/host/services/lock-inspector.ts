@@ -1547,6 +1547,7 @@ export interface ZhilianHealthSignals {
   readonly errorCircuitOpen: ZhilianErrorCircuitSignal | null
   readonly diagnosticsUnavailable?: boolean
   readonly diagnosticsError?: ZhilianDiagnosticsErrorSignal | null
+  readonly legacyUnverifiedCount?: number
   readonly legacyUnverifiedStopsCount?: number
   readonly activeEventIds?: ReadonlyArray<string>
 }
@@ -1579,7 +1580,41 @@ const MAX_COLLISION_TIMESTAMP_MS = 8_640_000_000_000_000
 const MAX_CLOCK_SKEW_MS = 5 * 60_000
 const LEGACY_STOP_OVERLAP_WINDOW_MS = 10 * 60_000
 const SHA256_HEX64_RE = /^[0-9a-f]{64}$/
-const SAFE_EVENT_ID_RE = /^[a-zA-Z0-9._:@/-]{1,128}$/
+const SAFE_EVENT_ID_RE = /^[A-Za-z0-9._:-]{4,128}$/
+
+export function normalizeSafeCollisionEventId(value: unknown): string | null {
+  return normalizeSafeEventId(value)
+}
+
+export function computeLegacyCollisionEventKey(params: {
+  tsMs: number
+  credentialFingerprint?: string | null
+  sessionFileSha256?: string | null
+  endpoint?: string | null
+}): string {
+  const safeTs = Number.isFinite(params.tsMs) ? Math.floor(params.tsMs) : 0
+  const fp = normalizeSafeSha256(params.credentialFingerprint)
+  const sha = normalizeSafeSha256(params.sessionFileSha256)
+  const rawEndpoint =
+    typeof params.endpoint === 'string' && params.endpoint.trim()
+      ? params.endpoint.trim().replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 64)
+      : ''
+  const key = fp || sha || rawEndpoint || 'unknown'
+  return normalizeSafeEventId(`legacy:${safeTs}:${key}`) ?? `legacy:${safeTs}:unknown`
+}
+
+function isLegacyUnverified401Record(rec: Normalized401CollisionRecord): boolean {
+  if (rec.legacyUnverified === true) return true
+  if (rec.degraded) return false
+  if (rec.eventId && !rec.eventId.startsWith('legacy:')) return false
+  if (rec.credentialFingerprint) return false
+  // Legacy records carrying ONLY volatile sessionFileSha256 (or diagnostics entries lacking BOTH
+  // modern eventId and stable credentialFingerprint) MUST NOT synthesize independent confirmed
+  // collision events on updatedAt churn (1:1 parity with upstream account-state.mjs).
+  if (rec.sessionFileSha256) return true
+  if (rec.source === 'diagnostics') return true
+  return false
+}
 
 function parseCollisionTimestampMs(raw: unknown): number | null {
   if (
@@ -1744,16 +1779,19 @@ interface Normalized401CollisionRecord {
   tsMs: number
   lastSeenAtMs: number
   eventId: string | null
+  legacyKey: string
   accountId: string | null
   credentialFingerprint: string | null
   sessionFileSha256: string | null
   degraded?: boolean
+  legacyUnverified?: boolean
 }
 
 interface Merged401CollisionEvent {
   firstMs: number
   lastMs: number
   eventIds: Set<string>
+  idlessLegacyKeys: Set<string>
   credentialKeys: Set<string>
   sessionKeys: Set<string>
   fromDiagnostics: boolean
@@ -1859,6 +1897,7 @@ function mergeCollision401Records(
         firstMs: rec.tsMs,
         lastMs: Math.max(rec.tsMs, rec.lastSeenAtMs),
         eventIds: new Set(rec.eventId ? [rec.eventId] : []),
+        idlessLegacyKeys: new Set(rec.eventId ? [] : [rec.legacyKey]),
         credentialKeys: new Set(credentialKey ? [credentialKey] : []),
         sessionKeys: new Set(sessionKey ? [sessionKey] : []),
         fromDiagnostics: rec.source === 'diagnostics',
@@ -1870,6 +1909,7 @@ function mergeCollision401Records(
       primary.firstMs = Math.min(primary.firstMs, rec.tsMs)
       primary.lastMs = Math.max(primary.lastMs, rec.lastSeenAtMs, rec.tsMs)
       if (rec.eventId) primary.eventIds.add(rec.eventId)
+      else primary.idlessLegacyKeys.add(rec.legacyKey)
       if (credentialKey) primary.credentialKeys.add(credentialKey)
       if (sessionKey) primary.sessionKeys.add(sessionKey)
       if (rec.source === 'diagnostics') primary.fromDiagnostics = true
@@ -1886,6 +1926,7 @@ function mergeCollision401Records(
         primary.firstMs = Math.min(primary.firstMs, secondary.firstMs)
         primary.lastMs = Math.max(primary.lastMs, secondary.lastMs)
         for (const id of secondary.eventIds) primary.eventIds.add(id)
+        for (const lk of secondary.idlessLegacyKeys) primary.idlessLegacyKeys.add(lk)
         for (const ck of secondary.credentialKeys) primary.credentialKeys.add(ck)
         for (const sk of secondary.sessionKeys) primary.sessionKeys.add(sk)
         if (secondary.fromDiagnostics) primary.fromDiagnostics = true
@@ -1924,6 +1965,7 @@ export async function inspectZhilianHealthSignals(
     now?: () => number
     collisionThreshold401In24h?: number
     windowMs?: number
+    overrideAckMs?: number
   } = {}
 ): Promise<ZhilianHealthSignals> {
   const nowMs = (options.now ?? Date.now)()
@@ -1983,8 +2025,7 @@ export async function inspectZhilianHealthSignals(
         } else {
           const obj = parsed as Record<string, unknown>
           const badVersion =
-            obj.version !== undefined &&
-            (typeof obj.version !== 'number' || !Number.isSafeInteger(obj.version) || obj.version < 1)
+            typeof obj.version !== 'number' || !Number.isSafeInteger(obj.version) || obj.version < 1
           const badKicks = obj.kicks401 !== undefined && !Array.isArray(obj.kicks401)
           const badHistory =
             obj.accountHistory !== undefined &&
@@ -2022,8 +2063,10 @@ export async function inspectZhilianHealthSignals(
             diagObj = obj
             if (diagObj.collisionAcknowledgedAt !== undefined) {
               const parsedAck = parseCollisionTimestampMs(diagObj.collisionAcknowledgedAt)
-              // Reject abnormal future acknowledgment timestamps beyond clock skew ceiling
-              if (parsedAck !== null && parsedAck <= maxAllowedTsMs) {
+              // B13: NEVER allow a future `collisionAcknowledgedAt` (> nowMs) to act as a blanket
+              // cutoff that swallows fresh events arriving after clock rollback or future skew.
+              // Future-skewed already-seen events are handled via `acknowledgedEventIds`.
+              if (parsedAck !== null && parsedAck <= nowMs) {
                 ackMs = parsedAck
               }
             }
@@ -2048,7 +2091,11 @@ export async function inspectZhilianHealthSignals(
     }
   }
 
-  const effectiveWindowStart = Math.max(nowMs - windowMs, ackMs || 0)
+  const effectiveAckMs =
+    typeof options.overrideAckMs === 'number' && Number.isFinite(options.overrideAckMs)
+      ? Math.max(0, Math.min(options.overrideAckMs, nowMs))
+      : ackMs || 0
+  const effectiveWindowStart = Math.max(nowMs - windowMs, effectiveAckMs)
 
   const collectedRecords: Normalized401CollisionRecord[] = []
   const explicitCollisionEventIds = new Set<string>()
@@ -2064,8 +2111,27 @@ export async function inspectZhilianHealthSignals(
       const tsMs = parseTimestampMsFromStopRecord(obj, stat.mtimeMs)
       if (tsMs === null || tsMs <= effectiveWindowStart || tsMs > maxAllowedTsMs) return
       const rawEventId = extractEventId(obj)
-      if (rawEventId && acknowledgedEventIdSet.has(rawEventId)) return
       const detailsObj = extractNestedDetails(obj)
+      const credentialFingerprint = extractCredentialFingerprint(obj)
+      const sessionFileSha256 = extractSessionFileSha256(obj)
+      const rawEndpoint =
+        typeof obj.endpoint === 'string'
+          ? obj.endpoint
+          : typeof detailsObj?.endpoint === 'string'
+            ? detailsObj.endpoint
+            : null
+      const legacyKey = computeLegacyCollisionEventKey({
+        tsMs,
+        credentialFingerprint,
+        sessionFileSha256,
+        endpoint: rawEndpoint
+      })
+      if (
+        (rawEventId && acknowledgedEventIdSet.has(rawEventId)) ||
+        acknowledgedEventIdSet.has(legacyKey)
+      ) {
+        return
+      }
       const stopDiagnosticsUnavailable =
         obj.diagnosticsUnavailable === true || detailsObj?.diagnosticsUnavailable === true
       if (stopDiagnosticsUnavailable) {
@@ -2098,7 +2164,7 @@ export async function inspectZhilianHealthSignals(
         String(obj.code ?? '').trim().toUpperCase() === MULTI_DEVICE_COLLISION_SUSPECTED_CODE
       ) {
         explicitCollisionDetected = true
-        if (rawEventId) explicitCollisionEventIds.add(rawEventId)
+        explicitCollisionEventIds.add(rawEventId ?? legacyKey)
       }
       if (is401KickRecord(obj)) {
         const parsedLastSeen = parseCollisionTimestampMs(obj.lastSeenAt)
@@ -2106,8 +2172,6 @@ export async function inspectZhilianHealthSignals(
           parsedLastSeen !== null && parsedLastSeen <= maxAllowedTsMs
             ? Math.max(tsMs, parsedLastSeen)
             : tsMs
-        const credentialFingerprint = extractCredentialFingerprint(obj)
-        const sessionFileSha256 = extractSessionFileSha256(obj)
         const isDegradedStop = stopDiagnosticsUnavailable || diagFileCorrupt
         // When diagnostics are corrupt/unavailable, per-retry fallback stop eventIds MUST NOT
         // split retries sharing the same credentialFingerprint/sessionFileSha256 into separate events.
@@ -2124,10 +2188,13 @@ export async function inspectZhilianHealthSignals(
           tsMs,
           lastSeenAtMs,
           eventId: effectiveEventId,
+          legacyKey,
           accountId: stopAccountId,
           credentialFingerprint,
           sessionFileSha256,
-          degraded: isDegradedStop
+          degraded: isDegradedStop,
+          legacyUnverified:
+            obj.legacyUnverified === true || detailsObj?.legacyUnverified === true
         })
         if (latest401Ms === null || tsMs > latest401Ms) {
           latest401Ms = tsMs
@@ -2163,7 +2230,20 @@ export async function inspectZhilianHealthSignals(
         const tsMs = parseTimestampMsFromStopRecord(kickRec)
         if (tsMs === null || tsMs <= effectiveWindowStart || tsMs > maxAllowedTsMs) continue
         const eventId = extractEventId(kickRec)
-        if (eventId && acknowledgedEventIdSet.has(eventId)) continue
+        const credentialFingerprint = extractCredentialFingerprint(kickRec)
+        const sessionFileSha256 = extractSessionFileSha256(kickRec)
+        const legacyKey = computeLegacyCollisionEventKey({
+          tsMs,
+          credentialFingerprint,
+          sessionFileSha256,
+          endpoint: typeof kickRec.endpoint === 'string' ? kickRec.endpoint : null
+        })
+        if (
+          (eventId && acknowledgedEventIdSet.has(eventId)) ||
+          acknowledgedEventIdSet.has(legacyKey)
+        ) {
+          continue
+        }
         const parsedLastSeen = parseCollisionTimestampMs(kickRec.lastSeenAt)
         const lastSeenAtMs =
           parsedLastSeen !== null && parsedLastSeen <= maxAllowedTsMs
@@ -2180,9 +2260,11 @@ export async function inspectZhilianHealthSignals(
           tsMs,
           lastSeenAtMs,
           eventId,
+          legacyKey,
           accountId: kickAccountId,
-          credentialFingerprint: extractCredentialFingerprint(kickRec),
-          sessionFileSha256: extractSessionFileSha256(kickRec)
+          credentialFingerprint,
+          sessionFileSha256,
+          legacyUnverified: kickRec.legacyUnverified === true
         })
         if (latest401Ms === null || tsMs > latest401Ms) {
           latest401Ms = tsMs
@@ -2211,29 +2293,56 @@ export async function inspectZhilianHealthSignals(
     }
   }
 
-  const hasModernKeyedRecords = collectedRecords.some(
-    (r) => Boolean(r.eventId || r.credentialFingerprint || r.sessionFileSha256)
+  // Item #540 Round 4 P0-1: Separate legacy unverified records (lacking both modern `eventId`
+  // and stable `credentialFingerprint`, e.g. Round 1 volatile `sessionFileSha256`-only entries)
+  // into `legacyUnverifiedCount` so upgrading while rewriting `session.json` (`updatedAt` churn)
+  // NEVER synthesizes multiple confirmed collision events.
+  const confirmedCandidates: Normalized401CollisionRecord[] = []
+  const legacyUnverifiedRecords: Normalized401CollisionRecord[] = []
+  const activeEventIdSet = new Set<string>(explicitCollisionEventIds)
+  for (const rec of collectedRecords) {
+    if (isLegacyUnverified401Record(rec)) {
+      legacyUnverifiedRecords.push(rec)
+      activeEventIdSet.add(rec.eventId ?? rec.legacyKey)
+    } else {
+      confirmedCandidates.push(rec)
+    }
+  }
+
+  const resolveOnlineForRecord = (rec: Normalized401CollisionRecord) =>
+    resolveRelevantOnlineRecoveryMs(diagObj, {
+      credentialFingerprint: rec.credentialFingerprint,
+      accountId: rec.accountId,
+      nowMs
+    })
+  const mergedLegacyUnverified =
+    legacyUnverifiedRecords.length > 0
+      ? mergeCollision401Records(legacyUnverifiedRecords, resolveOnlineForRecord, {
+          separateUnkeyedStops: false
+        }).events.length
+      : 0
+
+  const hasModernKeyedRecords = confirmedCandidates.some((r) =>
+    Boolean(r.eventId || r.credentialFingerprint)
   )
   // Item #540 P0-B: Whenever modern diagnostics or keyed records exist, legacy stop archives lacking
   // ALL identifying evidence (`eventId`, `credentialFingerprint`, `sessionFileSha256`) are tracked
   // separately in `legacyUnverifiedStopsCount` instead of inflating confirmed collision counts.
   const separateUnkeyedStops = hasModernKeyedRecords || diagObj !== null || diagFileCorrupt
   const { events: mergedEvents, legacyUnverifiedStopsCount } = mergeCollision401Records(
-    collectedRecords,
-    (rec) =>
-      resolveRelevantOnlineRecoveryMs(diagObj, {
-        credentialFingerprint: rec.credentialFingerprint,
-        accountId: rec.accountId,
-        nowMs
-      }),
+    confirmedCandidates,
+    resolveOnlineForRecord,
     { separateUnkeyedStops }
   )
+  const legacyUnverifiedCount = mergedLegacyUnverified + legacyUnverifiedStopsCount
   const collision401Count24h = mergedEvents.length
   const confirmedCollisionCount24h = mergedEvents.filter((ev) => ev.hasConfirmedEvidence).length
-  const activeEventIdSet = new Set<string>(explicitCollisionEventIds)
   for (const ev of mergedEvents) {
     for (const id of ev.eventIds) {
       activeEventIdSet.add(id)
+    }
+    for (const lk of ev.idlessLegacyKeys) {
+      activeEventIdSet.add(lk)
     }
   }
 
@@ -2356,6 +2465,7 @@ export async function inspectZhilianHealthSignals(
     multiAccountCollision,
     errorCircuitOpen,
     ...(diagnosticsUnavailable ? { diagnosticsUnavailable, diagnosticsError } : {}),
+    ...(legacyUnverifiedCount > 0 ? { legacyUnverifiedCount } : {}),
     ...(legacyUnverifiedStopsCount > 0 ? { legacyUnverifiedStopsCount } : {}),
     ...(activeEventIdSet.size > 0 ? { activeEventIds: [...activeEventIdSet] } : {})
   }

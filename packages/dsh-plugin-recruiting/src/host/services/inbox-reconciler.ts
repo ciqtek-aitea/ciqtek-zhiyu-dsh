@@ -479,7 +479,7 @@ export function analyzeHistoryMessagesForReconcile(
   if (platform === 'boss') {
     const bossPendingEval = evaluateBossPendingResumeAccept(rawMessages, {
       ownUid: effectiveOwnUid,
-      historyComplete,
+      historyComplete: explicitIncomplete ? false : explicitComplete ? true : undefined,
       rawPayload: data
     })
     pendingResumeAcceptState = bossPendingEval.status
@@ -488,6 +488,9 @@ export function analyzeHistoryMessagesForReconcile(
       hasPendingAttachment = true
     } else {
       pendingResumeAccept = false
+      if (bossPendingEval.hasPendingAttachment) {
+        hasPendingAttachment = true
+      }
       if (bossPendingEval.nonResumeExchangeKind && lastCandidateTimeMs >= lastStaffTimeMs) {
         needsHrDecision = true
       }

@@ -520,6 +520,8 @@ export interface ChannelAccountSlotStatusView {
 export interface ChannelAccountsListResponse {
   byPlatform: Record<PlatformId, ChannelAccountSlotStatusView[]>
   slots: ChannelAccountSlotStatusView[]
+  serverInstanceId?: string
+  snapshotSeq?: number
 }
 
 /** Read-only configured account slot projection shared across Desktop APIs and Mobile Bridge. */

@@ -80,7 +80,20 @@ function makeStopAwareWhoamiClient(platform: PlatformId, stateRoot: string): Cha
         ok: true,
         exitCode: 0,
         command: `recruit-${platform} whoami`,
-        data: { accountName: '朱鹏', accountId: '1259139953', companyName: '国仪量子' },
+        data: {
+          accountName: '朱鹏',
+          accountId: '1259139953',
+          companyName: '国仪量子',
+          ...(stop && opts?.probeSessionStop && stop.isSessionExpiryOnly
+            ? {
+                probedSessionStop: true,
+                platformStopPreserved: true,
+                stopCategory: 'session_expired',
+                observedStopHash: stop.rawSha256,
+                stopFileFingerprint: `sha256:${stop.rawSha256}`
+              }
+            : {})
+        },
         rawStdout: '{}',
         rawStderr: '',
         errorCode: null,

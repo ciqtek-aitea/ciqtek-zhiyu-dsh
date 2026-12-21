@@ -371,12 +371,30 @@ export async function runRecruitingDiagnostics(
   if (deps.roundProgressTracker) {
     const telem = await deps.roundProgressTracker.readRecentTelemetry(50).catch(() => null)
     const trackerDiag = deps.roundProgressTracker.getDiagnosticsSummary()
+    const ao = trackerDiag.actionOutcomes
+    const outcomesText = `主动作成功 ${ao.primarySucceeded}/失败 ${ao.primaryFailed} · 附属标已读 ${ao.sideEffectAutoMarkReadSucceeded}/跳过 ${ao.sideEffectAutoMarkReadSkipped} · 附属导出成功 ${ao.sideEffectOnlineExportCompleted}/延后 ${ao.sideEffectOnlineExportDeferred}/失败 ${ao.sideEffectOnlineExportFailed}`
     if (telem && telem.summary.totalRounds > 0) {
       items.push({
         id: 'round_efficiency_telemetry',
         label: '寻聘轮次效率遥测',
         status: 'pass',
-        summary: `近 ${telem.summary.totalRounds} 轮平均打招呼 ${telem.summary.avgGreetsPerRound} 人/轮 · 命中率 ${Math.round(telem.summary.avgHitRate * 100)}% · 平均耗时 ${telem.summary.avgWallSec}s · 零网络拦截无效查附件 ${telem.summary.totalInvalidAttachBlocked} 次 · 活跃投递 ${trackerDiag.activeDeliveriesCount} / 待评估未展示新卡 ${trackerDiag.totalUnshownFreshCards}`
+        summary: `近 ${telem.summary.totalRounds} 轮平均打招呼 ${telem.summary.avgGreetsPerRound} 人/轮 · 命中率 ${Math.round(telem.summary.avgHitRate * 100)}% · 平均耗时 ${telem.summary.avgWallSec}s · 零网络拦截无效查附件 ${telem.summary.totalInvalidAttachBlocked} 次 · 活跃投递 ${trackerDiag.activeDeliveriesCount} / 待评估未展示新卡 ${trackerDiag.totalUnshownFreshCards} · ${outcomesText}`
+      })
+    } else if (
+      ao.primarySucceeded +
+        ao.primaryFailed +
+        ao.sideEffectAutoMarkReadSucceeded +
+        ao.sideEffectAutoMarkReadSkipped +
+        ao.sideEffectOnlineExportCompleted +
+        ao.sideEffectOnlineExportDeferred +
+        ao.sideEffectOnlineExportFailed >
+      0
+    ) {
+      items.push({
+        id: 'round_efficiency_telemetry',
+        label: '寻聘轮次效率遥测',
+        status: 'pass',
+        summary: `活跃投递 ${trackerDiag.activeDeliveriesCount} / 待评估未展示新卡 ${trackerDiag.totalUnshownFreshCards} · ${outcomesText}`
       })
     }
   }

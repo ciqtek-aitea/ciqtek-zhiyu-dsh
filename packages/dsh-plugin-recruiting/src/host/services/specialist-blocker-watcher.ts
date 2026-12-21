@@ -104,7 +104,7 @@ const SILENT_TEXT_BLOCKER_RE =
   /安全验证|验证码|滑块|风控|登录态(?:已)?失效|掉线|重新扫码|残留写锁|中断写操作|已自动暂停|暂停\s*AI|需要(?:你|您|主人|HR)(?:确认|拍板|扫码|过验证|处理|授权|解锁)|额度(?:不足|耗尽)|重名面试官|未完成知遇授权/
 
 const PLATFORM_STOP_RISK_RE =
-  /RISK|CAPTCHA|VERIFY|SECURITY|BLOCK|403|429|HOLD|RATE_LIMIT|ABNORMAL|LIMIT|风控|验证|滑块|封禁/i
+  /RISK|CAPTCHA|VERIFY|SLIDER|SECURITY|BLOCK|FORBIDDEN|403|429|100715|HOLD|RATE_LIMIT|ABNORMAL|LIMIT|PLATFORM_PAUSED|PLATFORM_STOPPED|风控|风险|验证|滑块|封禁|频繁|冻结|账号异常|禁止|受限|安全验证|24小时/i
 const PLATFORM_STOP_SESSION_EXPIRY_RE =
   /\b401\b|\bZHILIAN_SESSION_EXPIRED\b|SESSION|LOGIN|AUTH|EXPIRED|UNAUTHENTICATED|COOKIE|TOKEN|LOGGED_OUT|掉线|登录|失效|扫码/i
 
@@ -469,12 +469,27 @@ function classifyStopReason(parsed: Record<string, unknown> | null): {
     (typeof errObj?.code === 'string' && errObj.code.trim()) ||
     (typeof errObj?.code === 'number' && Number.isFinite(errObj.code) ? String(errObj.code) : '') ||
     'PLATFORM_STOPPED'
+  const detailsObj =
+    parsed?.details && typeof parsed.details === 'object' && !Array.isArray(parsed.details)
+      ? (parsed.details as Record<string, unknown>)
+      : null
+  const dataObj =
+    parsed?.data && typeof parsed.data === 'object' && !Array.isArray(parsed.data)
+      ? (parsed.data as Record<string, unknown>)
+      : null
   const endpointRaw = String(parsed?.endpoint ?? errObj?.endpoint ?? '').trim().toLowerCase()
   const httpStatusNum = Number(parsed?.httpStatus ?? errObj?.httpStatus)
-  const stopCategoryRaw = String(parsed?.stopCategory ?? '').trim().toLowerCase()
-  const reasonText = `${rawCode} ${endpointRaw} ${stopCategoryRaw} ${String(parsed?.reason ?? '')} ${String(parsed?.message ?? '')}`
+  const stopCategoryRaw = String(parsed?.stopCategory ?? detailsObj?.stopCategory ?? '')
+    .trim()
+    .toLowerCase()
+  const reasonText = `${rawCode} ${endpointRaw} ${stopCategoryRaw} ${String(parsed?.reason ?? '')} ${String(parsed?.message ?? '')} ${String(parsed?.detail ?? '')} ${String(detailsObj?.message ?? '')}`
   const explicitNonSessionCategory =
-    stopCategoryRaw !== '' && stopCategoryRaw !== 'session_expired'
+    (stopCategoryRaw !== '' && stopCategoryRaw !== 'session_expired') ||
+    parsed?.isChallenge === true ||
+    dataObj?.isChallenge === true ||
+    detailsObj?.isChallenge === true ||
+    parsed?.isRiskHold === true ||
+    detailsObj?.isRiskHold === true
   const isExplicitSession401 =
     !explicitNonSessionCategory &&
     (stopCategoryRaw === 'session_expired' ||
@@ -539,6 +554,16 @@ export class SpecialistBlockerWatcher {
   >()
   private readonly slotCategoryEpoch = new Map<string, number>()
   private readonly slotStopCategory = new Map<string, 'auth' | 'risk'>()
+  private readonly observedStopState = new Map<
+    string,
+    {
+      present: boolean
+      category: 'auth' | 'risk'
+      eventId: string | null
+      stopHash: string
+      fileVersion: string
+    }
+  >()
   private readonly handledRecoveryIncidentIds = new Map<string, number>()
   private suppressedStaleGraceCount = 0
   private readonly healthyWatches = new Map<string, PendingHealthyWatch>()
@@ -1139,9 +1164,18 @@ export class SpecialistBlockerWatcher {
   private async inspectStopFile(stopPath: string): Promise<{
     present: boolean
     parsed: Record<string, unknown> | null
+    stopHash: string | null
+    eventId: string | null
+    fileVersion: string | null
   }> {
     try {
+      const stat = await fs.lstat(stopPath)
+      if (stat.isSymbolicLink() || !stat.isFile()) {
+        return { present: false, parsed: null, stopHash: null, eventId: null, fileVersion: null }
+      }
       const raw = await fs.readFile(stopPath, 'utf8')
+      const stopHash = createHash('sha256').update(raw).digest('hex')
+      const fileVersion = `${stat.ino}:${Math.trunc(stat.mtimeMs)}:${stopHash.slice(0, 16)}`
       let parsed: Record<string, unknown> | null = null
       try {
         const obj = JSON.parse(raw) as unknown
@@ -1151,9 +1185,43 @@ export class SpecialistBlockerWatcher {
       } catch {
         parsed = null
       }
-      return { present: true, parsed }
+      const eventId =
+        typeof parsed?.eventId === 'string' && parsed.eventId.trim() ? parsed.eventId.trim() : null
+      return { present: true, parsed, stopHash, eventId, fileVersion }
     } catch {
-      return { present: false, parsed: null }
+      return { present: false, parsed: null, stopHash: null, eventId: null, fileVersion: null }
+    }
+  }
+
+  private verifyStopFileSyncMatches(
+    stopPath: string,
+    expectedCategory: 'auth' | 'risk',
+    expectedStopHash: string | null
+  ): boolean {
+    try {
+      const stat = fsSync.lstatSync(stopPath)
+      if (stat.isSymbolicLink() || !stat.isFile()) return false
+      const raw = fsSync.readFileSync(stopPath, 'utf8')
+      let parsed: Record<string, unknown> | null = null
+      try {
+        const obj = JSON.parse(raw) as unknown
+        if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+          parsed = obj as Record<string, unknown>
+        }
+      } catch {
+        parsed = null
+      }
+      const currentCategory: 'auth' | 'risk' = classifyStopReason(parsed).isSessionExpiryOnly
+        ? 'auth'
+        : 'risk'
+      if (currentCategory !== expectedCategory) return false
+      if (expectedStopHash && expectedCategory === 'auth') {
+        const currentHash = createHash('sha256').update(raw).digest('hex')
+        if (currentHash !== expectedStopHash) return false
+      }
+      return true
+    } catch {
+      return false
     }
   }
 
@@ -1246,9 +1314,18 @@ export class SpecialistBlockerWatcher {
         this.platformStopPresent.set(key, stop.present)
         if (stop.present) {
           const classified = classifyStopReason(stop.parsed)
-          this.slotStopCategory.set(key, classified.isSessionExpiryOnly ? 'auth' : 'risk')
+          const category: 'auth' | 'risk' = classified.isSessionExpiryOnly ? 'auth' : 'risk'
+          this.slotStopCategory.set(key, category)
+          this.observedStopState.set(key, {
+            present: true,
+            category,
+            eventId: stop.eventId,
+            stopHash: stop.stopHash ?? '',
+            fileVersion: stop.fileVersion ?? ''
+          })
         } else {
           this.slotStopCategory.delete(key)
+          this.observedStopState.delete(key)
         }
         const lock = await this.inspectStaleLock(slot.dir, slot.platform, slot.workspaceDir)
         this.staleLockPresent.set(key, lock.stuck)
@@ -1526,52 +1603,125 @@ export class SpecialistBlockerWatcher {
           now: this.now
         }).catch(() => undefined)
       }
-      const stop = await this.inspectStopFile(path.join(slot.dir, 'platform-stop.json'))
-      const wasStopPresent = this.platformStopPresent.get(slotKey) ?? false
+      const stopPath = path.join(slot.dir, 'platform-stop.json')
+      const stop = await this.inspectStopFile(stopPath)
+      const prevObserved = this.observedStopState.get(slotKey) ?? null
+      const wasStopPresent = prevObserved?.present ?? this.platformStopPresent.get(slotKey) ?? false
       this.platformStopPresent.set(slotKey, stop.present)
 
-      if (!wasStopPresent && stop.present) {
+      if (stop.present) {
         const classified = classifyStopReason(stop.parsed)
         const stopCategory: 'auth' | 'risk' = classified.isSessionExpiryOnly ? 'auth' : 'risk'
-        this.slotStopCategory.set(slotKey, stopCategory)
-        const fingerprint = `platform:${slotKey}:incident:${stopCategory}`
-        this.scheduleGraceEscalation(
-          `grace:stop:${slotKey}:${stopCategory}`,
-          slot.platform,
-          () => ({
-            alertId: `blk_${randomUUID().replace(/-/g, '').slice(0, 12)}`,
-            fingerprint,
-            source: 'platform_stop',
-            severity: 'urgent',
-            platform: slot.platform,
-            accountSlotId: slot.accountId,
-            accountLabel: slot.label || null,
-            specialistHandle:
-              this.resolveBotHandleForSlot?.(slot.platform, slot.accountId) ??
-              (slot.platform === '51job' ? 'job51' : slot.platform),
-            ticketId: null,
-            errorCode: classified.code,
-            title: `${platformLabel(slot.platform)}${classified.title}`,
-            summary: `${platformLabel(slot.platform)}${slot.label ? `（${slot.label}）` : ''}已自动暂停 AI 操作（${classified.title}），待人工确认恢复。`,
-            recommendedAction: classified.recommendedAction,
-            targetView: slot.platform,
-            occurredAt: new Date(nowMs).toISOString(),
-            acknowledgedAt: null,
-            resolvedAt: null,
-            zpNotifiedAt: null,
-            zpDeliveryMode: 'pending'
-          }),
-          {
-            slotKey,
-            category: stopCategory,
-            stopVerifySync: () => fsSync.existsSync(path.join(slot.dir, 'platform-stop.json'))
-          }
+        const categoryChanged = Boolean(
+          wasStopPresent && prevObserved && prevObserved.category !== stopCategory
         )
+        const contentChanged = Boolean(
+          wasStopPresent &&
+            prevObserved &&
+            ((stop.stopHash && prevObserved.stopHash !== stop.stopHash) ||
+              (stop.eventId && prevObserved.eventId !== stop.eventId) ||
+              (stop.fileVersion && prevObserved.fileVersion !== stop.fileVersion))
+        )
+
+        // A02: When `platform-stop.json` escalates in-place (e.g. `401/auth` -> `100715/risk`),
+        // cancel ONLY the superseded category's timers and IMMEDIATELY schedule the new category!
+        if (categoryChanged && prevObserved) {
+          const superseded = prevObserved.category
+          this.bumpIncidentEpoch(slotKey, superseded)
+          for (const key of [
+            `grace:stop:${slotKey}:${superseded}`,
+            `grace:tool:${slotKey}:${superseded}`
+          ]) {
+            const entry = this.graceTimers.get(key)
+            if (entry) {
+              clearTimeout(entry.timer)
+              this.graceTimers.delete(key)
+              this.suppressedStaleGraceCount += 1
+            }
+          }
+          this.resolveAlertsMatching(
+            (a) =>
+              a.platform === slot.platform &&
+              (a.accountSlotId ?? DEFAULT_ACCOUNT_SLOT_ID) === slot.accountId &&
+              (a.source === 'platform_stop' || a.source === 'tool_blocker') &&
+              a.fingerprint.endsWith(`:${superseded}`)
+          )
+          this.cooldownMap.delete(`platform:${slotKey}:incident:${superseded}`)
+          this.cooldownMap.delete(
+            superseded === 'auth'
+              ? `platform:${slotKey}:stop:session`
+              : `platform:${slotKey}:stop:risk`
+          )
+        }
+
+        this.slotStopCategory.set(slotKey, stopCategory)
+        this.observedStopState.set(slotKey, {
+          present: true,
+          category: stopCategory,
+          eventId: stop.eventId,
+          stopHash: stop.stopHash ?? '',
+          fileVersion: stop.fileVersion ?? ''
+        })
+
+        const shouldSchedule =
+          !wasStopPresent ||
+          categoryChanged ||
+          (contentChanged &&
+            stopCategory === 'risk' &&
+            !this.graceTimers.has(`grace:stop:${slotKey}:risk`))
+
+        if (shouldSchedule) {
+          if (categoryChanged || (contentChanged && stop.eventId !== prevObserved?.eventId)) {
+            this.cooldownMap.delete(`platform:${slotKey}:incident:${stopCategory}`)
+            this.cooldownMap.delete(
+              stopCategory === 'auth'
+                ? `platform:${slotKey}:stop:session`
+                : `platform:${slotKey}:stop:risk`
+            )
+          }
+          const fingerprint = `platform:${slotKey}:incident:${stopCategory}`
+          const expectedStopHash = stop.stopHash
+          this.scheduleGraceEscalation(
+            `grace:stop:${slotKey}:${stopCategory}`,
+            slot.platform,
+            () => ({
+              alertId: `blk_${randomUUID().replace(/-/g, '').slice(0, 12)}`,
+              fingerprint,
+              source: 'platform_stop',
+              severity: 'urgent',
+              platform: slot.platform,
+              accountSlotId: slot.accountId,
+              accountLabel: slot.label || null,
+              specialistHandle:
+                this.resolveBotHandleForSlot?.(slot.platform, slot.accountId) ??
+                (slot.platform === '51job' ? 'job51' : slot.platform),
+              ticketId: null,
+              errorCode: classified.code,
+              title: `${platformLabel(slot.platform)}${classified.title}`,
+              summary: `${platformLabel(slot.platform)}${slot.label ? `（${slot.label}）` : ''}已自动暂停 AI 操作（${classified.title}），待人工确认恢复。`,
+              recommendedAction: classified.recommendedAction,
+              targetView: slot.platform,
+              occurredAt: new Date(nowMs).toISOString(),
+              acknowledgedAt: null,
+              resolvedAt: null,
+              zpNotifiedAt: null,
+              zpDeliveryMode: 'pending'
+            }),
+            {
+              slotKey,
+              category: stopCategory,
+              stopVerifySync: () =>
+                this.verifyStopFileSyncMatches(stopPath, stopCategory, expectedStopHash)
+            }
+          )
+        }
       } else if (wasStopPresent && !stop.present) {
         // File vanished -> ONLY clear the category that was actually stored in platform-stop.json,
         // NEVER clearing an independent concurrent `risk` timer/alert when an `auth` stop disappears!
-        const clearedCategory: 'auth' | 'risk' = this.slotStopCategory.get(slotKey) ?? 'auth'
+        const clearedCategory: 'auth' | 'risk' =
+          prevObserved?.category ?? this.slotStopCategory.get(slotKey) ?? 'auth'
         this.slotStopCategory.delete(slotKey)
+        this.observedStopState.delete(slotKey)
         this.bumpIncidentEpoch(slotKey, clearedCategory)
         for (const key of [
           `grace:stop:${slotKey}:${clearedCategory}`,
@@ -2276,9 +2426,12 @@ export class SpecialistBlockerWatcher {
     }
 
     if (scope === 'session_stop') {
-      if (this.slotStopCategory.get(slotKey) !== 'risk') {
+      const currentCategory =
+        this.observedStopState.get(slotKey)?.category ?? this.slotStopCategory.get(slotKey)
+      if (currentCategory !== 'risk') {
         this.platformStopPresent.set(slotKey, false)
         this.slotStopCategory.delete(slotKey)
+        this.observedStopState.delete(slotKey)
       }
       const targetAuthEpoch =
         typeof options.authEpoch === 'number' ? options.authEpoch : this.getIncidentEpoch(slotKey, 'auth')
@@ -2319,6 +2472,7 @@ export class SpecialistBlockerWatcher {
     if (scope === 'stop_only' || scope === 'manual_clear') {
       this.platformStopPresent.set(slotKey, false)
       this.slotStopCategory.delete(slotKey)
+      this.observedStopState.delete(slotKey)
       this.bumpIncidentEpoch(slotKey, 'auth')
       this.bumpIncidentEpoch(slotKey, 'risk')
       cancelTimer(`grace:stop:${slotKey}:auth`)
@@ -2343,6 +2497,7 @@ export class SpecialistBlockerWatcher {
     // scope === 'all' (explicit full slot reset only — still strictly scoped to exact `slotId`)
     this.platformStopPresent.set(slotKey, false)
     this.slotStopCategory.delete(slotKey)
+    this.observedStopState.delete(slotKey)
     this.staleLockPresent.set(slotKey, false)
     this.bumpIncidentEpoch(slotKey, 'auth')
     this.bumpIncidentEpoch(slotKey, 'risk')

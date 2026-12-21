@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import {
   ALL_RECRUITING_TOOL_NAMES,
   BEISEN_PHONE_CALL_TOOL_NAME,
@@ -300,7 +301,7 @@ export async function runItem342GoldenEvalSuite(): Promise<Item342EvalReport> {
             )
           }
 
-          const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..', '..', '..')
+          const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..')
           const bootstrapSrc = await fs.readFile(path.join(repoRoot, 'scripts', 'bootstrap-hr-desktop.mjs'), 'utf8')
           const setupSrc = await fs.readFile(path.join(repoRoot, 'scripts', 'setup-recruiting-bots.mjs'), 'utf8')
           const botsTeam = await fs.readFile(path.join(repoRoot, 'presets', 'bots-team.json'), 'utf8')

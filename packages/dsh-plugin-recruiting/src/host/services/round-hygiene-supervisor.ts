@@ -511,6 +511,15 @@ export class RoundHygieneSupervisor {
       const handle = resolved.handle
       const platform = resolved.platform
       const lastDelivery = asRecord(entry.lastDelivery)
+      const deliveryStatus = String(lastDelivery?.status ?? lastDelivery?.outcome ?? '')
+        .trim()
+        .toLowerCase()
+      const explicitCompletedAt =
+        (deliveryStatus === 'completed' || deliveryStatus === 'succeeded' || deliveryStatus === 'done') &&
+        typeof lastDelivery?.completedAt === 'string' &&
+        lastDelivery.completedAt.trim()
+          ? lastDelivery.completedAt.trim()
+          : null
       out.push({
         scheduleId,
         title: typeof record?.title === 'string' ? record.title : scheduleId,
@@ -521,12 +530,7 @@ export class RoundHygieneSupervisor {
         platform,
         ...(resolved.accountId ? { accountId: resolved.accountId } : {}),
         sessionId,
-        lastDeliveredAt:
-          typeof lastDelivery?.deliveredAt === 'string'
-            ? lastDelivery.deliveredAt
-            : typeof lastDelivery?.scheduledAt === 'string'
-              ? lastDelivery.scheduledAt
-              : null
+        lastDeliveredAt: explicitCompletedAt
       })
     }
     return out
@@ -619,7 +623,9 @@ export class RoundHygieneSupervisor {
       }
       if (this.getActiveCliCount && this.getActiveCliCount(platform) > 0) continue
 
-      // Precondition 4 (P1-05): current topic MUST match a scheduled session AND have confirmed completed scheduled delivery on THIS topic
+      // Precondition 4 (P1-05 & B08): current topic MUST match an active schedule AND have a
+      // VERIFIED completion event bound to THIS exact topic! Bare `scheduledAt` or `deliveredAt`
+      // (or failed deliveries) MUST NEVER trigger `topic/new`!
       const currentTopic = topicsDoc.bots[bot.id]?.current
       if (!currentTopic || !currentTopic.sessionId) continue
       const topicSessionId = currentTopic.sessionId
@@ -628,27 +634,21 @@ export class RoundHygieneSupervisor {
       const hasMatchingCompletion = Boolean(
         recordedCompletion &&
           recordedCompletion.sessionId === topicSessionId &&
-          (!recordedCompletion.topicId ||
-            !currentTopic.topicId ||
+          (!currentTopic.topicId ||
+            !recordedCompletion.topicId ||
             recordedCompletion.topicId === currentTopic.topicId)
       )
       if (!matchingSchedule && !hasMatchingCompletion) continue
 
-      const scheduleDeliveredMs = matchingSchedule?.lastDeliveredAt
+      const verifiedScheduleCompletedMs = matchingSchedule?.lastDeliveredAt
         ? Date.parse(matchingSchedule.lastDeliveredAt)
         : Number.NaN
-      const topicScheduledMs =
-        typeof currentTopic.lastScheduledDeliveryAt === 'number' &&
-        Number.isFinite(currentTopic.lastScheduledDeliveryAt)
-          ? currentTopic.lastScheduledDeliveryAt
-          : Number.NaN
       const completedScheduledMs = Math.max(
-        Number.isFinite(scheduleDeliveredMs) ? scheduleDeliveredMs : 0,
-        Number.isFinite(topicScheduledMs) ? topicScheduledMs : 0,
+        Number.isFinite(verifiedScheduleCompletedMs) ? verifiedScheduleCompletedMs : 0,
         hasMatchingCompletion ? recordedCompletion!.completedAtMs : 0
       )
       if (completedScheduledMs <= 0) {
-        // No confirmed completed scheduled delivery on this topic -> conservative preserve!
+        // No verified completed scheduled delivery on this topic -> conservative preserve!
         continue
       }
       const topicStartedAt = Number(currentTopic.startedAt ?? 0)
@@ -682,19 +682,34 @@ export class RoundHygieneSupervisor {
       if (tasks < effectiveMinTasks && lastPrompt < effectiveMinPromptTokens) continue
       if (lastActiveAt > 0 && nowMs - lastActiveAt < this.rotateSettleGraceMs) continue
 
-      // Precondition 7 (P1-05): Live re-read of `/activity` and `topics.json` right before rotating
+      // Precondition 7 (P1-05 & B08): Live re-read of `/activity`, `topics.json` (incl. topicId!),
+      // AND `tickets.json` immediately before calling `POST topic/new`. Any error or mismatch -> preserve!
       try {
-        const [liveAct, liveTopics] = await Promise.all([
+        const [liveAct, liveTopics, liveTickets] = await Promise.all([
           this.callBotsApi<{ bots?: Record<string, { status?: string }> }>(creds, 'GET', 'activity'),
           readJsonSafe<{ bots?: Record<string, { current?: StoredTopicCurrent }> }>(
             path.join(this.botsCacheDir, 'topics.json')
-          )
+          ),
+          readJsonSafe<{ tickets?: StoredTicket[] }>(path.join(this.botsCacheDir, 'tickets.json'))
         ])
         if (liveAct.bots?.[bot.id]?.status !== 'idle') continue
+        const hasLiveOpenTicket = (liveTickets?.tickets ?? []).some((t) => {
+          if (t.botId !== bot.id) return false
+          const st = String(t.status ?? '').trim().toLowerCase()
+          return (
+            st !== 'closed' &&
+            st !== 'done' &&
+            st !== 'stopped' &&
+            st !== 'resolved' &&
+            st !== 'cancelled'
+          )
+        })
+        if (hasLiveOpenTicket) continue
         const liveTopic = liveTopics?.bots?.[bot.id]?.current
         if (
           !liveTopic ||
           liveTopic.sessionId !== topicSessionId ||
+          (currentTopic.topicId && liveTopic.topicId !== currentTopic.topicId) ||
           Number(liveTopic.lastActiveAt ?? 0) !== lastActiveAt ||
           liveTopic.pendingConfirmation === true ||
           liveTopic.awaitingUserReply === true
@@ -707,7 +722,7 @@ export class RoundHygieneSupervisor {
         )
         if (liveHumanMs > 0 && liveHumanMs >= completedScheduledMs) continue
       } catch {
-        // Activity re-check failed -> conservative preserve!
+        // Activity/topic/ticket re-check failed -> conservative preserve!
         continue
       }
 

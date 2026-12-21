@@ -76,8 +76,14 @@ export function shouldAcceptSlotStatus(
   ) {
     return true
   }
-  if (typeof prev.statusVersion === 'number' && typeof incoming.statusVersion === 'number') {
-    return incoming.statusVersion >= prev.statusVersion
+  const prevVer = prev.statusVersion
+  const nextVer = incoming.statusVersion
+  const hasPrevVer = typeof prevVer === 'number' && Number.isFinite(prevVer) && prevVer > 0
+  const hasNextVer = typeof nextVer === 'number' && Number.isFinite(nextVer) && nextVer > 0
+  if (hasPrevVer) {
+    // Reject versionless fallback/stale statuses once the slot has a live positive statusVersion
+    if (!hasNextVer) return false
+    return nextVer >= prevVer
   }
   if (prev.updatedAt && incoming.updatedAt) {
     const prevMs = Date.parse(prev.updatedAt)
@@ -218,12 +224,11 @@ export function applyChannelStatusEventToCache(
     return false
   }
   if (incomingInstance && cache.serverInstanceId && incomingInstance !== cache.serverInstanceId) {
-    cache.retiredServerInstanceIds.add(cache.serverInstanceId)
-    cache.serverInstanceId = incomingInstance
-    cache.lastSnapshotSeq = 0
-    cache.statusesByPlatform.clear()
-    cache.deletedSlotKeys.clear()
-  } else if (incomingInstance && !cache.serverInstanceId) {
+    // B09: Incremental events MUST NOT unilaterally switch/retire the active serverInstanceId;
+    // require an authoritative snapshot to advance instance generation.
+    return false
+  }
+  if (incomingInstance && !cache.serverInstanceId) {
     cache.serverInstanceId = incomingInstance
   }
 

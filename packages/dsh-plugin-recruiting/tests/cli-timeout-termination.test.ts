@@ -268,14 +268,14 @@ setInterval(() => {}, 1000);
       `
 import fs from 'node:fs';
 const lockPath = process.env.TEST_LOCK_FILE;
-fs.writeFileSync(lockPath, JSON.stringify({ pid: process.pid }), 'utf8');
-process.stderr.write('READY\\n');
 process.on('SIGTERM', () => {
   setTimeout(() => {
     try { fs.unlinkSync(lockPath); } catch {}
     process.exit(0);
   }, 100);
 });
+fs.writeFileSync(lockPath, JSON.stringify({ pid: process.pid }), 'utf8');
+process.stderr.write('READY\\n');
 setInterval(() => {}, 1000);
 `
     )

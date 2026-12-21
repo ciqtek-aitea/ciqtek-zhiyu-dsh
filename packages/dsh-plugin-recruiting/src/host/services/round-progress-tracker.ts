@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import type { PlatformId } from '../../shared/types.js'
@@ -134,8 +134,12 @@ interface ActiveRoundState {
   zhiyuPushed: number
   invalidAttachBlocked: number
   observedStreams: Map<string, boolean>
-  /** Unshown fresh card backlog tracked per streamKey so local batch continuation decrements backlog accurately. */
-  unshownByStream: Map<string, number>
+  /** A06: Independent per-page unshown backlog so a new page never clears an earlier page's backlog! */
+  unshownByPage: Map<string, number>
+  /** Tracks which localOffset windows were already counted per page to prevent duplicate double-counting. */
+  seenWindowsByPage: Map<string, Set<number>>
+  /** Most recent pageKey per streamKey for localContinuation calls omitting explicit pageId. */
+  latestPageKeyByStream: Map<string, string>
   /** Planned complementary streams (e.g., Zhilian 综合排序) that must be visited before declaring `all_streams_exhausted`. */
   plannedStreams: Set<string>
   inboxReconciledAtMs: number | null
@@ -153,6 +157,10 @@ export type RoundProgressEvent =
   | {
       kind: 'sourcing_page'
       streamKey?: string
+      /** Opaque page/batch identifier keeping each page's unshown backlog independent (A06). */
+      pageId?: string
+      /** Zero-based window offset for deduplicating repeated localContinuation calls (A06). */
+      windowOffset?: number
       freshCards?: number
       visibleCards?: number
       unshownFreshCards?: number
@@ -183,6 +191,7 @@ export type RoundProgressEvent =
 
 const DEFAULT_ROUND_IDLE_RESET_MS = 25 * 60_000
 const MAX_ACTIVE_ROUNDS = 200
+const MAX_SESSION_DELIVERIES = 200
 const MAX_SETTLED_DELIVERIES = 500
 const ORPHAN_ROUND_TTL_MS = 4 * 60 * 60_000
 
@@ -198,6 +207,21 @@ export function normalizeTrackerSessionKey(sessionId?: string | null): string {
 /** Generates an opaque, zero-PII random delivery identifier (never embeds session keys). */
 export function generateOpaqueDeliveryId(): string {
   return `del_${randomUUID().replace(/-/g, '').slice(0, 16)}`
+}
+
+/**
+ * C01: Ensures persisted `deliveryId` is always an opaque hash/token (never raw caller strings
+ * that might embed session keys, user handles, or PII).
+ */
+export function toOpaquePersistedDeliveryId(raw?: string | null): string | undefined {
+  const clean = typeof raw === 'string' ? raw.trim() : ''
+  if (!clean) return undefined
+  if (/^del_[0-9a-f]{12,24}$/.test(clean)) return clean
+  return `del_${createHash('sha256').update(clean).digest('hex').slice(0, 16)}`
+}
+
+function settledDeliveryKey(sessionId: string, deliveryId: string): string {
+  return `${normalizeTrackerSessionKey(sessionId)}::${deliveryId}`
 }
 
 function roundKey(platform: PlatformId, accountId: string, sessionId: string): string {
@@ -299,6 +323,15 @@ export class RoundProgressTracker {
     { sessionId: string; deliveryEpoch: number; settledAtMs: number }
   >()
   private deliveryEpochSeq = 0
+  private readonly actionOutcomeCounts = {
+    primarySucceeded: 0,
+    primaryFailed: 0,
+    sideEffectAutoMarkReadSucceeded: 0,
+    sideEffectAutoMarkReadSkipped: 0,
+    sideEffectOnlineExportCompleted: 0,
+    sideEffectOnlineExportDeferred: 0,
+    sideEffectOnlineExportFailed: 0
+  }
 
   constructor(options: RoundProgressTrackerOptions) {
     this.workbenchDir = options.workbenchDir
@@ -342,6 +375,17 @@ export class RoundProgressTracker {
       if (!oldestKey) break
       this.settledDeliveries.delete(oldestKey)
     }
+    // B02: Bound `sessionDeliveries` for abnormally unended turns so memory never grows unboundedly
+    for (const [sessKey, del] of [...this.sessionDeliveries.entries()]) {
+      if (nowMs - del.startedAtMs > ORPHAN_ROUND_TTL_MS) {
+        this.sessionDeliveries.delete(sessKey)
+      }
+    }
+    while (this.sessionDeliveries.size > MAX_SESSION_DELIVERIES) {
+      const oldestKey = this.sessionDeliveries.keys().next().value
+      if (!oldestKey) break
+      this.sessionDeliveries.delete(oldestKey)
+    }
   }
 
   /**
@@ -367,7 +411,7 @@ export class RoundProgressTracker {
         : nowMs
     const prev = this.sessionDeliveries.get(cleanSession)
     if (prev && prev.deliveryId !== cleanDelivery) {
-      this.settledDeliveries.set(prev.deliveryId, {
+      this.settledDeliveries.set(settledDeliveryKey(cleanSession, prev.deliveryId), {
         sessionId: cleanSession,
         deliveryEpoch: prev.deliveryEpoch,
         settledAtMs: nowMs
@@ -380,7 +424,7 @@ export class RoundProgressTracker {
       startedAtMs: effectiveStartedAtMs
     }
     this.sessionDeliveries.set(cleanSession, entry)
-    this.settledDeliveries.delete(cleanDelivery)
+    this.settledDeliveries.delete(settledDeliveryKey(cleanSession, cleanDelivery))
 
     // Synchronously detach prior rounds of this session before async telemetry flush
     const toFlush: RoundProgressSnapshot[] = []
@@ -417,16 +461,17 @@ export class RoundProgressTracker {
     const nowMs = this.now()
     const current = this.sessionDeliveries.get(cleanSession)
 
-    // If a specific deliveryId is provided and a newer delivery B is already active, do NOT disturb B!
+    // B02: Key settled deliveries strictly by `(sessionId, deliveryId)` so ending `turnId="t1"`
+    // in Session 1 NEVER marks `turnId="t1"` settled in Session 2!
     if (cleanDelivery && current && current.deliveryId !== cleanDelivery) {
-      this.settledDeliveries.set(cleanDelivery, {
+      this.settledDeliveries.set(settledDeliveryKey(cleanSession, cleanDelivery), {
         sessionId: cleanSession,
         deliveryEpoch: current.deliveryEpoch - 1,
         settledAtMs: nowMs
       })
     } else if (!cleanDelivery || !current || current.deliveryId === cleanDelivery) {
       if (current) {
-        this.settledDeliveries.set(current.deliveryId, {
+        this.settledDeliveries.set(settledDeliveryKey(cleanSession, current.deliveryId), {
           sessionId: cleanSession,
           deliveryEpoch: current.deliveryEpoch,
           settledAtMs: nowMs
@@ -469,11 +514,55 @@ export class RoundProgressTracker {
     return this.sessionDeliveries.get(cleanSession) ?? null
   }
 
+  recordActionOutcome(
+    kind:
+      | 'primary_succeeded'
+      | 'primary_failed'
+      | 'side_effect_auto_mark_read_succeeded'
+      | 'side_effect_auto_mark_read_skipped'
+      | 'side_effect_online_export_completed'
+      | 'side_effect_online_export_deferred'
+      | 'side_effect_online_export_failed'
+  ): void {
+    switch (kind) {
+      case 'primary_succeeded':
+        this.actionOutcomeCounts.primarySucceeded += 1
+        break
+      case 'primary_failed':
+        this.actionOutcomeCounts.primaryFailed += 1
+        break
+      case 'side_effect_auto_mark_read_succeeded':
+        this.actionOutcomeCounts.sideEffectAutoMarkReadSucceeded += 1
+        break
+      case 'side_effect_auto_mark_read_skipped':
+        this.actionOutcomeCounts.sideEffectAutoMarkReadSkipped += 1
+        break
+      case 'side_effect_online_export_completed':
+        this.actionOutcomeCounts.sideEffectOnlineExportCompleted += 1
+        break
+      case 'side_effect_online_export_deferred':
+        this.actionOutcomeCounts.sideEffectOnlineExportDeferred += 1
+        break
+      case 'side_effect_online_export_failed':
+        this.actionOutcomeCounts.sideEffectOnlineExportFailed += 1
+        break
+    }
+  }
+
   getDiagnosticsSummary(): {
     activeRoundsCount: number
     activeDeliveriesCount: number
     settledDeliveriesCount: number
     totalUnshownFreshCards: number
+    actionOutcomes: {
+      primarySucceeded: number
+      primaryFailed: number
+      sideEffectAutoMarkReadSucceeded: number
+      sideEffectAutoMarkReadSkipped: number
+      sideEffectOnlineExportCompleted: number
+      sideEffectOnlineExportDeferred: number
+      sideEffectOnlineExportFailed: number
+    }
   } {
     let totalUnshownFreshCards = 0
     for (const st of this.activeRounds.values()) {
@@ -483,7 +572,8 @@ export class RoundProgressTracker {
       activeRoundsCount: this.activeRounds.size,
       activeDeliveriesCount: this.sessionDeliveries.size,
       settledDeliveriesCount: this.settledDeliveries.size,
-      totalUnshownFreshCards
+      totalUnshownFreshCards,
+      actionOutcomes: { ...this.actionOutcomeCounts }
     }
   }
 
@@ -502,12 +592,12 @@ export class RoundProgressTracker {
         ? deliveryCtx.deliveryId.trim()
         : null
 
-    // P0-09: Detect late tool events belonging to an older/settled delivery A after delivery B started!
-    // Never overwrite or flip `activeRounds` from B back to A!
+    // P0-09 & B02: Detect late tool events belonging to an older/settled delivery A in THIS session!
+    // Settled lookup is strictly session-scoped so identically named turnIds in another session NEVER collide!
     const isLateStaleDelivery = Boolean(
       explicitDeliveryId &&
         ((registeredDelivery && registeredDelivery.deliveryId !== explicitDeliveryId) ||
-          this.settledDeliveries.has(explicitDeliveryId))
+          this.settledDeliveries.has(settledDeliveryKey(cleanSession, explicitDeliveryId)))
     )
 
     if (isLateStaleDelivery && explicitDeliveryId) {
@@ -537,7 +627,9 @@ export class RoundProgressTracker {
         zhiyuPushed: 0,
         invalidAttachBlocked: 0,
         observedStreams: new Map<string, boolean>(),
-        unshownByStream: new Map<string, number>(),
+        unshownByPage: new Map<string, number>(),
+        seenWindowsByPage: new Map<string, Set<number>>(),
+        latestPageKeyByStream: new Map<string, string>(),
         plannedStreams: new Set<string>(),
         inboxReconciledAtMs: null,
         pendingAttachmentsRemaining: 0,
@@ -600,7 +692,9 @@ export class RoundProgressTracker {
       zhiyuPushed: 0,
       invalidAttachBlocked: 0,
       observedStreams: new Map<string, boolean>(),
-      unshownByStream: new Map<string, number>(),
+      unshownByPage: new Map<string, number>(),
+      seenWindowsByPage: new Map<string, Set<number>>(),
+      latestPageKeyByStream: new Map<string, string>(),
       plannedStreams: new Set<string>(),
       inboxReconciledAtMs: null,
       pendingAttachmentsRemaining: 0,
@@ -719,17 +813,45 @@ export class RoundProgressTracker {
             ? Math.max(0, Math.trunc(event.unshownFreshCards))
             : Math.max(0, pageFresh - pageVisible)
         if (event.localContinuation) {
-          // Local batch continuation of an already-fetched page: advance visible count and replace this stream's remaining unshown backlog
-          state.visibleCards += pageVisible
-          state.unshownByStream.set(streamKey, pageUnshown)
+          // A06: Update ONLY this specific page's unshown backlog & deduplicate repeated window offsets!
+          const pageKey = event.pageId?.trim()
+            ? `${streamKey}::${event.pageId.trim()}`
+            : state.latestPageKeyByStream.get(streamKey) ?? `${streamKey}::p1`
+          let seenOffsets = state.seenWindowsByPage.get(pageKey)
+          if (!seenOffsets) {
+            seenOffsets = new Set<number>()
+            state.seenWindowsByPage.set(pageKey, seenOffsets)
+          }
+          const winOffset =
+            typeof event.windowOffset === 'number' && Number.isFinite(event.windowOffset)
+              ? Math.trunc(event.windowOffset)
+              : null
+          const isDuplicateWindow = winOffset !== null && seenOffsets.has(winOffset)
+          if (!isDuplicateWindow) {
+            if (winOffset !== null) seenOffsets.add(winOffset)
+            state.visibleCards += pageVisible
+            state.unshownByPage.set(pageKey, pageUnshown)
+          }
         } else {
+          // A06: Each newly fetched page gets its OWN independent backlog entry so fetching
+          // a subsequent page with 1 card NEVER zeroes out an earlier page's 20 unshown cards!
           state.pagesScanned += 1
           state.freshCards += pageFresh
           state.visibleCards += pageVisible
-          state.unshownByStream.set(streamKey, pageUnshown)
+          const pageKey = `${streamKey}::${event.pageId?.trim() || `p${state.pagesScanned}`}`
+          state.unshownByPage.set(pageKey, pageUnshown)
+          state.latestPageKeyByStream.set(streamKey, pageKey)
+          state.seenWindowsByPage.set(
+            pageKey,
+            new Set<number>([
+              typeof event.windowOffset === 'number' && Number.isFinite(event.windowOffset)
+                ? Math.trunc(event.windowOffset)
+                : 0
+            ])
+          )
         }
         let totalUnshown = 0
-        for (const rem of state.unshownByStream.values()) {
+        for (const rem of state.unshownByPage.values()) {
           totalUnshown += Math.max(0, rem)
         }
         state.unshownFreshCards = totalUnshown
@@ -851,11 +973,12 @@ export class RoundProgressTracker {
       snapshot.resumesRead > 0
         ? Math.round((snapshot.greetsSucceeded / snapshot.resumesRead) * 100) / 100
         : 0
-    // Strictly zero-PII numeric/enum telemetry record only
+    // C01: Strictly zero-PII numeric/enum telemetry record with opaque hashed deliveryId
+    const opaqueDeliveryId = toOpaquePersistedDeliveryId(snapshot.deliveryId)
     const record: RoundTelemetryRecord = {
       at: new Date(this.now()).toISOString(),
       roundId: snapshot.roundId,
-      ...(snapshot.deliveryId ? { deliveryId: snapshot.deliveryId } : {}),
+      ...(opaqueDeliveryId ? { deliveryId: opaqueDeliveryId } : {}),
       platform: snapshot.platform,
       accountId: snapshot.accountId,
       exitReason: snapshot.exitReason,

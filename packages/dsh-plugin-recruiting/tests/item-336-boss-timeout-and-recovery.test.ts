@@ -630,9 +630,8 @@ describe('Item #336: Paced write timeouts, Tier-1 offline missing-receipt auto-h
       })
 
       await plugin.coordinator.syncFromBrowserSnapshot('boss', {
-        platform: 'boss',
-        capturedAt: new Date(CHUANGAN_NOW).toISOString(),
         url: 'https://www.zhipin.com/web/boss/index',
+        userAgent: 'Chrome/134',
         cookies: [{ name: 'wt2', value: 'synth-wt2', domain: '.zhipin.com', path: '/' }]
       })
       // Item #372 Layer 1: proven pre-submission dead-PID lock silently self-heals during sync (0 false banner!)
@@ -885,9 +884,9 @@ describe('Item #336: Paced write timeouts, Tier-1 offline missing-receipt auto-h
     await writeJson(path.join(zlDir, 'account-diagnostics.json'), {
       version: 1,
       kicks401: [
-        { at: CHUANGAN_NOW - 3_600_000, accountId: 'acc1', endpoint: 'resume/detail' },
-        { at: CHUANGAN_NOW - 1_800_000, accountId: 'acc1', endpoint: 'resume/detail' },
-        { at: CHUANGAN_NOW - 600_000, accountId: 'acc1', endpoint: 'resume/detail' }
+        { eventId: 'zh401_336_1', at: CHUANGAN_NOW - 3_600_000, accountId: 'acc1', endpoint: 'resume/detail' },
+        { eventId: 'zh401_336_2', at: CHUANGAN_NOW - 1_800_000, accountId: 'acc1', endpoint: 'resume/detail' },
+        { eventId: 'zh401_336_3', at: CHUANGAN_NOW - 600_000, accountId: 'acc1', endpoint: 'resume/detail' }
       ],
       accountHistory: {
         acc1: { firstSeenAt: CHUANGAN_STARTED_AT, lastSeenAt: CHUANGAN_STARTED_AT, deviceHashes: ['d1'] },

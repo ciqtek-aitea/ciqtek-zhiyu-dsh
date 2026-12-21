@@ -604,6 +604,35 @@ function printHumanSummary(
  * Cleans up the sandbox and asserts 0 mutation on host 4-platform session.json in `finally`,
  * even on abnormal child termination or signals, forwarding the exact exit code.
  */
+async function writeStdoutAll(text) {
+  await new Promise((resolve, reject) => {
+    const onError = (err) => {
+      process.stdout.off('error', onError)
+      if (err && err.code === 'EPIPE') resolve()
+      else reject(err)
+    }
+    process.stdout.once('error', onError)
+    process.stdout.write(text, 'utf8', () => {
+      process.stdout.off('error', onError)
+      resolve()
+    })
+  })
+}
+
+async function flushStdoutBeforeExit() {
+  await new Promise((resolve) => {
+    const onError = () => {
+      process.stdout.off('error', onError)
+      resolve()
+    }
+    process.stdout.once('error', onError)
+    process.stdout.write('', () => {
+      process.stdout.off('error', onError)
+      resolve()
+    })
+  })
+}
+
 async function launchIsolatedEvalChild(rawArgv) {
   const sandbox = setupEvalProcessSandbox()
   const childEnv = { ...process.env }
@@ -664,6 +693,7 @@ async function launchIsolatedEvalChild(rawArgv) {
   } finally {
     sandbox.cleanup({ restoreEnv: true })
   }
+  await flushStdoutBeforeExit()
   process.exit(exitCode)
 }
 
@@ -724,7 +754,7 @@ async function runIsolatedChildMain() {
         const item510Mod = await server.ssrLoadModule('/eval/item-510-eval-suite.ts')
         const item510Report = await item510Mod.runItem510GoldenEvalSuite()
         if (jsonOnly) {
-          console.log(JSON.stringify(item510Report, null, 2))
+          await writeStdoutAll(`${JSON.stringify(item510Report, null, 2)}\n`)
         } else {
           console.log(
             `[eval --suite item510] ${item510Report.passed}/${item510Report.total} passed (failed=${item510Report.failed})`
@@ -944,7 +974,7 @@ async function runIsolatedChildMain() {
     }
 
     if (jsonOnly) {
-      console.log(JSON.stringify(combined, null, 2))
+      await writeStdoutAll(`${JSON.stringify(combined, null, 2)}\n`)
     } else {
       printHumanSummary(
         coreReport,
@@ -1062,6 +1092,7 @@ async function runIsolatedChildMain() {
     process.removeListener('SIGTERM', onSigTerm)
   }
 
+  await flushStdoutBeforeExit()
   process.exit(exitCode)
 }
 

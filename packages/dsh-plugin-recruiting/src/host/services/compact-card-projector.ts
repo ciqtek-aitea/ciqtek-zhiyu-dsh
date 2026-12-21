@@ -111,6 +111,10 @@ export interface CompactSourcingProjectionResult {
   items: CompactCandidateCard[]
   /** When `freshCount === 0`, up to 5 already-processed compact samples kept strictly separate from fresh `items`. */
   processedSampleItems?: CompactCandidateCard[]
+  /** Opaque non-PII batch identifier bound to this immutable page snapshot for stable localOffset slicing. */
+  batchToken?: string
+  /** Non-enumerable full immutable ordered fresh snapshot from this page (for localOffset caching). */
+  freshCardsSnapshot?: readonly CompactCandidateCard[]
   /** Zero-based offset into the current page's fresh card list (for local continuation of unshown cards). */
   localOffset?: number
   /** Next offset to pass as `localOffset` to retrieve remaining unshown fresh cards without network calls. */
@@ -1203,6 +1207,11 @@ export async function projectCompactSourcingOutput(params: {
   jobId?: string
   /** Optional zero-based offset into fresh cards to continue evaluating locally unshown cards. */
   localOffset?: number
+  /** A06: Immutable ordered fresh card snapshot captured on initial fetch (never shrinks when cards are archived mid-batch!). */
+  frozenFreshSnapshot?: readonly CompactCandidateCard[]
+  frozenTotalReturned?: number
+  frozenAlreadyProcessedCount?: number
+  batchToken?: string
 }): Promise<CompactSourcingProjectionResult> {
   const { platform, mode, rawData, workspaceDir, ledgerIndex } = params
   const maxInlineBytes = params.maxInlineBytes ?? DEFAULT_MAX_INLINE_BYTES
@@ -1211,10 +1220,9 @@ export async function projectCompactSourcingOutput(params: {
       ? Math.trunc(params.localOffset)
       : 0
 
-  const { list, artifactPath, artifactJobId } = await loadSavedArtifactListIfNeeded(
-    rawData,
-    workspaceDir
-  )
+  const { list, artifactPath, artifactJobId } = params.frozenFreshSnapshot
+    ? { list: [], artifactPath: undefined, artifactJobId: undefined }
+    : await loadSavedArtifactListIfNeeded(rawData, workspaceDir)
   const rawEntries = Array.isArray(list) ? list : []
 
   const reqScope = asRecord(asRecord(rawData.request)?.scope)
@@ -1226,19 +1234,29 @@ export async function projectCompactSourcingOutput(params: {
     undefined
 
   const allCompact: CompactCandidateCard[] = []
-  const freshAll: CompactCandidateCard[] = []
+  let freshAll: CompactCandidateCard[] = []
   let alreadyCount = 0
+  let totalReturnedCount = 0
 
-  for (let i = 0; i < rawEntries.length; i += 1) {
-    const entry = asRecord(rawEntries[i])
-    if (!entry) continue
-    const card = buildCompactCard(platform, entry, i, ledgerIndex, mode, fallbackJobId)
-    allCompact.push(card)
-    if (card.ledgerStatus === 'fresh') {
-      freshAll.push(card)
-    } else {
-      alreadyCount += 1
+  if (params.frozenFreshSnapshot) {
+    // A06: Slice the immutable ordered snapshot captured when this page was fetched so
+    // archiving earlier windows into TalentPoolStore NEVER shifts indices or skips candidates!
+    freshAll = [...params.frozenFreshSnapshot]
+    totalReturnedCount = params.frozenTotalReturned ?? freshAll.length
+    alreadyCount = params.frozenAlreadyProcessedCount ?? 0
+  } else {
+    for (let i = 0; i < rawEntries.length; i += 1) {
+      const entry = asRecord(rawEntries[i])
+      if (!entry) continue
+      const card = buildCompactCard(platform, entry, i, ledgerIndex, mode, fallbackJobId)
+      allCompact.push(card)
+      if (card.ledgerStatus === 'fresh') {
+        freshAll.push(card)
+      } else {
+        alreadyCount += 1
+      }
     }
+    totalReturnedCount = allCompact.length
   }
 
   // Fit fresh cards inside single-copy wire byte budget (LLM wire strips duplicate `freshCards` and transmits `items` once).
@@ -1269,7 +1287,7 @@ export async function projectCompactSourcingOutput(params: {
           .filter(Boolean)
       : []
   const pendingEvaluationSummary: SourcingPendingEvaluationSummary = {
-    fetchedTotal: allCompact.length,
+    fetchedTotal: totalReturnedCount,
     freshTotal: freshAll.length,
     visibleCount: inlineFresh.length,
     unshownFreshCount: inlineTruncatedCount,
@@ -1308,7 +1326,7 @@ export async function projectCompactSourcingOutput(params: {
   const projected = {
     platform,
     mode,
-    totalReturned: allCompact.length,
+    totalReturned: totalReturnedCount,
     freshCount: freshAll.length,
     alreadyContactedOrReviewedCount: alreadyCount,
     inlineCount: inlineFresh.length,
@@ -1316,6 +1334,7 @@ export async function projectCompactSourcingOutput(params: {
     inlineTruncatedCount,
     unshownFreshCount: inlineTruncatedCount,
     pendingEvaluationSummary,
+    ...(params.batchToken ? { batchToken: params.batchToken } : {}),
     // P0-08: Strictly separate fresh `items` from already-processed preview samples so freshCount === 0 ALWAYS yields items.length === 0!
     // `freshCards` is attached below as a non-enumerable compatibility alias so JSON serialization emits ONLY ONE copy (`items`).
     items: inlineFresh,
@@ -1361,6 +1380,12 @@ export async function projectCompactSourcingOutput(params: {
     enumerable: false,
     configurable: true,
     writable: true
+  })
+  Object.defineProperty(projected, 'freshCardsSnapshot', {
+    value: freshAll,
+    enumerable: false,
+    configurable: true,
+    writable: false
   })
 
   return projected

@@ -2157,14 +2157,18 @@ export function inspectSingleResumePayloadValidity(
 
   const plainCandidates = [
     completeness?.text,
+    data.onlineResumeText,
     data.resumeText,
     data.fullText,
     data.text,
+    resumeObj?.onlineResumeText,
     resumeObj?.text,
     resumeObj?.resumeText,
     resumeObj?.fullText,
+    detailObj?.onlineResumeText,
     detailObj?.text,
     detailObj?.resumeText,
+    respData?.onlineResumeText,
     respData?.resumeText,
     respData?.fullText,
     respData?.text
@@ -2180,9 +2184,16 @@ export function inspectSingleResumePayloadValidity(
     }
   }
 
-  const containers = [data, respData, resumeObj, detailObj].filter(
-    (c): c is Record<string, unknown> => Boolean(c)
-  )
+  const gbiForContainers = asRec(resumeObj?.geekBaseInfo) ?? asRec(data.geekBaseInfo)
+  const baseInfoForContainers = asRec(resumeObj?.baseInfo) ?? asRec(data.baseInfo)
+  const containers = [
+    data,
+    respData,
+    resumeObj,
+    detailObj,
+    gbiForContainers,
+    baseInfoForContainers
+  ].filter((c): c is Record<string, unknown> => Boolean(c))
   const sections: string[] = []
   const pickArray = (keys: readonly string[]): unknown[] => {
     for (const container of containers) {
@@ -2198,6 +2209,39 @@ export function inspectSingleResumePayloadValidity(
     for (const k of keys) {
       const s = nonEmptyStr(obj[k])
       if (s) parts.push(s)
+    }
+    return parts.join(' | ')
+  }
+
+  const RESUME_IDENTITY_ONLY_KEYS = new Set([
+    'id',
+    'uid',
+    'geekId',
+    'securityId',
+    'encryptGeekId',
+    'encryptJobId',
+    'jobId',
+    'index',
+    'sort',
+    'type',
+    'code',
+    'status',
+    'avatar',
+    'tinyAvatar'
+  ])
+  const extractGenericSubstantiveLine = (obj: Record<string, unknown>): string => {
+    const parts: string[] = []
+    for (const [k, v] of Object.entries(obj)) {
+      if (RESUME_IDENTITY_ONLY_KEYS.has(k)) continue
+      if (typeof v === 'string' && v.trim()) {
+        parts.push(v.trim())
+      } else if (Array.isArray(v)) {
+        const nested = v
+          .map((x) => (typeof x === 'string' ? x.trim() : ''))
+          .filter(Boolean)
+          .join(' / ')
+        if (nested) parts.push(nested)
+      }
     }
     return parts.join(' | ')
   }
@@ -2219,25 +2263,29 @@ export function inspectSingleResumePayloadValidity(
     }
     const rec = asRec(w)
     if (!rec) continue
-    const line = formatObjLine(rec, [
-      'timeRange',
-      'startDate',
-      'endDate',
-      'company',
-      'companyName',
-      'orgName',
-      'position',
-      'positionName',
-      'jobTitle',
-      'title',
-      'role',
-      'workDescription',
-      'description',
-      'duty',
-      'responsibility',
-      'content',
-      'summary'
-    ])
+    // B03: Align 1:1 with upstream `operations.mjs` — extract `workContent` plus all standard
+    // structured work keys, falling back to any non-identity substantive string fields.
+    const line =
+      formatObjLine(rec, [
+        'timeRange',
+        'startDate',
+        'endDate',
+        'company',
+        'companyName',
+        'orgName',
+        'position',
+        'positionName',
+        'jobTitle',
+        'title',
+        'role',
+        'workContent',
+        'workDescription',
+        'description',
+        'duty',
+        'responsibility',
+        'content',
+        'summary'
+      ]) || extractGenericSubstantiveLine(rec)
     if (line) workLines.push(line)
   }
   if (workLines.length > 0) {
@@ -2251,6 +2299,7 @@ export function inspectSingleResumePayloadValidity(
     'geekEdus',
     'geekEduExpList',
     'eduExpList',
+    'educationExpList',
     'educationList'
   ])
   const eduLines: string[] = []
@@ -2261,20 +2310,21 @@ export function inspectSingleResumePayloadValidity(
     }
     const rec = asRec(e)
     if (!rec) continue
-    const line = formatObjLine(rec, [
-      'timeRange',
-      'startDate',
-      'endDate',
-      'school',
-      'schoolName',
-      'university',
-      'major',
-      'majorName',
-      'degree',
-      'degreeName',
-      'educationLabel',
-      'edu'
-    ])
+    const line =
+      formatObjLine(rec, [
+        'timeRange',
+        'startDate',
+        'endDate',
+        'school',
+        'schoolName',
+        'university',
+        'major',
+        'majorName',
+        'degree',
+        'degreeName',
+        'educationLabel',
+        'edu'
+      ]) || extractGenericSubstantiveLine(rec)
     if (line) eduLines.push(line)
   }
   if (eduLines.length > 0) {
@@ -2283,9 +2333,11 @@ export function inspectSingleResumePayloadValidity(
 
   const projects = pickArray([
     'projectExperiences',
+    'projectExperienceList',
     'projects',
     'geekProjExpList',
     'projExpList',
+    'projectExpList',
     'projectList'
   ])
   const projLines: string[] = []
@@ -2296,32 +2348,70 @@ export function inspectSingleResumePayloadValidity(
     }
     const rec = asRec(p)
     if (!rec) continue
-    const line = formatObjLine(rec, [
-      'timeRange',
-      'name',
-      'projectName',
-      'role',
-      'description',
-      'projectDesc',
-      'performance',
-      'content'
-    ])
+    const line =
+      formatObjLine(rec, [
+        'timeRange',
+        'name',
+        'projectName',
+        'role',
+        'description',
+        'projectDesc',
+        'projectContent',
+        'performance',
+        'content'
+      ]) || extractGenericSubstantiveLine(rec)
     if (line) projLines.push(line)
   }
   if (projLines.length > 0) {
     sections.push(`【项目经历】\n${projLines.join('\n')}`)
   }
 
+  const skillsAndOther = pickArray([
+    'geekSkillList',
+    'skillList',
+    'skills',
+    'certList',
+    'awardList',
+    'geekExpectList',
+    'expectList',
+    'paperList',
+    'publications'
+  ])
+  const skillLines: string[] = []
+  for (const s of skillsAndOther) {
+    if (typeof s === 'string' && s.trim()) {
+      skillLines.push(s.trim())
+      continue
+    }
+    const rec = asRec(s)
+    if (!rec) continue
+    const line = extractGenericSubstantiveLine(rec)
+    if (line) skillLines.push(line)
+  }
+  if (skillLines.length > 0) {
+    sections.push(`【技能与资质】\n${skillLines.join('\n')}`)
+  }
+
   const summaryParts: string[] = []
-  const gbi = asRec(resumeObj?.geekBaseInfo) ?? asRec(data.geekBaseInfo)
-  for (const container of [...containers, ...(gbi ? [gbi] : [])]) {
+  for (const container of containers) {
     for (const k of [
+      'onlineResumeText',
       'userDescription',
       'selfEvaluation',
       'selfDesc',
       'advantage',
+      'personalAdvantage',
       'summary',
+      'resumeText',
+      'content',
+      'text',
+      'profile',
       'highlights',
+      'workContent',
+      'workDescription',
+      'responsibility',
+      'projectContent',
+      'projectDescription',
       'skillsText'
     ]) {
       const s = nonEmptyStr(container[k])
@@ -2697,12 +2787,18 @@ export function classifyLiepinSignal(
     }
   }
 
+  const isExplicitReadFailure =
+    payloadCode === 'READ_INCOMPLETE' ||
+    upstreamErrorCategory === 'partial_read_incomplete' ||
+    upstreamNonAuthFailure ||
+    isPayloadDataFailed
+
   const isPartialReadSuccess =
     exitCode === 2 &&
     !isSingleResumeSubcommand &&
     !upstreamAuthFailure &&
+    !isExplicitReadFailure &&
     (!normSubcommand || PAGINATED_PARTIAL_OK_SUBCOMMANDS.has(normSubcommand)) &&
-    !isPayloadDataFailed &&
     (payload?.status === 'partial' ||
       payloadCode === 'RESULT_INCOMPLETE' ||
       payloadCode === 'INBOX_INCOMPLETE' ||
@@ -4577,6 +4673,7 @@ export class NodeCliRunner {
       totalCount: number | null
       foundTotal: number | null
       hardExhausted: boolean
+      exhaustedReason?: 'platform_hard_end' | 'inferred_end' | null
       hit1000Cap: boolean
       sortMode: string
     }
@@ -6605,12 +6702,28 @@ export class NodeCliRunner {
     const uidHits = numericUid ? collectHitsForKey(numericUid) : []
     let chosenHit: CacheCandidateHit | undefined = uidHits[0]
 
-    // If callerToken matches one of the same-UID cache hits (e.g. rotated token in conversations vs recommend),
-    // respect the matching hit if it is valid for this same UID!
-    if (callerToken && uidHits.length > 0) {
+    // A03: When two sources cache the same UID (e.g. older recommend alias vs newer conversation alias),
+    // NEVER let an exact match against an OLDER cached alias override a strictly NEWER authoritative
+    // record for the same (uid, jobId)! Only select exactSameUidHit if it is at least as fresh as
+    // uidHits[0], or explicitly matches a distinct requestedJobId.
+    if (callerToken && uidHits.length > 0 && chosenHit) {
       const exactSameUidHit = uidHits.find((h) => h.securityId === callerToken)
       if (exactSameUidHit) {
-        chosenHit = exactSameUidHit
+        const sameJobAsNewest =
+          !requestedJobId ||
+          !exactSameUidHit.jobId ||
+          !chosenHit.jobId ||
+          exactSameUidHit.jobId === chosenHit.jobId
+        const isAtLeastAsFresh = exactSameUidHit.updatedAtMs >= chosenHit.updatedAtMs
+        const matchesDistinctRequestedJob = Boolean(
+          requestedJobId &&
+            exactSameUidHit.jobId &&
+            exactSameUidHit.jobId === requestedJobId &&
+            chosenHit.jobId !== requestedJobId
+        )
+        if (isAtLeastAsFresh || (!sameJobAsNewest && matchesDistinctRequestedJob)) {
+          chosenHit = exactSameUidHit
+        }
       }
     }
 
@@ -8850,10 +8963,16 @@ export class NodeCliRunner {
     }
 
     if (platform === 'zhilian') {
-      const firstNumeric = (values: readonly unknown[]): string => {
-        for (const v of values) {
-          if (typeof v === 'string' && /^\d+$/.test(v.trim())) return v.trim()
-          if (typeof v === 'number' && Number.isSafeInteger(v) && v > 0) return String(v)
+      // A04: Only accept plausible Zhilian chat UIDs (1-15 digits, positive integer), rejecting
+      // 32-digit synthetic numeric archive/export keys, and detect conflicts between chat sources!
+      const isPlausibleChatUid = (v: unknown): string => {
+        if (typeof v === 'number' && Number.isSafeInteger(v) && v > 0) {
+          const s = String(v)
+          return /^[1-9]\d{0,14}$/.test(s) ? s : ''
+        }
+        if (typeof v === 'string') {
+          const t = v.trim()
+          return /^[1-9]\d{0,14}$/.test(t) ? t : ''
         }
         return ''
       }
@@ -8870,35 +8989,47 @@ export class NodeCliRunner {
         inp.candidateRef
       ])
       const sessionId = firstNonEmpty([hints.sessionId, inp.sessionId, data?.sessionId])
-      const numericDirectUid = firstNumeric([
-        hints.uid,
-        inp.userId,
-        inp.uid,
-        inpCand?.userId,
-        inpCand?.userMasterId,
-        data?.uid,
-        data?.userId
-      ])
-      const resolveNumericFromCache = (v: string | undefined): string => {
+      const resolveChatUidFromCache = (v: string | undefined): string => {
         if (!v) return ''
         const hit = this.zhilianResumeToUidCache.get(this.scopedCacheKey('zhilian', v)) ?? ''
-        return /^\d+$/.test(hit) ? hit : ''
+        return isPlausibleChatUid(hit)
       }
       const attResolved = attachmentId
-        ? (() => {
-            const hit = this.zhilianAttachmentUidMap.get(this.scopedCacheKey('zhilian', attachmentId)) ?? ''
-            return /^\d+$/.test(hit) ? hit : ''
-          })()
+        ? isPlausibleChatUid(
+            this.zhilianAttachmentUidMap.get(this.scopedCacheKey('zhilian', attachmentId))
+          )
         : ''
-      // P0-05: Zhilian `mark-read` requires a reliable numeric chat UID — NEVER fall back to
-      // a non-numeric 32-char resumeNumber or unverified archive primary key!
-      const resolvedUid =
-        numericDirectUid ||
-        attResolved ||
-        resolveNumericFromCache(resumeRef) ||
-        resolveNumericFromCache(hints.uid) ||
-        resolveNumericFromCache(sessionId) ||
-        (/^\d+$/.test(resumeRef) ? resumeRef : '')
+      const cacheEvidencedUids = [
+        attResolved,
+        resolveChatUidFromCache(resumeRef),
+        resolveChatUidFromCache(sessionId),
+        resolveChatUidFromCache(hints.uid)
+      ].filter(Boolean)
+      const directChatFieldUids = [
+        inpCand?.userMasterId,
+        inpCand?.userId,
+        inp.userId,
+        data?.userId,
+        data?.uid,
+        hints.uid,
+        inp.uid
+      ]
+        .map(isPlausibleChatUid)
+        .filter(Boolean)
+
+      const distinctCacheUids = new Set(cacheEvidencedUids)
+      const distinctDirectUids = new Set(directChatFieldUids)
+      // If multiple chat-evidenced sources disagree -> conflict -> skip mark-read safely!
+      if (distinctCacheUids.size > 1 || distinctDirectUids.size > 1) {
+        return null
+      }
+      const primaryCacheUid = cacheEvidencedUids[0] ?? ''
+      const primaryDirectUid = directChatFieldUids[0] ?? ''
+      if (primaryCacheUid && primaryDirectUid && primaryCacheUid !== primaryDirectUid) {
+        return null
+      }
+      // P0-05 / A04: NEVER accept raw 32-digit numeric strings or unverified archive keys as chat UID!
+      const resolvedUid = primaryCacheUid || primaryDirectUid
       if (!resolvedUid) return null
       const jobNumber = firstNonEmpty([
         inp.jobNumber,
@@ -9518,7 +9649,12 @@ export class NodeCliRunner {
   async workspaceClearHold(
     note: string,
     workspaceDir?: string,
-    options: { humanVerified?: boolean } = {}
+    options: {
+      humanVerified?: boolean
+      accountId?: string | null
+      disallowRiskUpgrade?: boolean
+      expectedStopHash?: string | null
+    } = {}
   ): Promise<CliExecutionResult<Record<string, unknown>>> {
     const args = ['workspace', 'clear-hold', '--note', note]
     if (options.humanVerified === true) args.push('--human-verified')
@@ -10069,10 +10205,33 @@ export class NodeCliRunner {
     platform: PlatformId,
     note: string,
     workspaceDir?: string,
-    options: { humanVerified?: boolean } = {}
+    options: {
+      humanVerified?: boolean
+      accountId?: string | null
+      disallowRiskUpgrade?: boolean
+      expectedStopHash?: string | null
+    } = {}
   ): Promise<CliExecutionResult<Record<string, unknown>>> {
+    const trimmedAccountId =
+      typeof options.accountId === 'string' && options.accountId.trim()
+        ? options.accountId.trim()
+        : null
+    const trimmedExpectedStopHash =
+      typeof options.expectedStopHash === 'string' &&
+      /^[0-9a-f]{64}$/i.test(options.expectedStopHash.trim())
+        ? options.expectedStopHash.trim().toLowerCase()
+        : null
     const clearHoldArgs = ['workspace', 'clear-hold', '--note', note]
     if (options.humanVerified === true) clearHoldArgs.push('--human-verified')
+    if (platform === 'zhilian' && trimmedAccountId) {
+      clearHoldArgs.push('--account-id', trimmedAccountId)
+    }
+    if (platform === 'zhilian' && options.disallowRiskUpgrade === true) {
+      clearHoldArgs.push('--disallow-risk-upgrade')
+    }
+    if (platform === 'zhilian' && trimmedExpectedStopHash) {
+      clearHoldArgs.push('--expected-stop-hash', trimmedExpectedStopHash)
+    }
     clearHoldArgs.push('--execute')
     const res = await this.runChannelCommand<Record<string, unknown>>(platform, clearHoldArgs, {
       workspaceDir,
@@ -10087,6 +10246,15 @@ export class NodeCliRunner {
     ) {
       const clearStopArgs = ['workspace', 'clear-stop', '--note', note]
       if (options.humanVerified === true) clearStopArgs.push('--human-verified')
+      if (platform === 'zhilian' && trimmedAccountId) {
+        clearStopArgs.push('--account-id', trimmedAccountId)
+      }
+      if (platform === 'zhilian' && options.disallowRiskUpgrade === true) {
+        clearStopArgs.push('--disallow-risk-upgrade')
+      }
+      if (platform === 'zhilian' && trimmedExpectedStopHash) {
+        clearStopArgs.push('--expected-stop-hash', trimmedExpectedStopHash)
+      }
       clearStopArgs.push('--execute')
       return this.runChannelCommand<Record<string, unknown>>(platform, clearStopArgs, {
         workspaceDir,
@@ -10331,10 +10499,23 @@ export class NodeCliRunner {
       const sortRaw = filtersObj.sort
       const sortType =
         typeof sortRaw === 'object' && sortRaw !== null
-          ? String((sortRaw as Record<string, unknown>).type ?? '').toUpperCase()
-          : String(sortRaw ?? '匹配优先').trim()
-      const isComplexSort = sortType === 'COMPLEX' || sortType === '综合排序'
-      const isRelevanceSort = sortType === 'RELEVANCE' || sortType === '匹配优先'
+          ? String((sortRaw as Record<string, unknown>).type ?? '').trim().toUpperCase()
+          : String(sortRaw ?? '匹配优先').trim().toUpperCase()
+      const isComplexSort =
+        sortType === 'COMPLEX' ||
+        sortType === 'COMPREHENSIVE' ||
+        sortType === 'DEFAULT' ||
+        sortType === '0' ||
+        sortType === '综合' ||
+        sortType === '综合排序' ||
+        sortType === '默认'
+      const isRelevanceSort =
+        sortType === 'RELEVANCE' ||
+        sortType === 'MATCH' ||
+        sortType === 'MATCHING' ||
+        sortType === '匹配' ||
+        sortType === '匹配度' ||
+        sortType === '匹配优先'
       const sortMode = isComplexSort ? '综合排序' : isRelevanceSort ? '匹配优先' : sortType || '匹配优先'
       const complementarySort = isComplexSort ? '匹配优先' : '综合排序'
       const streamKey = this.scopedCacheKey(
@@ -10344,7 +10525,7 @@ export class NodeCliRunner {
           String(baseNormalized.keyword ?? ''),
           Object.keys(filtersObj)
             .sort()
-            .map((k) => [k, filtersObj[k]])
+            .map((k) => [k, k === 'sort' ? sortMode : filtersObj[k]])
         ])
       )
       const prevCursor = this.zhilianSearchCursors.get(streamKey)
@@ -10354,7 +10535,12 @@ export class NodeCliRunner {
         const prevPageBoundEnd = prevCursor.lastPage * prevCursor.pageSize
         const stillHasUnfetchedTotal =
           prevCursor.totalCount !== null && prevPageBoundEnd < prevCursor.totalCount
-        if (prevCursor.hardExhausted && !stillHasUnfetchedTotal) {
+        // B01: Explicit platform terminal state (`platform_hard_end`, e.g. explicit `hasMore: false`
+        // or empty page) ALWAYS takes strict priority over stale `totalCount` estimates!
+        const treatAsHardExhausted =
+          prevCursor.hardExhausted &&
+          (prevCursor.exhaustedReason === 'platform_hard_end' || !stillHasUnfetchedTotal)
+        if (treatAsHardExhausted) {
           const exhaustedTip = `当前条件（词「${String(baseNormalized.keyword ?? '')}」· ${sortMode}）已硬见底（累计 ${prevCursor.lastPage} 页 / total=${prevCursor.totalCount ?? 0}），无需继续翻页；请补跑互补排序通道（sort: "${complementarySort}"）并按 uid 去重，若双排序均已硬见底则切换下一个独立特殊经验短词。`
           const exhaustedPayload: Record<string, unknown> = {
             platform: 'zhilian',
@@ -10455,14 +10641,15 @@ export class NodeCliRunner {
                 : null
           const offsetEnd = (effectivePageNo - 1) * effectivePageSize + rawList.length
           const pageBoundEnd = effectivePageNo * effectivePageSize
-          const hardExhausted =
-            rawList.length === 0
-              ? true
+          const exhaustedReason: 'platform_hard_end' | 'inferred_end' | null =
+            rawList.length === 0 || explicitPlatformHasMore === false
+              ? 'platform_hard_end'
               : explicitPlatformHasMore === true
-                ? false
-                : explicitPlatformHasMore === false
-                  ? true
-                  : totalCount !== null && pageBoundEnd >= totalCount
+                ? null
+                : totalCount !== null && pageBoundEnd >= totalCount
+                  ? 'inferred_end'
+                  : null
+          const hardExhausted = exhaustedReason !== null
           const hasMore = !hardExhausted
           const hit1000Cap =
             (foundTotal !== null && foundTotal > 1000) || (totalCount !== null && totalCount >= 1000)
@@ -10474,6 +10661,7 @@ export class NodeCliRunner {
             totalCount,
             foundTotal,
             hardExhausted,
+            exhaustedReason,
             hit1000Cap,
             sortMode
           })
@@ -10732,21 +10920,126 @@ export class NodeCliRunner {
         const resData = res.data as Record<string, unknown>
         const resolvedSec =
           typeof candidateObj.securityId === 'string' ? candidateObj.securityId.trim() : null
-        const resolvedUidStr =
-          this.extractNumericBossUidFromValues([
-            isPlainRecord(resData.resume) && isPlainRecord(resData.resume.geekBaseInfo)
-              ? (resData.resume.geekBaseInfo as Record<string, unknown>).userId
-              : null,
-            isPlainRecord(resData.resume) && isPlainRecord(resData.resume.geekBaseInfo)
-              ? (resData.resume.geekBaseInfo as Record<string, unknown>).geekId
-              : null,
-            candidateObj.uid,
-            candidateObj.geekId,
-            callerNumericUid
-          ]) ?? null
-        // P0-04: Propagate the SINGLE verified/corrected candidate identity downstream so archiving
+        const returnedNumericUid = this.extractNumericBossUidFromValues([
+          isPlainRecord(resData.resume) && isPlainRecord(resData.resume.geekBaseInfo)
+            ? (resData.resume.geekBaseInfo as Record<string, unknown>).userId
+            : null,
+          isPlainRecord(resData.resume) && isPlainRecord(resData.resume.geekBaseInfo)
+            ? (resData.resume.geekBaseInfo as Record<string, unknown>).geekId
+            : null,
+          isPlainRecord(resData.resume) ? (resData.resume as Record<string, unknown>).uid : null,
+          isPlainRecord(resData.resume) ? (resData.resume as Record<string, unknown>).userId : null,
+          resData.uid,
+          resData.userId,
+          resData.geekId
+        ])
+        const expectedNumericUid =
+          callerNumericUid ??
+          this.extractNumericBossUidFromValues([candidateObj.uid, candidateObj.geekId]) ??
+          null
+        const expectedJobId =
+          typeof candidateObj.encryptJobId === 'string' && candidateObj.encryptJobId.trim()
+            ? candidateObj.encryptJobId.trim()
+            : typeof candidateObj.jobId === 'string' && candidateObj.jobId.trim()
+              ? candidateObj.jobId.trim()
+              : null
+        const returnedJobId = (() => {
+          const resumeRec = isPlainRecord(resData.resume)
+            ? (resData.resume as Record<string, unknown>)
+            : null
+          const raw =
+            resumeRec?.encryptJobId ??
+            resumeRec?.jobId ??
+            resData.encryptJobId ??
+            resData.jobId ??
+            null
+          return typeof raw === 'string' && raw.trim() ? raw.trim() : null
+        })()
+
+        // A03: Cold-cache / unverified response identity verification!
+        // If requested candidate UID (or jobId) explicitly conflicts with the returned resume's
+        // numeric identity, HARD-REJECT before caching, archiving, or follow-up actions!
+        if (
+          res.ok &&
+          expectedNumericUid &&
+          returnedNumericUid &&
+          expectedNumericUid !== returnedNumericUid
+        ) {
+          const msg = `读取到的 BOSS 在线简历数字身份 uid=${returnedNumericUid} 与请求目标 uid=${expectedNumericUid} 冲突（疑似冷缓存或跨候选人错配），已阻断缓存、归档与后续操作。`
+          return {
+            ok: false,
+            exitCode: 1,
+            category: 'business_error',
+            data: {
+              ok: false,
+              errorCode: 'BOSS_RESUME_IDENTITY_MISMATCH',
+              identityStatus: 'conflict',
+              expectedUid: expectedNumericUid,
+              returnedUid: returnedNumericUid
+            },
+            errorCode: 'BOSS_RESUME_IDENTITY_MISMATCH',
+            errorMessage: msg,
+            rawStdout: res.rawStdout,
+            rawStderr: res.rawStderr,
+            signal: {
+              exitCode: 1,
+              category: 'business_error',
+              kind: 'business_error',
+              isRiskBlocked: false,
+              isAuthLost: false,
+              retryable: false,
+              code: 'BOSS_RESUME_IDENTITY_MISMATCH',
+              chineseReason: msg
+            },
+            durationMs: res.durationMs,
+            subcommand: 'resume'
+          }
+        }
+        if (res.ok && expectedJobId && returnedJobId && expectedJobId !== returnedJobId) {
+          const msg = `读取到的 BOSS 在线简历岗位标识（${returnedJobId}）与请求目标岗位（${expectedJobId}）不一致，已阻断缓存、归档与后续操作。`
+          return {
+            ok: false,
+            exitCode: 1,
+            category: 'business_error',
+            data: {
+              ok: false,
+              errorCode: 'BOSS_RESUME_JOB_MISMATCH',
+              identityStatus: 'conflict',
+              expectedJobId,
+              returnedJobId
+            },
+            errorCode: 'BOSS_RESUME_JOB_MISMATCH',
+            errorMessage: msg,
+            rawStdout: res.rawStdout,
+            rawStderr: res.rawStderr,
+            signal: {
+              exitCode: 1,
+              category: 'business_error',
+              kind: 'business_error',
+              isRiskBlocked: false,
+              isAuthLost: false,
+              retryable: false,
+              code: 'BOSS_RESUME_JOB_MISMATCH',
+              chineseReason: msg
+            },
+            durationMs: res.durationMs,
+            subcommand: 'resume'
+          }
+        }
+
+        const resolvedUidStr = returnedNumericUid ?? expectedNumericUid ?? null
+        const identityStatus: 'verified' | 'unverified' =
+          (expectedNumericUid && returnedNumericUid && expectedNumericUid === returnedNumericUid) ||
+          tokenCheck.source === 'caller_verified' ||
+          tokenCheck.source === 'host_cache_hydrated' ||
+          tokenCheck.source === 'host_cache_corrected'
+            ? 'verified'
+            : 'unverified'
+
+        // P0-04 / A03: Propagate the SINGLE verified/corrected candidate identity downstream so archiving
         // and follow-up actions NEVER re-read raw/hallucinated caller params or re-index dirty aliases!
         resData.resolvedCandidate = {
+          identityStatus,
           ...(resolvedUidStr ? { uid: resolvedUidStr, numericUid: resolvedUidStr } : {}),
           ...(resolvedSec ? { securityId: resolvedSec, candidateRef: resolvedSec } : {}),
           ...(typeof candidateObj.encryptJobId === 'string' && candidateObj.encryptJobId.trim()
@@ -11558,11 +11851,38 @@ export class NodeCliRunner {
             timeoutMs: this.resolvePlatformTimeoutMs('boss', 300_000)
           })
         }
+        // B06: NEVER flip explicit business failures (`READ_INCOMPLETE` / `data.ok === false` /
+        // `nonAuthFailure`) into `ok: true, PARTIAL_OK` or write a fresh inbox baseline!
+        const isExplicitBossInboxFailure =
+          res.errorCode === 'READ_INCOMPLETE' ||
+          res.signal?.code === 'READ_INCOMPLETE' ||
+          (res.data && typeof res.data === 'object' && (res.data as Record<string, unknown>).ok === false) ||
+          (res.data &&
+            typeof res.data === 'object' &&
+            (res.data as Record<string, unknown>).nonAuthFailure === true)
         const isPartialBossInbox =
-          (res.exitCode === 2 || res.errorCode === 'INBOX_INCOMPLETE') &&
+          !isExplicitBossInboxFailure &&
+          (res.signal?.code === 'PARTIAL_OK' ||
+            res.errorCode === 'INBOX_INCOMPLETE' ||
+            res.errorCode === 'RESULT_INCOMPLETE') &&
           Boolean(res.data && typeof res.data === 'object')
+        if (isExplicitBossInboxFailure) {
+          return {
+            ...res,
+            ok: false,
+            data: {
+              ...(res.data && typeof res.data === 'object' ? res.data : {}),
+              partial: true,
+              partialInbox: true,
+              complete: false,
+              negativeSelfHealAllowed: false
+            }
+          }
+        }
         if (res.ok || isPartialBossInbox) {
-          this.lastInboxBaselineAt.set(this.scopedCacheKey('boss', targetWs), Date.now())
+          if (res.ok && !isPartialBossInbox) {
+            this.lastInboxBaselineAt.set(this.scopedCacheKey('boss', targetWs), Date.now())
+          }
           const normalizedRes: CliExecutionResult<Record<string, unknown>> = !res.ok && isPartialBossInbox
             ? {
                 ...res,
@@ -11670,18 +11990,47 @@ export class NodeCliRunner {
         timeoutMs: this.resolvePlatformTimeoutMs('zhilian', 180_000)
       })
     }
+    // B06: NEVER flip explicit business failures (`READ_INCOMPLETE` / `data.ok === false` /
+    // `nonAuthFailure`) into `ok: true, PARTIAL_OK` or write a fresh inbox baseline!
+    const isExplicitZhilianInboxFailure =
+      platform === 'zhilian' &&
+      (res.errorCode === 'READ_INCOMPLETE' ||
+        res.signal?.code === 'READ_INCOMPLETE' ||
+        (res.data &&
+          typeof res.data === 'object' &&
+          (res.data as Record<string, unknown>).ok === false) ||
+        (res.data &&
+          typeof res.data === 'object' &&
+          (res.data as Record<string, unknown>).nonAuthFailure === true))
+    if (isExplicitZhilianInboxFailure) {
+      return {
+        ...res,
+        ok: false,
+        data: {
+          ...(res.data && typeof res.data === 'object' ? res.data : {}),
+          partial: true,
+          partialInbox: true,
+          complete: false,
+          negativeSelfHealAllowed: false
+        }
+      }
+    }
     const isPartialZhilianInbox =
       platform === 'zhilian' &&
-      (res.exitCode === 2 || res.errorCode === 'INBOX_INCOMPLETE') &&
+      (res.signal?.code === 'PARTIAL_OK' ||
+        res.errorCode === 'INBOX_INCOMPLETE' ||
+        res.errorCode === 'RESULT_INCOMPLETE') &&
       Boolean(res.data && typeof res.data === 'object')
     if (platform === 'zhilian' && (res.ok || isPartialZhilianInbox)) {
-      this.lastInboxBaselineAt.set(
-        this.scopedCacheKey(
-          'zhilian',
-          this.resolveEffectiveWorkspaceDir('zhilian', params.workspaceDir)
-        ),
-        Date.now()
-      )
+      if (res.ok && !isPartialZhilianInbox) {
+        this.lastInboxBaselineAt.set(
+          this.scopedCacheKey(
+            'zhilian',
+            this.resolveEffectiveWorkspaceDir('zhilian', params.workspaceDir)
+          ),
+          Date.now()
+        )
+      }
       const normalizedRes: CliExecutionResult<Record<string, unknown>> = !res.ok && isPartialZhilianInbox
         ? {
             ...res,

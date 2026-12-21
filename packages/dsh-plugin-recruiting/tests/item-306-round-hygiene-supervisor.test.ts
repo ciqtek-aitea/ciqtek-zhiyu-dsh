@@ -82,7 +82,11 @@ describe('Item #306 Module 5: Plugin-side automatic session hygiene & zombie tic
             status: 'active',
             record: { title: 'BOSS CNC 日间寻聘', kind: 'interval' },
             target: { sessionId: 'sess-boss-old' },
-            lastDelivery: { deliveredAt: new Date(nowMs - 180_000).toISOString() }
+            lastDelivery: {
+              status: 'completed',
+              completedAt: new Date(nowMs - 180_000).toISOString(),
+              deliveredAt: new Date(nowMs - 180_000).toISOString()
+            }
           },
           'sched-zl-1': {
             status: 'active',

@@ -898,11 +898,25 @@ export async function runItem530GoldenEvalSuite(): Promise<Item530GoldenEvalRepo
                   durationMs: 1
                 }
               }
+              const currentStop = await inspectPlatformStopFile('zhilian', stateRoot, 'default')
               return {
                 ok: true,
                 exitCode: 0,
                 category: 'success',
-                data: { accountName: '张*', accountId: '10086', companyName: '国仪量子' },
+                data: {
+                  accountName: '张*',
+                  accountId: '10086',
+                  companyName: '国仪量子',
+                  ...(opts?.probeSessionStop && currentStop?.isSessionExpiryOnly
+                    ? {
+                        probedSessionStop: true,
+                        platformStopPreserved: true,
+                        stopCategory: 'session_expired',
+                        observedStopHash: currentStop.rawSha256,
+                        stopFileFingerprint: `sha256:${currentStop.rawSha256}`
+                      }
+                    : {})
+                },
                 errorCode: null,
                 errorMessage: null,
                 rawStdout: '{}',
@@ -1287,13 +1301,21 @@ export async function runItem530GoldenEvalSuite(): Promise<Item530GoldenEvalRepo
                     status: 'active',
                     record: { title: 'BOSS主号寻聘', kind: 'interval' },
                     target: { sessionId: 'sess-boss-1' },
-                    lastDelivery: { deliveredAt: new Date(nowMs - 180_000).toISOString() }
+                    lastDelivery: {
+                      status: 'completed',
+                      completedAt: new Date(nowMs - 180_000).toISOString(),
+                      deliveredAt: new Date(nowMs - 180_000).toISOString()
+                    }
                   },
                   'sched-b2': {
                     status: 'active',
                     record: { title: 'BOSS副号寻聘', kind: 'interval' },
                     target: { sessionId: 'sess-boss-2' },
-                    lastDelivery: { deliveredAt: new Date(nowMs - 180_000).toISOString() }
+                    lastDelivery: {
+                      status: 'completed',
+                      completedAt: new Date(nowMs - 180_000).toISOString(),
+                      deliveredAt: new Date(nowMs - 180_000).toISOString()
+                    }
                   }
                 }
               }

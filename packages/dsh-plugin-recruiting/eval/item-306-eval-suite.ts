@@ -345,7 +345,11 @@ export async function runItem306GoldenEvalSuite(): Promise<Item306GoldenEvalRepo
                     status: 'active',
                     record: { title: 'BOSS 日间寻聘', kind: 'interval' },
                     target: { sessionId: 'sess-old' },
-                    lastDelivery: { deliveredAt: new Date(nowMs - 180_000).toISOString() }
+                    lastDelivery: {
+                      status: 'completed',
+                      completedAt: new Date(nowMs - 180_000).toISOString(),
+                      deliveredAt: new Date(nowMs - 180_000).toISOString()
+                    }
                   }
                 }
               }

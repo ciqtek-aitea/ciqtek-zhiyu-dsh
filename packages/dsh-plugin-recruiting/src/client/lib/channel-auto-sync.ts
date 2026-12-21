@@ -126,15 +126,16 @@ const AUTH_EXPIRED_INTERVENTION_REASON_RE =
 
 export function isAuthExpiredChannelStatus(
   status?:
-    | Pick<
+    | (Pick<
         ChannelSessionStatus,
         'state' | 'interventionKind' | 'interventionCode' | 'interventionReason'
-      >
+      > & { workspaceWarning?: ChannelSessionStatus['workspaceWarning'] })
     | null
 ): boolean {
   if (!status) return false
   if (status.state === 'logged_out') return true
   if (status.state === 'intervention_required') {
+    if (status.workspaceWarning?.isRiskHold === true) return false
     const code = status.interventionCode?.trim() || ''
     const reason = status.interventionReason?.trim() || ''
     if (
@@ -314,19 +315,60 @@ export interface LiepinSyncStatusDisplay {
 }
 
 /**
- * Item #540 P1-10: Monotonic `(slotKey, statusVersion)` guard ensuring out-of-order
- * polling, SSE snapshot, SSE status, or action responses NEVER roll back a newer status.
+ * B09: Shared client generation tracker unified across sidebar (`bots-panel-bridge`) and
+ * channel view (`ChannelBrowserTab`):
+ *  - Tracks active `serverInstanceId` and retired `retiredServerInstanceIds` so `old -> new -> old`
+ *    NEVER rolls back to a retired host instance on either surface!
+ *  - Enforces authoritative `snapshotSeq` ordering within the active instance.
+ *  - Maintains deleted-slot tombstones so late incremental SSE events cannot resurrect pruned slots.
+ */
+export interface SlotStatusGenerationTracker {
+  serverInstanceId: string | null
+  retiredServerInstanceIds: Set<string>
+  lastSnapshotSeq: number
+  deletedSlotKeys: Set<string>
+}
+
+export function createSlotStatusGenerationTracker(): SlotStatusGenerationTracker {
+  return {
+    serverInstanceId: null,
+    retiredServerInstanceIds: new Set<string>(),
+    lastSnapshotSeq: 0,
+    deletedSlotKeys: new Set<string>()
+  }
+}
+
+/**
+ * Item #540 P1-10 & Round 3 B09: Monotonic `(serverInstanceId, slotKey, statusVersion)` guard
+ * ensuring out-of-order polling, SSE snapshot, SSE status, or action responses NEVER roll back
+ * to a retired host instance or older statusVersion.
  */
 export function shouldAcceptIncomingSlotStatus(
   prev: ChannelSessionStatus | undefined,
-  incoming: ChannelSessionStatus
+  incoming: ChannelSessionStatus,
+  tracker?: SlotStatusGenerationTracker
 ): boolean {
+  const incomingInstance =
+    typeof incoming.serverInstanceId === 'string' && incoming.serverInstanceId.trim()
+      ? incoming.serverInstanceId.trim()
+      : null
+  if (tracker) {
+    if (incomingInstance && tracker.retiredServerInstanceIds.has(incomingInstance)) {
+      return false
+    }
+    if (!incomingInstance && tracker.serverInstanceId && prev?.serverInstanceId) {
+      return false
+    }
+  }
   if (!prev) return true
   if (
     prev.serverInstanceId &&
-    incoming.serverInstanceId &&
-    prev.serverInstanceId !== incoming.serverInstanceId
+    incomingInstance &&
+    prev.serverInstanceId !== incomingInstance
   ) {
+    if (tracker && tracker.retiredServerInstanceIds.has(incomingInstance)) {
+      return false
+    }
     return true
   }
   const prevVer = prev.statusVersion
@@ -345,30 +387,97 @@ export function shouldAcceptIncomingSlotStatus(
 export function mergeSlotStatusMapMonotonic(
   prevMap: Partial<Record<ChannelSlotKey, ChannelSessionStatus>>,
   incomingEntries: ReadonlyArray<readonly [ChannelSlotKey, ChannelSessionStatus]>,
-  options: { pruneMissing?: boolean } = {}
+  options: {
+    pruneMissing?: boolean
+    tracker?: SlotStatusGenerationTracker
+    serverInstanceId?: string
+    snapshotSeq?: number
+    isAuthoritativeSnapshot?: boolean
+  } = {}
 ): {
   nextMap: Partial<Record<ChannelSlotKey, ChannelSessionStatus>>
   accepted: ChannelSessionStatus[]
   changed: boolean
 } {
-  const nextMap: Partial<Record<ChannelSlotKey, ChannelSessionStatus>> = options.pruneMissing
+  const tracker = options.tracker
+  const isAuthoritative = Boolean(options.isAuthoritativeSnapshot || options.pruneMissing)
+  const batchInstance =
+    (typeof options.serverInstanceId === 'string' && options.serverInstanceId.trim()
+      ? options.serverInstanceId.trim()
+      : null) ??
+    incomingEntries.find(
+      ([, s]) => typeof s.serverInstanceId === 'string' && s.serverInstanceId.trim()
+    )?.[1].serverInstanceId?.trim() ??
+    null
+  const incomingSeq =
+    typeof options.snapshotSeq === 'number' && Number.isFinite(options.snapshotSeq)
+      ? options.snapshotSeq
+      : null
+
+  let isNewInstance = false
+  if (tracker) {
+    if (batchInstance && tracker.retiredServerInstanceIds.has(batchInstance)) {
+      return { nextMap: prevMap, accepted: [], changed: false }
+    }
+    if (batchInstance && tracker.serverInstanceId && batchInstance !== tracker.serverInstanceId) {
+      // B09: Only authoritative full snapshots may switch/retire the active serverInstanceId;
+      // single incremental events cannot unilaterally flip instances or revert to an older generation.
+      if (!isAuthoritative) {
+        return { nextMap: prevMap, accepted: [], changed: false }
+      }
+      tracker.retiredServerInstanceIds.add(tracker.serverInstanceId)
+      tracker.serverInstanceId = batchInstance
+      tracker.lastSnapshotSeq = incomingSeq ?? 0
+      tracker.deletedSlotKeys.clear()
+      isNewInstance = true
+    } else {
+      if (batchInstance && !tracker.serverInstanceId) {
+        tracker.serverInstanceId = batchInstance
+      }
+      if (isAuthoritative && incomingSeq !== null) {
+        if (incomingSeq < tracker.lastSnapshotSeq) {
+          return { nextMap: prevMap, accepted: [], changed: false }
+        }
+        tracker.lastSnapshotSeq = incomingSeq
+      }
+    }
+  }
+
+  const effectivePrune = Boolean(options.pruneMissing || isNewInstance)
+  const nextMap: Partial<Record<ChannelSlotKey, ChannelSessionStatus>> = effectivePrune
     ? {}
     : { ...prevMap }
   const accepted: ChannelSessionStatus[] = []
-  let changed = false
+  let changed = isNewInstance
 
-  if (options.pruneMissing) {
+  if (effectivePrune) {
     const incomingKeySet = new Set(incomingEntries.map(([k]) => k))
     for (const prevKey of Object.keys(prevMap) as ChannelSlotKey[]) {
       if (!incomingKeySet.has(prevKey)) {
         changed = true
+        if (tracker && !isNewInstance) {
+          tracker.deletedSlotKeys.add(prevKey)
+        }
       }
     }
   }
 
   for (const [slotKey, incoming] of incomingEntries) {
-    const baseline = nextMap[slotKey] ?? prevMap[slotKey]
-    if (shouldAcceptIncomingSlotStatus(baseline, incoming)) {
+    const entryInstance =
+      typeof incoming.serverInstanceId === 'string' && incoming.serverInstanceId.trim()
+        ? incoming.serverInstanceId.trim()
+        : null
+    if (tracker && entryInstance && tracker.retiredServerInstanceIds.has(entryInstance)) {
+      continue
+    }
+    if (tracker && !isAuthoritative && tracker.deletedSlotKeys.has(slotKey)) {
+      continue
+    }
+    if (tracker && isAuthoritative) {
+      tracker.deletedSlotKeys.delete(slotKey)
+    }
+    const baseline = isNewInstance ? undefined : (nextMap[slotKey] ?? prevMap[slotKey])
+    if (shouldAcceptIncomingSlotStatus(baseline, incoming, tracker)) {
       nextMap[slotKey] = incoming
       accepted.push(incoming)
       if (prevMap[slotKey] !== incoming) {

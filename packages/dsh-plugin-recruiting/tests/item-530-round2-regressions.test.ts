@@ -1716,7 +1716,8 @@ describe('Item #530 Round 2 Counterexample Regressions (P0-01..P0-11, P1-01..P1-
       expect(unknownOrigin.allowed).toBe(false)
       if (!unknownOrigin.allowed) {
         expect(unknownOrigin.code).toBe('SESSION_ORIGIN_UNKNOWN_PRESERVE_REPORT')
-        expect(unknownOrigin.reason).toContain('关键阻断内容必须保留')
+        expect(unknownOrigin.reason).not.toContain('关键阻断内容必须保留')
+        expect(unknownOrigin.reason).toContain('绝不静默改投')
       }
 
       // P1-10: real CLI error envelopes with data=null preserve unsupportedFields/allowedFields/missingFields/collisionWarning end-to-end through DSH tool JSON!
@@ -1842,11 +1843,11 @@ describe('Item #530 Round 2 Counterexample Regressions (P0-01..P0-11, P1-01..P1-
   // =========================================================================
   // Phase 3C-3B: Real Dual-Repo E2E Contract Parity with Bundled vendor@19909cb070b8
   // =========================================================================
-  it('R2-20 (Phase 3C-3B): verifies 1:1 dual-repo E2E contract parity against bundled vendor/recruiting-skills@19909cb070b8', async () => {
+  it('R2-20 (Phase 3C-3B): verifies 1:1 dual-repo E2E contract parity against bundled vendor/recruiting-skills@7d2bd4a53574', async () => {
     const manifest = JSON.parse(
       await fs.readFile(path.join(BUNDLED_SKILLS_ROOT, 'cli-bundle-manifest.json'), 'utf8')
     ) as { commitSha?: string }
-    expect(manifest.commitSha).toBe('19909cb070b8')
+    expect(manifest.commitSha).toBe('7d2bd4a53574')
 
     // 1. P0-03 & P1-01: 5-vector 1:1 parity between bundled chat-events.mjs and plugin evaluateBossPendingResumeAccept
     const chatEventsMod = (await import(

@@ -497,8 +497,21 @@ export function createRecruitingHostPlugin(
               ...(result.data && typeof result.data === 'object' ? { data: result.data } : {})
             }
           : undefined
-      if (isAutoMarkRead || isInternalRecoveryProbe) {
-        // Best-effort autoMarkRead & internal relogin recovery probes must NEVER trigger channel-wide blocker alerts
+      if (isAutoMarkRead) {
+        // Best-effort autoMarkRead must NEVER trigger channel-wide blocker alerts
+        return
+      }
+      if (isInternalRecoveryProbe) {
+        // A02: Internal recovery probes must NEVER trigger ghost 401/auth alerts,
+        // BUT if a controlled probe detects an in-place risk escalation (`stopEscalated` /
+        // `stopCategory === 'risk_or_blocked'`), immediately trigger a disk stop re-scan so
+        // the escalated risk alert is registered without waiting for the next poll!
+        if (
+          result.errorMeta?.stopEscalated === true ||
+          result.errorMeta?.stopCategory === 'risk_or_blocked'
+        ) {
+          void blockerWatcher.scanPlatformFilesOnce()
+        }
         return
       }
       incidentReporter.reportToolOrCliFailure({

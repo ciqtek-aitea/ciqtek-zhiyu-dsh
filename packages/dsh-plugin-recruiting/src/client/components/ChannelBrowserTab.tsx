@@ -47,6 +47,7 @@ import {
 } from '../lib/browser-tab-url-memory.js'
 import {
   attachChannelWebviewAutoSync,
+  createSlotStatusGenerationTracker,
   DEFAULT_AUTO_SYNC_COOLDOWN_MS,
   DEFAULT_AUTO_SYNC_DEBOUNCE_MS,
   formatChannelSyncStatus,
@@ -58,6 +59,7 @@ import {
   resolveChannelInitialUrl,
   shouldAcceptIncomingSlotStatus,
   shouldAutoRedirectWebviewToLogin,
+  type SlotStatusGenerationTracker,
   shouldTriggerAutoSync,
   type AutoSyncAttemptOutcome,
   type LiepinAutoSyncHandle
@@ -705,6 +707,9 @@ export function ChannelBrowserTab({
   const [slotStatusMap, setSlotStatusMap] = useState<
     Partial<Record<ChannelSlotKey, ChannelSessionStatus>>
   >({})
+  const slotGenerationTrackerRef = useRef<SlotStatusGenerationTracker>(
+    createSlotStatusGenerationTracker()
+  )
   const [slotsByPlatform, setSlotsByPlatform] = useState<
     Partial<Record<PlatformId, ChannelAccountSlotStatusView[]>>
   >(() => initialSlotsByPlatform ?? {})
@@ -823,22 +828,26 @@ export function ChannelBrowserTab({
   const applyIncomingSlotStatuses = useCallback(
     (
       entries: ReadonlyArray<readonly [ChannelSlotKey, ChannelSessionStatus]>,
-      options?: { pruneMissing?: boolean; notify?: boolean }
+      options?: {
+        pruneMissing?: boolean
+        notify?: boolean
+        serverInstanceId?: string
+        snapshotSeq?: number
+        isAuthoritativeSnapshot?: boolean
+      }
     ) => {
+      const tracker = slotGenerationTrackerRef.current
       const syncMerged = mergeSlotStatusMapMonotonic(slotStatusMapRef.current, entries, {
-        pruneMissing: options?.pruneMissing
+        pruneMissing: options?.pruneMissing,
+        tracker,
+        serverInstanceId: options?.serverInstanceId,
+        snapshotSeq: options?.snapshotSeq,
+        isAuthoritativeSnapshot: options?.isAuthoritativeSnapshot
       })
       if (syncMerged.changed) {
         slotStatusMapRef.current = syncMerged.nextMap
+        setSlotStatusMap(syncMerged.nextMap)
       }
-      setSlotStatusMap((prev) => {
-        const merged = mergeSlotStatusMapMonotonic(prev, entries, {
-          pruneMissing: options?.pruneMissing
-        })
-        if (!merged.changed) return prev
-        slotStatusMapRef.current = merged.nextMap
-        return merged.nextMap
-      })
       if (options?.notify && syncMerged.accepted.length > 0) {
         for (const st of syncMerged.accepted) {
           onChannelStatusChangedRef.current?.(st)
@@ -854,6 +863,39 @@ export function ChannelBrowserTab({
         apiClient.getChannels(),
         apiClient.listChannelAccounts ? apiClient.listChannelAccounts().catch(() => null) : Promise.resolve(null)
       ])
+      const tracker = slotGenerationTrackerRef.current
+      const statusList =
+        Array.isArray(channelsRes.slotStatuses) && channelsRes.slotStatuses.length > 0
+          ? channelsRes.slotStatuses
+          : channelsRes.statuses
+      const channelsInstanceId =
+        (typeof channelsRes.serverInstanceId === 'string' && channelsRes.serverInstanceId.trim()) ||
+        statusList.find((s) => typeof s.serverInstanceId === 'string' && s.serverInstanceId.trim())
+          ?.serverInstanceId?.trim() ||
+        undefined
+      const accountsInstanceId =
+        (typeof accountsRes?.serverInstanceId === 'string' && accountsRes.serverInstanceId.trim()) ||
+        accountsRes?.slots?.find(
+          (v) => typeof v.status?.serverInstanceId === 'string' && v.status.serverInstanceId.trim()
+        )?.status?.serverInstanceId?.trim() ||
+        undefined
+      const incomingSeq =
+        typeof channelsRes.snapshotSeq === 'number' && Number.isFinite(channelsRes.snapshotSeq)
+          ? channelsRes.snapshotSeq
+          : null
+      // B09: Reject responses from retired server instances or stale snapshotSeq BEFORE
+      // mutating descriptors/slots, and keep parallel `getChannels` + `listChannelAccounts`
+      // strictly same-generation (never cross-overwrite!).
+      if (channelsInstanceId && tracker.retiredServerInstanceIds.has(channelsInstanceId)) {
+        return
+      }
+      if (
+        incomingSeq !== null &&
+        (!channelsInstanceId || !tracker.serverInstanceId || channelsInstanceId === tracker.serverInstanceId) &&
+        incomingSeq < tracker.lastSnapshotSeq
+      ) {
+        return
+      }
       const nextDisabled = normalizeDisabledPlatforms(channelsRes.disabledPlatforms)
       setDisabledPlatforms(nextDisabled)
       if (channelsRes.descriptors?.length) {
@@ -867,26 +909,32 @@ export function ChannelBrowserTab({
         }
       }
       const nextMap: Partial<Record<ChannelSlotKey, ChannelSessionStatus>> = {}
-      const statusList =
-        Array.isArray(channelsRes.slotStatuses) && channelsRes.slotStatuses.length > 0
-          ? channelsRes.slotStatuses
-          : channelsRes.statuses
       for (const s of statusList) {
         const key = getStatusKey(s)
-        if (shouldAcceptIncomingSlotStatus(nextMap[key], s)) {
+        if (shouldAcceptIncomingSlotStatus(nextMap[key], s, tracker)) {
           nextMap[key] = s
         }
       }
-      if (accountsRes?.byPlatform) {
+      const accountsSameGeneration =
+        !accountsInstanceId ||
+        (!tracker.retiredServerInstanceIds.has(accountsInstanceId) &&
+          (!channelsInstanceId || accountsInstanceId === channelsInstanceId))
+      if (accountsRes?.byPlatform && accountsSameGeneration) {
         setSlotsByPlatform(accountsRes.byPlatform)
         for (const view of accountsRes.slots ?? []) {
-          if (shouldAcceptIncomingSlotStatus(nextMap[view.slotKey], view.status)) {
+          if (shouldAcceptIncomingSlotStatus(nextMap[view.slotKey], view.status, tracker)) {
             nextMap[view.slotKey] = view.status
           }
         }
       }
       const incomingEntries = Object.entries(nextMap) as Array<[ChannelSlotKey, ChannelSessionStatus]>
-      applyIncomingSlotStatuses(incomingEntries, { pruneMissing: true })
+      applyIncomingSlotStatuses(incomingEntries, {
+        pruneMissing: true,
+        isAuthoritativeSnapshot: true,
+        serverInstanceId: channelsInstanceId,
+        snapshotSeq:
+          typeof channelsRes.snapshotSeq === 'number' ? channelsRes.snapshotSeq : undefined
+      })
     } catch {
       // Non-fatal in preview mode
     } finally {
@@ -928,6 +976,25 @@ export function ChannelBrowserTab({
           statuses?: ChannelSessionStatus[]
           slotStatuses?: ChannelSessionStatus[]
           disabledPlatforms?: PlatformId[]
+          serverInstanceId?: string
+          snapshotSeq?: number
+        }
+        const incomingStatuses =
+          Array.isArray(parsed.slotStatuses) && parsed.slotStatuses.length > 0
+            ? parsed.slotStatuses
+            : Array.isArray(parsed.statuses)
+              ? parsed.statuses
+              : null
+        const snapInstance =
+          (typeof parsed.serverInstanceId === 'string' && parsed.serverInstanceId.trim()) ||
+          incomingStatuses?.find((s) => typeof s.serverInstanceId === 'string' && s.serverInstanceId.trim())
+            ?.serverInstanceId?.trim() ||
+          undefined
+        if (
+          snapInstance &&
+          slotGenerationTrackerRef.current.retiredServerInstanceIds.has(snapInstance)
+        ) {
+          return
         }
         if (Array.isArray(parsed.disabledPlatforms)) {
           setDisabledPlatforms(normalizeDisabledPlatforms(parsed.disabledPlatforms))
@@ -942,17 +1009,16 @@ export function ChannelBrowserTab({
             )
           }
         }
-        const incomingStatuses =
-          Array.isArray(parsed.slotStatuses) && parsed.slotStatuses.length > 0
-            ? parsed.slotStatuses
-            : Array.isArray(parsed.statuses)
-              ? parsed.statuses
-              : null
         if (incomingStatuses) {
           const incomingEntries: Array<[ChannelSlotKey, ChannelSessionStatus]> = incomingStatuses.map(
             (st) => [getStatusKey(st), st]
           )
-          applyIncomingSlotStatuses(incomingEntries)
+          applyIncomingSlotStatuses(incomingEntries, {
+            pruneMissing: true,
+            isAuthoritativeSnapshot: true,
+            serverInstanceId: snapInstance,
+            snapshotSeq: typeof parsed.snapshotSeq === 'number' ? parsed.snapshotSeq : undefined
+          })
           setStatusLoaded(true)
         }
       } catch {
@@ -1818,6 +1884,16 @@ export function ChannelBrowserTab({
         ...(targetAccountId !== DEFAULT_ACCOUNT_SLOT_ID ? { accountId: targetAccountId } : {})
       })
       applyIncomingSlotStatuses([[targetSlotKey, res.status]], { notify: true })
+      if (res.stillActive) {
+        const countLabel =
+          typeof res.remainingCount === 'number' && res.remainingCount > 0
+            ? `（当前仍有 ${res.remainingCount} 条未消除的活跃 401 异常记录）`
+            : ''
+        setSlotActionError(
+          targetSlotKey,
+          `碰撞预警尚未完全消除${countLabel}，请核查本机系统时间或诊断记录后重试。`
+        )
+      }
     } catch (err) {
       setSlotActionError(targetSlotKey, (err as Error).message || '消除碰撞预警失败，请稍后重试')
     } finally {

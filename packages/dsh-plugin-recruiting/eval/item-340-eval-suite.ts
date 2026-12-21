@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { DatabaseSync } from 'node:sqlite'
 import {
   ALL_RECRUITING_TOOL_NAMES,
@@ -1043,7 +1044,7 @@ export async function runItem340GoldenEvalSuite(): Promise<Item340EvalReport> {
           }
 
           // 3. Script fallback lists parity (bootstrap-hr-desktop.mjs & setup-recruiting-bots.mjs)
-          const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..', '..', '..')
+          const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..')
           const bootstrapSrc = await fs.readFile(path.join(repoRoot, 'scripts', 'bootstrap-hr-desktop.mjs'), 'utf8')
           const setupSrc = await fs.readFile(path.join(repoRoot, 'scripts', 'setup-recruiting-bots.mjs'), 'utf8')
           for (const toolName of CHIEF_OF_STAFF_TOOL_NAMES) {

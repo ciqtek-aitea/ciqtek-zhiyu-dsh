@@ -448,7 +448,11 @@ export function mapErrorToResponse(err: unknown): HttpResponseLike {
   if (code === PLATFORM_DISABLED_ON_DEVICE_CODE) {
     return jsonError(403, code, errorObj.message)
   }
-  if (code === 'ACCOUNT_DIAGNOSTICS_LOCK_TIMEOUT') {
+  if (
+    code === 'ACCOUNT_DIAGNOSTICS_LOCK_TIMEOUT' ||
+    code === 'POST_CLEAR_LOCK_TIMEOUT' ||
+    code === 'PLATFORM_STOP_LOCK_TIMEOUT'
+  ) {
     return jsonError(
       503,
       code,
@@ -481,6 +485,7 @@ export function mapErrorToResponse(err: unknown): HttpResponseLike {
     code === 'FIFTYONEJOB_LOGIN_REQUIRED' ||
     code === 'FIFTYONEJOB_LOGIN_IDENTITY_UNVERIFIED' ||
     code === 'POST_CLEAR_COOLDOWN_ACTIVE' ||
+    code === 'CLEAR_ALREADY_IN_PROGRESS' ||
     code === 'ACCOUNT_DIAGNOSTICS_CORRUPT' ||
     code === 'ACCOUNT_DIAGNOSTICS_LOCK_LOST' ||
     code === 'COLLISION_DIAGNOSTICS_CORRUPT' ||
@@ -488,6 +493,8 @@ export function mapErrorToResponse(err: unknown): HttpResponseLike {
     code === 'COLLISION_DIAGNOSTICS_AMBIGUOUS_STATE_DIR' ||
     code === 'INVALID_ACCOUNT_STATE_BINDING' ||
     code === 'AMBIGUOUS_ACCOUNT_STATE_BINDING' ||
+    code === 'NEW_RISK_STOP_DETECTED' ||
+    code === 'WORKSPACE_CLEAR_HOLD_FAILED' ||
     code === 'TARGET_PROMPT_EXISTS_CONFIRM_REQUIRED'
   ) {
     return jsonError(
@@ -1195,7 +1202,9 @@ export function createRecruitingHttpRouter(
           }
           const responsePayload: ChannelAccountsListResponse = {
             byPlatform,
-            slots: flatSlots
+            slots: flatSlots,
+            serverInstanceId: coordinator.getServerInstanceId(),
+            snapshotSeq: coordinator.nextSnapshotSeq()
           }
           return jsonOk({
             ok: true,
@@ -1570,9 +1579,11 @@ export function createRecruitingHttpRouter(
             snapshot: parsed.snapshot,
             accountId
           })
-          deps.blockerWatcher?.markPlatformRecovered(platform, result.status.slotId ?? accountId, {
-            scope: 'stop_only'
-          })
+          if (result.status.state !== 'intervention_required') {
+            deps.blockerWatcher?.markPlatformRecovered(platform, result.status.slotId ?? accountId, {
+              scope: 'stop_only'
+            })
+          }
           return jsonOk({ ok: true, data: result })
         }
 

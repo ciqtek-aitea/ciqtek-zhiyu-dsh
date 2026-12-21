@@ -77,6 +77,8 @@ export interface EnsureBossCoexistenceParams {
   allowlist?: ReadonlySet<string>
   receiptMode?: 'auto' | 'baseline_allowlist' | 'legacy_compat'
   now?: () => number
+  /** Internal test seam invoked right before atomic non-overwriting install to verify race safety. */
+  onBeforeAtomicInstall?: () => Promise<void>
 }
 
 /**
@@ -160,18 +162,21 @@ export async function computeBossChatMqttProtocolHash(
 }
 
 function isNonEmptyTokenString(value: unknown): boolean {
-  if (typeof value !== 'string') return false
-  const trimmed = value.trim()
-  if (!trimmed) return false
-  for (let i = 0; i < trimmed.length; i += 1) {
-    const code = trimmed.charCodeAt(i)
+  if (typeof value !== 'string' || value.length === 0 || value !== value.trim()) return false
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i)
     if (code <= 0x20 || code === 0x7f) return false
   }
   return true
 }
 
 function isValidIsoTimestamp(value: unknown): boolean {
-  return typeof value === 'string' && value.trim().length > 0 && Number.isFinite(Date.parse(value.trim()))
+  return (
+    typeof value === 'string' &&
+    value.length > 0 &&
+    value === value.trim() &&
+    Number.isFinite(Date.parse(value))
+  )
 }
 
 /**
@@ -195,17 +200,27 @@ export function evaluateBossCoexistenceReceipt(
       missingFields: ['root_object']
     }
   }
-  const fileUserId = String(data.userId ?? '').trim()
-  const fileSha = String(data.protocolSourceSha256 ?? '').trim()
+  // B10: Match upstream `bridge.mjs:validateChatCoexistenceReceipt` 1:1 — NEVER `.trim()`
+  // `userId`, `verificationKind`, `protocolSourceSha256`, `verifiedAt`, or request IDs into acceptance!
+  const fileUserId =
+    typeof data.userId === 'string'
+      ? data.userId === data.userId.trim()
+        ? data.userId
+        : ''
+      : typeof data.userId === 'number' && Number.isSafeInteger(data.userId) && data.userId > 0
+        ? String(data.userId)
+        : ''
+  const fileSha = typeof data.protocolSourceSha256 === 'string' ? data.protocolSourceSha256 : ''
+  const expectedHashValid =
+    typeof protocolSourceSha256 === 'string' && /^[a-f0-9]{64}$/i.test(protocolSourceSha256)
   const rawKind = data.verificationKind
-  const verificationKind = typeof rawKind === 'string' ? rawKind.trim() : ''
   const verifiedAtOk = isValidIsoTimestamp(data.verifiedAt)
 
   // Honest baseline allowlist receipt — matches Track 1 bridge.mjs:133-168 1:1
-  if (verificationKind === 'dsh_protocol_baseline_allowlist') {
+  if (rawKind === 'dsh_protocol_baseline_allowlist') {
     const missing: string[] = []
     if (!isValidNumericBossUserId(fileUserId) || fileUserId !== userId) missing.push('userId')
-    if (fileSha !== protocolSourceSha256) missing.push('protocolSourceSha256')
+    if (!expectedHashValid || fileSha !== protocolSourceSha256) missing.push('protocolSourceSha256')
     if (data.liveSlotSelfTested === true) missing.push('contradictory_live_slot_flag')
     if (data.protocolBaselineAllowed !== true) missing.push('protocolBaselineAllowed')
     if (data.dshSingleLaneIsolated !== true) missing.push('dshSingleLaneIsolated')
@@ -237,8 +252,8 @@ export function evaluateBossCoexistenceReceipt(
     }
   }
 
-  // Unsupported verificationKind fails closed while preserving original file on disk!
-  if (rawKind !== undefined && verificationKind !== 'live_slot_verified') {
+  // Unsupported or whitespace-padded verificationKind fails closed while preserving original file on disk!
+  if (rawKind !== undefined && rawKind !== 'live_slot_verified') {
     return {
       kind: 'invalid',
       allowSend: false,
@@ -269,7 +284,7 @@ export function evaluateBossCoexistenceReceipt(
   const missingSend: string[] = []
   const missingMarkRead: string[] = []
   const idMatch = isValidNumericBossUserId(fileUserId) && fileUserId === userId
-  const shaMatch = fileSha === protocolSourceSha256
+  const shaMatch = expectedHashValid && fileSha === protocolSourceSha256
   if (!idMatch) missingSend.push('userId')
   if (!shaMatch) missingSend.push('protocolSourceSha256')
   if (data.platformStopAbsent !== true) missingSend.push('platformStopAbsent')
@@ -544,24 +559,14 @@ export async function ensureBossChatCoexistenceReceiptForSlot(
       slotKey
     }
 
+    const serializedPayload = `${JSON.stringify(payload, null, 2)}\n`
     const tmpPath = path.join(
       resolvedStateRoot,
       `.${BOSS_CHAT_COEXISTENCE_FILENAME}.${randomUUID()}.tmp`
     )
-    try {
-      await fs.writeFile(tmpPath, `${JSON.stringify(payload, null, 2)}\n`, {
-        encoding: 'utf8',
-        mode: 0o600,
-        flag: 'wx'
-      })
-      if (process.platform !== 'win32') {
-        await fs.chmod(tmpPath, 0o600)
-      }
-      // P1-07: Re-verify target file state/version right before atomic rename so a concurrently
-      // written genuine live receipt is NEVER overwritten!
-      const recheck = await pathExistsLstat(receiptPath)
-      if (recheck?.isSymbolicLink()) {
-        await fs.unlink(tmpPath).catch(() => undefined)
+    const handleConcurrentTargetExists = async (): Promise<EnsureBossCoexistenceResult> => {
+      const concurrentStat = await pathExistsLstat(receiptPath)
+      if (concurrentStat?.isSymbolicLink()) {
         return {
           ok: false,
           status: 'blocked',
@@ -572,52 +577,89 @@ export async function ensureBossChatCoexistenceReceiptForSlot(
           liveSlotVerified: false
         }
       }
-      if (recheck) {
-        const versionChanged =
-          !existingStat ||
-          recheck.mtimeMs !== existingStat.mtimeMs ||
-          recheck.size !== existingStat.size
-        if (versionChanged) {
-          await fs.unlink(tmpPath).catch(() => undefined)
-          try {
-            const concurrentRaw = await fs.readFile(receiptPath, 'utf8')
-            const concurrentEval = evaluateBossCoexistenceReceipt(
-              JSON.parse(concurrentRaw) as unknown,
-              cleanUserId,
-              hashRes.sha256
-            )
-            if (concurrentEval.allowSend && concurrentEval.allowMarkRead) {
-              return {
-                ok: true,
-                status: 'already_valid',
-                filePath: receiptPath,
-                userId: cleanUserId,
-                protocolSourceSha256: hashRes.sha256,
-                allowSend: concurrentEval.allowSend,
-                allowMarkRead: concurrentEval.allowMarkRead,
-                liveSlotVerified: concurrentEval.liveSlotVerified
-              }
+      const concurrentModeOk =
+        !concurrentStat || process.platform === 'win32' || (concurrentStat.mode & 0o077) === 0
+      if (concurrentStat?.isFile()) {
+        try {
+          const concurrentRaw = await fs.readFile(receiptPath, 'utf8')
+          const concurrentEval = evaluateBossCoexistenceReceipt(
+            JSON.parse(concurrentRaw) as unknown,
+            cleanUserId,
+            hashRes.sha256
+          )
+          if (concurrentEval.allowSend && concurrentEval.allowMarkRead && concurrentModeOk) {
+            return {
+              ok: true,
+              status: 'already_valid',
+              filePath: receiptPath,
+              userId: cleanUserId,
+              protocolSourceSha256: hashRes.sha256,
+              allowSend: concurrentEval.allowSend,
+              allowMarkRead: concurrentEval.allowMarkRead,
+              liveSlotVerified: concurrentEval.liveSlotVerified
             }
-          } catch {
-            // Fall through to blocked concurrent modification
           }
-          return {
-            ok: false,
-            status: 'blocked',
-            reason: 'RECEIPT_CONCURRENT_MODIFICATION',
-            filePath: receiptPath,
-            preservedExisting: true,
-            allowSend: false,
-            allowMarkRead: false,
-            liveSlotVerified: false,
-            detail: '写入共存收据前检测到并发写入的新收据文件，已保留原件并停止覆盖。'
-          }
+        } catch {
+          // Fall through to blocked concurrent modification preserving original on disk
         }
       }
-      await fs.rename(tmpPath, receiptPath)
-    } catch (err) {
+      return {
+        ok: false,
+        status: 'blocked',
+        reason: 'RECEIPT_CONCURRENT_MODIFICATION',
+        filePath: receiptPath,
+        preservedExisting: true,
+        allowSend: false,
+        allowMarkRead: false,
+        liveSlotVerified: false,
+        detail: '写入共存收据时目标文件已存在（并发写入），已保留原件并停止覆盖。'
+      }
+    }
+
+    try {
+      await fs.writeFile(tmpPath, serializedPayload, {
+        encoding: 'utf8',
+        mode: 0o600,
+        flag: 'wx'
+      })
+      if (process.platform !== 'win32') {
+        await fs.chmod(tmpPath, 0o600)
+      }
+      if (params.onBeforeAtomicInstall) {
+        await params.onBeforeAtomicInstall()
+      }
+      // B10: Atomic non-overwriting install (`fs.link` fails atomically with EEXIST without
+      // touching any concurrent live receipt written right before install!). NEVER use
+      // check-then-rename for baseline provisioning.
+      try {
+        await fs.link(tmpPath, receiptPath)
+      } catch (linkErr) {
+        const code = (linkErr as NodeJS.ErrnoException)?.code
+        if (code === 'EEXIST') {
+          return await handleConcurrentTargetExists()
+        }
+        if (code === 'ENOTSUP' || code === 'EPERM' || code === 'EXDEV') {
+          try {
+            await fs.writeFile(receiptPath, serializedPayload, {
+              encoding: 'utf8',
+              mode: 0o600,
+              flag: 'wx'
+            })
+            if (process.platform !== 'win32') {
+              await fs.chmod(receiptPath, 0o600)
+            }
+          } catch (wxErr) {
+            if ((wxErr as NodeJS.ErrnoException)?.code === 'EEXIST') {
+              return await handleConcurrentTargetExists()
+            }
+            throw wxErr
+          }
+        } else {
+          throw linkErr
+        }
+      }
+    } finally {
       await fs.unlink(tmpPath).catch(() => undefined)
-      throw err
     }
 
     return {
