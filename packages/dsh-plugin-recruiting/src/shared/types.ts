@@ -860,6 +860,14 @@ export interface JobContext {
   title: string
   requirements?: string
   recruitmentType?: 'social' | 'campus' | 'unknown'
+  /** Authoritative Calibration Studio record key resolved when this review round was saved (optional, backward-compatible). */
+  jobPromptKey?: string
+  /** Authoritative Calibration Studio prompt version resolved when this review round was saved. */
+  jobPromptVersion?: number
+  /** Authoritative Calibration Studio prompt updatedAt timestamp resolved when this review round was saved. */
+  jobPromptUpdatedAt?: string
+  /** Authoritative Calibration Studio calibration status resolved when this review round was saved. */
+  jobPromptCalibrationStatus?: JobCalibrationStatus
 }
 
 export interface ReviewRoundFile {
@@ -1148,6 +1156,10 @@ export interface TalentPoolEvaluationRecord {
   jobKey: string
   jobTitle: string
   jobRequirements?: string
+  jobPromptKey?: string
+  jobPromptVersion?: number
+  jobPromptUpdatedAt?: string
+  jobPromptCalibrationStatus?: JobCalibrationStatus
   decision: CandidateDecision
   score: number
   summary: string
@@ -1815,6 +1827,19 @@ export interface JobPromptRecord {
   masterPrompt?: string
   /** Assembled prompt combining masterPrompt + target platform search keywords. */
   assembledPrompt?: string
+  /** Read-time expanded single-short-keyword queue when Zhilian legacy multi-word entries exist (non-destructive). */
+  zhilianSearchKeywords?: string[]
+}
+
+export interface CalibrationKeywordNotice {
+  matched: false
+  usedKeyword: string | null
+  jobKey: string
+  jobTitle: string
+  jobPromptVersion: number
+  configuredKeywords: string[]
+  totalConfiguredCount: number
+  messageZh: string
 }
 
 export type AvailableJobSource = 'saved' | 'talent_pool' | 'live_liepin' | 'live_platform' | 'archived'

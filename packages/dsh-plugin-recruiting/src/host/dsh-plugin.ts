@@ -18,7 +18,10 @@ import {
   DEFAULT_ACCOUNT_SLOT_ID,
   type ChannelClearDeadLockResult,
   type ChannelSlotKey,
-  type PlatformId
+  type JobCalibrationStatus,
+  type JobPromptPlatform,
+  type PlatformId,
+  type PlatformKeywordsMap
 } from '../shared/types.js'
 import {
   ACCOUNT_BOT_PROVISION_TOOL_NAME,
@@ -61,7 +64,10 @@ import type {
   DshLlmServiceLike,
   DshSettingsServiceLike
 } from './services/job-prompt-generator.js'
-import { extractLiveJobMetadata } from './services/job-prompt-store.js'
+import {
+  extractLiveJobMetadata,
+  type CalibrationTruthJobEntry
+} from './services/job-prompt-store.js'
 import type { DshSessionControllerLike } from './services/specialist-blocker-watcher.js'
 import type { SourcingActivityHandle } from './services/capture-batch-store.js'
 import type { BeisenWorkflowGroup } from './services/beisen-service.js'
@@ -362,12 +368,181 @@ export const RECRUITING_SCHEDULED_SOP_SECTION_ORDER = 110 as const
  */
 export const RECRUITING_SCHEDULED_ROUND_SOP_V3 = [
   '## 引擎动态定时寻聘规范（SOP V3 · 实时覆盖旧版定时任务提示词）',
-  '触发与边界：仅当本轮由**招聘定时任务**触发（`[SCHEDULE REMINDER BATCH]` / 定时寻聘轮 / 定时进展汇报）时生效；**明确排除非招聘定时任务（如科技早报、销售提成等）**，且严格遵守猎聘冻结与本机 `disabledPlatforms` 策略（仅覆盖已开放的 BOSS直聘 / 智联招聘）。本动态规范**自动覆盖存量旧版定时任务提示词中的过时或遗漏步骤**，同时 100% 保留任务中 HR 原定的岗位名称、打招呼目标数、初筛标准、面试官路由与账号绑定：',
+  '触发与边界：仅当本轮由**招聘定时任务**触发（`[SCHEDULE REMINDER BATCH]` / 定时寻聘轮 / 定时进展汇报）时生效；**明确排除非招聘定时任务（如科技早报、销售提成等）**，且严格遵守猎聘冻结与本机 `disabledPlatforms` 策略（仅覆盖已开放的 BOSS直聘 / 智联招聘）。本动态规范**自动覆盖存量旧版定时任务提示词中的过时或遗漏步骤**，同时保留任务中 HR 原定的岗位名称、打招呼目标数、面试官路由与账号绑定（**初筛界定与搜索词以校准台最新口径为唯一真源，仅当某岗校准台为空时才回退任务文案**）：',
+  '0. **校准台唯一真源（搜前必生效）**：凡在招岗已配置校准台最新界定与 `platformKeywords`，**自动覆盖 `schedule.json` 或历史对话中的旧初筛要求与旧搜索词表**；开搜与初筛前优先依据引擎自动注入的「校准台在招岗真源快照」（标有 `[已精简]` 时调 `recruit_job_prompt_get` 读全文）按最新 `version` 与平台词表推进（智联每次仅搜 1 个独立单短词），仅当某岗校准台为空时回退任务文案；',
   '1. **先清存量与跨岗附件**：每轮首步先调 `recruit_channel_inbox({ platform, mode: "reconcile" })` 清点全账号待收附件（含跨岗与 72h 兜底）及候选人回复，BOSS 遇降级或部分核验须先按 `recommendedHistoryChecks` 逐人调 `recruit_channel_history` 核查、绝不跳过直接打招呼；优先下载附件原件入校准台（BOSS 待接受先 `accept_attachment` 再 `download`），只读 `history` 绝不提前清红点；',
   '2. **站内沟通补证必带原话落盘**：在站内沟通或读取聊天记录中确认到简历未体现的关键实操经历、核心技能/设备工艺、资格证书（如叉车证）、期望薪资、到岗时间、意向城市或在职状态时，调 `recruit_round_save_review` 同步写入 `communicationConfirmations`（必填 `topic`/`label`/`conclusion`/`candidateQuote` 候选人原话摘录，严禁脑补、严禁写手机号/邮箱/微信/身份证）与 `handoffProfile`，推知遇时自动随 `profile + reason` 呈现给面试官；',
   '3. **BOSS 搜索畅聊卡真实查余量 + 零空转请示**：BOSS 搜索池未授权时绝不空翻，调 `recruit_channel_quota({ platform: "boss" })` 查真实 `search-chat` 余量——`0` 张直接走免费推荐池，`>0` 张一次性报出真实余量请示 HR 对话同意（严禁提不存在的「BOSS 页签预算开关」），由 `@zp` 获批后一键解锁不限单轮上限；',
   '4. **跨岗积压主动诉说 & 停招老岗一次性归档**：收到 `crossJobBacklogNotice` / `crossJobBacklogNotices`（含定时进展汇报调用 `recruit_local_ledger_summary`）时，在汇报末尾用 1–2 行业务人话主动告知其他在招岗真实积压，并对未询问过的已下线停招老岗一次性问 HR 是否归档静音。'
 ].join('\n')
+
+export const RECRUITING_CALIBRATION_TRUTH_SECTION_NAME = 'recruiting:calibration-truth' as const
+export const RECRUITING_CALIBRATION_TRUTH_SECTION_ORDER = 115 as const
+export const CALIBRATION_TRUTH_MAX_CHARS = 3_600 as const
+const CALIBRATION_TRUTH_MAX_JOBS = 12
+
+function calibrationStatusCn(status?: JobCalibrationStatus | string | null): string {
+  switch (status) {
+    case 'calibrated':
+      return '已定稿'
+    case 'draft':
+      return '草稿'
+    default:
+      return '校准中'
+  }
+}
+
+export interface BuildCalibrationTruthSectionOptions {
+  readonly entries: readonly CalibrationTruthJobEntry[]
+  readonly targetPlatform?: JobPromptPlatform
+  readonly disabledPlatforms?: readonly PlatformId[]
+  readonly accountLabel?: string | null
+  readonly maxChars?: number
+  readonly maxJobs?: number
+}
+
+/**
+ * Builds a bounded-budget pre-search Calibration Studio Single-Source-of-Truth section
+ * (`recruiting:calibration-truth`, order 115) for internal recruiting bots ONLY.
+ * Strictly NEVER called for `@xs` (commission) or external `[DINGTALK_HM_SESSION]`.
+ */
+export function buildCalibrationTruthSection(
+  options: BuildCalibrationTruthSectionOptions
+): string | null {
+  const { entries } = options
+  if (!entries || entries.length === 0) return null
+
+  const maxChars = Math.max(800, options.maxChars ?? CALIBRATION_TRUTH_MAX_CHARS)
+  const maxJobs = Math.max(1, options.maxJobs ?? CALIBRATION_TRUTH_MAX_JOBS)
+  const disabledSet = new Set<PlatformId>(normalizeDisabledPlatforms(options.disabledPlatforms))
+  const enabledPlatforms = getEnabledPlatforms([...disabledSet])
+  const targetPlatform = options.targetPlatform ?? 'all'
+  const scopeLabel =
+    targetPlatform === 'all'
+      ? '全平台在招岗'
+      : `${PLATFORM_DISPLAY_LABELS[targetPlatform]}${options.accountLabel ? ` · ${options.accountLabel}` : ''}`
+
+  const header = [
+    `## 校准台在招岗真源快照（${scopeLabel} · 搜前生效，自动覆盖定时/历史旧口径）`,
+    '优先级铁律：以下界定与检索关键词为校准台最新真源，自动覆盖 `schedule.json` 与历史对话中的旧初筛要求和旧词表（仅校准台未配置的岗位才回退任务文案）；若某岗标有 `[已精简]`，进入初筛评分前请调 `recruit_job_prompt_get` 读全文。'
+  ].join('\n')
+
+  const selected = entries.slice(0, maxJobs)
+  const overflowCount = Math.max(0, entries.length - selected.length)
+  const footer =
+    overflowCount > 0
+      ? `（另有 ${overflowCount} 个在招岗已配置校准台，按需调 \`recruit_job_prompt_get\` 查阅）`
+      : ''
+
+  const formatKeywordsLine = (entry: CalibrationTruthJobEntry): string | null => {
+    if (targetPlatform !== 'all') {
+      if (targetPlatform === 'zhilian') {
+        const kws = entry.zhilianSearchKeywords ?? entry.platformKeywords?.zhilian ?? []
+        if (kws.length === 0) return null
+        const preview = kws.slice(0, 15).join('、')
+        const more = kws.length > 15 ? `（共${kws.length}词）` : ''
+        const note = entry.expandedFromLegacyZhilianMultiWord ? '（单短词展开）' : ''
+        return `  - 智联检索词${note}：${preview}${more}`
+      }
+      const kws = entry.platformKeywords?.[targetPlatform] ?? []
+      if (kws.length === 0) return null
+      const preview = kws.slice(0, 15).join('、')
+      const more = kws.length > 15 ? `（共${kws.length}词）` : ''
+      return `  - ${PLATFORM_DISPLAY_LABELS[targetPlatform]}检索词：${preview}${more}`
+    }
+
+    const parts: string[] = []
+    for (const plat of enabledPlatforms) {
+      const kws =
+        plat === 'zhilian'
+          ? entry.zhilianSearchKeywords ?? entry.platformKeywords?.zhilian ?? []
+          : entry.platformKeywords?.[plat] ?? []
+      if (kws.length === 0) continue
+      const preview = kws.slice(0, 8).join('、')
+      const more = kws.length > 8 ? `…(${kws.length})` : ''
+      parts.push(`${PLATFORM_DISPLAY_LABELS[plat]}:${preview}${more}`)
+    }
+    return parts.length > 0 ? `  - 平台检索词：${parts.join(' | ')}` : null
+  }
+
+  const jobMetaBlocks = selected.map((entry) => {
+    const idPart = entry.jobId ? ` (jobId: ${entry.jobId})` : ''
+    const datePart = entry.updatedAt ? entry.updatedAt.slice(0, 10) : ''
+    const accPart =
+      entry.platform !== 'all' && entry.accountId && entry.accountId !== DEFAULT_ACCOUNT_SLOT_ID
+        ? ` · ${entry.accountName || entry.accountLabel || entry.accountId}`
+        : ''
+    const headLine = `- **${entry.jobTitle}**${idPart} [${calibrationStatusCn(entry.calibrationStatus)} · v${entry.version}${datePart ? ` · ${datePart}` : ''}${accPart}]`
+    const kwLine = formatKeywordsLine(entry)
+    return { entry, headLine, kwLine }
+  })
+
+  const mandatoryChars =
+    header.length +
+    (footer ? footer.length + 2 : 0) +
+    jobMetaBlocks.reduce(
+      (sum, b) => sum + b.headLine.length + (b.kwLine ? b.kwLine.length + 1 : 0) + 2,
+      0
+    )
+
+  const remainingForSummaries = maxChars - mandatoryChars - 80
+  const perJobSummaryBudget =
+    selected.length > 0 ? Math.floor(remainingForSummaries / selected.length) : 0
+
+  const renderedBlocks = jobMetaBlocks.map(({ entry, headLine, kwLine }) => {
+    const lines = [headLine]
+    if (kwLine) lines.push(kwLine)
+    const compactPrompt = entry.prompt
+      .replace(/\r/g, '')
+      .split('\n')
+      .map((l) => l.trim())
+      .filter(Boolean)
+      .join(' ')
+    if (perJobSummaryBudget >= 100 && compactPrompt.length > 0) {
+      const cap = Math.min(420, perJobSummaryBudget)
+      const suffix = `… [已精简，评分前调 recruit_job_prompt_get({ jobTitle: "${entry.jobTitle}" }) 读全文]`
+      if (compactPrompt.length <= cap) {
+        lines.push(`  - 口径摘要：${compactPrompt}`)
+      } else if (cap > suffix.length + 24) {
+        lines.push(`  - 口径摘要：${compactPrompt.slice(0, cap - suffix.length)}${suffix}`)
+      } else {
+        lines.push(`  - 口径：[已精简，调 recruit_job_prompt_get({ jobTitle: "${entry.jobTitle}" }) 读全文]`)
+      }
+    } else if (compactPrompt.length > 0) {
+      lines.push(`  - 口径：[已精简，调 recruit_job_prompt_get({ jobTitle: "${entry.jobTitle}" }) 读全文]`)
+    }
+    return lines.join('\n')
+  })
+
+  const assemble = (blocks: readonly string[], extraOmitted = 0): string => {
+    const totalOmitted = overflowCount + extraOmitted
+    const effFooter =
+      totalOmitted > 0
+        ? `（另有 ${totalOmitted} 个在招岗已配置校准台，按需调 \`recruit_job_prompt_get\` 查阅）`
+        : ''
+    return [header, ...blocks, ...(effFooter ? [effFooter] : [])].join('\n')
+  }
+
+  let output = assemble(renderedBlocks)
+  if (output.length <= maxChars) return output
+
+  // Degrade summaries to keyword-only lines if still over budget
+  const keywordOnlyBlocks = jobMetaBlocks.map(({ headLine, kwLine }) =>
+    kwLine ? `${headLine}\n${kwLine}` : headLine
+  )
+  output = assemble(keywordOnlyBlocks)
+  if (output.length <= maxChars) return output
+
+  // Trim trailing jobs if extreme keyword volume still exceeds maxChars
+  const trimmedBlocks = [...keywordOnlyBlocks]
+  let extraOmitted = 0
+  while (trimmedBlocks.length > 1 && assemble(trimmedBlocks, extraOmitted).length > maxChars) {
+    trimmedBlocks.pop()
+    extraOmitted += 1
+  }
+  output = assemble(trimmedBlocks, extraOmitted)
+  return output.length <= maxChars ? output : output.slice(0, maxChars)
+}
 
 export function buildRecruitingScheduledRoundSopV3(options?: {
   readonly disabledPlatforms?: readonly PlatformId[]
@@ -758,6 +933,20 @@ const JOB_PROMPT_RECORD_SCHEMA: DshValueSchemaSpec = {
       enum: ['draft', 'calibrating', 'calibrated']
     },
     version: { type: 'integer' },
+    platformKeywords: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        liepin: { type: 'array', items: { type: 'string' } },
+        boss: { type: 'array', items: { type: 'string' } },
+        zhilian: { type: 'array', items: { type: 'string' } },
+        '51job': { type: 'array', items: { type: 'string' } }
+      }
+    },
+    zhilianSearchKeywords: {
+      type: 'array',
+      items: { type: 'string' }
+    },
     autoPushSummary: {
       oneOf: [
         {
@@ -1351,7 +1540,29 @@ function formatLosslessSaveReviewResult(res: SaveReviewToolResult): DshJsonValue
   }
 }
 
+function projectPlatformKeywordsForOutput(
+  raw: PlatformKeywordsMap | undefined,
+  targetPlatform?: JobPromptPlatform
+): DshJsonValue | undefined {
+  if (!raw) return undefined
+  const platforms: readonly PlatformId[] =
+    targetPlatform && targetPlatform !== 'all'
+      ? [targetPlatform]
+      : ['liepin', 'boss', 'zhilian', '51job']
+  const out: Record<string, DshJsonValue> = {}
+  let hasAny = false
+  for (const plat of platforms) {
+    const list = raw[plat]
+    if (Array.isArray(list) && list.length > 0) {
+      out[plat] = list.map((k) => String(k))
+      hasAny = true
+    }
+  }
+  return hasAny ? out : undefined
+}
+
 function formatLosslessJobPromptGetResult(res: JobPromptGetToolResult): DshJsonValue {
+  const effectivePlatform = res.effectivePlatform
   const mapRecord = (r: NonNullable<JobPromptGetToolResult['matched']>): DshJsonValue => {
     const cfg = r.autoPushConfig
     const autoPushSummary: DshJsonValue | undefined = cfg
@@ -1364,6 +1575,11 @@ function formatLosslessJobPromptGetResult(res: JobPromptGetToolResult): DshJsonV
           )
         }
       : undefined
+    const projectedKeywords = projectPlatformKeywordsForOutput(r.platformKeywords, effectivePlatform)
+    const zhilianSearchKeywords =
+      Array.isArray(r.zhilianSearchKeywords) && r.zhilianSearchKeywords.length > 0
+        ? r.zhilianSearchKeywords.map((k) => String(k))
+        : undefined
     return {
       jobKey: r.jobKey,
       platform: r.platform,
@@ -1378,6 +1594,8 @@ function formatLosslessJobPromptGetResult(res: JobPromptGetToolResult): DshJsonV
       ...(typeof r.version === 'number' && Number.isFinite(r.version)
         ? { version: Math.trunc(r.version) }
         : {}),
+      ...(projectedKeywords !== undefined ? { platformKeywords: projectedKeywords } : {}),
+      ...(zhilianSearchKeywords !== undefined ? { zhilianSearchKeywords } : {}),
       ...(autoPushSummary !== undefined ? { autoPushSummary } : {})
     }
   }
@@ -3182,6 +3400,31 @@ function projectSingleJobItem(
   out.promptConfigured = promptConfigured
   if (promptConfigured && jobPrompt) {
     out.jobPrompt = jobPrompt
+    const ver = item.reviewJobPromptVersion
+    if (typeof ver === 'number' && Number.isFinite(ver)) {
+      out.jobPromptVersion = Math.trunc(ver)
+    }
+    const calStatus = readNonEmptyStringValue(item.reviewJobPromptCalibrationStatus)
+    if (calStatus) {
+      out.jobPromptCalibrationStatus = calStatus
+    }
+    if (Array.isArray(item.reviewJobPromptKeywords) && item.reviewJobPromptKeywords.length > 0) {
+      out.jobPromptKeywords = item.reviewJobPromptKeywords.map((k) => String(k))
+    }
+    const rawPlatKws = asObj(item.reviewJobPromptPlatformKeywords)
+    if (rawPlatKws) {
+      const platForFilter =
+        platform === 'liepin' || platform === 'boss' || platform === 'zhilian' || platform === '51job'
+          ? platform
+          : undefined
+      const projectedKws = projectPlatformKeywordsForOutput(
+        rawPlatKws as PlatformKeywordsMap,
+        platForFilter
+      )
+      if (projectedKws !== undefined) {
+        out.platformKeywords = projectedKws
+      }
+    }
   }
   return out
 }
@@ -3268,6 +3511,22 @@ export function projectRecruitingJobsOutput(
       if (!jId) promptByTitleOnly.set(titleKey, prompt)
       if (!promptByTitleAny.has(titleKey)) promptByTitleAny.set(titleKey, prompt)
     }
+    const recVersion =
+      typeof rec.version === 'number' && Number.isFinite(rec.version)
+        ? Math.trunc(rec.version)
+        : undefined
+    const recStatus = readNonEmptyStringValue(rec.calibrationStatus)
+    const rawRecPlatformKeywords = asObj(rec.platformKeywords) as PlatformKeywordsMap | null
+    const targetPlatForJobs =
+      fallbackPlatform === 'liepin' ||
+      fallbackPlatform === 'boss' ||
+      fallbackPlatform === 'zhilian' ||
+      fallbackPlatform === '51job'
+        ? fallbackPlatform
+        : undefined
+    const recProjectedKeywords = rawRecPlatformKeywords
+      ? projectPlatformKeywordsForOutput(rawRecPlatformKeywords, targetPlatForJobs)
+      : undefined
     configuredJobPrompts.push({
       ...(readNonEmptyStringValue(rec.jobKey) ? { jobKey: readNonEmptyStringValue(rec.jobKey)! } : {}),
       ...(readNonEmptyStringValue(rec.platform)
@@ -3276,6 +3535,9 @@ export function projectRecruitingJobsOutput(
       jobId: jId,
       ...(jTitle ? { jobTitle: jTitle } : {}),
       prompt,
+      ...(recVersion !== undefined ? { version: recVersion } : {}),
+      ...(recStatus ? { calibrationStatus: recStatus } : {}),
+      ...(recProjectedKeywords !== undefined ? { platformKeywords: recProjectedKeywords } : {}),
       ...(readNonEmptyStringValue(rec.updatedAt)
         ? { updatedAt: readNonEmptyStringValue(rec.updatedAt)! }
         : {})
@@ -4106,6 +4368,12 @@ export function projectRecruitingSourcingOutput(
     if (dataObj.jobPrompt !== undefined && dataObj.jobPrompt !== null) {
       projectedData.jobPrompt = toLosslessJson(dataObj.jobPrompt)
     }
+    if (
+      dataObj.calibrationKeywordNotice !== undefined &&
+      dataObj.calibrationKeywordNotice !== null
+    ) {
+      projectedData.calibrationKeywordNotice = toLosslessJson(dataObj.calibrationKeywordNotice)
+    }
     if (typeof dataObj.searchTip === 'string' && dataObj.searchTip.trim()) {
       projectedData.searchTip = dataObj.searchTip.trim()
     }
@@ -4366,14 +4634,26 @@ export function buildRecruitingDshToolSpecs(
       if (typeof dataObj.searchTip === 'string' && dataObj.searchTip.trim()) {
         blocks.push(`【搜索优化提示】${dataObj.searchTip.trim()}`)
       }
+      const kwNoticeObj = asObj(dataObj.calibrationKeywordNotice)
+      if (kwNoticeObj && typeof kwNoticeObj.messageZh === 'string' && kwNoticeObj.messageZh.trim()) {
+        blocks.push(`【校准台词表提示】${kwNoticeObj.messageZh.trim()}`)
+      }
     }
 
     if (jp) {
       if (jp.hasPrompt && typeof jp.prompt === 'string' && jp.prompt.trim().length > 0) {
         const title = jp.jobTitle ? String(jp.jobTitle) : String(jp.jobId ?? '')
+        const verPart =
+          typeof jp.version === 'number' && Number.isFinite(jp.version)
+            ? ` · v${Math.trunc(jp.version)}`
+            : ''
+        const statusPart =
+          typeof jp.calibrationStatus === 'string' && jp.calibrationStatus.trim()
+            ? ` · ${calibrationStatusCn(jp.calibrationStatus)}`
+            : ''
         blocks.push(
           [
-            `【当前岗位提示词 · ${title}】`,
+            `【当前岗位提示词 · ${title}${verPart}${statusPart}】`,
             jp.prompt,
             '（请在本次寻人与初筛中优先遵循上述岗位提示词，同时严守不编造证据、不静默推知遇、不反向写 Cookie 红线。）'
           ].join('\n')
@@ -5229,22 +5509,60 @@ export function buildRecruitingDshToolSpecs(
             ? (obj.items as Array<Record<string, unknown>>)
             : []
 
+          const formatRecordKeywordsLine = (rec: Record<string, unknown>): string | null => {
+            const pk = asObj(rec.platformKeywords)
+            if (!pk) return null
+            const parts: string[] = []
+            for (const plat of ['liepin', 'boss', 'zhilian', '51job'] as const) {
+              const arr = pk[plat]
+              if (Array.isArray(arr) && arr.length > 0) {
+                const label = PLATFORM_DISPLAY_LABELS[plat]
+                if (plat === 'zhilian' && Array.isArray(rec.zhilianSearchKeywords) && rec.zhilianSearchKeywords.length > 0) {
+                  parts.push(`${label}（单短词展开）：${rec.zhilianSearchKeywords.map(String).join('、')}`)
+                } else {
+                  parts.push(`${label}：${arr.map(String).join('、')}`)
+                }
+              }
+            }
+            return parts.length > 0 ? `平台检索关键词：${parts.join(' | ')}` : null
+          }
+
+          const formatMetaSuffix = (rec: Record<string, unknown>): string => {
+            const ver =
+              typeof rec.version === 'number' && Number.isFinite(rec.version)
+                ? `v${Math.trunc(rec.version)}`
+                : ''
+            const st =
+              typeof rec.calibrationStatus === 'string' && rec.calibrationStatus
+                ? calibrationStatusCn(rec.calibrationStatus)
+                : ''
+            const parts = [st, ver].filter(Boolean)
+            return parts.length > 0 ? ` [${parts.join(' · ')}]` : ''
+          }
+
           const lines: string[] = []
           if (matched) {
             const idPart = matched.jobId ? ` (jobId: ${String(matched.jobId)})` : ''
-            lines.push(`【命中岗位提示词 · ${String(matched.jobTitle ?? '')}${idPart}】`)
+            lines.push(
+              `【命中岗位提示词 · ${String(matched.jobTitle ?? '')}${idPart}${formatMetaSuffix(matched)}】`
+            )
+            const kwLine = formatRecordKeywordsLine(matched)
+            if (kwLine) lines.push(kwLine)
             lines.push(String(matched.prompt ?? ''))
           } else if (items.length > 0 && !obj.hasPrompt) {
             lines.push('当前查询岗位尚未配置「岗位提示词」，已配置的其他岗位提示词如下：')
             for (const item of items) {
               const idPart = item.jobId ? ` (jobId: ${String(item.jobId)})` : ''
-              lines.push(`- ${String(item.jobTitle ?? '')}${idPart}`)
+              lines.push(`- ${String(item.jobTitle ?? '')}${idPart}${formatMetaSuffix(item)}`)
             }
           } else if (items.length > 0) {
             lines.push(`【已配置岗位提示词（共 ${items.length} 个岗位）】`)
             for (const item of items) {
               const idPart = item.jobId ? ` (jobId: ${String(item.jobId)})` : ''
-              lines.push(`- ${String(item.jobTitle ?? '')}${idPart}：\n${String(item.prompt ?? '')}`)
+              const kwLine = formatRecordKeywordsLine(item)
+              lines.push(
+                `- ${String(item.jobTitle ?? '')}${idPart}${formatMetaSuffix(item)}：\n${kwLine ? `${kwLine}\n` : ''}${String(item.prompt ?? '')}`
+              )
             }
           } else {
             lines.push('当前尚未配置任何「岗位提示词」。')
@@ -5264,9 +5582,16 @@ export function buildRecruitingDshToolSpecs(
         if (!parsed.success) {
           throw new ToolArgsErrorCtor(parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`))
         }
+        const execSessionId = extractSessionIdFromExec(exec)
+        const callerBotHandle = extractCallerBotHandleFromExec(exec)
         const res = (await host.toolRegistry.invokeTool(
           'recruit_job_prompt_get',
-          parsed.data as Record<string, unknown>
+          parsed.data as Record<string, unknown>,
+          {
+            ...(execSessionId ? { sessionId: execSessionId } : {}),
+            ...(callerBotHandle ? { callerBotHandle } : {}),
+            signal: exec.signal
+          }
         )) as JobPromptGetToolResult
         return formatLosslessJobPromptGetResult(res)
       },
@@ -11958,7 +12283,11 @@ export async function apply(
         if (eventType === 'turn/start') {
           const turnKey = sessionId ?? '__default__'
           activeSessionTurns.add(turnKey)
-          if (sessionId) activeTurnSessionId = sessionId
+          if (sessionId) {
+            activeTurnSessionId = sessionId
+            // Item #510: refresh pre-search Calibration Studio truth section on turn/start (no-op if unchanged)
+            scopedPromptRefreshers.get(sessionId)?.()
+          }
           host.captureBatchStore.beginTurn(turnKey, turnId)
           clearTurnFallbackTimer()
           // Multi-account surgical locking: NEVER blind-lock all 4 platforms on turn/start.
@@ -12402,6 +12731,7 @@ export async function apply(
       const resolveAgentPromptState = (): {
         policyText: string
         scheduledSopText: string | null
+        calibrationTruthText: string | null
       } => {
         const isDispatcher = domainResolver.isDispatcherSession(sessionId)
         const isDingTalkHmSession =
@@ -12415,19 +12745,24 @@ export async function apply(
           (binding?.platform === 'liepin' ||
             botHandle === 'liepin' ||
             botHandle.startsWith('liepin-'))
+        const isBeisenSpecialist = !isDispatcher && botHandle === 'beisen'
         const disabledPlatforms = host.configStore.getDisabledPlatformsSync()
         let boundAccountScopePrompt: string | null = null
-        if (binding && binding.accountId !== DEFAULT_ACCOUNT_SLOT_ID) {
+        let boundAccountDisplayName: string | null = null
+        if (binding) {
           const st = host.coordinator.getStatus(binding.platform, binding.accountId)
           const slot = host.coordinator
             .getPlatformAccountSlots(binding.platform)
             .find((s) => s.accountId === binding.accountId)
-          boundAccountScopePrompt = buildAccountScopePersonaBlock({
-            platform: binding.platform,
-            accountId: binding.accountId,
-            displayName: st.accountName?.trim() || slot?.label || binding.accountId,
-            handle: binding.handle
-          })
+          boundAccountDisplayName = st.accountName?.trim() || slot?.label || binding.accountId
+          if (binding.accountId !== DEFAULT_ACCOUNT_SLOT_ID) {
+            boundAccountScopePrompt = buildAccountScopePersonaBlock({
+              platform: binding.platform,
+              accountId: binding.accountId,
+              displayName: boundAccountDisplayName,
+              handle: binding.handle
+            })
+          }
         }
         const policyText = buildRecruitingSystemPrompt(currentMode, {
           isDispatcher,
@@ -12441,11 +12776,61 @@ export async function apply(
           !isDingTalkHmSession && !isLiepinSpecialist
             ? buildRecruitingScheduledRoundSopV3({ disabledPlatforms })
             : null
-        return { policyText, scheduledSopText }
+
+        // Item #510: Pre-search Calibration Studio Single-Source-of-Truth injection
+        // Strictly scoped to internal recruiting bots (`@zp`/`@boss*`/`@zhilian*`/`@liepin*`/`@job51*`).
+        // Strictly 0 bytes for `@xs`, `[DINGTALK_HM_SESSION]`, and `@beisen`.
+        let calibrationTruthText: string | null = null
+        if (!isDingTalkHmSession && !isBeisenSpecialist) {
+          let truthPlatform: JobPromptPlatform | null = null
+          if (isDispatcher) {
+            truthPlatform = 'all'
+          } else if (binding?.platform) {
+            truthPlatform = binding.platform
+          } else if (botHandle === 'boss' || botHandle.startsWith('boss-')) {
+            truthPlatform = 'boss'
+          } else if (botHandle === 'zhilian' || botHandle.startsWith('zhilian-')) {
+            truthPlatform = 'zhilian'
+          } else if (botHandle === 'liepin' || botHandle.startsWith('liepin-')) {
+            truthPlatform = 'liepin'
+          } else if (botHandle === 'job51' || botHandle.startsWith('job51-')) {
+            truthPlatform = '51job'
+          }
+          if (truthPlatform !== null) {
+            const multiAccountPlatforms = new Set<PlatformId>()
+            for (const p of ['liepin', 'boss', 'zhilian', '51job'] as const) {
+              if (host.coordinator.getPlatformAccountSlots(p).length > 1) {
+                multiAccountPlatforms.add(p)
+              }
+            }
+            const targetAccountId =
+              truthPlatform === 'all' ? undefined : (binding?.accountId ?? DEFAULT_ACCOUNT_SLOT_ID)
+            const activeEntries = host.jobPromptStore.listResolvedActivePromptsSync({
+              platform: truthPlatform,
+              accountId: targetAccountId,
+              disabledPlatforms,
+              multiAccountPlatforms
+            })
+            calibrationTruthText = buildCalibrationTruthSection({
+              entries: activeEntries,
+              targetPlatform: truthPlatform,
+              disabledPlatforms,
+              accountLabel:
+                truthPlatform !== 'all' &&
+                targetAccountId &&
+                targetAccountId !== DEFAULT_ACCOUNT_SLOT_ID
+                  ? boundAccountDisplayName ?? targetAccountId
+                  : null
+            })
+          }
+        }
+
+        return { policyText, scheduledSopText, calibrationTruthText }
       }
       const initialState = resolveAgentPromptState()
       let currentPolicyText = initialState.policyText
       let currentScheduledSopText = initialState.scheduledSopText
+      let currentCalibrationTruthText = initialState.calibrationTruthText
       let disposePolicySection = promptSvc.section({
         name: 'recruiting:policy',
         order: 100,
@@ -12458,6 +12843,15 @@ export async function apply(
               name: RECRUITING_SCHEDULED_SOP_SECTION_NAME,
               order: RECRUITING_SCHEDULED_SOP_SECTION_ORDER,
               text: currentScheduledSopText,
+              interpolate: false
+            })
+          : null
+      let disposeCalibrationTruthSection: (() => void) | null =
+        currentCalibrationTruthText !== null
+          ? promptSvc.section({
+              name: RECRUITING_CALIBRATION_TRUTH_SECTION_NAME,
+              order: RECRUITING_CALIBRATION_TRUTH_SECTION_ORDER,
+              text: currentCalibrationTruthText,
               interpolate: false
             })
           : null
@@ -12486,6 +12880,19 @@ export async function apply(
                 })
               : null
         }
+        if (nextState.calibrationTruthText !== currentCalibrationTruthText) {
+          currentCalibrationTruthText = nextState.calibrationTruthText
+          disposeCalibrationTruthSection?.()
+          disposeCalibrationTruthSection =
+            currentCalibrationTruthText !== null
+              ? promptSvc.section({
+                  name: RECRUITING_CALIBRATION_TRUTH_SECTION_NAME,
+                  order: RECRUITING_CALIBRATION_TRUTH_SECTION_ORDER,
+                  text: currentCalibrationTruthText,
+                  interpolate: false
+                })
+              : null
+        }
       }
       const unsubConfig = host.configStore.onConfigChange((nextCfg) => {
         const nextDisabledKey = normalizeDisabledPlatforms(nextCfg.disabledPlatforms).join(',')
@@ -12499,10 +12906,15 @@ export async function apply(
         currentDisabledKey = nextDisabledKey
         refreshSection()
       })
+      const unsubJobPrompts = host.jobPromptStore.onChange(() => {
+        refreshSection()
+      })
       scopedPromptRefreshers.set(sessionId, refreshSection)
       perAgentDisposers.set(sessionId, () => {
         scopedPromptRefreshers.delete(sessionId)
+        unsubJobPrompts()
         unsubConfig()
+        disposeCalibrationTruthSection?.()
         disposeScheduledSopSection?.()
         disposePolicySection()
       })

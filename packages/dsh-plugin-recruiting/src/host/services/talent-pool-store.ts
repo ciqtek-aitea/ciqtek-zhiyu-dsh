@@ -4695,6 +4695,16 @@ export class TalentPoolStore {
         jobKey: round.jobContext.key,
         jobTitle: round.jobContext.title,
         ...(round.jobContext.requirements ? { jobRequirements: round.jobContext.requirements } : {}),
+        ...(round.jobContext.jobPromptKey ? { jobPromptKey: round.jobContext.jobPromptKey } : {}),
+        ...(typeof round.jobContext.jobPromptVersion === 'number'
+          ? { jobPromptVersion: round.jobContext.jobPromptVersion }
+          : {}),
+        ...(round.jobContext.jobPromptUpdatedAt
+          ? { jobPromptUpdatedAt: round.jobContext.jobPromptUpdatedAt }
+          : {}),
+        ...(round.jobContext.jobPromptCalibrationStatus
+          ? { jobPromptCalibrationStatus: round.jobContext.jobPromptCalibrationStatus }
+          : {}),
         decision: candidate.decision,
         score: candidate.score,
         summary: candidate.summary,

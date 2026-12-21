@@ -3,6 +3,7 @@ import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import type {
   BossPaidSearchPolicyInfo,
+  CalibrationKeywordNotice,
   CrossJobBacklogNotice,
   PlatformId
 } from '../../shared/types.js'
@@ -99,6 +100,7 @@ export interface CompactSourcingProjectionResult {
   pagination: Record<string, unknown>
   artifactPath?: string
   jobPrompt?: unknown
+  calibrationKeywordNotice?: CalibrationKeywordNotice
   searchTip?: string
   keywordOptimization?: unknown
   sortMode?: string
@@ -1269,6 +1271,12 @@ export async function projectCompactSourcingOutput(params: {
     ...(foundTotal !== null ? { foundTotal } : {}),
     ...(artifactPath ? { artifactPath } : {}),
     ...(rawData.jobPrompt !== undefined ? { jobPrompt: rawData.jobPrompt } : {}),
+    ...(rawData.calibrationKeywordNotice !== undefined
+      ? {
+          calibrationKeywordNotice:
+            rawData.calibrationKeywordNotice as CalibrationKeywordNotice
+        }
+      : {}),
     ...(typeof rawData.searchTip === 'string' ? { searchTip: rawData.searchTip } : {}),
     ...(rawData.keywordOptimization !== undefined
       ? { keywordOptimization: rawData.keywordOptimization }

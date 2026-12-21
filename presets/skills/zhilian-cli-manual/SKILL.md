@@ -16,7 +16,7 @@ description: 智联招聘（zhilian）27 原生工具与 recruit-zhilian CLI 精
    - 若返回掉线/未登录/风控 → **0 重试立即停止**，汇报总控引导 HR 在 **Bots 左下角「智联」** 重新扫码登录。
 2. **定位职位与主画像**：
    - `recruit_channel_jobs({ platform: "zhilian", states: "RELEASED" })` → 获取真实 `jobNumber`（即 `jobId`）与自动附带的 `jobPrompt`。
-   - 同时调用 `recruit_job_prompt_get({ jobTitle: "<岗位名>", platform: "zhilian" })` → 获取「统一主画像 + 智联极简检索关键词」，与本轮派单补充要求合并作为唯一评审口径。
+   - 同时优先核对引擎搜前自动注入的校准台真源快照或调用 `recruit_job_prompt_get({ jobTitle: "<岗位名>", platform: "zhilian" })` → 获取「统一主画像 + 智联极简检索单短词表」；**以校准台最新界定与 `platformKeywords.zhilian` 为唯一口径真源**（自动覆盖定时任务或历史对话中的旧初筛要求与旧词表，仅校准台为空时回退任务文案；本轮人工临时补充要求仅作增量叠合）。
 3. **查额度（涉及付费搜索或打招呼前）**：`recruit_channel_quota({ platform: "zhilian" })`
    - **区分两个独立额度池**：推荐开聊（`talent`）与搜索开聊（`searchChat` / `freelyChat`）独立核算，不可混用。
 4. **找人（三路并集零遗漏：推荐池 + 搜索「匹配优先」+ 搜索「综合排序」，纯按一轮一轮推进）**：

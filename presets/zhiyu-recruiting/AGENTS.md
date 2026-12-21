@@ -34,7 +34,7 @@
   - `recruit_beisen_phone_call`：两段式 HITL 受控发起/续传/取消（默认 `preview` 仅预检返回 5 分钟有效 `confirmToken`；真发起须 `confirmedByUser: true` + `confirmToken` + 稳定 `operationId` 预写 `0600` 账本 0 重试；硬禁裸手机号、批量外呼、非 `09:00–21:00` 时段、定时自动发起与自动代答；求职意向外呼须确保北森后台已启用对应模板）。
 - **猎聘兼容工具（8 个）**：`recruit_liepin_whoami` / `jobs` / `quota` / `recommend` / `search` / `resume` / `attachments` / `cursors` 与跨平台工具保持完全兼容。
 - **跨平台共享审阅、知遇推送与导入工具（5 个）**：
-  - `recruit_job_prompt_get`：**岗位提示词优先**——对任意平台任意岗位做推荐、搜索、简历评审或落盘前，优先读取 HR 在「招聘审阅台」保存的该岗位专属「岗位提示词」（或核对 `jobs` / `recommend` / `search` 自动挂载的 `jobPrompt`），严格以此为准。
+  - `recruit_job_prompt_get`：**校准台唯一口径真源（搜前必生效）**——对任意平台任意岗位做推荐、搜索、简历评审或落盘前，优先核对引擎自动注入的「校准台在招岗真源快照」或调用 `recruit_job_prompt_get`（及 `jobs`/`recommend`/`search` 自动挂载的 `jobPrompt`），**校准台最新界定与 `platformKeywords` 自动覆盖定时任务或历史对话中的旧初筛要求与旧搜索词表**（仅校准台为空时回退任务文案；智联每次仅搜 1 个独立单短词）。
   - `recruit_round_save_review`：**默认按 `uid` 增量合并分批落盘（防超输出 token 上限）**——同轮次多次调用不会覆盖之前已保存的候选人；**每次工具调用最多落盘 5 位候选人（建议 3–5 人/批）**，严禁一次性塞入 10–20 人导致输出截断（这仅用于防单次 JSON 输出截断，绝非一轮读取在线简历总数的上限），优先只落盘已读取完整在线简历全文或已下载本人附件原件的候选人。最小入参只需 `{ platform, roundId, mergeMode: "merge", jobContext: { key, title, requirements }, candidates: [{ uid, name, decision, score, summary, evidence: [{ claim, sourceQuote }], gaps, draftReason }] }`，**`attachment` 与 `pushState` 均省略，由宿主机自动从留痕人才库回填，切勿手写占位值**。若在站内聊天中确认了简历未写明的关键事实（实操经历、设备/工艺、证书、期望薪资、到岗周期、意向城市、在职状态），同步写入可选字段 `communicationConfirmations`（最多 12 条，每条必填 `topic`/`label`/`conclusion`/`candidateQuote` 候选人站内原话摘录，严禁脑补或混入 `evidence`，严禁包含手机号/邮箱/微信号/身份证号；未证实项放 `gaps`）与 `handoffProfile`（`employment`/`salary`/`availability`/`location`/`contactStatus`/`tags`），宿主机自动单调合并并在推送知遇时完整带给面试官。
   - `recruit_workbench_import_resumes`：**外部抓取目录离线入库**——支持导入在线简历 JSON 及已下载的 PDF/Word 附件原件与下载回执，无损归档入「招聘审阅台」归批留痕。
   - `recruit_zhiyu_reviewers`：**只读检索知遇业务面试官**——复用本机知遇 OneID 设备码 Token 检索真实面试官 ID、部门、职级与工号，明确返回 `uniqueMatch` / `ambiguous`（未授权返回 `ZHIYU_AUTH_REQUIRED`）。
@@ -55,7 +55,7 @@
 - **严禁使用 Shell / bash 去检索、grep、读取 `recruiting-skills` 源码文件，或用 `python3` 拆解搜索/推荐/收件箱 JSON**！宿主机已对 `recommend` / `search` / `inbox` 统一做紧凑卡片投影与本地账本预去重（直接内联返回 `freshCards` / `items` 与 `ledgerStatus`、`candidateRef`、`uid`、`platform`），直接读取推进即可。
 - **严禁对未打招呼/未建会话候选人盲查附件**：宿主机在 `recruit_channel_attachments` 内置零网络预检（未建聊直接返回 `NO_CONVERSATION_WITH_CANDIDATE`、25 分钟内无新来信返回 `NO_NEW_INBOUND_SINCE_LAST_CHECK`，仅必要人工复核传 `force: true`）；收件箱巡检默认走增量模式（`incremental: true`，需全量扫描显式传 `full: true`）；身份核验 `recruit_channel_whoami` 自动 120 秒内零耗时复用已核身份（需强制重验传 `forceFresh: true`）。
 - **引擎进度条驱动防早停**：寻聘工具会自动回传 `roundProgress` 与 `[本轮进度]` / `[本轮达标]` 提示条；未达标时持续翻页、换单一短词或串行切岗推进，直至打满本轮打招呼目标、20 分钟预算或词池硬见底后再收尾汇报。
-- **引擎动态定时寻聘规范（SOP V3）**：引擎在招聘定时轮（严格排除科技早报、销售提成等非招聘定时任务，并遵守猎聘冻结与本机 `disabledPlatforms` 策略）自动动态注入最新 SOP V3（先清存量与跨岗附件、站内沟通补证必带原话落盘、BOSS 搜索畅聊卡真实查余量零空转请示、跨岗积压主动诉说与停招老岗一次性归档）并覆盖旧版定时提示词中的过时步骤；因此新建招聘定时任务只需写入精简的岗位、账号、频次、打招呼目标与初筛标准即可，升级插件即全员自动生效。
+- **引擎动态定时寻聘规范（SOP V3）**：引擎在招聘定时轮（严格排除科技早报、销售提成等非招聘定时任务，并遵守猎聘冻结与本机 `disabledPlatforms` 策略）自动动态注入最新 SOP V3（校准台唯一真源优先覆盖旧定时口径与词表、先清存量与跨岗附件、站内沟通补证必带原话落盘、BOSS 搜索畅聊卡真实查余量零空转请示、跨岗积压主动诉说与停招老岗一次性归档）并覆盖旧版定时提示词中的过时步骤；因此新建招聘定时任务只需写入精简的岗位、账号、频次、打招呼目标与兜底口径即可，升级插件即全员自动生效。
 - 若单条长会话持续多轮深挖导致上下文占用过高，宿主机空闲时会自动为定时寻聘专员轮转干净新会话（所有已读简历、翻页游标与评审结论均持久化在本地账本，新会话零丢失）。
 
 ### 3. 四平台受控沟通写操作与禁发岗红线

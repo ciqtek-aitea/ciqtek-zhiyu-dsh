@@ -380,7 +380,11 @@ export const jobContextSchema = z.object({
   key: z.string().min(1),
   title: z.string().min(1),
   requirements: z.string().optional(),
-  recruitmentType: z.enum(['social', 'campus', 'unknown']).optional()
+  recruitmentType: z.enum(['social', 'campus', 'unknown']).optional(),
+  jobPromptKey: z.string().min(1).max(200).optional(),
+  jobPromptVersion: z.number().int().min(1).optional(),
+  jobPromptUpdatedAt: z.string().min(1).optional(),
+  jobPromptCalibrationStatus: z.enum(['draft', 'calibrating', 'calibrated']).optional()
 })
 
 export const reviewRoundFileSchema = z.object({

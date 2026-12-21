@@ -7,9 +7,11 @@ import {
   isVisibleInCalibrationWorkbench
 } from '../shared/calibration-semantics.js'
 import {
+  PLATFORM_DISPLAY_LABELS,
   PLATFORM_DISABLED_ON_DEVICE_CODE,
   formatPlatformDisabledMessage
 } from '../shared/channels.js'
+import { expandZhilianKeywordsForRead } from '../shared/zhilian-keywords.js'
 import {
   MAX_COMMUNICATION_CONFIRMATIONS,
   sanitizeCandidateHandoffProfile,
@@ -34,14 +36,17 @@ import {
   type AutoPushAttemptResult,
   type BossPaidSearchPolicyInfo,
   type BossSearchChatSummary,
+  type CalibrationKeywordNotice,
   type CandidateDecision,
   type CandidateFollowUpHandle,
   type ChannelAccountSlotStatusView,
   type CrossJobBacklogNotice,
+  type JobPromptPlatform,
   type JobPromptRecord,
   type LiepinOnlineExportFormat,
   type NeverReconciledSlotSummary,
   type PlatformId,
+  type PlatformKeywordsMap,
   type ReviewCandidate,
   type ReviewRoundFile,
   type TalentPoolCandidateDetail
@@ -121,6 +126,7 @@ import {
   type RoundProgressSnapshot
 } from './services/round-progress-tracker.js'
 import {
+  assembleJobPromptForPlatform,
   extractLiveJobMetadata,
   extractLivePlatformJobs,
   JobPromptStore
@@ -128,6 +134,7 @@ import {
 import {
   buildOutboundMessagePolicyBlockedCliResult,
   loadOptionalZhilianJobRoleKeyMap,
+  sanitizeZhilianSearchKeyword,
   type CliExecutionResult,
   type NodeCliRunner
 } from './services/node-cli-runner.js'
@@ -709,11 +716,22 @@ export const channelSearchInputSchema = z
     schemaOnly: z.boolean().optional()
   })
   .refine(
-    (val) =>
-      val.schemaOnly === true ||
-      (typeof val.jobId === 'string' && val.jobId.trim().length > 0),
+    (val) => {
+      if (val.schemaOnly === true) return true
+      if (typeof val.jobId === 'string' && val.jobId.trim().length > 0) return true
+      const rawInp = val.input
+      if (rawInp && typeof rawInp === 'object' && !Array.isArray(rawInp)) {
+        const obj = rawInp as Record<string, unknown>
+        for (const key of ['jobId', 'jobNumber', 'encryptJobId', 'positionId', 'jobTitle', 'jobName']) {
+          const v = obj[key]
+          if (typeof v === 'string' && v.trim().length > 0) return true
+          if (typeof v === 'number' && Number.isFinite(v)) return true
+        }
+      }
+      return false
+    },
     {
-      message: '非 schemaOnly 模式下必须提供在招职位 jobId / jobNumber',
+      message: '非 schemaOnly 模式下必须提供在招职位 jobId / jobNumber（或在 input 中提供 jobId / jobTitle）',
       path: ['jobId']
     }
   )
@@ -992,6 +1010,8 @@ export interface JobPromptGetToolResult {
   matched: JobPromptRecord | null
   items: JobPromptRecord[]
   count: number
+  effectivePlatform?: JobPromptPlatform
+  resolvedAccountId?: string
 }
 
 export interface SaveReviewToolResult {
@@ -1476,11 +1496,22 @@ async function attachPromptsToPlatformJobsPayload(
       })
       if (resolved.hasPrompt && resolved.matched) {
         configuredMap.set(resolved.matched.jobKey, resolved.matched)
+        const rawPlatKws = resolved.matched.platformKeywords?.[platform]
+        const effectivePlatKws =
+          platform === 'zhilian' && rawPlatKws && rawPlatKws.length > 0
+            ? expandZhilianKeywordsForRead(rawPlatKws).keywords
+            : rawPlatKws ?? []
         out.push({
           ...baseAnnotated,
           reviewJobPrompt: resolved.matched.prompt,
           reviewJobPromptKey: resolved.matched.jobKey,
-          reviewJobPromptUpdatedAt: resolved.matched.updatedAt
+          reviewJobPromptUpdatedAt: resolved.matched.updatedAt,
+          reviewJobPromptVersion: Math.max(1, resolved.matched.version ?? 1),
+          reviewJobPromptCalibrationStatus: resolved.matched.calibrationStatus ?? 'calibrating',
+          ...(effectivePlatKws.length > 0 ? { reviewJobPromptKeywords: effectivePlatKws } : {}),
+          ...(resolved.matched.platformKeywords
+            ? { reviewJobPromptPlatformKeywords: resolved.matched.platformKeywords }
+            : {})
         })
       } else {
         out.push(baseAnnotated)
@@ -1537,25 +1568,85 @@ async function attachPromptsToLiepinJobsPayload(
   return attachPromptsToPlatformJobsPayload('liepin', rawData, jobPromptStore, accountId)
 }
 
+function buildCalibrationKeywordNotice(params: {
+  platform: PlatformId
+  matched: JobPromptRecord
+  usedKeyword: string | null | undefined
+}): CalibrationKeywordNotice | null {
+  const { platform, matched } = params
+  const rawKws = matched.platformKeywords?.[platform]
+  if (!rawKws || rawKws.length === 0) return null
+
+  const effectiveKws =
+    platform === 'zhilian'
+      ? expandZhilianKeywordsForRead(rawKws).keywords
+      : rawKws.map((k) => k.trim()).filter(Boolean)
+  if (effectiveKws.length === 0) return null
+
+  const rawUsed = typeof params.usedKeyword === 'string' ? params.usedKeyword.trim() : ''
+  const normSet = new Set(effectiveKws.map((k) => k.trim().replace(/\s+/g, ' ').toLowerCase()))
+
+  let isMatched = false
+  if (rawUsed) {
+    if (platform === 'zhilian') {
+      const sanitized = sanitizeZhilianSearchKeyword(rawUsed).keyword.trim().toLowerCase()
+      isMatched = Boolean(sanitized && normSet.has(sanitized))
+    } else {
+      const normUsed = rawUsed.replace(/\s+/g, ' ').toLowerCase()
+      isMatched = normSet.has(normUsed)
+    }
+  }
+
+  if (isMatched) return null
+
+  const version = Math.max(1, matched.version ?? 1)
+  const platLabel = PLATFORM_DISPLAY_LABELS[platform]
+  const preview = effectiveKws.slice(0, 10).join('、')
+  const suffix = effectiveKws.length > 10 ? `（等共 ${effectiveKws.length} 词）` : ''
+  const usedLabel = rawUsed || '(未传词)'
+  return {
+    matched: false,
+    usedKeyword: rawUsed || null,
+    jobKey: matched.jobKey,
+    jobTitle: matched.jobTitle,
+    jobPromptVersion: version,
+    configuredKeywords: effectiveKws.slice(0, 15),
+    totalConfiguredCount: effectiveKws.length,
+    messageZh: `当前搜索词「${usedLabel}」未命中校准台「${matched.jobTitle}」(v${version}) 配置的${platLabel}检索词表；建议优先使用校准台推荐词：${preview}${suffix}。如属有意发散拓展，可忽略此提示继续。`
+  }
+}
+
 async function attachPromptToPlatformCandidatePayload(
   platform: PlatformId,
   rawData: unknown,
   jobPromptStore: JobPromptStore,
-  jobId: string,
+  jobId: string | null | undefined,
   extra?: Record<string, unknown>,
-  accountId?: string | null
+  accountId?: string | null,
+  options?: {
+    searchKeyword?: string | null
+  }
 ): Promise<unknown> {
   const normalized = normalizePlatformCandidatePayload(platform, rawData)
   const root = asPlainObject(normalized)
   if (!root) return normalized
 
+  const cleanJobId = typeof jobId === 'string' && jobId.trim().length > 0 ? jobId.trim() : null
   const titleHint = extractJobTitleHint(root, extra)
   const resolved = await jobPromptStore.resolveForJob({
     platform,
-    jobId,
+    jobId: cleanJobId,
     jobTitle: titleHint,
     accountId
   })
+
+  const rawPlatKws = resolved.matched?.platformKeywords?.[platform]
+  const zhilianExpanded =
+    platform === 'zhilian' && rawPlatKws && rawPlatKws.length > 0
+      ? expandZhilianKeywordsForRead(rawPlatKws)
+      : null
+  const scopedPlatformKeywords: PlatformKeywordsMap | undefined =
+    rawPlatKws && rawPlatKws.length > 0 ? { [platform]: [...rawPlatKws] } : undefined
 
   const jobPromptBlock =
     resolved.hasPrompt && resolved.matched
@@ -1566,23 +1657,39 @@ async function attachPromptToPlatformCandidatePayload(
           jobId: resolved.matched.jobId,
           jobTitle: resolved.matched.jobTitle,
           prompt: resolved.matched.prompt,
-          updatedAt: resolved.matched.updatedAt
+          updatedAt: resolved.matched.updatedAt,
+          version: Math.max(1, resolved.matched.version ?? 1),
+          calibrationStatus: resolved.matched.calibrationStatus ?? 'calibrating',
+          ...(scopedPlatformKeywords ? { platformKeywords: scopedPlatformKeywords } : {}),
+          ...(zhilianExpanded?.expandedFromLegacyMultiWord
+            ? { zhilianSearchKeywords: zhilianExpanded.keywords }
+            : {})
         }
       : {
           hasPrompt: false,
           jobKey: null,
           platform,
-          jobId,
+          jobId: cleanJobId,
           jobTitle: titleHint ?? null,
           prompt: null,
           updatedAt: null,
           notice: '当前岗位尚未配置「岗位提示词」，请仅依据岗位要求与简历客观事实进行筛选。'
         }
 
+  const calibrationKeywordNotice =
+    options?.searchKeyword !== undefined && resolved.hasPrompt && resolved.matched
+      ? buildCalibrationKeywordNotice({
+          platform,
+          matched: resolved.matched,
+          usedKeyword: options.searchKeyword
+        })
+      : null
+
   return {
     ...root,
     platform,
-    jobPrompt: jobPromptBlock
+    jobPrompt: jobPromptBlock,
+    ...(calibrationKeywordNotice ? { calibrationKeywordNotice } : {})
   }
 }
 
@@ -2611,6 +2718,17 @@ export function createRecruitingToolRegistry(
     otherOnlineAccounts?: AccountResolverCandidateSummary[]
   }
 
+  const resolveAmbientAccountBinding = () => {
+    const ambient = ambientInvokeToolOptions.getStore()
+    const ambientSessionId = ambient?.sessionId ?? null
+    const callerBot = ambientSessionId
+      ? domainResolver?.resolveBotForSession(ambientSessionId) ?? null
+      : ambient?.callerBotHandle
+        ? { id: '', handle: ambient.callerBotHandle }
+        : null
+    return callerBot ? accountBotService?.getBindingByBotSync(callerBot) ?? null : null
+  }
+
   const resolveToolAccount = async (opts: {
     platform: PlatformId
     account?: string | null
@@ -2636,14 +2754,7 @@ export function createRecruitingToolRegistry(
     }
     const { slots, views } = await buildPlatformSlotViews(opts.platform)
 
-    const ambient = ambientInvokeToolOptions.getStore()
-    const ambientSessionId = ambient?.sessionId ?? null
-    const callerBot = ambientSessionId
-      ? domainResolver?.resolveBotForSession(ambientSessionId) ?? null
-      : ambient?.callerBotHandle
-        ? { id: '', handle: ambient.callerBotHandle }
-        : null
-    const activeBinding = callerBot ? accountBotService?.getBindingByBotSync(callerBot) ?? null : null
+    const activeBinding = resolveAmbientAccountBinding()
 
     if (activeBinding) {
       const boundStatus = coordinator.getStatus(activeBinding.platform, activeBinding.accountId)
@@ -3443,11 +3554,80 @@ export function createRecruitingToolRegistry(
           mergedCandidates = dedupedBatch
         }
 
+        let resolvedReviewAccountId: string | undefined
+        if (input.account) {
+          const resolvedAcc = await resolveToolAccount({
+            platform: input.platform,
+            account: input.account,
+            jobId: input.jobContext.key,
+            jobTitle: input.jobContext.title,
+            isWriteAction: false
+          }).catch(() => null)
+          resolvedReviewAccountId = resolvedAcc?.accountId
+        } else {
+          const activeBinding = resolveAmbientAccountBinding()
+          if (activeBinding && activeBinding.platform === input.platform) {
+            resolvedReviewAccountId = activeBinding.accountId
+          }
+        }
+
+        const resolvedAuditPrompt = await jobPromptStore
+          .resolveForJob({
+            platform: input.platform,
+            accountId: resolvedReviewAccountId,
+            jobId: input.jobContext.key,
+            jobTitle: input.jobContext.title
+          })
+          .catch(() => ({ hasPrompt: false, matched: null }))
+
+        const {
+          jobPromptKey: _ignoredKey,
+          jobPromptVersion: _ignoredVer,
+          jobPromptUpdatedAt: _ignoredAt,
+          jobPromptCalibrationStatus: _ignoredStatus,
+          ...baseJobContext
+        } = input.jobContext
+        void _ignoredKey
+        void _ignoredVer
+        void _ignoredAt
+        void _ignoredStatus
+
+        const auditedJobContext =
+          resolvedAuditPrompt.hasPrompt && resolvedAuditPrompt.matched
+            ? {
+                ...baseJobContext,
+                jobPromptKey: resolvedAuditPrompt.matched.jobKey,
+                jobPromptVersion: Math.max(1, resolvedAuditPrompt.matched.version ?? 1),
+                jobPromptUpdatedAt: resolvedAuditPrompt.matched.updatedAt,
+                jobPromptCalibrationStatus:
+                  resolvedAuditPrompt.matched.calibrationStatus ?? ('calibrating' as const)
+              }
+            : mergeMode !== 'replace' && existingRound?.jobContext
+              ? {
+                  ...baseJobContext,
+                  ...(existingRound.jobContext.jobPromptKey
+                    ? { jobPromptKey: existingRound.jobContext.jobPromptKey }
+                    : {}),
+                  ...(typeof existingRound.jobContext.jobPromptVersion === 'number'
+                    ? { jobPromptVersion: existingRound.jobContext.jobPromptVersion }
+                    : {}),
+                  ...(existingRound.jobContext.jobPromptUpdatedAt
+                    ? { jobPromptUpdatedAt: existingRound.jobContext.jobPromptUpdatedAt }
+                    : {}),
+                  ...(existingRound.jobContext.jobPromptCalibrationStatus
+                    ? {
+                        jobPromptCalibrationStatus:
+                          existingRound.jobContext.jobPromptCalibrationStatus
+                      }
+                    : {})
+                }
+              : baseJobContext
+
         const roundFile: ReviewRoundFile = reviewRoundFileSchema.parse({
           schemaVersion: 1,
           platform: input.platform,
           roundId: input.roundId,
-          jobContext: input.jobContext,
+          jobContext: auditedJobContext,
           updatedAt: new Date().toISOString(),
           candidates: mergedCandidates
         })
@@ -3534,7 +3714,7 @@ export function createRecruitingToolRegistry(
             const invokeOpts = ambientInvokeToolOptions.getStore()
             const prog = roundProgressTracker.recordEvent(
               input.platform,
-              'default',
+              resolvedReviewAccountId ?? 'default',
               invokeOpts?.sessionId ?? 'default',
               { kind: 'review_saved', count: input.candidates.length }
             )
@@ -3557,26 +3737,47 @@ export function createRecruitingToolRegistry(
     readOnly: true,
     inputSchema: jobPromptGetInputSchema,
     execute: async (input) => {
+      const activeBinding = resolveAmbientAccountBinding()
+      let effectivePlatform: JobPromptPlatform | undefined = input.platform
       let resolvedAccountId: string | undefined
-      if (input.account && input.platform && input.platform !== 'all') {
+
+      if (activeBinding) {
+        const targetPlatform: PlatformId =
+          input.platform && input.platform !== 'all' ? input.platform : activeBinding.platform
+        const resolvedAcc = await resolveToolAccount({
+          platform: targetPlatform,
+          account: input.account,
+          jobId: input.jobId,
+          jobTitle: input.jobTitle,
+          isWriteAction: false
+        })
+        effectivePlatform = targetPlatform
+        resolvedAccountId = resolvedAcc.accountId
+      } else if (input.account && input.platform && input.platform !== 'all') {
         const resolvedAcc = await resolveToolAccount({
           platform: input.platform,
           account: input.account,
+          jobId: input.jobId,
+          jobTitle: input.jobTitle,
           isWriteAction: false
         })
         resolvedAccountId = resolvedAcc.accountId
       }
-      const allItems = await jobPromptStore.list(input.platform)
-      const configuredItems = allItems.filter((item) => {
-        if (item.prompt.trim().length === 0) return false
-        if (resolvedAccountId && item.platform !== 'all') {
-          return (item.accountId?.trim() || 'default') === resolvedAccountId
-        }
-        return true
-      })
+
+      const allItems = await jobPromptStore.list(effectivePlatform, resolvedAccountId)
+      const configuredItems = allItems
+        .filter((item) => {
+          if (item.prompt.trim().length === 0) return false
+          if (resolvedAccountId && item.platform !== 'all') {
+            return (item.accountId?.trim() || 'default') === resolvedAccountId
+          }
+          return true
+        })
+        .map((item) => assembleJobPromptForPlatform(item, effectivePlatform))
+
       if (input.jobId || input.jobTitle) {
         const resolved = await jobPromptStore.resolveForJob({
-          platform: input.platform,
+          platform: effectivePlatform,
           jobId: input.jobId,
           jobTitle: input.jobTitle,
           accountId: resolvedAccountId
@@ -3586,7 +3787,9 @@ export function createRecruitingToolRegistry(
           hasPrompt: resolved.hasPrompt,
           matched: resolved.matched,
           items: configuredItems,
-          count: configuredItems.length
+          count: configuredItems.length,
+          ...(effectivePlatform ? { effectivePlatform } : {}),
+          ...(resolvedAccountId ? { resolvedAccountId } : {})
         }
       }
       return {
@@ -3594,7 +3797,9 @@ export function createRecruitingToolRegistry(
         hasPrompt: configuredItems.length > 0,
         matched: null,
         items: configuredItems,
-        count: configuredItems.length
+        count: configuredItems.length,
+        ...(effectivePlatform ? { effectivePlatform } : {}),
+        ...(resolvedAccountId ? { resolvedAccountId } : {})
       }
     }
   }
@@ -3915,10 +4120,14 @@ export function createRecruitingToolRegistry(
     readOnly: true,
     inputSchema: channelSearchInputSchema,
     execute: async (input) => {
+      const effectiveInputJobId =
+        input.jobId?.trim() ||
+        readFirstNonEmptyString(input.input, ['jobId', 'jobNumber', 'encryptJobId', 'positionId']) ||
+        undefined
       const resolved = await resolveToolAccount({
         platform: input.platform,
         account: input.account,
-        jobId: input.jobId,
+        jobId: effectiveInputJobId,
         jobTitle: extractJobTitleHint(input.input),
         isWriteAction: false
       })
@@ -3936,7 +4145,7 @@ export function createRecruitingToolRegistry(
         const policyCheck = await coordinator.inspectBossSlotPaidSearchPolicy(
           resolved.slotKey,
           undefined,
-          input.jobId
+          effectiveInputJobId
         )
         const cachedQuota = coordinator.getStatus(resolved.slotKey).quotaSummary
         const checkedMs = cachedQuota?.checkedAt ? Date.parse(cachedQuota.checkedAt) : Number.NaN
@@ -4084,7 +4293,7 @@ export function createRecruitingToolRegistry(
               accountLabel: displayLabel,
               stage: 'searching',
               label: '正在检索候选人',
-              jobKey: input.jobId ?? null,
+              jobKey: effectiveInputJobId ?? null,
               jobTitle: extractJobTitleHint(input.input),
               sourcingChannel: 'search'
             })
@@ -4095,7 +4304,7 @@ export function createRecruitingToolRegistry(
           resolved,
           () =>
             cliRunner.channelSearch(input.platform, {
-              jobId: input.jobId,
+              jobId: effectiveInputJobId,
               keyword: input.keyword,
               input: input.input,
               limit: input.limit,
@@ -4106,26 +4315,42 @@ export function createRecruitingToolRegistry(
               schemaOnly: input.schemaOnly
             })
         )
-        if (result.ok && result.data && !input.schemaOnly && input.jobId) {
+        const effectiveSearchJobId =
+          effectiveInputJobId ||
+          readFirstNonEmptyString(asPlainObject(result.data), ['jobId', 'jobNumber', 'encryptJobId']) ||
+          ''
+        const effectiveSearchTitle =
+          extractJobTitleHint(input.input) ?? extractJobTitleHint(result.data) ?? null
+        const effectiveSearchKeyword =
+          input.keyword?.trim() ||
+          readFirstNonEmptyString(input.input, ['keyword', 'keywords', 'query', 'q']) ||
+          ''
+        if (
+          result.ok &&
+          result.data &&
+          !input.schemaOnly &&
+          (effectiveSearchJobId || effectiveSearchTitle)
+        ) {
           const enrichedData = await attachPromptToPlatformCandidatePayload(
             input.platform,
             result.data,
             jobPromptStore,
-            input.jobId,
+            effectiveSearchJobId || null,
             input.input,
-            resolved.accountId
+            resolved.accountId,
+            { searchKeyword: effectiveSearchKeyword }
           ).catch(() => result.data)
           const discoveredTitle = extractJobTitleHint(enrichedData) ?? extractJobTitleHint(result.data)
           captureBatchStore?.rememberSourcingChannelsFromPayload(
             input.platform,
             enrichedData,
             'search',
-            { jobKey: input.jobId, jobTitle: discoveredTitle }
+            { jobKey: effectiveSearchJobId || null, jobTitle: discoveredTitle }
           )
           if (discoveredTitle) {
             captureBatchStore?.updateSourcingActivityMetadata({
               platform: input.platform,
-              jobKey: input.jobId,
+              jobKey: effectiveSearchJobId || null,
               jobTitle: discoveredTitle
             })
           }
@@ -4142,7 +4367,7 @@ export function createRecruitingToolRegistry(
             rawData: rawObj,
             workspaceDir: resolved.slot.workspaceDir,
             ledgerIndex,
-            jobId: input.jobId
+            jobId: effectiveSearchJobId || undefined
           })
           const invokeOpts = ambientInvokeToolOptions.getStore()
           const roundProgress = roundProgressTracker.recordEvent(
@@ -4151,7 +4376,7 @@ export function createRecruitingToolRegistry(
             invokeOpts?.sessionId ?? 'default',
             {
               kind: 'sourcing_page',
-              streamKey: `search:${input.jobId ?? ''}:${input.keyword ?? ''}`,
+              streamKey: `search:${effectiveSearchJobId}:${effectiveSearchKeyword}`,
               freshCards: compact.freshCount,
               exhausted: compact.hardExhausted === true
             }

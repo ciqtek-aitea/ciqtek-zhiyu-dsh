@@ -1,7 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto'
+import fsSync from 'node:fs'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import { DEFAULT_ACCOUNT_SLOT_ID, normalizeDisabledPlatforms } from '../../shared/channels.js'
+import { expandZhilianKeywordsForRead } from '../../shared/zhilian-keywords.js'
 import {
   bindFromHistoryInputSchema,
   jobPromptFileSchema,
@@ -110,10 +112,16 @@ export function assembleJobPromptForPlatform(
 ): JobPromptRecord {
   const master = record.prompt
   if (!targetPlatform || targetPlatform === 'all') {
+    const rawZhilianKws = record.platformKeywords?.zhilian
+    const zhilianExpanded =
+      rawZhilianKws && rawZhilianKws.length > 0 ? expandZhilianKeywordsForRead(rawZhilianKws) : null
     return {
       ...record,
       masterPrompt: master,
-      assembledPrompt: master
+      assembledPrompt: master,
+      ...(zhilianExpanded?.expandedFromLegacyMultiWord
+        ? { zhilianSearchKeywords: zhilianExpanded.keywords }
+        : {})
     }
   }
   const kws = record.platformKeywords?.[targetPlatform]
@@ -122,6 +130,22 @@ export function assembleJobPromptForPlatform(
       ...record,
       masterPrompt: master,
       assembledPrompt: master
+    }
+  }
+  if (targetPlatform === 'zhilian') {
+    const expanded = expandZhilianKeywordsForRead(kws)
+    const heading = expanded.expandedFromLegacyMultiWord
+      ? '【智联招聘平台补充检索关键词（单短词队列 · 已按智联规则自动展开，建议在校准台一键清洗保存）】'
+      : '【智联招聘平台补充检索关键词】'
+    const assembled = `${master.trimEnd()}\n\n${heading}\n${expanded.keywords.join('、')}`
+    return {
+      ...record,
+      prompt: assembled,
+      masterPrompt: master,
+      assembledPrompt: assembled,
+      ...(expanded.expandedFromLegacyMultiWord
+        ? { zhilianSearchKeywords: expanded.keywords }
+        : {})
     }
   }
   const assembled = `${master.trimEnd()}\n\n【${platformDisplayLabelCn(targetPlatform)}平台补充检索关键词】\n${kws.join('、')}`
@@ -753,9 +777,70 @@ function platformMatches(
   return recordPlatform === queryPlatform || recordPlatform === 'all'
 }
 
+export interface CalibrationTruthJobEntry {
+  jobKey: string
+  platform: JobPromptPlatform
+  accountId: string | null
+  accountLabel: string | null
+  accountName: string | null
+  jobId: string | null
+  jobTitle: string
+  prompt: string
+  version: number
+  calibrationStatus: JobCalibrationStatus
+  updatedAt: string
+  platformKeywords?: PlatformKeywordsMap
+  zhilianSearchKeywords?: string[]
+  expandedFromLegacyZhilianMultiWord?: boolean
+  activePlatforms: PlatformId[]
+}
+
+export interface ListResolvedActivePromptsSyncOptions {
+  platform?: JobPromptPlatform
+  accountId?: string | null
+  disabledPlatforms?: readonly PlatformId[]
+  multiAccountPlatforms?: ReadonlySet<PlatformId>
+}
+
+function mergeLifecycleStatus(
+  statuses: ReadonlyArray<JobPromptLifecycleStatus | undefined | null>
+): JobPromptLifecycleStatus {
+  if (statuses.some((s) => s === 'active')) return 'active'
+  if (statuses.some((s) => s === 'unknown')) return 'unknown'
+  if (statuses.some((s) => s === 'offline')) return 'offline'
+  return 'unknown'
+}
+
+function pickLatestIsoTimestamp(values: ReadonlyArray<string | null | undefined>): string | null {
+  let bestIso: string | null = null
+  let bestMs = Number.NEGATIVE_INFINITY
+  for (const val of values) {
+    if (!val) continue
+    const ms = Date.parse(val)
+    if (Number.isFinite(ms) && ms > bestMs) {
+      bestMs = ms
+      bestIso = val
+    } else if (!bestIso) {
+      bestIso = val
+    }
+  }
+  return bestIso
+}
+
+function cloneAutoPushConfig(cfg: JobAutoPushConfig): JobAutoPushConfig {
+  return {
+    ...cfg,
+    reviewerIds: [...cfg.reviewerIds],
+    reviewerProfiles: cfg.reviewerProfiles.map((p) => ({ ...p }))
+  }
+}
+
 export class JobPromptStore {
   private readonly configStore: ConfigStore
   private writeQueue: Promise<void> = Promise.resolve()
+  private cachedFile: JobPromptFileData | null = null
+  private cachedMtimeMs = -1
+  private readonly changeListeners = new Set<() => void>()
 
   constructor(options: JobPromptStoreOptions) {
     this.configStore = options.configStore
@@ -763,6 +848,187 @@ export class JobPromptStore {
 
   getFilePath(): string {
     return path.join(this.configStore.getWorkbenchDir(), 'job-prompts.json')
+  }
+
+  onChange(listener: () => void): () => void {
+    this.changeListeners.add(listener)
+    return () => {
+      this.changeListeners.delete(listener)
+    }
+  }
+
+  private emitChange(): void {
+    for (const listener of this.changeListeners) {
+      try {
+        listener()
+      } catch {
+        // Ignore listener errors
+      }
+    }
+  }
+
+  getSnapshotSync(): JobPromptFileData {
+    const filePath = this.getFilePath()
+    try {
+      const stat = fsSync.statSync(filePath)
+      if (this.cachedFile && stat.mtimeMs === this.cachedMtimeMs) {
+        return this.cachedFile
+      }
+      const raw = fsSync.readFileSync(filePath, 'utf8')
+      const parsed = jobPromptFileSchema.safeParse(JSON.parse(raw))
+      if (parsed.success) {
+        this.cachedFile = parsed.data
+        this.cachedMtimeMs = stat.mtimeMs
+        return parsed.data
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+        this.cachedFile = null
+        this.cachedMtimeMs = -1
+      } else if (this.cachedFile) {
+        return this.cachedFile
+      }
+    }
+    return {
+      version: 1,
+      updatedAt: new Date(0).toISOString(),
+      items: [],
+      archivedJobs: [],
+      slotSyncMeta: {}
+    }
+  }
+
+  private isMultiAccountPlatformSync(
+    platform: PlatformId,
+    file: JobPromptFileData,
+    extraMultiAccountPlatforms?: ReadonlySet<PlatformId>
+  ): boolean {
+    if (extraMultiAccountPlatforms?.has(platform)) return true
+    if (
+      file.items.some(
+        (item) =>
+          item.platform === platform &&
+          normalizeJobAccountScope(item.accountId) !== DEFAULT_ACCOUNT_SLOT_ID
+      )
+    ) {
+      return true
+    }
+    if (
+      file.archivedJobs.some(
+        (arch) =>
+          arch.platform === platform &&
+          normalizeJobAccountScope(arch.accountId) !== DEFAULT_ACCOUNT_SLOT_ID
+      )
+    ) {
+      return true
+    }
+    return false
+  }
+
+  private async isMultiAccountPlatform(
+    platform: PlatformId,
+    file: JobPromptFileData
+  ): Promise<boolean> {
+    if (this.isMultiAccountPlatformSync(platform, file)) {
+      return true
+    }
+    const slots = await this.configStore.listPlatformAccountSlots(platform).catch(() => [])
+    return slots.length > 1
+  }
+
+  private hasDistinctRecruitmentTracks(
+    platform: PlatformId,
+    normTitle: string,
+    file: JobPromptFileData
+  ): boolean {
+    if (!normTitle) return false
+    const tracks = new Set<LiveJobRecruitmentType>()
+    for (const arch of file.archivedJobs) {
+      if (arch.platform !== platform) continue
+      if (normalizeJobAccountScope(arch.accountId) !== DEFAULT_ACCOUNT_SLOT_ID) continue
+      if (normalizeJobTitleForMatch(arch.jobTitle) !== normTitle) continue
+      if (arch.recruitmentType && arch.recruitmentType !== 'unknown') {
+        tracks.add(arch.recruitmentType)
+      }
+    }
+    return tracks.size >= 2
+  }
+
+  private async findSingleAccountShadowedLegacyItems(
+    file: JobPromptFileData,
+    masterJobKey: string,
+    normTitle: string
+  ): Promise<JobPromptRecord[]> {
+    if (!normTitle) return []
+    const multiCache = new Map<PlatformId, boolean>()
+    const isMulti = async (plat: PlatformId): Promise<boolean> => {
+      if (multiCache.has(plat)) return multiCache.get(plat)!
+      const val = await this.isMultiAccountPlatform(plat, file)
+      multiCache.set(plat, val)
+      return val
+    }
+
+    const matches: JobPromptRecord[] = []
+    for (const item of file.items) {
+      if (item.jobKey === masterJobKey) continue
+      if (item.platform === 'all') continue
+      if (normalizeJobAccountScope(item.accountId) !== DEFAULT_ACCOUNT_SLOT_ID) continue
+      if (normalizeJobTitleForMatch(item.jobTitle) !== normTitle) continue
+      if (await isMulti(item.platform)) continue
+      if (this.hasDistinctRecruitmentTracks(item.platform, normTitle, file)) continue
+      matches.push(item)
+    }
+    return matches.sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))
+  }
+
+  private ensureLegacyArchivedSnapshots(
+    archivedJobs: readonly ArchivedJobSnapshot[],
+    legacyItems: readonly JobPromptRecord[],
+    nowIso: string
+  ): ArchivedJobSnapshot[] {
+    if (legacyItems.length === 0) return [...archivedJobs]
+    const nextArchived: ArchivedJobSnapshot[] = archivedJobs.map((a) => ({ ...a }))
+    for (const legacy of legacyItems) {
+      if (legacy.platform === 'all') continue
+      const normLegacyTitle = normalizeJobTitleForMatch(legacy.jobTitle)
+      const existingIdx = nextArchived.findIndex(
+        (a) =>
+          a.platform === legacy.platform &&
+          normalizeJobAccountScope(a.accountId) === DEFAULT_ACCOUNT_SLOT_ID &&
+          ((legacy.jobId && a.jobId === legacy.jobId) ||
+            (!legacy.jobId && !a.jobId && normalizeJobTitleForMatch(a.jobTitle) === normLegacyTitle) ||
+            a.jobKey === legacy.jobKey)
+      )
+      if (existingIdx >= 0) {
+        const prev = nextArchived[existingIdx]!
+        nextArchived[existingIdx] = {
+          ...prev,
+          jobId: prev.jobId ?? legacy.jobId,
+          jobStatus:
+            prev.jobStatus === 'active' || legacy.jobStatus === 'active'
+              ? 'active'
+              : prev.jobStatus,
+          lastSeenOnlineAt:
+            pickLatestIsoTimestamp([prev.lastSeenOnlineAt, legacy.lastSeenOnlineAt]) ??
+            prev.lastSeenOnlineAt
+        }
+      } else {
+        const seenAt = legacy.lastSeenOnlineAt ?? legacy.updatedAt ?? nowIso
+        nextArchived.push({
+          jobKey: legacy.jobKey,
+          platform: legacy.platform,
+          jobId: legacy.jobId,
+          jobTitle: legacy.jobTitle,
+          jobStatus: legacy.jobStatus === 'offline' ? 'offline' : 'active',
+          firstSeenAt: seenAt,
+          lastSeenOnlineAt: seenAt,
+          accountId: DEFAULT_ACCOUNT_SLOT_ID,
+          ...(legacy.accountLabel ? { accountLabel: legacy.accountLabel } : {}),
+          ...(legacy.accountName ? { accountName: legacy.accountName } : {})
+        })
+      }
+    }
+    return nextArchived
   }
 
   private runSerialized<T>(task: () => Promise<T>): Promise<T> {
@@ -809,6 +1075,13 @@ export class JobPromptStore {
         : {})
     }
     await atomicWriteJson0600(this.getFilePath(), payload)
+    this.cachedFile = payload
+    try {
+      this.cachedMtimeMs = fsSync.statSync(this.getFilePath()).mtimeMs
+    } catch {
+      this.cachedMtimeMs = -1
+    }
+    this.emitChange()
   }
 
   async list(platform?: JobPromptPlatform, accountId?: string): Promise<JobPromptRecord[]> {
@@ -866,6 +1139,11 @@ export class JobPromptStore {
       const nowIso = new Date().toISOString()
       const existingItem = file.items.find((item) => item.jobKey === jobKey)
       const normTitle = normalizeJobTitleForMatch(validated.jobTitle)
+      const shadowedLegacyItems =
+        validated.platform === 'all' && !validated.jobId
+          ? await this.findSingleAccountShadowedLegacyItems(file, jobKey, normTitle)
+          : []
+      const latestLegacy = shadowedLegacyItems[0] ?? null
       const matchingArchived = file.archivedJobs.find(
         (arch) =>
           arch.jobKey === jobKey ||
@@ -875,12 +1153,18 @@ export class JobPromptStore {
               (!validated.jobId && normalizeJobTitleForMatch(arch.jobTitle) === normTitle)))
       )
 
-      const inheritedStatus: JobPromptLifecycleStatus =
+      const inheritedStatus: JobPromptLifecycleStatus = mergeLifecycleStatus([
         existingItem?.jobStatus && existingItem.jobStatus !== 'unknown'
           ? existingItem.jobStatus
-          : matchingArchived?.jobStatus ?? 'unknown'
-      const inheritedLastSeen =
-        existingItem?.lastSeenOnlineAt ?? matchingArchived?.lastSeenOnlineAt ?? null
+          : undefined,
+        matchingArchived?.jobStatus,
+        ...shadowedLegacyItems.map((x) => x.jobStatus)
+      ])
+      const inheritedLastSeen = pickLatestIsoTimestamp([
+        existingItem?.lastSeenOnlineAt,
+        matchingArchived?.lastSeenOnlineAt,
+        ...shadowedLegacyItems.map((x) => x.lastSeenOnlineAt)
+      ])
       const resolvedAccountId =
         validated.platform === 'all'
           ? null
@@ -900,12 +1184,36 @@ export class JobPromptStore {
             matchingArchived?.accountName ??
             null)
 
+      const inheritedLegacyKeywords = (() => {
+        if (shadowedLegacyItems.length === 0) return existingItem?.platformKeywords
+        const merged: PlatformKeywordsMap = { ...(existingItem?.platformKeywords ?? {}) }
+        // Older legacy items first so newer legacy items win, and existingItem stays highest priority
+        for (const legacy of [...shadowedLegacyItems].reverse()) {
+          if (!legacy.platformKeywords) continue
+          for (const plat of ['liepin', 'boss', 'zhilian', '51job'] as const) {
+            const kws = legacy.platformKeywords[plat]
+            if (kws && kws.length > 0 && !merged[plat]) {
+              merged[plat] = [...kws]
+            }
+          }
+        }
+        return normalizePlatformKeywords(merged)
+      })()
+
       const nextKeywords =
         params.platformKeywords !== undefined
           ? normalizePlatformKeywords(validated.platformKeywords)
-          : existingItem?.platformKeywords
+          : inheritedLegacyKeywords
 
-      const prevVersion = existingItem?.version ?? (existingItem ? 1 : 0)
+      const legacyMaxVersion = shadowedLegacyItems.reduce(
+        (max, item) => Math.max(max, item.version ?? 1),
+        0
+      )
+      const prevVersion = existingItem
+        ? (existingItem.version ?? 1)
+        : legacyMaxVersion > 0
+          ? legacyMaxVersion
+          : 0
       const promptChanged = !existingItem || existingItem.prompt !== validated.prompt
       const keywordsChanged =
         JSON.stringify(existingItem?.platformKeywords ?? null) !==
@@ -916,7 +1224,9 @@ export class JobPromptStore {
         ? contentChanged
           ? prevVersion + 1
           : Math.max(1, prevVersion)
-        : 1
+        : legacyMaxVersion > 0
+          ? legacyMaxVersion + 1
+          : 1
 
       const prevRevisions: JobPromptRevision[] = existingItem?.revisions
         ? [...existingItem.revisions]
@@ -933,7 +1243,25 @@ export class JobPromptStore {
                 createdAt: existingItem.updatedAt
               }
             ]
-          : []
+          : latestLegacy?.revisions && latestLegacy.revisions.length > 0
+            ? latestLegacy.revisions.map((r) => ({
+                ...r,
+                ...(r.platformKeywords ? { platformKeywords: structuredClone(r.platformKeywords) } : {})
+              }))
+            : latestLegacy && latestLegacy.prompt.trim().length > 0
+              ? [
+                  {
+                    version: Math.max(1, latestLegacy.version ?? 1),
+                    prompt: latestLegacy.prompt,
+                    ...(latestLegacy.platformKeywords
+                      ? { platformKeywords: structuredClone(latestLegacy.platformKeywords) }
+                      : {}),
+                    summary: '从单平台历史记录无损升级',
+                    feedbackCount: 0,
+                    createdAt: latestLegacy.updatedAt
+                  }
+                ]
+              : []
 
       let nextRevisions = prevRevisions
       if (contentChanged && validated.prompt.trim().length > 0) {
@@ -943,7 +1271,7 @@ export class JobPromptStore {
           ...(nextKeywords ? { platformKeywords: nextKeywords } : {}),
           summary:
             validated.revisionSummary ||
-            (existingItem ? `更新主画像 v${nextVersion}` : '初始版本 v1'),
+            (existingItem || latestLegacy ? `更新主画像 v${nextVersion}` : '初始版本 v1'),
           feedbackCount: validated.feedbackCount ?? 0,
           createdAt: nowIso
         }
@@ -956,21 +1284,43 @@ export class JobPromptStore {
       const nextCalibrationStatus: JobCalibrationStatus =
         validated.calibrationStatus ??
         existingItem?.calibrationStatus ??
+        latestLegacy?.calibrationStatus ??
         (validated.prompt.trim().length > 0 ? 'calibrating' : 'draft')
 
+      const existingCalibratedAt =
+        existingItem?.calibratedAt ??
+        shadowedLegacyItems.find((x) => Boolean(x.calibratedAt))?.calibratedAt ??
+        null
+      const wasAlreadyCalibrated =
+        existingItem?.calibrationStatus === 'calibrated' ||
+        (!existingItem && latestLegacy?.calibrationStatus === 'calibrated')
       const nextCalibratedAt =
         nextCalibrationStatus === 'calibrated'
-          ? existingItem?.calibrationStatus === 'calibrated' && existingItem.calibratedAt
-            ? existingItem.calibratedAt
+          ? wasAlreadyCalibrated && existingCalibratedAt
+            ? existingCalibratedAt
             : nowIso
-          : existingItem?.calibratedAt ?? null
+          : existingCalibratedAt
 
       const nextHandedOverAt =
         validated.handedOverAt !== undefined
           ? validated.handedOverAt
-          : existingItem?.handedOverAt ?? null
+          : existingItem?.handedOverAt ??
+            shadowedLegacyItems.find((x) => Boolean(x.handedOverAt))?.handedOverAt ??
+            null
 
-      let nextAutoPushConfig: JobAutoPushConfig | null | undefined = existingItem?.autoPushConfig
+      const inheritedAutoPushSource =
+        existingItem?.autoPushConfig !== undefined
+          ? existingItem.autoPushConfig
+          : (() => {
+              const enabledLegacy = shadowedLegacyItems.find((x) => x.autoPushConfig?.enabled)
+              const anyLegacy =
+                enabledLegacy ?? shadowedLegacyItems.find((x) => x.autoPushConfig != null)
+              return anyLegacy?.autoPushConfig
+                ? cloneAutoPushConfig(anyLegacy.autoPushConfig)
+                : undefined
+            })()
+
+      let nextAutoPushConfig: JobAutoPushConfig | null | undefined = inheritedAutoPushSource
       if (params.autoPushConfig === null) {
         nextAutoPushConfig = null
       } else if (validated.autoPushConfig) {
@@ -1025,12 +1375,12 @@ export class JobPromptStore {
         }
 
         const wasEnabled = Boolean(
-          existingItem?.autoPushConfig?.enabled && existingItem.autoPushConfig.enabledAt
+          inheritedAutoPushSource?.enabled && inheritedAutoPushSource.enabledAt
         )
         // Server-stamped watermark: NEVER allow client to backdate `enabledAt`!
         const nextEnabledAt = incomingCfg.enabled
           ? wasEnabled
-            ? existingItem!.autoPushConfig!.enabledAt
+            ? inheritedAutoPushSource!.enabledAt
             : nowIso
           : null
 
@@ -1053,6 +1403,10 @@ export class JobPromptStore {
         }
       }
 
+      const inheritedBoundFrom =
+        existingItem?.boundFrom !== undefined
+          ? existingItem.boundFrom
+          : shadowedLegacyItems.find((x) => x.boundFrom !== undefined)?.boundFrom
       const record: JobPromptRecord = {
         jobKey,
         platform: validated.platform,
@@ -1069,19 +1423,26 @@ export class JobPromptStore {
         calibratedAt: nextCalibratedAt,
         ...(nextHandedOverAt !== null ? { handedOverAt: nextHandedOverAt } : {}),
         ...(nextAutoPushConfig !== undefined ? { autoPushConfig: nextAutoPushConfig } : {}),
-        ...(existingItem?.boundFrom !== undefined ? { boundFrom: existingItem.boundFrom } : {}),
+        ...(inheritedBoundFrom !== undefined ? { boundFrom: inheritedBoundFrom } : {}),
         ...(resolvedAccountId ? { accountId: resolvedAccountId } : {}),
         ...(resolvedAccountLabel ? { accountLabel: resolvedAccountLabel } : {}),
         ...(resolvedAccountName ? { accountName: resolvedAccountName } : {})
       }
 
-      const nextItems = file.items.filter((item) => item.jobKey !== jobKey)
+      const retiredLegacyKeys = new Set(shadowedLegacyItems.map((item) => item.jobKey))
+      const nextArchivedJobs =
+        shadowedLegacyItems.length > 0
+          ? this.ensureLegacyArchivedSnapshots(file.archivedJobs, shadowedLegacyItems, nowIso)
+          : file.archivedJobs
+      const nextItems = file.items.filter(
+        (item) => item.jobKey !== jobKey && !retiredLegacyKeys.has(item.jobKey)
+      )
       nextItems.unshift(record)
       await this.writeFile({
         version: 1,
         updatedAt: nowIso,
         items: nextItems,
-        archivedJobs: file.archivedJobs,
+        archivedJobs: nextArchivedJobs,
         slotSyncMeta: file.slotSyncMeta
       })
       return record
@@ -1427,19 +1788,25 @@ export class JobPromptStore {
   /**
    * Resolves the best matching saved job prompt with strict per-account isolation (Plan A):
    * 1. Exact `(platform, accountId, jobId)` -> fallback `('all', jobId)`
+   *    (On single-account platforms, if an older legacy `platform:jobId` coexists with a strictly
+   *    newer `all:title:*` master record for the same job title, the newer master wins while
+   *    preserving unoverridden `autoPushConfig`.)
    * 2. Exact `(platform, accountId, normalizedJobTitle)` -> fallback `('all', normalizedJobTitle)`
+   *    (With `archivedJobs` `jobId -> jobTitle` bridge for title-only master prompts when `jobTitle`
+   *    was omitted after legacy retirement; NEVER cross-matches another concrete `jobId`!)
    * NEVER cross-reads another concrete account's JD on the same platform!
    */
   async resolveForJob(query: ResolveJobPromptQuery): Promise<JobPromptResolveResult> {
     const cleanId = (query.jobId ?? '').trim()
-    const normTitle = normalizeJobTitleForMatch(query.jobTitle)
-    if (!cleanId && !normTitle) {
+    const explicitNormTitle = normalizeJobTitleForMatch(query.jobTitle)
+    if (!cleanId && !explicitNormTitle) {
       return { hasPrompt: false, matched: null }
     }
 
     const platform = query.platform
     const targetAccScope = normalizeJobAccountScope(query.accountId)
-    const items = await this.list()
+    const file = await this.readFile()
+    const items = [...file.items].sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))
 
     const pickValid = (candidate: JobPromptRecord | undefined): JobPromptResolveResult | null => {
       if (!candidate) return null
@@ -1452,12 +1819,57 @@ export class JobPromptStore {
     const matchesPlatformAccount = (item: JobPromptRecord): boolean =>
       item.platform === platform && normalizeJobAccountScope(item.accountId) === targetAccScope
 
+    let platformIsMultiAccountCache: boolean | null = null
+    const isCurrentPlatformMultiAccount = async (): Promise<boolean> => {
+      if (!platform || platform === 'all') return true
+      if (platformIsMultiAccountCache !== null) return platformIsMultiAccountCache
+      platformIsMultiAccountCache = await this.isMultiAccountPlatform(platform, file)
+      return platformIsMultiAccountCache
+    }
+
+    const preferNewerSingleAccountMaster = async (
+      legacyCandidate: JobPromptRecord
+    ): Promise<JobPromptRecord> => {
+      if (!platform || platform === 'all') return legacyCandidate
+      if (targetAccScope !== DEFAULT_ACCOUNT_SLOT_ID) return legacyCandidate
+      if (await isCurrentPlatformMultiAccount()) return legacyCandidate
+      const candidateNormTitle =
+        explicitNormTitle || normalizeJobTitleForMatch(legacyCandidate.jobTitle)
+      if (!candidateNormTitle) return legacyCandidate
+      if (this.hasDistinctRecruitmentTracks(platform, candidateNormTitle, file)) {
+        return legacyCandidate
+      }
+      const masterByTitle = items.find(
+        (i) =>
+          i.platform === 'all' &&
+          !i.jobId &&
+          normalizeJobTitleForMatch(i.jobTitle) === candidateNormTitle &&
+          i.prompt.trim().length > 0
+      )
+      if (!masterByTitle) return legacyCandidate
+      const masterMs = Date.parse(masterByTitle.updatedAt)
+      const legacyMs = Date.parse(legacyCandidate.updatedAt)
+      if (Number.isFinite(masterMs) && Number.isFinite(legacyMs) && masterMs > legacyMs) {
+        if (masterByTitle.autoPushConfig === undefined && legacyCandidate.autoPushConfig != null) {
+          return {
+            ...masterByTitle,
+            autoPushConfig: cloneAutoPushConfig(legacyCandidate.autoPushConfig)
+          }
+        }
+        return masterByTitle
+      }
+      return legacyCandidate
+    }
+
     // Priority 1: jobId exact match (platform + accountId first, then shared 'all')
     if (cleanId) {
       if (platform && platform !== 'all') {
         const exactPlatformId = items.find((i) => matchesPlatformAccount(i) && i.jobId === cleanId)
-        const picked = pickValid(exactPlatformId)
-        if (picked) return picked
+        if (exactPlatformId) {
+          const effective = await preferNewerSingleAccountMaster(exactPlatformId)
+          const picked = pickValid(effective)
+          if (picked) return picked
+        }
 
         const allPlatformId = items.find((i) => i.platform === 'all' && i.jobId === cleanId)
         const pickedAll = pickValid(allPlatformId)
@@ -1473,6 +1885,24 @@ export class JobPromptStore {
       }
     }
 
+    // Bridge `jobId -> jobTitle` from archivedJobs when caller omitted `jobTitle`
+    // (critical after retiring legacy single-account `platform:jobId` into `all:title:*`).
+    let normTitle = explicitNormTitle
+    if (!normTitle && cleanId) {
+      const archivedHit = file.archivedJobs.find(
+        (a) =>
+          a.jobId === cleanId &&
+          (platform && platform !== 'all'
+            ? a.platform === platform && normalizeJobAccountScope(a.accountId) === targetAccScope
+            : query.accountId
+              ? normalizeJobAccountScope(a.accountId) === targetAccScope
+              : true)
+      )
+      if (archivedHit) {
+        normTitle = normalizeJobTitleForMatch(archivedHit.jobTitle)
+      }
+    }
+
     // Priority 2: normalized jobTitle exact match (platform + accountId first, then shared 'all')
     // When caller provided an explicit jobId, ONLY fall back to legacy title-only prompts (`!i.jobId`)
     // so same-title social vs campus jobs with distinct jobIds NEVER cross-match each other's prompts!
@@ -1484,15 +1914,21 @@ export class JobPromptStore {
             !i.jobId &&
             normalizeJobTitleForMatch(i.jobTitle) === normTitle
         )
-        const pickedTitleOnly = pickValid(exactPlatformTitleOnly)
-        if (pickedTitleOnly) return pickedTitleOnly
+        if (exactPlatformTitleOnly) {
+          const effective = await preferNewerSingleAccountMaster(exactPlatformTitleOnly)
+          const pickedTitleOnly = pickValid(effective)
+          if (pickedTitleOnly) return pickedTitleOnly
+        }
 
         if (!cleanId) {
           const exactPlatformTitle = items.find(
             (i) => matchesPlatformAccount(i) && normalizeJobTitleForMatch(i.jobTitle) === normTitle
           )
-          const picked = pickValid(exactPlatformTitle)
-          if (picked) return picked
+          if (exactPlatformTitle) {
+            const effective = await preferNewerSingleAccountMaster(exactPlatformTitle)
+            const picked = pickValid(effective)
+            if (picked) return picked
+          }
         }
 
         const allPlatformTitleOnly = items.find(
@@ -1534,6 +1970,210 @@ export class JobPromptStore {
     }
 
     return { hasPrompt: false, matched: null }
+  }
+
+  /**
+   * Synchronous, mtime-cached projection of active calibrated/configured job prompts
+   * for pre-search engine injection (`recruiting:calibration-truth`), strictly honoring
+   * disabledPlatforms, multi-account slot isolation, and single-account master precedence.
+   */
+  listResolvedActivePromptsSync(
+    options: ListResolvedActivePromptsSyncOptions = {}
+  ): CalibrationTruthJobEntry[] {
+    const file = this.getSnapshotSync()
+    const disabledSet = new Set<PlatformId>(normalizeDisabledPlatforms(options.disabledPlatforms))
+    const queryPlatform = options.platform
+    if (queryPlatform && queryPlatform !== 'all' && disabledSet.has(queryPlatform)) {
+      return []
+    }
+    const targetAccScope = normalizeJobAccountScope(options.accountId)
+    const hasExplicitAccount =
+      typeof options.accountId === 'string' && options.accountId.trim().length > 0
+
+    // Track archived/synced lifecycle per (platform, accountScope, normTitle)
+    const lifecycleByScopeTitle = new Map<
+      string,
+      { hasActive: boolean; hasOffline: boolean; activeJobId: string | null }
+    >()
+    const activePlatformsByTitle = new Map<string, Set<PlatformId>>()
+    const offlinePlatformsByTitle = new Map<string, Set<PlatformId>>()
+
+    const trackLifecycle = (
+      plat: JobPromptPlatform,
+      accId: string | null | undefined,
+      title: string,
+      status: JobPromptLifecycleStatus | undefined,
+      jobId: string | null
+    ) => {
+      if (plat === 'all' || disabledSet.has(plat)) return
+      const norm = normalizeJobTitleForMatch(title)
+      if (!norm) return
+      const acc = normalizeJobAccountScope(accId)
+      const key = `${plat}@${acc}::${norm}`
+      const cur = lifecycleByScopeTitle.get(key) ?? {
+        hasActive: false,
+        hasOffline: false,
+        activeJobId: null
+      }
+      if (status === 'active') {
+        cur.hasActive = true
+        if (jobId && !cur.activeJobId) cur.activeJobId = jobId
+        let set = activePlatformsByTitle.get(norm)
+        if (!set) {
+          set = new Set<PlatformId>()
+          activePlatformsByTitle.set(norm, set)
+        }
+        set.add(plat)
+      } else if (status === 'offline') {
+        cur.hasOffline = true
+        let set = offlinePlatformsByTitle.get(norm)
+        if (!set) {
+          set = new Set<PlatformId>()
+          offlinePlatformsByTitle.set(norm, set)
+        }
+        set.add(plat)
+      }
+      lifecycleByScopeTitle.set(key, cur)
+    }
+
+    for (const arch of file.archivedJobs) {
+      trackLifecycle(arch.platform, arch.accountId, arch.jobTitle, arch.jobStatus, arch.jobId)
+    }
+    for (const item of file.items) {
+      trackLifecycle(item.platform, item.accountId, item.jobTitle, item.jobStatus, item.jobId)
+    }
+
+    const sortedItems = [...file.items]
+      .filter((item) => item.prompt.trim().length > 0)
+      .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))
+
+    // Index newest `all:title:*` masters by normTitle so single-account legacy records shadowed by newer masters are skipped
+    const masterByNormTitle = new Map<string, JobPromptRecord>()
+    for (const item of sortedItems) {
+      if (item.platform !== 'all' || item.jobId) continue
+      const norm = normalizeJobTitleForMatch(item.jobTitle)
+      if (norm && !masterByNormTitle.has(norm)) {
+        masterByNormTitle.set(norm, item)
+      }
+    }
+
+    const dedupMap = new Map<string, CalibrationTruthJobEntry>()
+
+    for (const item of sortedItems) {
+      if (item.platform !== 'all' && disabledSet.has(item.platform)) continue
+      if (queryPlatform && queryPlatform !== 'all') {
+        if (item.platform !== queryPlatform && item.platform !== 'all') continue
+        if (item.platform === queryPlatform) {
+          if (normalizeJobAccountScope(item.accountId) !== targetAccScope) continue
+        }
+      } else if (hasExplicitAccount && item.platform !== 'all') {
+        if (normalizeJobAccountScope(item.accountId) !== targetAccScope) continue
+      }
+
+      const norm = normalizeJobTitleForMatch(item.jobTitle)
+      if (!norm) continue
+
+      // Skip explicitly offline concrete platform records
+      if (item.platform !== 'all' && item.jobStatus === 'offline') {
+        continue
+      }
+
+      // Skip `all:title:*` when every synced platform for this title is explicitly offline
+      if (item.platform === 'all') {
+        if (queryPlatform && queryPlatform !== 'all') {
+          const scopeState = lifecycleByScopeTitle.get(`${queryPlatform}@${targetAccScope}::${norm}`)
+          if (scopeState && scopeState.hasOffline && !scopeState.hasActive) {
+            continue
+          }
+        } else {
+          const activePlats = activePlatformsByTitle.get(norm)
+          const offlinePlats = offlinePlatformsByTitle.get(norm)
+          if (offlinePlats && offlinePlats.size > 0 && (!activePlats || activePlats.size === 0)) {
+            continue
+          }
+          if (item.jobStatus === 'offline' && (!activePlats || activePlats.size === 0)) {
+            continue
+          }
+        }
+      }
+
+      // Single-account legacy record shadowed by strictly newer `all:title:*` master -> skip legacy duplicate
+      if (
+        item.platform !== 'all' &&
+        normalizeJobAccountScope(item.accountId) === DEFAULT_ACCOUNT_SLOT_ID &&
+        !this.isMultiAccountPlatformSync(item.platform, file, options.multiAccountPlatforms) &&
+        !this.hasDistinctRecruitmentTracks(item.platform, norm, file)
+      ) {
+        const master = masterByNormTitle.get(norm)
+        if (master && Date.parse(master.updatedAt) > Date.parse(item.updatedAt)) {
+          continue
+        }
+      }
+
+      const isScopedMulti =
+        item.platform !== 'all' &&
+        this.isMultiAccountPlatformSync(item.platform, file, options.multiAccountPlatforms)
+      const dedupKey = isScopedMulti
+        ? `${item.platform}@${normalizeJobAccountScope(item.accountId)}::${item.jobId ?? norm}`
+        : item.platform !== 'all' &&
+            item.jobId &&
+            this.hasDistinctRecruitmentTracks(item.platform, norm, file)
+          ? `${item.platform}:${item.jobId}`
+          : queryPlatform && queryPlatform !== 'all'
+            ? `${queryPlatform}@${targetAccScope}::${norm}`
+            : item.platform === 'all'
+              ? `all::${norm}`
+              : `${item.platform}@${normalizeJobAccountScope(item.accountId)}::${norm}`
+
+      // If a concrete record for the exact platform/account already won (and is >= master timestamp), don't overwrite it with older `all:title:*`
+      if (dedupMap.has(dedupKey)) {
+        continue
+      }
+
+      const resolvedJobId =
+        item.jobId ??
+        (queryPlatform && queryPlatform !== 'all'
+          ? lifecycleByScopeTitle.get(`${queryPlatform}@${targetAccScope}::${norm}`)?.activeJobId ?? null
+          : null)
+
+      const rawZhilianKws = item.platformKeywords?.zhilian
+      const zhilianExpanded =
+        rawZhilianKws && rawZhilianKws.length > 0
+          ? expandZhilianKeywordsForRead(rawZhilianKws)
+          : null
+      const activePlatforms = [...(activePlatformsByTitle.get(norm) ?? [])]
+
+      dedupMap.set(dedupKey, {
+        jobKey: item.jobKey,
+        platform: item.platform,
+        accountId: item.accountId ?? null,
+        accountLabel: item.accountLabel ?? null,
+        accountName: item.accountName ?? null,
+        jobId: resolvedJobId,
+        jobTitle: item.jobTitle,
+        prompt: item.prompt,
+        version: Math.max(1, item.version ?? 1),
+        calibrationStatus: item.calibrationStatus ?? 'calibrating',
+        updatedAt: item.updatedAt,
+        ...(item.platformKeywords ? { platformKeywords: item.platformKeywords } : {}),
+        ...(zhilianExpanded && zhilianExpanded.keywords.length > 0
+          ? {
+              zhilianSearchKeywords: zhilianExpanded.keywords,
+              expandedFromLegacyZhilianMultiWord: zhilianExpanded.expandedFromLegacyMultiWord
+            }
+          : {}),
+        activePlatforms
+      })
+    }
+
+    const statusRank = (status: JobCalibrationStatus): number =>
+      status === 'calibrated' ? 0 : status === 'calibrating' ? 1 : 2
+
+    return [...dedupMap.values()].sort((a, b) => {
+      const rankDiff = statusRank(a.calibrationStatus) - statusRank(b.calibrationStatus)
+      if (rankDiff !== 0) return rankDiff
+      return Date.parse(b.updatedAt) - Date.parse(a.updatedAt)
+    })
   }
 
   /**
@@ -1781,13 +2421,24 @@ export class JobPromptStore {
         ...(resolvedAccountName ? { accountName: resolvedAccountName } : {})
       }
 
-      const nextItems = file.items.filter((item) => item.jobKey !== targetJobKey)
+      const shadowedLegacyItems =
+        validated.targetPlatform === 'all' && !validated.targetJobId
+          ? await this.findSingleAccountShadowedLegacyItems(file, targetJobKey, normTitle)
+          : []
+      const retiredLegacyKeys = new Set(shadowedLegacyItems.map((item) => item.jobKey))
+      const nextArchivedJobs =
+        shadowedLegacyItems.length > 0
+          ? this.ensureLegacyArchivedSnapshots(file.archivedJobs, shadowedLegacyItems, nowIso)
+          : file.archivedJobs
+      const nextItems = file.items.filter(
+        (item) => item.jobKey !== targetJobKey && !retiredLegacyKeys.has(item.jobKey)
+      )
       nextItems.unshift(record)
       await this.writeFile({
         version: 1,
         updatedAt: nowIso,
         items: nextItems,
-        archivedJobs: file.archivedJobs,
+        archivedJobs: nextArchivedJobs,
         slotSyncMeta: file.slotSyncMeta
       })
 

@@ -16,7 +16,7 @@ description: BOSS直聘（boss）27 原生工具与 recruit-boss CLI 精确参�
    - **BOSS 风控敏感**：一旦 `whoami` 或任何接口返回掉线、验证码、滑块风控 → **0 重试立即停止**，汇报总控并指引 HR 去 **Bots 左下角「BOSS」** 重新扫码/完成验证。
 2. **定位职位与主画像**：
    - `recruit_channel_jobs({ platform: "boss" })` → 获取真实 `jobId`（`encryptJobId`）与 `jobPrompt`。
-   - `recruit_job_prompt_get({ jobTitle: "<岗位名>", platform: "boss" })` → 获取统一主画像 + BOSS 极简检索词。
+   - `recruit_job_prompt_get({ jobTitle: "<岗位名>", platform: "boss" })`（或优先核对引擎搜前自动注入的校准台真源快照）→ 获取统一主画像 + BOSS 极简检索词；**以校准台最新界定与 `platformKeywords.boss` 为唯一口径真源**，自动覆盖定时任务或历史对话中的旧初筛要求与旧词表（仅校准台为空时回退任务文案）。
 3. **查真实搜索畅聊卡余量、寻访与未读收件（严格单线先后推进，严禁并发）**：
    - **收件跟进（每轮必做首步）**：先调 `recruit_channel_inbox({ platform: "boss", mode: "reconcile" })` 全账号跨岗扫收件，清点待收附件、待接受附件邀请（`pendingResumeAccept: true`）、其他在招岗待收附件与 72h 兜底名单，优先 `accept_attachment` → `download` 归档入校准台；若返回 `unreadState: "unverified_fallback"` 或 `"partial_unread"`，须先对 `recommendedHistoryChecks` 与置顶候选人发起/时间变动会话逐人调 `recruit_channel_history` 核查，绝不跳过直接打招呼；若返回 `crossJobBacklogNotice`（其他在招岗真实积压或已确认下线老岗 `offlineJobsBacklog.topUnaskedJobs`），必须在汇报末尾如实上呈 `@zp` 主动告知 HR 或一次性询问归档静音。
    - **免费推荐优先 & 搜索畅聊卡零空转铁律**：优先调用 `recruit_channel_recommend` 挖免费推荐池；涉及搜索池前调 `recruit_channel_quota({ platform: "boss" })` 读取真实 `search-chat` 余量与 `bossSearchChatSummary`（绝不编造数字）。未获 HR 对话授权或余量为 `0` 时，调用 `recruit_channel_search` 会在 0 搜索页立即拦截（`BOSS_SEARCH_CHAT_CARDS_EMPTY` / `BOSS_PAID_SEARCH_APPROVAL_REQUIRED`）——0 张立即切免费推荐池；>0 张先挖免费推荐池并一次性如实汇报真实余额向 `@zp`/HR 请示授权（**严禁引导 HR 去点根本不存在的「BOSS 页签预算开关」**）。获 `@zp` 通过 `recruit_ops_control(configure_boss_paid_search)` 解锁后，进入 `user-target-unlimited` 模式（不设单轮卡数上限，仅受本轮打招呼目标、防封节拍与真实余量 > 0 硬约束，绝不触发现金充值）。

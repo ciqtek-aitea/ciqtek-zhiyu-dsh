@@ -21,6 +21,7 @@ import {
   X
 } from 'lucide-react'
 import { normalizeDisabledPlatforms } from '../../shared/channels.js'
+import { inspectZhilianKeywords } from '../../shared/zhilian-keywords.js'
 import type {
   AvailableJobOption,
   BindFromHistoryInput,
@@ -504,6 +505,15 @@ export function CalibrationDiffDrawer({
     }
     return out
   }, [keywordInputs])
+
+  const zhilianKeywordAudit = useMemo(() => {
+    const rawZhilian =
+      keywordInputs.zhilian ||
+      (lastSyncedRecordRef.current === null && !addingManual
+        ? (activeRecord?.platformKeywords?.zhilian ?? []).join('、')
+        : '')
+    return inspectZhilianKeywords(parseKeywordsInput(rawZhilian))
+  }, [keywordInputs.zhilian, addingManual, activeRecord])
 
   const diffLines = useMemo(
     () => (diffResult ? computeLineDiff(draftPrompt, diffDraftPrompt) : []),
@@ -2031,10 +2041,20 @@ export function CalibrationDiffDrawer({
                             : '各平台极简检索关键词覆盖（可选，留空即继承主画像）'}
                         </span>
                       </span>
-                      <span className="text-[11px] text-text-muted">
-                        已配置{' '}
-                        {visibleCalibrationPlatforms.filter((p) => (currentPlatformKeywords[p.id]?.length ?? 0) > 0).length}
-                        /{visibleCalibrationPlatforms.length} 平台
+                      <span className="inline-flex items-center gap-2 text-[11px] text-text-muted">
+                        {zhilianKeywordAudit.hasIssues && (
+                          <span
+                            data-testid="zhilian-keywords-header-hint"
+                            className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10.5px] font-medium text-amber-300"
+                          >
+                            智联 {zhilianKeywordAudit.issues.length} 条多词待拆
+                          </span>
+                        )}
+                        <span>
+                          已配置{' '}
+                          {visibleCalibrationPlatforms.filter((p) => (currentPlatformKeywords[p.id]?.length ?? 0) > 0).length}
+                          /{visibleCalibrationPlatforms.length} 平台
+                        </span>
                       </span>
                     </button>
                     {keywordsOpen && (
@@ -2090,9 +2110,43 @@ export function CalibrationDiffDrawer({
                                 onChange={(e) =>
                                   setKeywordInputs((prev) => ({ ...prev, [id]: e.target.value }))
                                 }
-                                placeholder={`例如：FPGA、高速PCB、科学仪器`}
+                                placeholder={
+                                  id === 'zhilian'
+                                    ? '例如：低温、超导、核磁、STM32（每词独立单短词）'
+                                    : '例如：FPGA、高速PCB、科学仪器'
+                                }
                                 className="w-full rounded-md border border-border-default bg-bg-canvas px-2.5 py-1.5 text-[12px] text-text-primary focus:border-accent-ai focus:outline-none"
                               />
+                              {id === 'zhilian' && zhilianKeywordAudit.hasIssues && (
+                                <div
+                                  data-testid="zhilian-keywords-warning"
+                                  className="mt-1.5 flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] leading-snug text-amber-200"
+                                >
+                                  <span className="inline-flex items-start gap-1.5">
+                                    <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-400" />
+                                    <span>
+                                      智联单次搜索只认 1 个独立经验短词，检测到{' '}
+                                      <strong>{zhilianKeywordAudit.issues.length}</strong>{' '}
+                                      条含空格/斜杠或学历城市泛词（搜索时会被自动拆断）。
+                                    </span>
+                                  </span>
+                                  {zhilianKeywordAudit.cleanedKeywords.length > 0 && (
+                                    <button
+                                      type="button"
+                                      data-testid="zhilian-keywords-clean-btn"
+                                      onClick={() =>
+                                        setKeywordInputs((prev) => ({
+                                          ...prev,
+                                          zhilian: zhilianKeywordAudit.cleanedKeywords.join('、')
+                                        }))
+                                      }
+                                      className="er-btn er-btn-xs er-btn-outline shrink-0 border-amber-400/50 text-amber-200 hover:bg-amber-500/20"
+                                    >
+                                      一键拆分为 {zhilianKeywordAudit.cleanedKeywords.length} 个单短词
+                                    </button>
+                                  )}
+                                </div>
+                              )}
                             </div>
                           )
                         })}
