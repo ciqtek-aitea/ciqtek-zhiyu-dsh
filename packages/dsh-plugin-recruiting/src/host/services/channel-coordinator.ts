@@ -1104,6 +1104,11 @@ export async function archivePlatformStopFile(
     scope?: PlatformStopScopeOptions
     expectedRawSha256?: string | null
     expectedFingerprint?: string | null
+    /** A07: Frozen per-path preflight snapshot for manual clear-stop so post-preflight upgrades/new files are NEVER claimed or archived. */
+    expectedStopsByPath?: ReadonlyMap<
+      string,
+      { rawSha256?: string | null; fingerprint?: string | null }
+    >
     onStopArchived?: (inspection: PlatformStopInspection) => void
   }
 ): Promise<{
@@ -1112,6 +1117,7 @@ export async function archivePlatformStopFile(
   inspection: PlatformStopInspection | null
   inspections: PlatformStopInspection[]
   newStopDetected?: boolean
+  newRiskStopDetected?: boolean
   conflictReason?: string | null
 }> {
   const candidates = await resolvePlatformStopCandidatePaths(
@@ -1158,6 +1164,41 @@ export async function archivePlatformStopFile(
         if (candidate.isCommonDir && targetAccountId) {
           const stopAccountId = extractStopRecordAccountId(live.raw)
           if (stopAccountId && stopAccountId !== targetAccountId) {
+            return
+          }
+        }
+        const normStopPath = path.resolve(candidate.stopFile)
+        const expectedPreflightEntry = options.expectedStopsByPath
+          ? options.expectedStopsByPath.get(normStopPath) ?? null
+          : null
+        if (options.expectedStopsByPath !== undefined) {
+          // A07: Under `platform-stop.lock`, BEFORE claiming/renaming, enforce exact match against
+          // the frozen preflight snapshot taken BEFORE `persistPostClearClearingMarkerToDisk`!
+          // Any brand-new stop path OR any changed stopHash/fingerprint (e.g. 401 -> 100715 upgrade)
+          // MUST remain untouched on disk and fail closed with `newRiskStopDetected: true`.
+          if (!expectedPreflightEntry) {
+            newStopDetected = true
+            blockedInspection = live
+            conflictReason = 'new_stop_appeared_after_preflight'
+            return
+          }
+          const preflightHashMismatch = Boolean(
+            expectedPreflightEntry.rawSha256 &&
+              (!live.rawSha256 ||
+                live.rawSha256.toLowerCase() !== expectedPreflightEntry.rawSha256.toLowerCase())
+          )
+          const preflightFpMismatch = Boolean(
+            expectedPreflightEntry.fingerprint &&
+              (!live.fingerprint || live.fingerprint !== expectedPreflightEntry.fingerprint)
+          )
+          if (
+            preflightHashMismatch ||
+            preflightFpMismatch ||
+            (!expectedPreflightEntry.rawSha256 && !expectedPreflightEntry.fingerprint)
+          ) {
+            newStopDetected = true
+            blockedInspection = live
+            conflictReason = 'stop_changed_after_preflight'
             return
           }
         }
@@ -1248,8 +1289,19 @@ export async function archivePlatformStopFile(
           }
 
           // Re-verify claimed snapshot matches exact expected version & category!
+          const preflightClaimMismatch = Boolean(
+            expectedPreflightEntry &&
+              ((expectedPreflightEntry.rawSha256 &&
+                (!claimed.rawSha256 ||
+                  claimed.rawSha256.toLowerCase() !==
+                    expectedPreflightEntry.rawSha256.toLowerCase())) ||
+                (expectedPreflightEntry.fingerprint &&
+                  (!claimed.fingerprint ||
+                    claimed.fingerprint !== expectedPreflightEntry.fingerprint)))
+          )
           const claimedChanged =
             claimed.rawSha256 !== live.rawSha256 ||
+            preflightClaimMismatch ||
             (options.archivedBy === 'auto-relogin-sync' &&
               (!claimed.isSessionExpiryOnly ||
                 (Boolean(options.expectedRawSha256) &&
@@ -1261,6 +1313,7 @@ export async function archivePlatformStopFile(
           if (claimedChanged) {
             await restoreClaimedStop()
             claimedUnlinked = true
+            newStopDetected = true
             blockedInspection = claimed
             conflictReason = 'stop_changed_during_claim'
             return
@@ -1357,7 +1410,8 @@ export async function archivePlatformStopFile(
       archivedPath: primaryArchivedPath,
       inspection: blockedInspection,
       inspections: archivedInspections,
-      newStopDetected,
+      newStopDetected: true,
+      newRiskStopDetected: true,
       conflictReason
     }
   }
@@ -1369,6 +1423,7 @@ export async function archivePlatformStopFile(
       inspection: blockedInspection,
       inspections: [],
       newStopDetected: false,
+      newRiskStopDetected: false,
       conflictReason: null
     }
   }
@@ -9205,6 +9260,12 @@ export class ChannelSessionCoordinator {
         const ownerToken = `${this.serverInstanceId}:${randomUUID()}`
         let existingCooldownUntilMs = 0
         let preClearStops: PlatformStopInspection[] = []
+        const expectedStopsByPath = new Map<
+          string,
+          { rawSha256: string | null; fingerprint: string | null }
+        >()
+        const expectedPreflightEventIds = new Set<string>()
+        const expectedPreflightStopHashes = new Set<string>()
         let preClearIsRisk = false
         let idempotentReuseUntilMs = 0
         let wroteClearingMarker = false
@@ -9237,6 +9298,27 @@ export class ChannelSessionCoordinator {
             explicitSlotStateRoot,
             stopScope
           )
+
+          // A07: Freeze exact per-path expected stop hashes BEFORE writing the `'clearing'` marker
+          // so any stop created or upgraded (e.g. 401 -> 100715) during `persistPostClearClearingMarkerToDisk`
+          // is NEVER claimed, archived, or folded into watcher alert clearing!
+          for (const preItem of preClearStops) {
+            const normPath = path.resolve(preItem.filePath)
+            expectedStopsByPath.set(normPath, {
+              rawSha256: preItem.rawSha256 ?? null,
+              fingerprint: preItem.fingerprint ?? null
+            })
+            const rawObj =
+              preItem.raw && typeof preItem.raw === 'object' && !Array.isArray(preItem.raw)
+                ? (preItem.raw as Record<string, unknown>)
+                : null
+            if (typeof rawObj?.eventId === 'string' && rawObj.eventId.trim()) {
+              expectedPreflightEventIds.add(rawObj.eventId.trim())
+            }
+            if (typeof preItem.rawSha256 === 'string' && preItem.rawSha256.trim()) {
+              expectedPreflightStopHashes.add(preItem.rawSha256.trim())
+            }
+          }
 
           // Variant 1 (idempotent reuse): active unexpired cooldown + NO new stops on disk -> reuse directly!
           if (preClearStops.length === 0 && existingCooldownUntilMs > nowBeforeClear) {
@@ -9456,6 +9538,7 @@ export class ChannelSessionCoordinator {
           inspection: PlatformStopInspection | null
           inspections: PlatformStopInspection[]
           newStopDetected?: boolean
+          newRiskStopDetected?: boolean
           conflictReason?: string | null
         } = { archived: false, archivedPath: null, inspection: null, inspections: [] }
         let client: ChannelProtocolClient | undefined
@@ -9479,9 +9562,6 @@ export class ChannelSessionCoordinator {
         }
 
         try {
-          for (const preItem of preClearStops) {
-            recordClearedStopIdentity(preItem)
-          }
           archiveRes = await archivePlatformStopFile(platform, {
             archivedBy: 'hr-ui-confirmed',
             reason,
@@ -9489,7 +9569,9 @@ export class ChannelSessionCoordinator {
             accountId,
             explicitSlotStateRoot,
             scope: stopScope,
+            expectedStopsByPath,
             onStopArchived: (item) => {
+              // A07: ONLY record events that matched the frozen preflight snapshot AND were actually archived!
               recordClearedStopIdentity(item)
               if (!item.isSessionExpiryOnly) {
                 anyRiskStopRemoved = true
@@ -9498,7 +9580,7 @@ export class ChannelSessionCoordinator {
             }
           })
 
-          if (archiveRes.newStopDetected) {
+          if (archiveRes.newStopDetected || archiveRes.newRiskStopDetected || archiveRes.conflictReason) {
             keepPersistedMarkerOnError = true
             const protectiveMs = pickRandomInRangeMs(this.postClearCooldownRangeMs)
             const protectiveUntilMs = Math.max(
@@ -9681,16 +9763,40 @@ export class ChannelSessionCoordinator {
               for (const entry of archivedList) {
                 if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue
                 const rec = entry as Record<string, unknown>
-                if (typeof rec.eventId === 'string' && rec.eventId.trim()) {
-                  clearedEventIdSet.add(rec.eventId.trim())
-                }
+                // A07: ONLY fold CLI-archived stop IDs/hashes into watcher clear scope if they were
+                // already present in the frozen preflight snapshot (NEVER clear post-preflight events!).
+                // If CLI reports archiving a stop whose `eventId` or `stopHash` was NOT in the frozen
+                // preflight snapshot, fail closed as `NEW_RISK_STOP_DETECTED`!
+                const recEventId =
+                  typeof rec.eventId === 'string' && rec.eventId.trim() ? rec.eventId.trim() : null
                 const recHash =
                   typeof rec.stopHash === 'string' && rec.stopHash.trim()
                     ? rec.stopHash.trim()
                     : typeof rec.rawSha256 === 'string' && rec.rawSha256.trim()
                       ? rec.rawSha256.trim()
                       : null
-                if (recHash) {
+                const matchesPreflightEvent = Boolean(
+                  recEventId && expectedPreflightEventIds.has(recEventId)
+                )
+                const matchesPreflightHash = Boolean(
+                  recHash && expectedPreflightStopHashes.has(recHash)
+                )
+                if ((recEventId && !matchesPreflightEvent) || (recHash && !matchesPreflightHash)) {
+                  const recCode =
+                    typeof rec.code === 'string' || typeof rec.code === 'number'
+                      ? String(rec.code).trim()
+                      : 'NEW_RISK_STOP_DETECTED'
+                  newRiskDetectedFromCli = {
+                    code: recCode || 'NEW_RISK_STOP_DETECTED',
+                    message:
+                      '解除暂停过程中 CLI 归档了预检快照之外的新到达停机记录，已中止恢复并维持人工介入保护。'
+                  }
+                  continue
+                }
+                if (matchesPreflightEvent && recEventId) {
+                  clearedEventIdSet.add(recEventId)
+                }
+                if (matchesPreflightHash && recHash) {
                   clearedStopHashSet.add(recHash)
                 }
               }

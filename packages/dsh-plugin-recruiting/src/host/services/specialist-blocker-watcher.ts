@@ -552,15 +552,19 @@ export class SpecialistBlockerWatcher {
       capturedEpoch: number
       stopEventId?: string | null
       stopHash?: string | null
+      supersededEventIds?: string[]
+      supersededStopHashes?: string[]
     }
   >()
-  /** A07: Binds active stop alerts to the exact `(eventId, stopHash)` that triggered them so stale clears never wipe newer events. */
+  /** A07: Binds active stop alerts to the exact `(eventId, stopHash)` (plus same-path superseded chain) so stale clears never wipe newer events while clearing a replacement cleanly resolves its superseded chain. */
   private readonly alertStopMeta = new Map<
     string,
     {
       eventId: string | null
       stopHash: string | null
       category: 'auth' | 'risk'
+      supersededEventIds?: string[]
+      supersededStopHashes?: string[]
     }
   >()
   private readonly slotCategoryEpoch = new Map<string, number>()
@@ -573,6 +577,8 @@ export class SpecialistBlockerWatcher {
       eventId: string | null
       stopHash: string
       fileVersion: string
+      supersededEventIds?: string[]
+      supersededStopHashes?: string[]
     }
   >()
   private readonly handledRecoveryIncidentIds = new Map<string, number>()
@@ -1067,6 +1073,8 @@ export class SpecialistBlockerWatcher {
       stopVerifySync?: () => boolean
       stopEventId?: string | null
       stopHash?: string | null
+      supersededEventIds?: string[]
+      supersededStopHashes?: string[]
     }
   ): void {
     if (this.disposed) return
@@ -1111,7 +1119,13 @@ export class SpecialistBlockerWatcher {
         this.alertStopMeta.set(alert.alertId, {
           eventId: meta.stopEventId ?? null,
           stopHash: meta.stopHash ?? null,
-          category
+          category,
+          ...(meta.supersededEventIds && meta.supersededEventIds.length > 0
+            ? { supersededEventIds: [...meta.supersededEventIds] }
+            : {}),
+          ...(meta.supersededStopHashes && meta.supersededStopHashes.length > 0
+            ? { supersededStopHashes: [...meta.supersededStopHashes] }
+            : {})
         })
       }
       void this.escalateAlert(alert, {
@@ -1126,7 +1140,13 @@ export class SpecialistBlockerWatcher {
       category,
       capturedEpoch,
       stopEventId: meta?.stopEventId ?? null,
-      stopHash: meta?.stopHash ?? null
+      stopHash: meta?.stopHash ?? null,
+      ...(meta?.supersededEventIds && meta.supersededEventIds.length > 0
+        ? { supersededEventIds: [...meta.supersededEventIds] }
+        : {}),
+      ...(meta?.supersededStopHashes && meta.supersededStopHashes.length > 0
+        ? { supersededStopHashes: [...meta.supersededStopHashes] }
+        : {})
     })
   }
 
@@ -1689,19 +1709,61 @@ export class SpecialistBlockerWatcher {
           )
         }
 
+        // A02 & A07: When the same-category stop file is replaced in-place (either during grace window
+        // or after an older alert A already escalated and another instance archived A then wrote B),
+        // cancel the superseded grace timer AND record the known same-path superseded version chain
+        // (`supersededEventIds` / `supersededStopHashes`) onto the new stop B so clearing B cleanly
+        // resolves A -> B without leaking orphan alerts or touching other slots / independent tools!
+        const sameCategoryReplaced = Boolean(contentChanged && !categoryChanged)
+        const nextSupersededEventIds = new Set<string>(
+          sameCategoryReplaced ? (prevObserved?.supersededEventIds ?? []) : []
+        )
+        const nextSupersededStopHashes = new Set<string>(
+          sameCategoryReplaced ? (prevObserved?.supersededStopHashes ?? []) : []
+        )
+        if (sameCategoryReplaced && prevObserved) {
+          if (prevObserved.eventId && prevObserved.eventId !== stop.eventId) {
+            nextSupersededEventIds.add(prevObserved.eventId)
+          }
+          if (prevObserved.stopHash && prevObserved.stopHash !== (stop.stopHash ?? '')) {
+            nextSupersededStopHashes.add(prevObserved.stopHash)
+          }
+          for (const active of this.activeAlerts.values()) {
+            if (active.resolvedAt) continue
+            if (
+              active.platform === slot.platform &&
+              (active.accountSlotId ?? DEFAULT_ACCOUNT_SLOT_ID) === slot.accountId &&
+              active.source === 'platform_stop' &&
+              active.fingerprint.endsWith(`:${stopCategory}`)
+            ) {
+              const activeMeta = this.alertStopMeta.get(active.alertId)
+              if (activeMeta?.eventId && activeMeta.eventId !== stop.eventId) {
+                nextSupersededEventIds.add(activeMeta.eventId)
+              }
+              if (activeMeta?.stopHash && activeMeta.stopHash !== (stop.stopHash ?? '')) {
+                nextSupersededStopHashes.add(activeMeta.stopHash)
+              }
+            }
+          }
+        }
+        const supersededEventIdsList = [...nextSupersededEventIds]
+        const supersededStopHashesList = [...nextSupersededStopHashes]
+
         this.slotStopCategory.set(slotKey, stopCategory)
         this.observedStopState.set(slotKey, {
           present: true,
           category: stopCategory,
           eventId: stop.eventId,
           stopHash: stop.stopHash ?? '',
-          fileVersion: stop.fileVersion ?? ''
+          fileVersion: stop.fileVersion ?? '',
+          ...(supersededEventIdsList.length > 0
+            ? { supersededEventIds: supersededEventIdsList }
+            : {}),
+          ...(supersededStopHashesList.length > 0
+            ? { supersededStopHashes: supersededStopHashesList }
+            : {})
         })
 
-        // A02: When the same-category stop file is replaced in-place during its grace window
-        // (e.g. 401 #1 -> new 401 #2 with a new eventId/stopHash), cancel the old timer bound to
-        // the superseded hash and immediately schedule a fresh timer bound to the new hash!
-        const sameCategoryReplaced = Boolean(contentChanged && !categoryChanged)
         if (sameCategoryReplaced) {
           const existingKey = `grace:stop:${slotKey}:${stopCategory}`
           const existingEntry = this.graceTimers.get(existingKey)
@@ -1756,6 +1818,12 @@ export class SpecialistBlockerWatcher {
               category: stopCategory,
               stopEventId: stop.eventId,
               stopHash: expectedStopHash,
+              ...(supersededEventIdsList.length > 0
+                ? { supersededEventIds: supersededEventIdsList }
+                : {}),
+              ...(supersededStopHashesList.length > 0
+                ? { supersededStopHashes: supersededStopHashesList }
+                : {}),
               stopVerifySync: () =>
                 this.verifyStopFileSyncMatches(stopPath, stopCategory, expectedStopHash)
             }
@@ -2598,6 +2666,61 @@ export class SpecialistBlockerWatcher {
       // If a newer/unmatched stop event is present on disk or in watcher state, preserve it completely!
       const liveDiskStop = this.inspectSlotLiveStopSync(platform, slotId)
       const currentObserved = this.observedStopState.get(slotKey)
+
+      // A07 (P1): When clearing a replacement stop event B that matches `currentObserved`,
+      // a pending `grace:stop` timer, or an active `platform_stop` alert on this slot,
+      // expand the cleared version set with B's recorded same-path superseded chain (A -> B)
+      // so already-escalated superseded alert A is resolved cleanly while preserving other slots,
+      // independent tool alerts, and any later/unmatched event C!
+      const clearedCategories = new Set<'auth' | 'risk'>()
+      if (hasClearedVersionScope) {
+        if (
+          currentObserved?.present &&
+          versionMatchesCleared(currentObserved.eventId, currentObserved.stopHash)
+        ) {
+          clearedCategories.add(currentObserved.category)
+          for (const oldId of currentObserved.supersededEventIds ?? []) {
+            if (oldId) clearedIdSet.add(oldId)
+          }
+          for (const oldHash of currentObserved.supersededStopHashes ?? []) {
+            if (oldHash) clearedHashSet.add(oldHash)
+          }
+        }
+        for (const key of [`grace:stop:${slotKey}:auth`, `grace:stop:${slotKey}:risk`]) {
+          const entry = this.graceTimers.get(key)
+          if (entry && versionMatchesCleared(entry.stopEventId, entry.stopHash)) {
+            if (entry.category === 'auth' || entry.category === 'risk') {
+              clearedCategories.add(entry.category)
+            }
+            for (const oldId of entry.supersededEventIds ?? []) {
+              if (oldId) clearedIdSet.add(oldId)
+            }
+            for (const oldHash of entry.supersededStopHashes ?? []) {
+              if (oldHash) clearedHashSet.add(oldHash)
+            }
+          }
+        }
+        for (const active of this.activeAlerts.values()) {
+          if (active.resolvedAt) continue
+          if (
+            active.platform === platform &&
+            (active.accountSlotId ?? DEFAULT_ACCOUNT_SLOT_ID) === slotId &&
+            active.source === 'platform_stop'
+          ) {
+            const meta = this.alertStopMeta.get(active.alertId)
+            if (meta && versionMatchesCleared(meta.eventId, meta.stopHash)) {
+              clearedCategories.add(meta.category)
+              for (const oldId of meta.supersededEventIds ?? []) {
+                if (oldId) clearedIdSet.add(oldId)
+              }
+              for (const oldHash of meta.supersededStopHashes ?? []) {
+                if (oldHash) clearedHashSet.add(oldHash)
+              }
+            }
+          }
+        }
+      }
+
       const hasLiveUnmatchedDiskStop =
         liveDiskStop.present &&
         (liveDiskStop.readError === true ||
@@ -2628,36 +2751,62 @@ export class SpecialistBlockerWatcher {
         this.suppressedStaleGraceCount += 1
       }
 
+      const categoriesToReset: ReadonlyArray<'auth' | 'risk'> =
+        clearedCategories.size > 0 ? [...clearedCategories] : ['auth', 'risk']
+
       if (!preserveNewerStopState) {
         this.platformStopPresent.set(slotKey, false)
         this.slotStopCategory.delete(slotKey)
         this.observedStopState.delete(slotKey)
-        this.bumpIncidentEpoch(slotKey, 'auth')
-        this.bumpIncidentEpoch(slotKey, 'risk')
-        this.cooldownMap.delete(`platform:${slotKey}:incident:risk`)
-        this.cooldownMap.delete(`platform:${slotKey}:incident:auth`)
-        this.cooldownMap.delete(`platform:${slotKey}:stop:risk`)
-        this.cooldownMap.delete(`platform:${slotKey}:stop:session`)
+        for (const cat of categoriesToReset) {
+          this.bumpIncidentEpoch(slotKey, cat)
+          this.cooldownMap.delete(`platform:${slotKey}:incident:${cat}`)
+          this.cooldownMap.delete(
+            cat === 'auth' ? `platform:${slotKey}:stop:session` : `platform:${slotKey}:stop:risk`
+          )
+        }
       }
       cancelTimerIfCleared(`grace:stop:${slotKey}:auth`)
       cancelTimerIfCleared(`grace:stop:${slotKey}:risk`)
-      cancelTimerIfCleared(`grace:tool:${slotKey}:auth`)
-      cancelTimerIfCleared(`grace:tool:${slotKey}:risk`)
+      if (clearedCategories.size === 0 || clearedCategories.has('auth')) {
+        cancelTimerIfCleared(`grace:tool:${slotKey}:auth`)
+      }
+      if (clearedCategories.size === 0 || clearedCategories.has('risk')) {
+        cancelTimerIfCleared(`grace:tool:${slotKey}:risk`)
+      }
 
       this.resolveAlertsMatching((a) => {
         if (a.platform !== platform) return false
         if ((a.accountSlotId ?? DEFAULT_ACCOUNT_SLOT_ID) !== slotId) return false
-        const isStopOrToolAlert =
-          a.source === 'platform_stop' ||
-          (a.source === 'tool_blocker' &&
-            (a.fingerprint.endsWith(':auth') || a.fingerprint.endsWith(':risk')))
-        if (!isStopOrToolAlert) return false
-        const meta = this.alertStopMeta.get(a.alertId)
-        if (meta && (meta.eventId || meta.stopHash)) {
-          return versionMatchesCleared(meta.eventId, meta.stopHash)
+        if (a.source === 'platform_stop') {
+          const meta = this.alertStopMeta.get(a.alertId)
+          if (meta && (meta.eventId || meta.stopHash)) {
+            return versionMatchesCleared(meta.eventId, meta.stopHash)
+          }
+          return !preserveNewerStopState
         }
-        // Alert has no file-bound version metadata: NEVER clear it while a live unmatched stop exists!
-        return !preserveNewerStopState
+        if (
+          a.source === 'tool_blocker' &&
+          (a.fingerprint.endsWith(':auth') || a.fingerprint.endsWith(':risk'))
+        ) {
+          const alertCat: 'auth' | 'risk' = a.fingerprint.endsWith(':auth') ? 'auth' : 'risk'
+          if (clearedCategories.size > 0 && !clearedCategories.has(alertCat)) {
+            return false
+          }
+          // When clearing a specific file-bound stop version, preserve independent non-stop tool blockers!
+          if (
+            hasClearedVersionScope &&
+            clearedCategories.size > 0 &&
+            a.errorCode &&
+            !/(?:PLATFORM_PAUSED|PLATFORM_STOPPED|SESSION_EXPIRED|SESSION_INVALID|LOGIN_REQUIRED|AUTH_REQUIRED)/i.test(
+              a.errorCode
+            )
+          ) {
+            return false
+          }
+          return !preserveNewerStopState
+        }
+        return false
       })
       return
     }
