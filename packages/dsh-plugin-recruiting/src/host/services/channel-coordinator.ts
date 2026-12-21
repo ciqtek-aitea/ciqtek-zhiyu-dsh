@@ -9316,7 +9316,7 @@ export class ChannelSessionCoordinator {
               expectedPreflightEventIds.add(rawObj.eventId.trim())
             }
             if (typeof preItem.rawSha256 === 'string' && preItem.rawSha256.trim()) {
-              expectedPreflightStopHashes.add(preItem.rawSha256.trim())
+              expectedPreflightStopHashes.add(preItem.rawSha256.trim().toLowerCase())
             }
           }
 
@@ -9662,7 +9662,11 @@ export class ChannelSessionCoordinator {
                 ...(platform === 'zhilian' && resolvedCliAccountId
                   ? { accountId: resolvedCliAccountId }
                   : {}),
-                ...(platform === 'zhilian' && !isRiskClear ? { disallowRiskUpgrade: true } : {})
+                // A07: Host has ALREADY archived all frozen preflight stops via `archivePlatformStopFile`
+                // before invoking Zhilian CLI! Always pass `disallowRiskUpgrade: true` (regardless of
+                // whether the initial stop was 401 OR hard 100715) so the secondary CLI sweep can NEVER
+                // claim/unlink a late-arriving new risk stop!
+                ...(platform === 'zhilian' ? { disallowRiskUpgrade: true } : {})
               })
             } catch (clearErr) {
               await restoreExistingCooldownOrClearOwned()
@@ -9758,30 +9762,64 @@ export class ChannelSessionCoordinator {
                   cliPostClearUntilMs = parsedMs
                 }
               }
+              const normalizeCliStopHash = (rawVal: unknown): string | null => {
+                if (typeof rawVal !== 'string') return null
+                const trimmed = rawVal.trim().toLowerCase()
+                if (!trimmed) return null
+                return trimmed.startsWith('sha256:')
+                  ? trimmed.slice('sha256:'.length).trim() || null
+                  : trimmed
+              }
               const archivedList = Array.isArray(resData.archived) ? resData.archived : []
               cliArchivedCount = archivedList.length
               for (const entry of archivedList) {
                 if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue
                 const rec = entry as Record<string, unknown>
-                // A07: ONLY fold CLI-archived stop IDs/hashes into watcher clear scope if they were
-                // already present in the frozen preflight snapshot (NEVER clear post-preflight events!).
-                // If CLI reports archiving a stop whose `eventId` or `stopHash` was NOT in the frozen
-                // preflight snapshot, fail closed as `NEW_RISK_STOP_DETECTED`!
+                // A07: Strictly verify EVERY CLI-archived stop entry against the frozen preflight
+                // snapshot (`expectedStopsByPath` / `expectedPreflightStopHashes` / `expectedPreflightEventIds`).
+                // Support real bundled Zhilian CLI fields (`observedStopHash`, `stopFileFingerprint`
+                // with `sha256:` prefix, `originalFile`/`path`) alongside `eventId`/`stopHash`/`rawSha256`.
+                // Any entry whose path or version cannot be proven to match preflight fails closed
+                // as `NEW_RISK_STOP_DETECTED` and is NEVER folded into watcher clear scope!
                 const recEventId =
                   typeof rec.eventId === 'string' && rec.eventId.trim() ? rec.eventId.trim() : null
                 const recHash =
-                  typeof rec.stopHash === 'string' && rec.stopHash.trim()
-                    ? rec.stopHash.trim()
-                    : typeof rec.rawSha256 === 'string' && rec.rawSha256.trim()
-                      ? rec.rawSha256.trim()
+                  normalizeCliStopHash(rec.observedStopHash) ??
+                  normalizeCliStopHash(rec.stopHash) ??
+                  normalizeCliStopHash(rec.rawSha256) ??
+                  normalizeCliStopHash(rec.stopFileFingerprint)
+                const recPathRaw =
+                  typeof rec.originalFile === 'string' && rec.originalFile.trim()
+                    ? rec.originalFile.trim()
+                    : typeof rec.path === 'string' && rec.path.trim()
+                      ? rec.path.trim()
                       : null
+                const expectedByPath = recPathRaw
+                  ? expectedStopsByPath.get(path.resolve(recPathRaw)) ?? null
+                  : null
                 const matchesPreflightEvent = Boolean(
                   recEventId && expectedPreflightEventIds.has(recEventId)
                 )
                 const matchesPreflightHash = Boolean(
-                  recHash && expectedPreflightStopHashes.has(recHash)
+                  recHash &&
+                    (expectedByPath
+                      ? Boolean(
+                          expectedByPath.rawSha256 &&
+                            expectedByPath.rawSha256.trim().toLowerCase() === recHash
+                        )
+                      : expectedPreflightStopHashes.has(recHash))
                 )
-                if ((recEventId && !matchesPreflightEvent) || (recHash && !matchesPreflightHash)) {
+                const pathConflict = Boolean(
+                  recPathRaw &&
+                    (!expectedByPath ||
+                      (expectedByPath.rawSha256 &&
+                        (!recHash ||
+                          expectedByPath.rawSha256.trim().toLowerCase() !== recHash)))
+                )
+                const eventConflict = Boolean(recEventId && !matchesPreflightEvent)
+                const hashConflict = Boolean(recHash && !matchesPreflightHash)
+                const unverifiedVersion = !matchesPreflightEvent && !matchesPreflightHash
+                if (pathConflict || eventConflict || hashConflict || unverifiedVersion) {
                   const recCode =
                     typeof rec.code === 'string' || typeof rec.code === 'number'
                       ? String(rec.code).trim()
@@ -9789,7 +9827,7 @@ export class ChannelSessionCoordinator {
                   newRiskDetectedFromCli = {
                     code: recCode || 'NEW_RISK_STOP_DETECTED',
                     message:
-                      '解除暂停过程中 CLI 归档了预检快照之外的新到达停机记录，已中止恢复并维持人工介入保护。'
+                      '解除暂停过程中 CLI 归档了预检快照之外或版本无法核实的新停机记录，已中止恢复并维持人工介入保护。'
                   }
                   continue
                 }

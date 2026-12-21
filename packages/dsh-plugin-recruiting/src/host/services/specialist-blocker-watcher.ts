@@ -97,6 +97,9 @@ const BENIGN_NON_BLOCKER_CODE_RE =
 const RECEIPT_BLOCKED_TICKET_RE =
   /^(?:【[^】]{1,24}】\s*)?(?:已)?(?:收到|已知悉|批复|确认(?:收到|知悉)|维持(?:暂停|blocked|等待)|保持(?:暂停|blocked|等待))/i
 
+const STOP_FILE_DERIVED_TOOL_BLOCKER_CODE_RE =
+  /(?:PLATFORM_PAUSED|PLATFORM_STOPPED|SESSION_EXPIRED|SESSION_INVALID|LOGIN_REQUIRED|AUTH_REQUIRED)/i
+
 const ACTIONABLE_TOOL_BLOCKER_RE =
   /\b(?:ACCOUNT_ON_HOLD|ACCOUNT_HOLD|ACCOUNT_ACTION_UNRESOLVED|ACCOUNT_LOCK_PRESENT|ACCOUNT_LOCK_UNRESOLVED|WRITE_LOCK_PRESENT|UNRESOLVED_REQUESTS|UNRESOLVED_REQUEST_INTENT|EXTERNAL_ACTION_UNKNOWN|ACCOUNT_DISAMBIGUATION_REQUIRED|PLATFORM_STOPPED|PLATFORM_PAUSED|RISK_VERIFICATION_REQUIRED|CAPTCHA_REQUIRED|PLATFORM_LOGIN_REQUIRED|SESSION_EXPIRED|SESSION_INVALID|BEISEN_WEB_AUTH_EXPIRED|BEISEN_WEB_QUARK_DRIFT|ZHIYU_AUTH_REQUIRED|QUOTA_EXHAUSTED|[A-Z0-9_]+_RISK_BLOCKED|[A-Z0-9_]+_PLATFORM_PAUSED|[A-Z0-9_]+_ACCOUNT_RISK_PAUSED|[A-Z0-9_]+_SESSION_EXPIRED|[A-Z0-9_]+_PAID_REQUIRED|[A-Z0-9_]+_PERMISSION_REQUIRED|[A-Z0-9_]+_WRITE_UNKNOWN)\b/i
 
@@ -549,7 +552,11 @@ export class SpecialistBlockerWatcher {
       timer: ReturnType<typeof setTimeout>
       slotKey: string
       category: string
+      epochCategory: string
       capturedEpoch: number
+      source?: 'platform_stop' | 'tool_or_cli' | 'write_lock'
+      errorCode?: string | null
+      isIndependentToolBlocker?: boolean
       stopEventId?: string | null
       stopHash?: string | null
       supersededEventIds?: string[]
@@ -1070,6 +1077,10 @@ export class SpecialistBlockerWatcher {
     meta?: {
       slotKey: string
       category: string
+      epochCategory?: string
+      source?: 'platform_stop' | 'tool_or_cli' | 'write_lock'
+      errorCode?: string | null
+      isIndependentToolBlocker?: boolean
       stopVerifySync?: () => boolean
       stopEventId?: string | null
       stopHash?: string | null
@@ -1083,11 +1094,15 @@ export class SpecialistBlockerWatcher {
     const scheduledAt = this.now()
     const slotKey = meta?.slotKey ?? `${platformKey ?? 'general'}:default`
     const category = meta?.category ?? 'general'
-    const capturedEpoch = this.getIncidentEpoch(slotKey, category)
+    // A07 (P1): Independent tool/CLI blockers (e.g. CAPTCHA_REQUIRED) run on their OWN isolated
+    // epoch bucket (`tool:${category}`) so bumping the stop-file epoch on `clear-stop` NEVER
+    // silently suppresses a pending independent tool timer when its grace window expires!
+    const epochCategory = meta?.epochCategory ?? category
+    const capturedEpoch = this.getIncidentEpoch(slotKey, epochCategory)
     const timer = setTimeout(() => {
       this.graceTimers.delete(graceKey)
       if (this.disposed) return
-      if (this.getIncidentEpoch(slotKey, category) !== capturedEpoch) {
+      if (this.getIncidentEpoch(slotKey, epochCategory) !== capturedEpoch) {
         this.suppressedStaleGraceCount += 1
         return
       }
@@ -1098,7 +1113,7 @@ export class SpecialistBlockerWatcher {
         } catch {
           stillPresent = false
         }
-        if (!stillPresent || this.getIncidentEpoch(slotKey, category) !== capturedEpoch) {
+        if (!stillPresent || this.getIncidentEpoch(slotKey, epochCategory) !== capturedEpoch) {
           this.suppressedStaleGraceCount += 1
           return
         }
@@ -1130,7 +1145,7 @@ export class SpecialistBlockerWatcher {
       }
       void this.escalateAlert(alert, {
         healthyNativeRoute: false,
-        epochGuard: { slotKey, category, capturedEpoch }
+        epochGuard: { slotKey, category: epochCategory, capturedEpoch }
       })
     }, this.graceWindowMs)
     timer.unref?.()
@@ -1138,7 +1153,11 @@ export class SpecialistBlockerWatcher {
       timer,
       slotKey,
       category,
+      epochCategory,
       capturedEpoch,
+      source: meta?.source ?? 'platform_stop',
+      errorCode: meta?.errorCode ?? null,
+      isIndependentToolBlocker: meta?.isIndependentToolBlocker === true,
       stopEventId: meta?.stopEventId ?? null,
       stopHash: meta?.stopHash ?? null,
       ...(meta?.supersededEventIds && meta.supersededEventIds.length > 0
@@ -1842,19 +1861,26 @@ export class SpecialistBlockerWatcher {
           `grace:tool:${slotKey}:${clearedCategory}`
         ]) {
           const entry = this.graceTimers.get(key)
-          if (entry) {
-            clearTimeout(entry.timer)
-            this.graceTimers.delete(key)
-            this.suppressedStaleGraceCount += 1
+          if (!entry) continue
+          if (entry.source === 'tool_or_cli' && entry.isIndependentToolBlocker) {
+            continue
           }
+          clearTimeout(entry.timer)
+          this.graceTimers.delete(key)
+          this.suppressedStaleGraceCount += 1
         }
-        this.resolveAlertsMatching(
-          (a) =>
-            a.platform === slot.platform &&
-            (a.accountSlotId ?? DEFAULT_ACCOUNT_SLOT_ID) === slot.accountId &&
-            (a.source === 'platform_stop' || a.source === 'tool_blocker') &&
-            a.fingerprint.endsWith(`:${clearedCategory}`)
-        )
+        this.resolveAlertsMatching((a) => {
+          if (a.platform !== slot.platform) return false
+          if ((a.accountSlotId ?? DEFAULT_ACCOUNT_SLOT_ID) !== slot.accountId) return false
+          if (!a.fingerprint.endsWith(`:${clearedCategory}`)) return false
+          if (a.source === 'platform_stop') return true
+          if (a.source === 'tool_blocker') {
+            return Boolean(
+              !a.errorCode || STOP_FILE_DERIVED_TOOL_BLOCKER_CODE_RE.test(a.errorCode)
+            )
+          }
+          return false
+        })
         this.cooldownMap.delete(`platform:${slotKey}:incident:${clearedCategory}`)
         this.cooldownMap.delete(
           clearedCategory === 'auth'
@@ -2076,6 +2102,15 @@ export class SpecialistBlockerWatcher {
 
     const ticketIdMatch = params.sessionId ? /^ticket-(t[a-z0-9]{8})$/.exec(params.sessionId) : null
 
+    const isStopFileDerivedTool = STOP_FILE_DERIVED_TOOL_BLOCKER_CODE_RE.test(detectedCode)
+    const isIndependentToolBlocker = !isStopFileDerivedTool
+    const observedForSlot = this.observedStopState.get(slotKey)
+    const boundStopMatchesCategory = Boolean(
+      isStopFileDerivedTool &&
+        observedForSlot?.present &&
+        (codeGroup === 'auth' || codeGroup === 'risk') &&
+        observedForSlot.category === codeGroup
+    )
     this.scheduleGraceEscalation(
       `grace:tool:${slotKey}:${codeGroup}`,
       inferredPlatform,
@@ -2108,7 +2143,20 @@ export class SpecialistBlockerWatcher {
         zpNotifiedAt: null,
         zpDeliveryMode: 'pending'
       }),
-      { slotKey, category: codeGroup }
+      {
+        slotKey,
+        category: codeGroup,
+        epochCategory: isIndependentToolBlocker ? `tool:${codeGroup}` : codeGroup,
+        source: 'tool_or_cli',
+        errorCode: detectedCode,
+        isIndependentToolBlocker,
+        ...(boundStopMatchesCategory && observedForSlot
+          ? {
+              stopEventId: observedForSlot.eventId,
+              stopHash: observedForSlot.stopHash
+            }
+          : {})
+      }
     )
   }
 
@@ -2736,6 +2784,11 @@ export class SpecialistBlockerWatcher {
       const cancelTimerIfCleared = (key: string) => {
         const entry = this.graceTimers.get(key)
         if (!entry) return
+        // A07 (P1): Independent tool/CLI blockers (e.g. CAPTCHA_REQUIRED) have an isolated
+        // `tool:${category}` epoch and MUST NEVER be cancelled by clearing a platform-stop file chain!
+        if (entry.source === 'tool_or_cli' && entry.isIndependentToolBlocker) {
+          return
+        }
         if (preserveNewerStopState) {
           if (!hasClearedVersionScope) return
           if (!versionMatchesCleared(entry.stopEventId, entry.stopHash)) return
@@ -2798,9 +2851,7 @@ export class SpecialistBlockerWatcher {
             hasClearedVersionScope &&
             clearedCategories.size > 0 &&
             a.errorCode &&
-            !/(?:PLATFORM_PAUSED|PLATFORM_STOPPED|SESSION_EXPIRED|SESSION_INVALID|LOGIN_REQUIRED|AUTH_REQUIRED)/i.test(
-              a.errorCode
-            )
+            !STOP_FILE_DERIVED_TOOL_BLOCKER_CODE_RE.test(a.errorCode)
           ) {
             return false
           }
@@ -2819,6 +2870,9 @@ export class SpecialistBlockerWatcher {
     this.bumpIncidentEpoch(slotKey, 'auth')
     this.bumpIncidentEpoch(slotKey, 'risk')
     this.bumpIncidentEpoch(slotKey, 'lock')
+    this.bumpIncidentEpoch(slotKey, 'tool:auth')
+    this.bumpIncidentEpoch(slotKey, 'tool:risk')
+    this.bumpIncidentEpoch(slotKey, 'tool:lock')
     for (const key of [
       `grace:stop:${slotKey}:auth`,
       `grace:stop:${slotKey}:risk`,
