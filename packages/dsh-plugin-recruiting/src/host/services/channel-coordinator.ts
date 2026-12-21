@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { randomUUID } from 'node:crypto'
+import fsSync from 'node:fs'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -293,7 +294,7 @@ const PLATFORM_STOP_CODE_RE =
   /(?:ZHILIAN|BOSS|LIEPIN|JOB51|51JOB|FIFTYONEJOB)?_?(?:PLATFORM_(?:PAUSED|STOPPED)|ACCOUNT_RISK_PAUSED)|ACCOUNT_ON_HOLD|WORKSPACE_ON_HOLD|platform-stop\.json|账号处于暂停状态/i
 
 const PLATFORM_STOP_RISK_BLOCKLIST_RE =
-  /CAPTCHA|VERIFY|SLIDER|RISK|FORBIDDEN|RATE_LIMIT|TOO_MANY|BAN|SUSPEND|BLOCK|RESTRICT|FROZEN|BUDGET|QUOTA|ACCOUNT_ABNORMAL|MANUAL_STOP|USER_STOP|LIEPIN_REJECTED|\b403\b|\b429\b|验证码|风控|限流|封禁|受限|异常/i
+  /CAPTCHA|VERIFY|SLIDER|RISK|FORBIDDEN|RATE_LIMIT|TOO_MANY|BAN|SUSPEND|BLOCK|RESTRICT|FROZEN|BUDGET|QUOTA|ACCOUNT_ABNORMAL|MANUAL_STOP|USER_STOP|LIEPIN_REJECTED|\b100715\b|\b403\b|\b429\b|验证码|风控|限流|封禁|受限|异常/i
 
 const PLATFORM_STOP_SESSION_EXPIRY_RE =
   /BOSS_SESSION_INVALID|ZHILIAN_SESSION_INVALID|SESSION_ROTATED_REIMPORT_REQUIRED|SESSION_INVALID|SESSION_EXPIRED|LOGIN_REQUIRED|AUTH_REQUIRED|AUTH_EXPIRED|UNAUTHORIZED|TOKEN_EXPIRED/i
@@ -302,6 +303,7 @@ export interface PlatformStopInspection {
   filePath: string
   archiveDir: string
   observedAt: string | null
+  fileMtimeMs?: number | null
   code: string | null
   signal: string | null
   isSessionExpiryOnly: boolean
@@ -603,7 +605,12 @@ async function inspectSinglePlatformStopFile(
   archiveDir: string
 ): Promise<PlatformStopInspection | null> {
   let rawText: string
+  let fileMtimeMs: number | null = null
   try {
+    const stat = await fs.stat(stopFile)
+    if (Number.isFinite(stat.mtimeMs)) {
+      fileMtimeMs = stat.mtimeMs
+    }
     rawText = await fs.readFile(stopFile, 'utf8')
   } catch (err) {
     if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return null
@@ -664,6 +671,7 @@ async function inspectSinglePlatformStopFile(
     filePath: stopFile,
     archiveDir,
     observedAt,
+    fileMtimeMs,
     code: codeStr,
     signal: signalStr,
     isSessionExpiryOnly,
@@ -745,12 +753,47 @@ export async function archivePlatformStopFile(
       inspection.archiveDir,
       `platform-stop-${stamp}-${options.archivedBy}.json`
     )
-    await writeJsonFileAtomically0600(archivedPath, {
-      ...inspection.raw,
+    const raw = inspection.raw
+    const hasOccurrenceTs = Boolean(
+      (typeof raw.observedAt === 'string' && raw.observedAt.trim()) ||
+        typeof raw.observedAt === 'number' ||
+        (typeof raw.at === 'string' && raw.at.trim()) ||
+        typeof raw.at === 'number' ||
+        (typeof raw.stoppedAt === 'string' && raw.stoppedAt.trim()) ||
+        typeof raw.stoppedAt === 'number' ||
+        (typeof raw.createdAt === 'string' && raw.createdAt.trim()) ||
+        typeof raw.createdAt === 'number' ||
+        (typeof raw.occurredAt === 'string' && raw.occurredAt.trim()) ||
+        typeof raw.occurredAt === 'number' ||
+        (typeof raw.timestamp === 'string' && raw.timestamp.trim()) ||
+        typeof raw.timestamp === 'number'
+    )
+    const preservedObservedAt =
+      typeof raw.observedAt === 'string' && raw.observedAt.trim()
+        ? raw.observedAt.trim()
+        : inspection.observedAt ??
+          (!hasOccurrenceTs &&
+          typeof inspection.fileMtimeMs === 'number' &&
+          Number.isFinite(inspection.fileMtimeMs)
+            ? new Date(inspection.fileMtimeMs).toISOString()
+            : null)
+    const archivedRecord: Record<string, unknown> = {
+      ...raw,
+      ...(preservedObservedAt ? { observedAt: preservedObservedAt } : {}),
+      ...(typeof raw.eventId === 'string' && raw.eventId.trim()
+        ? { eventId: raw.eventId.trim() }
+        : {}),
+      ...(typeof raw.credentialFingerprint === 'string' && raw.credentialFingerprint.trim()
+        ? { credentialFingerprint: raw.credentialFingerprint.trim() }
+        : {}),
+      ...(typeof raw.sessionFileSha256 === 'string' && raw.sessionFileSha256.trim()
+        ? { sessionFileSha256: raw.sessionFileSha256.trim() }
+        : {}),
       archivedAt: new Date().toISOString(),
       archivedBy: options.archivedBy,
       archiveReason: options.reason
-    })
+    }
+    await writeJsonFileAtomically0600(archivedPath, archivedRecord)
     await fs.unlink(inspection.filePath).catch((err) => {
       if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err
     })
@@ -1508,6 +1551,47 @@ async function readJsonObjectOrNull(filePath: string): Promise<Record<string, un
   }
 }
 
+const POST_CLEAR_COOLDOWN_FILENAME = 'post-clear-cooldown.json'
+const ACCOUNT_DIAGNOSTICS_LOCK_FILENAME = 'account-diagnostics.lock'
+const DIAGNOSTICS_LOCK_STALE_MS = 30_000
+const DIAGNOSTICS_LOCK_TIMEOUT_MS = 5_000
+const MAX_COLLISION_CLOCK_SKEW_MS = 5 * 60_000
+const MAX_PERSISTED_POST_CLEAR_COOLDOWN_MS = 24 * 60 * 60 * 1000
+const MAX_SAFE_EPOCH_MS = 8_640_000_000_000_000
+
+function parseSafeTimestampMs(raw: unknown): number | null {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0 && raw <= MAX_SAFE_EPOCH_MS) {
+    return Math.floor(raw)
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim()
+    if (!trimmed) return null
+    if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+      const n = Number(trimmed)
+      return Number.isFinite(n) && n > 0 && n <= MAX_SAFE_EPOCH_MS ? Math.floor(n) : null
+    }
+    const parsed = Date.parse(trimmed)
+    return Number.isFinite(parsed) && parsed > 0 && parsed <= MAX_SAFE_EPOCH_MS ? parsed : null
+  }
+  return null
+}
+
+function sanitizeProbeErrorForLog(err: unknown): string {
+  const code =
+    err && typeof err === 'object' && 'code' in err && typeof (err as { code?: unknown }).code === 'string'
+      ? (err as { code: string }).code.trim()
+      : ''
+  const rawMsg = err instanceof Error ? err.message : typeof err === 'string' ? err : 'unknown error'
+  const cleaned = rawMsg
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/\b(?:cookie|authorization|token|at|rt|lt_auth|ehireToken|jwtToken)\s*[=:]\s*[^\s,;]+/gi, '[REDACTED]')
+    .replace(/(?<!\d)1[3-9]\d{9}(?!\d)/g, '[REDACTED_PHONE]')
+    .replace(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, '[REDACTED_EMAIL]')
+    .trim()
+    .slice(0, 180)
+  return code ? `${code}: ${cleaned}` : cleaned
+}
+
 async function writeJsonFileAtomically0600(
   filePath: string,
   data: Record<string, unknown>
@@ -1515,13 +1599,18 @@ async function writeJsonFileAtomically0600(
   const dir = path.dirname(filePath)
   await fs.mkdir(dir, { recursive: true, mode: 0o700 })
   const tmpFile = path.join(dir, `.${path.basename(filePath)}.${randomUUID()}.tmp`)
-  await fs.writeFile(tmpFile, `${JSON.stringify(data, null, 2)}\n`, {
-    encoding: 'utf8',
-    mode: 0o600
-  })
-  await fs.chmod(tmpFile, 0o600).catch(() => undefined)
-  await fs.rename(tmpFile, filePath)
-  await fs.chmod(filePath, 0o600).catch(() => undefined)
+  try {
+    await fs.writeFile(tmpFile, `${JSON.stringify(data, null, 2)}\n`, {
+      encoding: 'utf8',
+      mode: 0o600
+    })
+    await fs.chmod(tmpFile, 0o600).catch(() => undefined)
+    await fs.rename(tmpFile, filePath)
+    await fs.chmod(filePath, 0o600).catch(() => undefined)
+  } catch (err) {
+    await fs.unlink(tmpFile).catch(() => undefined)
+    throw err
+  }
 }
 
 function createInitialStatus(
@@ -1892,6 +1981,19 @@ export class ChannelSessionCoordinator {
   private readonly sleepFn: (ms: number) => Promise<void>
   private readonly slotHandoverCooldownUntil = new Map<ChannelSlotKey, number>()
   private readonly slotPostClearCooldownUntil = new Map<ChannelSlotKey, number>()
+  private readonly slotClearingInProgress = new Set<ChannelSlotKey>()
+  private readonly inFlightCollisionAck = new Map<
+    ChannelSlotKey,
+    Promise<{
+      acknowledged: boolean
+      collisionAcknowledgedAt: string
+      platform: PlatformId
+      accountId: string
+      slotKey: ChannelSlotKey
+      diagnosticsPath: string
+      status: ChannelSessionStatus
+    }>
+  >()
   private readonly lastWebviewActivityAt = new Map<ChannelSlotKey, number>()
   private readonly freshWhoamiCache = new Map<
     ChannelSlotKey,
@@ -2016,15 +2118,17 @@ export class ChannelSessionCoordinator {
         stateRoot: undefined
       }
       this.slots.set(slotKey, defaultSlot)
-      this.statuses.set(
-        slotKey,
-        createInitialStatus(descriptor.platform, {
-          slotId: DEFAULT_ACCOUNT_SLOT_ID,
-          label: '主账号',
-          partition: descriptor.partition,
-          isDefault: true
-        })
-      )
+      const persistedCooldownUntilMs = this.restorePostClearCooldownFromDiskSync(slotKey)
+      const initialStatus = createInitialStatus(descriptor.platform, {
+        slotId: DEFAULT_ACCOUNT_SLOT_ID,
+        label: '主账号',
+        partition: descriptor.partition,
+        isDefault: true
+      })
+      if (persistedCooldownUntilMs > 0) {
+        initialStatus.postClearCooldownUntil = new Date(persistedCooldownUntilMs).toISOString()
+      }
+      this.statuses.set(slotKey, initialStatus)
     }
 
     if (options.browserSources) {
@@ -2126,6 +2230,10 @@ export class ChannelSessionCoordinator {
       this.protocolClients.set(slot.slotKey, this.protocolClientFactory(slot))
     }
 
+    const persistedCooldownUntilMs = this.restorePostClearCooldownFromDiskSync(slot.slotKey)
+    const persistedCooldownIso =
+      persistedCooldownUntilMs > 0 ? new Date(persistedCooldownUntilMs).toISOString() : undefined
+
     const prev = this.statuses.get(slot.slotKey)
     if (!prev) {
       const created = createInitialStatus(slot.platform, {
@@ -2134,6 +2242,9 @@ export class ChannelSessionCoordinator {
         partition: slot.partition,
         isDefault: slot.isDefault
       })
+      if (persistedCooldownIso) {
+        created.postClearCooldownUntil = persistedCooldownIso
+      }
       this.statuses.set(slot.slotKey, created)
       return { ...created }
     }
@@ -2143,7 +2254,8 @@ export class ChannelSessionCoordinator {
       slotKey: slot.slotKey,
       accountLabel: slot.label,
       partition: slot.partition,
-      isDefault: slot.isDefault
+      isDefault: slot.isDefault,
+      ...(persistedCooldownIso ? { postClearCooldownUntil: persistedCooldownIso } : {})
     }
     this.statuses.set(slot.slotKey, next)
     return { ...next }
@@ -2161,6 +2273,9 @@ export class ChannelSessionCoordinator {
     this.protocolClients.delete(slotKey)
     this.platformSessionPaths.delete(slotKey)
     this.activeTaskByPlatform.delete(slotKey)
+    this.slotPostClearCooldownUntil.delete(slotKey)
+    this.slotClearingInProgress.delete(slotKey)
+    this.inFlightCollisionAck.delete(slotKey)
   }
 
   syncConfiguredAccountSlots(
@@ -2392,6 +2507,41 @@ export class ChannelSessionCoordinator {
         // Re-check state after async disk I/O so hydration NEVER overwrites an active lock or sync
         if (this.getStatus(slotKey).state !== 'logged_out') return true
 
+        // Item #540 P0-3 & P1-9: Restore persisted post-clear cooldown and check active hard stop BEFORE
+        // surfacing lower-priority collision warnings so hard stops (e.g. 100715) are NEVER masked!
+        const persistedCooldownUntilMs = this.restorePostClearCooldownFromDiskSync(slotKey)
+        const postClearCooldownUntil =
+          persistedCooldownUntilMs > 0 ? new Date(persistedCooldownUntilMs).toISOString() : null
+        const { accountId: stopAccountId, explicitSlotStateRoot } = this.getSlotStopOptions(slotKey)
+        const activeDiskStop = await inspectPlatformStopFile(
+          platform,
+          this.platformStateRoot,
+          stopAccountId,
+          explicitSlotStateRoot
+        ).catch(() => null)
+        if (activeDiskStop && !activeDiskStop.isSessionExpiryOnly) {
+          const stopCode = activeDiskStop.code || activeDiskStop.signal || 'PLATFORM_STOPPED'
+          const stopWarning = await this.buildEnrichedWorkspaceWarning(
+            slotKey,
+            stopCode,
+            activeDiskStop.summary
+          )
+          this.updatePlatformSessionPath(slotKey, candidatePath)
+          this.hydratedDiskSessions.add(slotKey)
+          this.transition(slotKey, {
+            state: 'intervention_required',
+            officialViewLocked: false,
+            protocolAllowed: false,
+            lastSyncedAt: stat.mtime.toISOString(),
+            postClearCooldownUntil,
+            interventionKind: 'risk_or_auth',
+            interventionCode: stopCode,
+            interventionReason: stopWarning.message,
+            workspaceWarning: stopWarning
+          })
+          return true
+        }
+
         const residualWarning = await this.inspectResidualLockOrUnresolvedWarning(slotKey)
         this.updatePlatformSessionPath(slotKey, candidatePath)
         this.hydratedDiskSessions.add(slotKey)
@@ -2400,6 +2550,7 @@ export class ChannelSessionCoordinator {
           officialViewLocked: false,
           protocolAllowed: false,
           lastSyncedAt: stat.mtime.toISOString(),
+          postClearCooldownUntil,
           interventionKind: null,
           interventionReason: null,
           interventionCode: null,
@@ -2494,23 +2645,92 @@ export class ChannelSessionCoordinator {
     return disconnectElectronPartitionConnections(partition)
   }
 
-  /** Returns true when a slot is locked by AI or actively executing a CLI/mutex task. */
+  /** Returns true when a slot is locked by AI, actively executing a CLI/mutex task, or clearing a stop hold. */
   isSlotActivelyLockedOrExecuting(target: ChannelTarget, accountId?: string): boolean {
     const { slotKey } = this.resolveSlotTarget(target, accountId)
     const st = this.getStatus(slotKey)
     return (
       isChannelLockedStatus(st) ||
+      this.slotClearingInProgress.has(slotKey) ||
       (this.platformMutexCounts.get(slotKey) ?? 0) > 0 ||
       this.activeTaskByPlatform.has(slotKey)
     )
   }
 
-  /** Returns remaining post-clear risk-hold cooldown in ms (0 if none or expired). */
+  /** Returns true while `clearPlatformStopAndVerify` is actively holding the slot before cooldown is armed. */
+  isSlotClearingInProgress(target: ChannelTarget, accountId?: string): boolean {
+    const { slotKey } = this.resolveSlotTarget(target, accountId)
+    return this.slotClearingInProgress.has(slotKey)
+  }
+
+  private getPostClearCooldownFilePath(slotKey: ChannelSlotKey): string {
+    return path.join(this.getSlotStateDir(slotKey), POST_CLEAR_COOLDOWN_FILENAME)
+  }
+
+  private restorePostClearCooldownFromDiskSync(slotKey: ChannelSlotKey): number {
+    const cooldownPath = this.getPostClearCooldownFilePath(slotKey)
+    try {
+      const stat = fsSync.lstatSync(cooldownPath)
+      if (stat.isSymbolicLink() || !stat.isFile()) return 0
+      const parsed = JSON.parse(fsSync.readFileSync(cooldownPath, 'utf8')) as Record<string, unknown>
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return 0
+      const untilMs =
+        parseSafeTimestampMs(parsed.untilMs) ?? parseSafeTimestampMs(parsed.postClearCooldownUntil)
+      const nowMs = this.now()
+      if (
+        untilMs === null ||
+        untilMs <= nowMs ||
+        untilMs > nowMs + MAX_PERSISTED_POST_CLEAR_COOLDOWN_MS
+      ) {
+        return 0
+      }
+      const prev = this.slotPostClearCooldownUntil.get(slotKey) ?? 0
+      const effective = Math.max(prev, untilMs)
+      this.slotPostClearCooldownUntil.set(slotKey, effective)
+      return effective
+    } catch {
+      return 0
+    }
+  }
+
+  private async persistPostClearCooldownToDisk(
+    slotKey: ChannelSlotKey,
+    untilMs: number
+  ): Promise<void> {
+    const { platform, slotId } = this.resolveSlotTarget(slotKey)
+    const slotDir = this.getSlotStateDir(slotKey)
+    const cooldownPath = path.join(slotDir, POST_CLEAR_COOLDOWN_FILENAME)
+    const safe = await assertNoSymlinkPathChain([slotDir], cooldownPath).catch(() => false)
+    if (!safe) return
+    if (untilMs > this.now()) {
+      await writeJsonFileAtomically0600(cooldownPath, {
+        version: 1,
+        platform,
+        accountId: slotId,
+        slotKey,
+        postClearCooldownUntil: new Date(untilMs).toISOString(),
+        untilMs,
+        armedAt: new Date(this.now()).toISOString()
+      })
+    } else {
+      await fs.unlink(cooldownPath).catch(() => undefined)
+    }
+  }
+
+  /** Returns remaining post-clear risk-hold cooldown in ms (0 if none or expired), restoring from disk if needed. */
   getPostClearCooldownRemainingMs(target: ChannelTarget, accountId?: string): number {
     const { slotKey } = this.resolveSlotTarget(target, accountId)
-    const until = this.slotPostClearCooldownUntil.get(slotKey)
+    let until = this.slotPostClearCooldownUntil.get(slotKey)
+    const nowMs = this.now()
+    if (!until || until <= nowMs) {
+      if (until && until <= nowMs) {
+        this.slotPostClearCooldownUntil.delete(slotKey)
+      }
+      const restored = this.restorePostClearCooldownFromDiskSync(slotKey)
+      until = restored > nowMs ? restored : undefined
+    }
     if (!until) return 0
-    const remaining = until - this.now()
+    const remaining = until - nowMs
     if (remaining <= 0) {
       this.slotPostClearCooldownUntil.delete(slotKey)
       return 0
@@ -2519,6 +2739,14 @@ export class ChannelSessionCoordinator {
   }
 
   private assertPostClearCooldownElapsed(slotKey: ChannelSlotKey): void {
+    if (this.slotClearingInProgress.has(slotKey)) {
+      const err = createCodedError(
+        'POST_CLEAR_COOLDOWN_ACTIVE',
+        '风险暂停正在解除并即将进入静默冷静期，已阻止本次并发探活或执行。'
+      ) as Error & { code?: string; details?: Record<string, unknown> }
+      err.details = { clearingInProgress: true }
+      throw err
+    }
     const remaining = this.getPostClearCooldownRemainingMs(slotKey)
     if (remaining <= 0) return
     const until = this.slotPostClearCooldownUntil.get(slotKey)!
@@ -2530,6 +2758,16 @@ export class ChannelSessionCoordinator {
     ) as Error & { code?: string; details?: Record<string, unknown> }
     err.details = { postClearCooldownUntil: untilIso, remainingMs: remaining }
     throw err
+  }
+
+  /**
+   * Final pre-spawn gate invoked by `NodeCliRunner` immediately before launching a CLI subprocess
+   * (after async auto-heal/pacing/path resolution) so queued or retried commands NEVER slip into
+   * the executor during clearing or post-clear cooldown.
+   */
+  assertSlotReadyBeforeSpawn(target: ChannelTarget, accountId?: string): void {
+    const { slotKey } = this.resolveSlotTarget(target, accountId)
+    this.assertPostClearCooldownElapsed(slotKey)
   }
 
   /** Records embedded WebView navigation/interaction activity so smart handover cooldown knows whether WebView sockets are warm. */
@@ -2910,8 +3148,11 @@ export class ChannelSessionCoordinator {
       errorCode: 'POST_CLEAR_COOLDOWN_ACTIVE',
       errorMessage: message,
       errorMeta: {
-        ...(postClearCooldownUntil ? { cooldownUntil: postClearCooldownUntil } : {}),
-        ...(remaining > 0 ? { elapsedMs: remaining } : {})
+        ...(postClearCooldownUntil
+          ? { cooldownUntil: postClearCooldownUntil, postClearCooldownUntil }
+          : {}),
+        ...(remaining > 0 ? { postClearCooldownMs: remaining, remainingMs: remaining } : {}),
+        elapsedMs: 0
       },
       rawStdout: '',
       rawStderr: message,
@@ -2941,7 +3182,7 @@ export class ChannelSessionCoordinator {
     if (this.isSlotActivelyLockedOrExecuting(slotKey)) {
       return cached
     }
-    if (this.getPostClearCooldownRemainingMs(slotKey) > 0) {
+    if (this.isSlotClearingInProgress(slotKey) || this.getPostClearCooldownRemainingMs(slotKey) > 0) {
       return cached
     }
     const client = this.protocolClients.get(slotKey)
@@ -2949,7 +3190,12 @@ export class ChannelSessionCoordinator {
     let res: CliExecutionResult<LiepinWhoamiData>
     try {
       res = await this.runCoalescedWhoamiProbe(slotKey, platform, client)
-    } catch {
+    } catch (err) {
+      if (!isPostClearCooldownError(err)) {
+        console.warn(
+          `[recruiting:probeSlotStatusSafe] unexpected error on ${slotKey}: ${sanitizeProbeErrorForLog(err)}`
+        )
+      }
       return this.getStatus(slotKey)
     }
     if (res.errorCode === 'POST_CLEAR_COOLDOWN_ACTIVE') {
@@ -2989,7 +3235,7 @@ export class ChannelSessionCoordinator {
     client: ChannelProtocolClient,
     probeOptions?: { internalRecoveryProbe?: boolean; probeSessionStop?: boolean }
   ): Promise<CliExecutionResult<LiepinWhoamiData>> {
-    if (this.getPostClearCooldownRemainingMs(slotKey) > 0) {
+    if (this.isSlotClearingInProgress(slotKey) || this.getPostClearCooldownRemainingMs(slotKey) > 0) {
       return Promise.resolve(this.buildPostClearCooldownWhoamiResult(slotKey))
     }
 
@@ -2997,7 +3243,7 @@ export class ChannelSessionCoordinator {
     if (existing) return existing
 
     const invokeWhoamiSafe = async (): Promise<CliExecutionResult<LiepinWhoamiData>> => {
-      if (this.getPostClearCooldownRemainingMs(slotKey) > 0) {
+      if (this.isSlotClearingInProgress(slotKey) || this.getPostClearCooldownRemainingMs(slotKey) > 0) {
         return this.buildPostClearCooldownWhoamiResult(slotKey)
       }
       try {
@@ -3063,7 +3309,9 @@ export class ChannelSessionCoordinator {
         }
         const initial = this.getStatus(slotKey)
         if (initial.state !== 'human_gui' || this.isSlotActivelyLockedOrExecuting(slotKey)) return
-        if (this.getPostClearCooldownRemainingMs(slotKey) > 0) return
+        if (this.isSlotClearingInProgress(slotKey) || this.getPostClearCooldownRemainingMs(slotKey) > 0) {
+          return
+        }
         if (initial.accountId?.trim() || initial.accountName?.trim()) {
           this.hydratedDiskSessions.delete(slotKey)
           verifiedPlatforms.add(platform)
@@ -3141,7 +3389,7 @@ export class ChannelSessionCoordinator {
 
         if (whoamiRes.signal.isRiskBlocked) {
           this.hydratedDiskSessions.delete(slotKey)
-          this.enterInterventionRequired(
+          await this.enterInterventionRequired(
             slotKey,
             whoamiRes.errorCode || whoamiRes.signal.code || 'RISK_BLOCKED',
             whoamiRes.errorMessage ||
@@ -4274,18 +4522,18 @@ export class ChannelSessionCoordinator {
     ).catch(() => null)
     const hadSessionExpiryStop = Boolean(preSyncStopInspection?.isSessionExpiryOnly)
 
-    // Item #540: During post-clear silent cooldown, persist local cookies ONLY (0 CLI / 0 network probes)
-    // before calling ensure*WorkspaceReady / doctor / whoami so cooldown never throws or fires probes.
-    if (this.getPostClearCooldownRemainingMs(slotKey) > 0) {
-      const syncedAt = await this.performOneWayBrowserSync(slotKey, directSnapshot)
-      const until = this.slotPostClearCooldownUntil.get(slotKey)
-      return this.transition(slotKey, {
-        state: 'human_gui',
-        lastSyncedAt: syncedAt,
-        postClearCooldownUntil: until ? new Date(until).toISOString() : null,
-        officialViewLocked: false,
-        protocolAllowed: false
+    // Item #540: During clearing or post-clear silent cooldown, persist local cookies ONLY (0 CLI / 0 network fetch)
+    // and strictly preserve any existing `intervention_required` state (e.g. 100715 hard stop).
+    if (this.isSlotClearingInProgress(slotKey) || this.getPostClearCooldownRemainingMs(slotKey) > 0) {
+      const syncedAt = await this.performOneWayBrowserSync(slotKey, directSnapshot, {
+        deferNetworkTokenExchange: true
       })
+      const until = this.slotPostClearCooldownUntil.get(slotKey)
+      return this.transitionCooldownSnapshotSync(
+        slotKey,
+        syncedAt,
+        until ? new Date(until).toISOString() : null
+      )
     }
 
     let wsReady: EnsureLiepinWorkspaceResult | null = null
@@ -4433,15 +4681,13 @@ export class ChannelSessionCoordinator {
     }
 
     // Block instant whoami probe during post-clear risk-hold cooldown (15~30s)
-    if (this.getPostClearCooldownRemainingMs(slotKey) > 0) {
-      const until = this.slotPostClearCooldownUntil.get(slotKey)!
-      return this.transition(slotKey, {
-        state: 'human_gui',
-        lastSyncedAt: syncedAt,
-        postClearCooldownUntil: new Date(until).toISOString(),
-        officialViewLocked: false,
-        protocolAllowed: false
-      })
+    if (this.isSlotClearingInProgress(slotKey) || this.getPostClearCooldownRemainingMs(slotKey) > 0) {
+      const until = this.slotPostClearCooldownUntil.get(slotKey)
+      return this.transitionCooldownSnapshotSync(
+        slotKey,
+        syncedAt,
+        until ? new Date(until).toISOString() : null
+      )
     }
 
     // Atomic serial recovery order:
@@ -4466,13 +4712,7 @@ export class ChannelSessionCoordinator {
         (typeof whoamiRes.errorMeta?.cooldownUntil === 'string' &&
           whoamiRes.errorMeta.cooldownUntil) ||
         (untilMs ? new Date(untilMs).toISOString() : null)
-      return this.transition(slotKey, {
-        state: 'human_gui',
-        lastSyncedAt: syncedAt,
-        postClearCooldownUntil: untilIso,
-        officialViewLocked: false,
-        protocolAllowed: false
-      })
+      return this.transitionCooldownSnapshotSync(slotKey, syncedAt, untilIso)
     }
     const isStopBlockedWhoami =
       !whoamiRes.ok &&
@@ -4505,13 +4745,7 @@ export class ChannelSessionCoordinator {
         (typeof whoamiRes.errorMeta?.cooldownUntil === 'string' &&
           whoamiRes.errorMeta.cooldownUntil) ||
         (untilMs ? new Date(untilMs).toISOString() : null)
-      return this.transition(slotKey, {
-        state: 'human_gui',
-        lastSyncedAt: syncedAt,
-        postClearCooldownUntil: untilIso,
-        officialViewLocked: false,
-        protocolAllowed: false
-      })
+      return this.transitionCooldownSnapshotSync(slotKey, syncedAt, untilIso)
     }
     if (whoamiRes.ok) {
       if (stagedStopRawBytes && stagedStopFilePath && !stagedStopRestoredOnFailure) {
@@ -5636,10 +5870,343 @@ export class ChannelSessionCoordinator {
   }
 
   /**
+   * Item #540 P1-9: Cooldown snapshot sync updates only snapshot metadata and NEVER downgrades
+   * an active `intervention_required` hard stop (e.g. `100715`) into `human_gui`.
+   */
+  private transitionCooldownSnapshotSync(
+    slotKey: ChannelSlotKey,
+    syncedAt: string,
+    postClearCooldownUntil: string | null
+  ): ChannelSessionStatus {
+    const current = this.getStatus(slotKey)
+    if (current.state === 'intervention_required') {
+      return this.transition(slotKey, {
+        lastSyncedAt: syncedAt,
+        postClearCooldownUntil,
+        protocolAllowed: false
+      })
+    }
+    return this.transition(slotKey, {
+      state: 'human_gui',
+      lastSyncedAt: syncedAt,
+      postClearCooldownUntil,
+      officialViewLocked: false,
+      protocolAllowed: false
+    })
+  }
+
+  /**
+   * Item #540 P1-7: Resolves the effective Zhilian state directory for a slot, honoring upstream
+   * `account-state-bindings.json` with the exact same validation rules as `account-state.mjs`.
+   * Secondary slots strictly stay in their own isolated stateRoot.
+   */
+  private async resolveValidatedZhilianStateDir(
+    slotKey: ChannelSlotKey,
+    options: { strict: boolean }
+  ): Promise<string> {
+    const { slotId } = this.resolveSlotTarget(slotKey)
+    const commonDir = this.getSlotStateDir(slotKey)
+    if (slotId !== DEFAULT_ACCOUNT_SLOT_ID) {
+      return commonDir
+    }
+    const bindingsFile = path.join(commonDir, 'account-state-bindings.json')
+    let bindingsStat: fsSync.Stats
+    try {
+      bindingsStat = await fs.lstat(bindingsFile)
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        return commonDir
+      }
+      if (options.strict) {
+        throw createCodedError(
+          'INVALID_ACCOUNT_STATE_BINDING',
+          `无法读取账号状态绑定文件（${(err as NodeJS.ErrnoException)?.code || 'IO_ERROR'}），已拒绝写入。`
+        )
+      }
+      return commonDir
+    }
+
+    const failBinding = (reason: string): string => {
+      if (options.strict) {
+        throw createCodedError('INVALID_ACCOUNT_STATE_BINDING', reason)
+      }
+      return commonDir
+    }
+
+    if (
+      !bindingsStat.isFile() ||
+      bindingsStat.isSymbolicLink() ||
+      (process.platform !== 'win32' &&
+        ((bindingsStat.mode & 0o077) !== 0 ||
+          (typeof process.getuid === 'function' && bindingsStat.uid !== process.getuid())))
+    ) {
+      return failBinding('account-state-bindings.json 权限或文件类型不合法，无法确定唯一状态目录。')
+    }
+
+    try {
+      const commonLstat = await fs.lstat(commonDir)
+      if (commonLstat.isSymbolicLink() || !commonLstat.isDirectory()) {
+        return failBinding('智联公共状态目录为符号链接或非目录，已拒绝绑定解析。')
+      }
+    } catch {
+      return failBinding('智联公共状态目录不可访问，无法确定唯一状态目录。')
+    }
+
+    let bindings: Record<string, unknown>
+    try {
+      const parsed = JSON.parse(await fs.readFile(bindingsFile, 'utf8')) as unknown
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return failBinding('account-state-bindings.json 格式无效（非 JSON 对象）。')
+      }
+      bindings = parsed as Record<string, unknown>
+    } catch {
+      return failBinding('account-state-bindings.json JSON 解析失败，无法确定唯一状态目录。')
+    }
+
+    if (bindings.version !== 1 || !Array.isArray(bindings.accounts)) {
+      return failBinding('account-state-bindings.json 版本或 accounts 字段无效。')
+    }
+    const accounts = bindings.accounts as Array<Record<string, unknown>>
+    const slotWorkspace = this.getSlotWorkspaceDir(slotKey)
+    let workspaceObj: Record<string, unknown> | null = null
+    if (slotWorkspace) {
+      const configPath = path.join(slotWorkspace, '招聘配置', 'zhilian', '当前配置.json')
+      try {
+        const cfgStat = await fs.lstat(configPath)
+        if (!cfgStat.isSymbolicLink() && cfgStat.isFile()) {
+          const parsedCfg = JSON.parse(await fs.readFile(configPath, 'utf8')) as unknown
+          if (parsedCfg && typeof parsedCfg === 'object' && !Array.isArray(parsedCfg)) {
+            workspaceObj = parsedCfg as Record<string, unknown>
+          }
+        }
+      } catch {
+        workspaceObj = null
+      }
+    }
+
+    const rawId =
+      workspaceObj?.accountId !== undefined && workspaceObj?.accountId !== null
+        ? String(workspaceObj.accountId).trim()
+        : this.getStatus(slotKey).accountId?.trim() || ''
+
+    const realCommonDir = await fs.realpath(commonDir).catch(() => commonDir)
+    const realWorkspaceRoot = slotWorkspace
+      ? await fs.realpath(slotWorkspace).catch(() => path.resolve(slotWorkspace))
+      : null
+
+    const registered = rawId
+      ? accounts.filter((b) => b && typeof b === 'object' && String(b.accountId ?? '').trim() === rawId)
+      : []
+
+    if (registered.length === 0) {
+      if (realWorkspaceRoot && accounts.length > 0) {
+        const matchedByWorkspace = accounts.filter((b) => {
+          if (!b || typeof b !== 'object' || typeof b.workspaceRoot !== 'string') return false
+          try {
+            return fsSync.realpathSync(b.workspaceRoot) === realWorkspaceRoot
+          } catch {
+            return path.resolve(b.workspaceRoot) === realWorkspaceRoot
+          }
+        })
+        if (matchedByWorkspace.length > 0) {
+          return failBinding('当前工作区命中账号绑定表但缺少有效账号配置，无法确定唯一状态目录。')
+        }
+      }
+      return commonDir
+    }
+
+    if (registered.length !== 1) {
+      return failBinding(`账号 ${rawId} 在 account-state-bindings.json 中存在重复绑定条目。`)
+    }
+
+    const binding = registered[0]
+    const workspaceId =
+      typeof workspaceObj?.workspaceId === 'string' ? workspaceObj.workspaceId.trim() : ''
+    const bindingWorkspaceId =
+      typeof binding.workspaceId === 'string' ? binding.workspaceId.trim() : ''
+    const bindingWorkspaceRoot =
+      typeof binding.workspaceRoot === 'string' ? binding.workspaceRoot.trim() : ''
+    const bindingDir = typeof binding.directory === 'string' ? binding.directory.trim() : ''
+
+    if (!/^\d+$/.test(rawId) || !workspaceId || workspaceId !== bindingWorkspaceId) {
+      return failBinding('account-state-bindings.json 的 workspaceId 或 accountId 校验未通过。')
+    }
+    if (!realWorkspaceRoot || !bindingWorkspaceRoot) {
+      return failBinding('account-state-bindings.json 缺少有效的 workspaceRoot。')
+    }
+    let realBindingWorkspaceRoot: string
+    try {
+      realBindingWorkspaceRoot = await fs.realpath(bindingWorkspaceRoot)
+    } catch {
+      return failBinding('account-state-bindings.json 的 workspaceRoot 路径不可解析。')
+    }
+    if (realWorkspaceRoot !== realBindingWorkspaceRoot) {
+      return failBinding('account-state-bindings.json 的 workspaceRoot 与当前工作区不一致。')
+    }
+    if (!bindingDir || !path.isAbsolute(bindingDir)) {
+      return failBinding('account-state-bindings.json 的 directory 不是有效绝对路径。')
+    }
+
+    let realBindingDir: string
+    try {
+      const bindingDirStat = await fs.lstat(bindingDir)
+      if (bindingDirStat.isSymbolicLink() || !bindingDirStat.isDirectory()) {
+        return failBinding('account-state-bindings.json 的 directory 为符号链接或非目录。')
+      }
+      realBindingDir = await fs.realpath(bindingDir)
+    } catch {
+      return failBinding('account-state-bindings.json 的 directory 不存在或不可访问。')
+    }
+
+    const allowedParents = [
+      await fs.realpath(os.homedir()).catch(() => os.homedir()),
+      path.dirname(realCommonDir)
+    ]
+    const withinAllowedParent = allowedParents.some((parent) => {
+      const rel = path.relative(parent, realBindingDir)
+      return Boolean(rel) && !rel.startsWith('..') && !path.isAbsolute(rel)
+    })
+    const duplicateDirCount = accounts.filter(
+      (b) => b && typeof b === 'object' && typeof b.directory === 'string' && b.directory.trim() === bindingDir
+    ).length
+    if (!withinAllowedParent || realBindingDir === realCommonDir || duplicateDirCount !== 1) {
+      return failBinding('account-state-bindings.json 的 directory 超出允许范围或存在重复映射。')
+    }
+
+    return bindingDir
+  }
+
+  /**
+   * Item #540 P1-6: Cross-process per-slot lock (`<slotDir>/account-diagnostics.lock`) shared with
+   * upstream `account-state.mjs` so concurrent CLI writes and DSH collision acknowledgments NEVER
+   * clobber each other.
+   */
+  private async withAccountDiagnosticsLock<T>(slotDir: string, fn: () => Promise<T>): Promise<T> {
+    try {
+      const existingDirStat = await fs.lstat(slotDir)
+      if (existingDirStat.isSymbolicLink() || !existingDirStat.isDirectory()) {
+        throw createCodedError(
+          'COLLISION_DIAGNOSTICS_UNSAFE_PATH',
+          '碰撞诊断目录检测到符号链接或非预期类型，已拒绝加锁。'
+        )
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+        throw err
+      }
+      await fs.mkdir(slotDir, { recursive: true, mode: 0o700 })
+    }
+    const lockPath = path.join(slotDir, ACCOUNT_DIAGNOSTICS_LOCK_FILENAME)
+    const lockSafe = await assertNoSymlinkPathChain([slotDir], lockPath)
+    if (!lockSafe) {
+      throw createCodedError(
+        'COLLISION_DIAGNOSTICS_UNSAFE_PATH',
+        '碰撞诊断锁路径检测到符号链接或非预期类型，已拒绝加锁。'
+      )
+    }
+
+    const token = randomUUID()
+    const lockPayload = `${JSON.stringify({
+      pid: process.pid,
+      host: os.hostname(),
+      createdAt: new Date(this.now()).toISOString(),
+      token
+    })}\n`
+    const deadlineMs = Date.now() + DIAGNOSTICS_LOCK_TIMEOUT_MS
+    let acquired = false
+
+    while (!acquired) {
+      try {
+        const fh = await fs.open(lockPath, 'wx', 0o600)
+        try {
+          await fh.writeFile(lockPayload, 'utf8')
+        } finally {
+          await fh.close()
+        }
+        await fs.chmod(lockPath, 0o600).catch(() => undefined)
+        acquired = true
+        break
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code !== 'EEXIST') {
+          throw err
+        }
+        try {
+          const st = await fs.lstat(lockPath)
+          if (st.isSymbolicLink() || !st.isFile()) {
+            throw createCodedError(
+              'COLLISION_DIAGNOSTICS_UNSAFE_PATH',
+              '碰撞诊断锁文件为符号链接或非普通文件，已拒绝操作。'
+            )
+          }
+          let isStale = Date.now() - st.mtimeMs > DIAGNOSTICS_LOCK_STALE_MS
+          if (!isStale) {
+            try {
+              const raw = JSON.parse(await fs.readFile(lockPath, 'utf8')) as Record<string, unknown>
+              const lockPid = typeof raw.pid === 'number' ? raw.pid : null
+              const lockHost = typeof raw.host === 'string' ? raw.host : null
+              if (
+                lockPid !== null &&
+                Number.isInteger(lockPid) &&
+                lockPid > 0 &&
+                (!lockHost || lockHost === os.hostname()) &&
+                !this.isPidAlive(lockPid)
+              ) {
+                isStale = true
+              }
+            } catch {
+              // Lock file may be mid-write by another process; rely on age timeout
+            }
+          }
+          if (isStale) {
+            const reclaimPath = `${lockPath}.reclaim-${process.pid}-${randomUUID()}`
+            try {
+              await fs.rename(lockPath, reclaimPath)
+              await fs.unlink(reclaimPath).catch(() => undefined)
+              continue
+            } catch {
+              // Another process reclaimed or released it first
+            }
+          }
+        } catch (inspectErr) {
+          if (
+            inspectErr &&
+            typeof inspectErr === 'object' &&
+            'code' in inspectErr &&
+            (inspectErr as { code?: string }).code === 'COLLISION_DIAGNOSTICS_UNSAFE_PATH'
+          ) {
+            throw inspectErr
+          }
+        }
+        if (Date.now() >= deadlineMs) {
+          throw createCodedError(
+            'COLLISION_DIAGNOSTICS_LOCK_BUSY',
+            '碰撞诊断文件正在被另一进程写入，等待锁超时，请稍后重试。'
+          )
+        }
+        await sleep(20)
+      }
+    }
+
+    try {
+      return await fn()
+    } finally {
+      try {
+        const currentText = await fs.readFile(lockPath, 'utf8')
+        if (currentText.includes(token)) {
+          await fs.unlink(lockPath).catch(() => undefined)
+        }
+      } catch {
+        // Already removed or unreadable
+      }
+    }
+  }
+
+  /**
    * Item #540: Strictly 0-network local acknowledgment of a multi-device 401 collision warning.
-   * Atomically updates `<slotStateRoot>/account-diagnostics.json` (0600, preserving all existing
-   * `accountHistory` / `kicks401` fields) with `collisionAcknowledgedAt`, then refreshes residual
-   * health warnings and monotonically bumps `statusVersion`.
+   * Uses cross-process per-slot locking (`account-diagnostics.lock`), validated bound state-dir
+   * resolution, strict corrupt-file preservation (NEVER wipes invalid JSON), monotonic
+   * `collisionAcknowledgedAt`, and strictly single-slot read-only status refresh (0 sibling touch,
+   * NEVER clears hard stops like `100715`).
    */
   async acknowledgeCollisionWarning(
     target: ChannelTarget,
@@ -5653,8 +6220,22 @@ export class ChannelSessionCoordinator {
     diagnosticsPath: string
     status: ChannelSessionStatus
   }> {
-    let resolvedTarget: ChannelTarget = target
-    let resolvedAccountId: string | undefined
+    let targetPlatform: PlatformId
+    let targetExplicitAccountId: string | undefined
+
+    if (typeof target === 'string' && target.includes(':')) {
+      const parsedTarget = parseChannelSlotKey(target)
+      if (!parsedTarget) {
+        throw createCodedError('INVALID_SLOT_KEY', `无效的渠道槽位标识：${target}`)
+      }
+      targetPlatform = parsedTarget.platform
+      targetExplicitAccountId = parsedTarget.accountId
+    } else {
+      targetPlatform = target as PlatformId
+    }
+
+    let slotKeyAccountId: string | undefined
+    let explicitAccountId: string | undefined
 
     if (typeof slotKeyOrOptions === 'string' && slotKeyOrOptions.trim()) {
       const trimmed = slotKeyOrOptions.trim()
@@ -5663,16 +6244,15 @@ export class ChannelSessionCoordinator {
         if (!parsedSlot) {
           throw createCodedError('INVALID_SLOT_KEY', `无效的渠道槽位标识：${trimmed}`)
         }
-        if (typeof target === 'string' && !target.includes(':') && parsedSlot.platform !== target) {
+        if (parsedSlot.platform !== targetPlatform) {
           throw createCodedError(
             'INVALID_SLOT_KEY',
-            `槽位 ${trimmed} 与目标平台 ${target} 不匹配`
+            `槽位 ${trimmed} 与目标平台 ${targetPlatform} 不匹配`
           )
         }
-        resolvedTarget = parsedSlot.platform
-        resolvedAccountId = parsedSlot.accountId
+        slotKeyAccountId = parsedSlot.accountId
       } else {
-        resolvedAccountId = trimmed
+        explicitAccountId = trimmed
       }
     } else if (slotKeyOrOptions && typeof slotKeyOrOptions === 'object') {
       const rawSlotKey =
@@ -5685,96 +6265,236 @@ export class ChannelSessionCoordinator {
           if (!parsedSlot) {
             throw createCodedError('INVALID_SLOT_KEY', `无效的渠道槽位标识：${rawSlotKey}`)
           }
-          if (typeof target === 'string' && !target.includes(':') && parsedSlot.platform !== target) {
+          if (parsedSlot.platform !== targetPlatform) {
             throw createCodedError(
               'INVALID_SLOT_KEY',
-              `槽位 ${rawSlotKey} 与目标平台 ${target} 不匹配`
+              `槽位 ${rawSlotKey} 与目标平台 ${targetPlatform} 不匹配`
             )
           }
-          resolvedTarget = parsedSlot.platform
-          resolvedAccountId = parsedSlot.accountId
+          slotKeyAccountId = parsedSlot.accountId
         } else {
-          resolvedAccountId = rawSlotKey
+          slotKeyAccountId = rawSlotKey
         }
-      } else if (rawAccountId) {
-        resolvedAccountId = rawAccountId
+      }
+      if (rawAccountId) {
+        explicitAccountId = rawAccountId
       }
     }
 
-    const { platform, slotId, slotKey } = this.resolveSlotTarget(resolvedTarget, resolvedAccountId)
+    if (slotKeyAccountId && explicitAccountId && slotKeyAccountId !== explicitAccountId) {
+      throw createCodedError(
+        'SLOT_KEY_ACCOUNT_MISMATCH',
+        `slotKey 账号（${slotKeyAccountId}）与 accountId（${explicitAccountId}）不一致。`
+      )
+    }
+    const chosenAccountId = slotKeyAccountId ?? explicitAccountId
+    if (targetExplicitAccountId && chosenAccountId && targetExplicitAccountId !== chosenAccountId) {
+      throw createCodedError(
+        'SLOT_KEY_ACCOUNT_MISMATCH',
+        `目标槽位账号（${targetExplicitAccountId}）与参数账号（${chosenAccountId}）不一致。`
+      )
+    }
+
+    const finalAccountId = chosenAccountId ?? targetExplicitAccountId
+    const { platform, slotId, slotKey } = this.resolveSlotTarget(targetPlatform, finalAccountId)
     this.assertPlatformEnabled(platform)
 
-    const slotDir = this.getSlotStateDir(slotKey)
-    const diagnosticsPath = path.join(slotDir, 'account-diagnostics.json')
-
     if (platform !== 'zhilian') {
-      let hasDiagnosticsFile = false
-      try {
-        const st = await fs.lstat(diagnosticsPath)
-        hasDiagnosticsFile = !st.isSymbolicLink() && st.isFile()
-      } catch {
-        hasDiagnosticsFile = false
-      }
-      if (!hasDiagnosticsFile) {
-        throw createCodedError(
-          'COLLISION_ACKNOWLEDGE_UNSUPPORTED',
-          `平台 ${platform} 当前不支持碰撞诊断消警操作。`
-        )
-      }
-    }
-
-    const safeBeforeRead = await assertNoSymlinkPathChain([slotDir], diagnosticsPath)
-    if (!safeBeforeRead) {
       throw createCodedError(
-        'COLLISION_DIAGNOSTICS_UNSAFE_PATH',
-        '碰撞诊断文件路径检测到符号链接或非预期文件类型，已拒绝写入。'
+        'COLLISION_ACKNOWLEDGE_UNSUPPORTED',
+        `平台 ${platform} 当前不支持碰撞诊断消警操作。`
       )
     }
 
-    const existing = await readJsonObjectOrNull(diagnosticsPath)
-    const collisionAcknowledgedAt = new Date(this.now()).toISOString()
-    const nextDiagnostics: Record<string, unknown> = existing
-      ? { ...existing, collisionAcknowledgedAt }
-      : {
-          version: 1,
-          kicks401: [],
-          accountHistory: {},
-          collisionAcknowledgedAt
+    if (!this.slots.has(slotKey)) {
+      throw createCodedError('ACCOUNT_SLOT_NOT_FOUND', `渠道槽位未注册：${slotKey}`)
+    }
+
+    const existingInFlight = this.inFlightCollisionAck.get(slotKey)
+    if (existingInFlight) {
+      return existingInFlight
+    }
+
+    const runAck = async () => {
+      const slotDir = await this.resolveValidatedZhilianStateDir(slotKey, { strict: true })
+      const diagnosticsPath = path.join(slotDir, 'account-diagnostics.json')
+
+      const collisionAcknowledgedAt = await this.withAccountDiagnosticsLock(slotDir, async () => {
+        const safeBeforeRead = await assertNoSymlinkPathChain([slotDir], diagnosticsPath)
+        if (!safeBeforeRead) {
+          throw createCodedError(
+            'COLLISION_DIAGNOSTICS_UNSAFE_PATH',
+            '碰撞诊断文件路径检测到符号链接或非预期文件类型，已拒绝写入。'
+          )
         }
 
-    const safeBeforeWrite = await assertNoSymlinkPathChain([slotDir], diagnosticsPath)
-    if (!safeBeforeWrite) {
-      throw createCodedError(
-        'COLLISION_DIAGNOSTICS_UNSAFE_PATH',
-        '碰撞诊断文件写入前路径安全复检失败，已中止。'
-      )
-    }
+        let existing: Record<string, unknown> | null = null
+        try {
+          const st = await fs.lstat(diagnosticsPath)
+          if (st.isSymbolicLink() || !st.isFile()) {
+            throw createCodedError(
+              'COLLISION_DIAGNOSTICS_UNSAFE_PATH',
+              '碰撞诊断文件路径检测到符号链接或非预期文件类型，已拒绝写入。'
+            )
+          }
+          const rawText = await fs.readFile(diagnosticsPath, 'utf8')
+          let parsed: unknown
+          try {
+            parsed = JSON.parse(rawText)
+          } catch {
+            throw createCodedError(
+              'COLLISION_DIAGNOSTICS_CORRUPT',
+              '碰撞诊断文件 JSON 已损坏，为防止清空历史记录已拒绝覆盖，请保留原件排查。'
+            )
+          }
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            throw createCodedError(
+              'COLLISION_DIAGNOSTICS_CORRUPT',
+              '碰撞诊断文件格式异常（非 JSON 对象），为防止清空历史记录已拒绝覆盖。'
+            )
+          }
+          existing = parsed as Record<string, unknown>
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+            existing = null
+          } else if (
+            err &&
+            typeof err === 'object' &&
+            'code' in err &&
+            ((err as { code?: string }).code === 'COLLISION_DIAGNOSTICS_UNSAFE_PATH' ||
+              (err as { code?: string }).code === 'COLLISION_DIAGNOSTICS_CORRUPT')
+          ) {
+            throw err
+          } else {
+            throw createCodedError(
+              'COLLISION_DIAGNOSTICS_READ_FAILED',
+              `读取碰撞诊断文件失败（${(err as NodeJS.ErrnoException)?.code || 'IO_ERROR'}），已保留原文件未覆盖。`
+            )
+          }
+        }
 
-    await writeJsonFileAtomically0600(diagnosticsPath, nextDiagnostics)
+        const nowMs = this.now()
+        const existingAckMs = parseSafeTimestampMs(existing?.collisionAcknowledgedAt)
+        const validExistingAckMs =
+          existingAckMs !== null && existingAckMs <= nowMs + MAX_COLLISION_CLOCK_SKEW_MS
+            ? existingAckMs
+            : 0
+        const nextAckMs = Math.max(nowMs, validExistingAckMs)
+        const ackIso = new Date(nextAckMs).toISOString()
 
-    const versionBefore = this.getStatus(slotKey).statusVersion ?? 0
-    await this.refreshResidualLockWarnings({ platforms: [platform], force: true })
+        const nextDiagnostics: Record<string, unknown> = existing
+          ? { ...existing, collisionAcknowledgedAt: ackIso }
+          : {
+              version: 1,
+              kicks401: [],
+              accountHistory: {},
+              collisionAcknowledgedAt: ackIso
+            }
 
-    const afterRefresh = this.getStatus(slotKey)
-    if (afterRefresh.workspaceWarning?.code === MULTI_DEVICE_COLLISION_SUSPECTED_CODE) {
-      const recheck = await inspectZhilianHealthSignals(slotDir, { now: this.now }).catch(() => null)
-      if (!recheck?.multiDeviceCollision) {
-        this.transition(slotKey, { workspaceWarning: null })
+        const safeBeforeWrite = await assertNoSymlinkPathChain([slotDir], diagnosticsPath)
+        if (!safeBeforeWrite) {
+          throw createCodedError(
+            'COLLISION_DIAGNOSTICS_UNSAFE_PATH',
+            '碰撞诊断文件写入前路径安全复检失败，已中止。'
+          )
+        }
+
+        await writeJsonFileAtomically0600(diagnosticsPath, nextDiagnostics)
+        return ackIso
+      })
+
+      // Strictly single-slot, strictly read-only status recalculation:
+      // NEVER scans sibling slots, NEVER calls autoHealZeroSideEffectSlotLocks, NEVER touches any lock file,
+      // and NEVER clears or weakens an active hard stop (e.g. 100715) or intervention state!
+      const { accountId: stopAccountId, explicitSlotStateRoot } = this.getSlotStopOptions(slotKey)
+      const activeDiskStop = await inspectPlatformStopFile(
+        platform,
+        this.platformStateRoot,
+        stopAccountId,
+        explicitSlotStateRoot
+      ).catch(() => null)
+      const current = this.getStatus(slotKey)
+      const health = await inspectZhilianHealthSignals(slotDir, { now: this.now }).catch(() => null)
+
+      let patch: Partial<ChannelSessionStatus> = {}
+      if (current.state === 'intervention_required') {
+        if (current.workspaceWarning?.code === MULTI_DEVICE_COLLISION_SUSPECTED_CODE) {
+          if (activeDiskStop && !activeDiskStop.isSessionExpiryOnly) {
+            const stopCode = activeDiskStop.code || activeDiskStop.signal || 'PLATFORM_STOPPED'
+            patch = {
+              workspaceWarning: {
+                code: stopCode,
+                message: activeDiskStop.summary,
+                canClearStop: true,
+                isRiskHold: true
+              },
+              protocolAllowed: false
+            }
+          } else {
+            patch = { workspaceWarning: null, protocolAllowed: false }
+          }
+        }
+      } else if (activeDiskStop && !activeDiskStop.isSessionExpiryOnly) {
+        const stopCode = activeDiskStop.code || activeDiskStop.signal || 'PLATFORM_STOPPED'
+        patch = {
+          state: 'intervention_required',
+          interventionKind: 'risk_or_auth',
+          interventionCode: stopCode,
+          interventionReason: activeDiskStop.summary,
+          workspaceWarning: {
+            code: stopCode,
+            message: activeDiskStop.summary,
+            canClearStop: true,
+            isRiskHold: true
+          },
+          protocolAllowed: false,
+          officialViewLocked: false
+        }
+      } else if (current.workspaceWarning?.code === MULTI_DEVICE_COLLISION_SUSPECTED_CODE) {
+        if (health?.errorCircuitOpen) {
+          patch = {
+            workspaceWarning: {
+              code: health.errorCircuitOpen.code,
+              message: health.errorCircuitOpen.message,
+              remediation: health.errorCircuitOpen.remediation,
+              canClearStop: false,
+              isProtectiveCooldown: true,
+              cooldownUntil: health.errorCircuitOpen.cooldownUntil
+            }
+          }
+        } else if (!health?.multiDeviceCollision) {
+          patch = {
+            workspaceWarning: health?.multiAccountCollision
+              ? {
+                  code: health.multiAccountCollision.code,
+                  message: health.multiAccountCollision.message,
+                  remediation: health.multiAccountCollision.remediation,
+                  canClearStop: false
+                }
+              : null
+          }
+        }
+      }
+
+      const nextStatus = this.transition(slotKey, patch)
+      return {
+        acknowledged: true,
+        collisionAcknowledgedAt,
+        platform,
+        accountId: slotId,
+        slotKey,
+        diagnosticsPath,
+        status: nextStatus
       }
     }
-    if ((this.getStatus(slotKey).statusVersion ?? 0) <= versionBefore) {
-      this.transition(slotKey, {})
-    }
 
-    return {
-      acknowledged: true,
-      collisionAcknowledgedAt,
-      platform,
-      accountId: slotId,
-      slotKey,
-      diagnosticsPath,
-      status: this.getStatus(slotKey)
-    }
+    const ackPromise = runAck().finally(() => {
+      if (this.inFlightCollisionAck.get(slotKey) === ackPromise) {
+        this.inFlightCollisionAck.delete(slotKey)
+      }
+    })
+    this.inFlightCollisionAck.set(slotKey, ackPromise)
+    return ackPromise
   }
 
   /**
@@ -5946,7 +6666,26 @@ export class ChannelSessionCoordinator {
       return buildLockOrUnresolvedWorkspaceWarning(platform, code, lockInspection)
     }
     if (platform === 'zhilian') {
-      const health = await inspectZhilianHealthSignals(slotDir, { now: this.now }).catch(() => null)
+      const { accountId: stopAccountId, explicitSlotStateRoot } = this.getSlotStopOptions(slotKey)
+      const activeDiskStop = await inspectPlatformStopFile(
+        platform,
+        this.platformStateRoot,
+        stopAccountId,
+        explicitSlotStateRoot
+      ).catch(() => null)
+      if (activeDiskStop && !activeDiskStop.isSessionExpiryOnly) {
+        const stopCode = activeDiskStop.code || activeDiskStop.signal || 'PLATFORM_STOPPED'
+        return {
+          code: stopCode,
+          message: activeDiskStop.summary,
+          canClearStop: true,
+          isRiskHold: true
+        }
+      }
+      const zhilianHealthDir = await this.resolveValidatedZhilianStateDir(slotKey, { strict: false })
+      const health = await inspectZhilianHealthSignals(zhilianHealthDir, { now: this.now }).catch(
+        () => null
+      )
       if (health?.errorCircuitOpen) {
         return {
           code: health.errorCircuitOpen.code,
@@ -6129,91 +6868,117 @@ export class ChannelSessionCoordinator {
     const { platform, slotKey } = this.resolveSlotTarget(target, options.accountId)
     this.assertPlatformEnabled(platform)
     this.assertNotLockedByAiSession(slotKey)
-    const { accountId, explicitSlotStateRoot } = this.getSlotStopOptions(slotKey)
-    const slotWorkspace = this.getSlotWorkspaceDir(slotKey)
-    const prevStatus = this.getStatus(slotKey)
 
-    const label = platformDisplayName(platform)
-    const reason =
-      options.note?.trim() ||
-      `HR 在 DSH 桌面端${label}页确认已在独立浏览器/官方 App 核验账号状态并等待冷却，解除安全暂停`
-    const archiveRes = await archivePlatformStopFile(platform, {
-      archivedBy: 'hr-ui-confirmed',
-      reason,
-      stateRootOverride: this.platformStateRoot,
-      accountId,
-      explicitSlotStateRoot
-    })
+    return this.runWithPlatformMutex(
+      slotKey,
+      async () => {
+        this.assertNotLockedByAiSession(slotKey)
+        const { accountId, explicitSlotStateRoot } = this.getSlotStopOptions(slotKey)
+        const slotWorkspace = this.getSlotWorkspaceDir(slotKey)
+        const prevStatus = this.getStatus(slotKey)
+        const label = platformDisplayName(platform)
+        const reason =
+          options.note?.trim() ||
+          `HR 在 DSH 桌面端${label}页确认已在独立浏览器/官方 App 核验账号状态并等待冷却，解除安全暂停`
 
-    const isRiskClear = Boolean(
-      (archiveRes.inspection && !archiveRes.inspection.isSessionExpiryOnly) ||
-        prevStatus.workspaceWarning?.isRiskHold === true ||
-        isRiskBlockingHoldCode(prevStatus.interventionCode) ||
-        isRiskBlockingHoldCode(prevStatus.workspaceWarning?.code)
-    )
-
-    const client = this.protocolClients.get(slotKey)
-    let cliPostClearUntilMs = 0
-    if (
-      (platform === 'liepin' || platform === 'boss' || platform === 'zhilian' || platform === '51job') &&
-      client?.workspaceClearHold
-    ) {
-      const clearRes = await client
-        .workspaceClearHold(reason, slotWorkspace ?? undefined, { humanVerified: true })
-        .catch(() => undefined)
-      const rawCliUntil =
-        clearRes?.data && typeof clearRes.data === 'object' && !Array.isArray(clearRes.data)
-          ? (clearRes.data as Record<string, unknown>).postClearCooldownUntil
-          : undefined
-      if (typeof rawCliUntil === 'string' && rawCliUntil.trim()) {
-        const parsedMs = Date.parse(rawCliUntil.trim())
-        if (Number.isFinite(parsedMs) && parsedMs > this.now()) {
-          cliPostClearUntilMs = parsedMs
+        // Item #540 P0-3: Hold `slotClearingInProgress` across the entire archive + clear-hold/clear-stop
+        // sequence until `postClearCooldownUntil` is persisted to both memory and disk.
+        this.slotClearingInProgress.add(slotKey)
+        let archiveRes: {
+          archived: boolean
+          archivedPath: string | null
+          inspection: PlatformStopInspection | null
         }
-      }
-    }
+        let client: ChannelProtocolClient | undefined
+        try {
+          archiveRes = await archivePlatformStopFile(platform, {
+            archivedBy: 'hr-ui-confirmed',
+            reason,
+            stateRootOverride: this.platformStateRoot,
+            accountId,
+            explicitSlotStateRoot
+          })
 
-    // Item #290 P1-2: After clearing a risk hold, NEVER auto-fire `whoami` 386ms later!
-    // Enforce a 15~30s silent `postClearCooldownUntil` (synced with CLI's persisted timestamp when present)
-    // before allowing any probe/action on this slot.
-    if (isRiskClear || cliPostClearUntilMs > this.now()) {
-      let syncedAt = prevStatus.lastSyncedAt
-      if (options.snapshot) {
-        this.lastSnapshots.set(slotKey, options.snapshot)
-        syncedAt = await this.performOneWayBrowserSync(slotKey, options.snapshot).catch(
-          () => prevStatus.lastSyncedAt
-        )
-      }
-      const cooldownMs = isRiskClear ? pickRandomInRangeMs(this.postClearCooldownRangeMs) : 0
-      const localCooldownUntilMs = cooldownMs > 0 ? this.now() + cooldownMs : 0
-      const cooldownUntilMs = Math.max(localCooldownUntilMs, cliPostClearUntilMs)
-      const postClearCooldownUntil =
-        cooldownUntilMs > 0 ? new Date(cooldownUntilMs).toISOString() : null
-      if (cooldownUntilMs > 0) {
-        this.slotPostClearCooldownUntil.set(slotKey, cooldownUntilMs)
-      } else {
-        this.slotPostClearCooldownUntil.delete(slotKey)
-      }
-      this.lastWhoamiTransportFailureAt.delete(slotKey)
-      const status = this.transition(slotKey, {
-        state: 'human_gui',
-        lastSyncedAt: syncedAt ?? prevStatus.lastSyncedAt,
-        postClearCooldownUntil,
-        interventionKind: null,
-        interventionCode: null,
-        interventionReason: null,
-        interventionDetails: null,
-        workspaceWarning: null,
-        officialViewLocked: false,
-        protocolAllowed: false
-      })
-      return {
-        status,
-        archived: archiveRes.archived,
-        archivedPath: archiveRes.archivedPath,
-        postClearCooldownUntil
-      }
-    }
+          const isRiskClear = Boolean(
+            (archiveRes.inspection && !archiveRes.inspection.isSessionExpiryOnly) ||
+              prevStatus.workspaceWarning?.isRiskHold === true ||
+              isRiskBlockingHoldCode(prevStatus.interventionCode) ||
+              isRiskBlockingHoldCode(prevStatus.workspaceWarning?.code)
+          )
+
+          client = this.protocolClients.get(slotKey)
+          let cliPostClearUntilMs = 0
+          if (
+            (platform === 'liepin' ||
+              platform === 'boss' ||
+              platform === 'zhilian' ||
+              platform === '51job') &&
+            client?.workspaceClearHold
+          ) {
+            const clearRes = await client
+              .workspaceClearHold(reason, slotWorkspace ?? undefined, { humanVerified: true })
+              .catch(() => undefined)
+            const rawCliUntil =
+              clearRes?.data && typeof clearRes.data === 'object' && !Array.isArray(clearRes.data)
+                ? (clearRes.data as Record<string, unknown>).postClearCooldownUntil
+                : undefined
+            if (typeof rawCliUntil === 'string' && rawCliUntil.trim()) {
+              const parsedMs = Date.parse(rawCliUntil.trim())
+              if (Number.isFinite(parsedMs) && parsedMs > this.now()) {
+                cliPostClearUntilMs = parsedMs
+              }
+            }
+          }
+
+          // Item #290 P1-2 / #540 P0-3 & P0-4: After clearing a risk hold, NEVER auto-fire `whoami`
+          // or 51job network `fetch`! Persist `postClearCooldownUntil` to memory + disk BEFORE
+          // releasing `slotClearingInProgress`.
+          if (isRiskClear || cliPostClearUntilMs > this.now()) {
+            const cooldownMs = isRiskClear ? pickRandomInRangeMs(this.postClearCooldownRangeMs) : 0
+            const localCooldownUntilMs = cooldownMs > 0 ? this.now() + cooldownMs : 0
+            const cooldownUntilMs = Math.max(localCooldownUntilMs, cliPostClearUntilMs)
+            const postClearCooldownUntil =
+              cooldownUntilMs > 0 ? new Date(cooldownUntilMs).toISOString() : null
+            if (cooldownUntilMs > 0) {
+              this.slotPostClearCooldownUntil.set(slotKey, cooldownUntilMs)
+              await this.persistPostClearCooldownToDisk(slotKey, cooldownUntilMs).catch(
+                () => undefined
+              )
+            } else {
+              this.slotPostClearCooldownUntil.delete(slotKey)
+              await this.persistPostClearCooldownToDisk(slotKey, 0).catch(() => undefined)
+            }
+
+            let syncedAt = prevStatus.lastSyncedAt
+            if (options.snapshot) {
+              this.lastSnapshots.set(slotKey, options.snapshot)
+              syncedAt = await this.performOneWayBrowserSync(slotKey, options.snapshot, {
+                deferNetworkTokenExchange: true
+              }).catch(() => prevStatus.lastSyncedAt)
+            }
+            this.lastWhoamiTransportFailureAt.delete(slotKey)
+            const status = this.transition(slotKey, {
+              state: 'human_gui',
+              lastSyncedAt: syncedAt ?? prevStatus.lastSyncedAt,
+              postClearCooldownUntil,
+              interventionKind: null,
+              interventionCode: null,
+              interventionReason: null,
+              interventionDetails: null,
+              workspaceWarning: null,
+              officialViewLocked: false,
+              protocolAllowed: false
+            })
+            return {
+              status,
+              archived: archiveRes.archived,
+              archivedPath: archiveRes.archivedPath,
+              postClearCooldownUntil
+            }
+          }
+        } finally {
+          this.slotClearingInProgress.delete(slotKey)
+        }
 
     if (options.snapshot) {
       const status = await this.syncFromBrowserSnapshot(slotKey, options.snapshot)
@@ -6348,6 +7113,9 @@ export class ChannelSessionCoordinator {
       protocolAllowed: false
     })
     return { status, archived: archiveRes.archived, archivedPath: archiveRes.archivedPath }
+      },
+      { label: 'clear-platform-stop', accountId: options.accountId }
+    )
   }
 
   /**
@@ -8491,10 +9259,46 @@ export class ChannelSessionCoordinator {
 
   private async performOneWayBrowserSync(
     target: ChannelTarget,
-    directSnapshot?: BrowserSessionSnapshot
+    directSnapshot?: BrowserSessionSnapshot,
+    options?: { deferNetworkTokenExchange?: boolean }
   ): Promise<string> {
     const { platform, slotKey } = this.resolveSlotTarget(target)
     const targetSessionPath = this.getPlatformSessionPath(slotKey)
+    const deferNetworkExchange =
+      options?.deferNetworkTokenExchange === true ||
+      this.isSlotClearingInProgress(slotKey) ||
+      this.getPostClearCooldownRemainingMs(slotKey) > 0
+
+    // Item #540 P0-4: During post-clear cooldown or clearing, NEVER invoke 51job network token exchange
+    // (`fetch`). Preserve any existing verified 51job session file on disk and cache pending snapshot only!
+    if (deferNetworkExchange && platform === '51job') {
+      if (directSnapshot) {
+        this.lastSnapshots.set(slotKey, directSnapshot)
+      } else {
+        const source = this.browserSources.get(slotKey)
+        if (source) {
+          const [cookies, userAgent] = await Promise.all([
+            source.getCookies(),
+            source.getUserAgent()
+          ])
+          this.lastSnapshots.set(slotKey, {
+            cookies,
+            userAgent,
+            url: this.lastSnapshots.get(slotKey)?.url ?? ''
+          })
+        }
+      }
+      const existingSyncedAt = this.getStatus(slotKey).lastSyncedAt
+      if (existingSyncedAt) return existingSyncedAt
+      try {
+        const stat = await fs.stat(targetSessionPath)
+        if (stat.isFile()) return stat.mtime.toISOString()
+      } catch {
+        // No existing file yet
+      }
+      return new Date(this.now()).toISOString()
+    }
+
     if (directSnapshot) {
       const result = await syncBrowserSnapshotToPlatformFile({
         platform,

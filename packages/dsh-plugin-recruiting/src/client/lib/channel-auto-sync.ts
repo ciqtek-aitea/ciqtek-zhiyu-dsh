@@ -1,5 +1,10 @@
 import { isChannelLockedStatus } from '../../shared/channels.js'
-import type { ChannelDescriptor, ChannelSessionStatus, PlatformId } from '../../shared/types.js'
+import type {
+  ChannelDescriptor,
+  ChannelSessionStatus,
+  ChannelSlotKey,
+  PlatformId
+} from '../../shared/types.js'
 
 export { isChannelLockedStatus }
 
@@ -308,11 +313,91 @@ export interface LiepinSyncStatusDisplay {
   title: string
 }
 
+/**
+ * Item #540 P1-10: Monotonic `(slotKey, statusVersion)` guard ensuring out-of-order
+ * polling, SSE snapshot, SSE status, or action responses NEVER roll back a newer status.
+ */
+export function shouldAcceptIncomingSlotStatus(
+  prev: ChannelSessionStatus | undefined,
+  incoming: ChannelSessionStatus
+): boolean {
+  if (!prev) return true
+  const prevVer = prev.statusVersion
+  const nextVer = incoming.statusVersion
+  if (
+    typeof prevVer === 'number' &&
+    Number.isFinite(prevVer) &&
+    typeof nextVer === 'number' &&
+    Number.isFinite(nextVer)
+  ) {
+    return nextVer >= prevVer
+  }
+  return true
+}
+
+export function mergeSlotStatusMapMonotonic(
+  prevMap: Partial<Record<ChannelSlotKey, ChannelSessionStatus>>,
+  incomingEntries: ReadonlyArray<readonly [ChannelSlotKey, ChannelSessionStatus]>,
+  options: { pruneMissing?: boolean } = {}
+): {
+  nextMap: Partial<Record<ChannelSlotKey, ChannelSessionStatus>>
+  accepted: ChannelSessionStatus[]
+  changed: boolean
+} {
+  const nextMap: Partial<Record<ChannelSlotKey, ChannelSessionStatus>> = options.pruneMissing
+    ? {}
+    : { ...prevMap }
+  const accepted: ChannelSessionStatus[] = []
+  let changed = false
+
+  if (options.pruneMissing) {
+    const incomingKeySet = new Set(incomingEntries.map(([k]) => k))
+    for (const prevKey of Object.keys(prevMap) as ChannelSlotKey[]) {
+      if (!incomingKeySet.has(prevKey)) {
+        changed = true
+      }
+    }
+  }
+
+  for (const [slotKey, incoming] of incomingEntries) {
+    const baseline = nextMap[slotKey] ?? prevMap[slotKey]
+    if (shouldAcceptIncomingSlotStatus(baseline, incoming)) {
+      nextMap[slotKey] = incoming
+      accepted.push(incoming)
+      if (prevMap[slotKey] !== incoming) {
+        changed = true
+      }
+    } else if (baseline) {
+      nextMap[slotKey] = baseline
+    }
+  }
+
+  return { nextMap, accepted, changed }
+}
+
+const HARD_STOP_OR_RISK_CODE_RE =
+  /PLATFORM_(?:PAUSED|STOPPED)|ACCOUNT_ON_HOLD|WORKSPACE_ON_HOLD|\b100715\b|RISK_BLOCKED|LIEPIN_REJECTED|CAPTCHA|SLIDER|ACCOUNT_ABNORMAL|MANUAL_STOP|USER_STOP/i
+
+const PROTECTIVE_COOLDOWN_WARN_CODE_RE =
+  /^(?:LIEPIN_SAFETY_BUDGET_REACHED|LIEPIN_TRANSPORT_COOLDOWN|ZHILIAN_SAFETY_BUDGET_REACHED|ZHILIAN_TRANSPORT_COOLDOWN|ZHILIAN_ERROR_CIRCUIT_OPEN)$/i
+
+/**
+ * Formats the top-bar sync status pill in strict safety-priority order (Item #540 P1-9):
+ *   1. Active sync (`单向同步中…`)
+ *   2. Hard stop / risk intervention (`100715`, `PLATFORM_PAUSED`, `ACCOUNT_ON_HOLD`, non-auth `intervention_required`)
+ *   3. Auth expired / logged out
+ *   4. Active protective cooldown or post-clear silent cooldown
+ *   5. Multi-device collision warning (`碰撞预警 · 待核查`)
+ *   6. Other workspace configuration warning
+ *   7. Synced (`已同步 · ...`)
+ *   8. Unsynced / error hint fallback
+ */
 export function formatChannelSyncStatus(
   platform: PlatformId,
   status: ChannelSessionStatus | undefined,
   syncing: boolean,
-  autoSyncHint?: string | null
+  autoSyncHint?: string | null,
+  nowMs: number = Date.now()
 ): LiepinSyncStatusDisplay {
   const defaultAccountName =
     platform === 'boss'
@@ -329,44 +414,106 @@ export function formatChannelSyncStatus(
       title: '正在严格单向读取浏览器 Cookie + UA 写入 0600 会话文件'
     }
   }
-  if (status?.workspaceWarning) {
+
+  const warn = status?.workspaceWarning ?? null
+  const isAuthExpired = isAuthExpiredChannelStatus(status)
+  const isStopPauseWarn = Boolean(
+    warn &&
+      !warn.isProtectiveCooldown &&
+      (warn.canClearStop || warn.isRiskHold || HARD_STOP_OR_RISK_CODE_RE.test(warn.code))
+  )
+  const isNonAuthIntervention = status?.state === 'intervention_required' && !isAuthExpired
+
+  // Priority 1: Hard stop / risk intervention ALWAYS wins over collision, cooldown, or synced
+  if (isStopPauseWarn || isNonAuthIntervention) {
+    const isRiskOrStop =
+      isStopPauseWarn || HARD_STOP_OR_RISK_CODE_RE.test(status?.interventionCode || '')
+    const text = isRiskOrStop
+      ? '安全暂停 · 待确认恢复'
+      : status?.interventionCode
+        ? `待人工处理 · ${status.interventionCode}`
+        : '待人工处理'
+    const title = status?.interventionReason || warn?.message || text
+    return {
+      synced: false,
+      text,
+      title
+    }
+  }
+
+  // Priority 2: Auth expired / logged out outranks cooldown, collision, and synced
+  if (status?.state === 'intervention_required' && isAuthExpired) {
+    const text = '登录已失效 · 请重新扫码'
+    return {
+      synced: false,
+      text,
+      title: status.interventionReason || text
+    }
+  }
+  if (status?.state === 'logged_out') {
+    const fallbackText = '未同步 / 请扫码后自动同步'
+    const trimmedHint = autoSyncHint?.trim() || ''
+    if (trimmedHint) {
+      return {
+        synced: false,
+        text: `同步异常 · ${trimmedHint}`,
+        title: `${fallbackText}（${trimmedHint}）`
+      }
+    }
+    return {
+      synced: false,
+      text: fallbackText,
+      title: fallbackText
+    }
+  }
+
+  // Priority 3: Active protective cooldown or post-clear silent cooldown outranks collision & synced
+  if (warn) {
     const isProtectiveCooldown =
-      Boolean(status.workspaceWarning.isProtectiveCooldown) ||
-      /^(?:LIEPIN_SAFETY_BUDGET_REACHED|LIEPIN_TRANSPORT_COOLDOWN)$/i.test(
-        status.workspaceWarning.code
-      )
+      Boolean(warn.isProtectiveCooldown) || PROTECTIVE_COOLDOWN_WARN_CODE_RE.test(warn.code)
     if (isProtectiveCooldown) {
-      const until = status.workspaceWarning.cooldownUntil || status.safetyCooldownUntil
+      const until = warn.cooldownUntil || status?.safetyCooldownUntil
       const text = until ? `防封冷静保护中 · 至 ${until}` : '防封冷静保护中'
       return {
         synced: false,
         text,
-        title: status.workspaceWarning.message || text
+        title: warn.message || text
       }
     }
-    if (status.workspaceWarning.code.trim().toUpperCase() === 'MULTI_DEVICE_COLLISION_SUSPECTED') {
+  }
+  if (status?.postClearCooldownUntil) {
+    const cooldownMs = Date.parse(status.postClearCooldownUntil)
+    if (Number.isFinite(cooldownMs) && cooldownMs > nowMs) {
+      const hms = formatSyncTimeHms(status.postClearCooldownUntil) || status.postClearCooldownUntil
+      const text = `静默冷静期中 · 至 ${hms}`
+      return {
+        synced: false,
+        text,
+        title: `风险暂停刚解除，正处于静默冷静期（至 ${status.postClearCooldownUntil}）`
+      }
+    }
+  }
+
+  // Priority 4: Multi-device collision warning & other non-stop warnings
+  if (warn) {
+    if (warn.code.trim().toUpperCase() === 'MULTI_DEVICE_COLLISION_SUSPECTED') {
       const text = '碰撞预警 · 待核查'
       return {
         synced: false,
         text,
-        title: status.workspaceWarning.message || text
+        title: warn.message || text
       }
     }
-    const isStopPause =
-      Boolean(status.workspaceWarning.canClearStop) ||
-      /PLATFORM_(?:PAUSED|STOPPED)|ACCOUNT_ON_HOLD|WORKSPACE_ON_HOLD/i.test(
-        status.workspaceWarning.code
-      )
-    const text = isStopPause
-      ? '安全暂停 · 待确认恢复'
-      : `配置待处理 · ${status.workspaceWarning.code}`
+    const text = `配置待处理 · ${warn.code}`
     return {
       synced: false,
       text,
-      title: status.workspaceWarning.message || text
+      title: warn.message || text
     }
   }
-  if (status?.lastSyncedAt && status.state !== 'logged_out') {
+
+  // Priority 5: Synced
+  if (status?.lastSyncedAt) {
     const accountLabel = status.accountName?.trim() || status.accountId?.trim() || defaultAccountName
     const timeLabel = formatSyncTimeHms(status.lastSyncedAt)
     const text = timeLabel ? `已同步 · ${accountLabel} · ${timeLabel}` : `已同步 · ${accountLabel}`
@@ -380,6 +527,7 @@ export function formatChannelSyncStatus(
       title: extraParts.length > 0 ? `${text}（${extraParts.join('；')}）` : text
     }
   }
+
   const fallbackText = '未同步 / 请扫码后自动同步'
   const trimmedHint = autoSyncHint?.trim() || ''
   if (trimmedHint) {

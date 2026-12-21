@@ -528,6 +528,7 @@ export interface CliErrorMeta {
   isSafetyCooldown?: boolean | null
   postClearCooldownMs?: number | null
   postClearCooldownUntil?: string | null
+  remainingMs?: number | null
   scope?: string | null
   status?: string | null
   retryPolicy?: string | null
@@ -4038,6 +4039,11 @@ export class NodeCliRunner {
   private readonly isPidAlive: (pid: number) => boolean
   private readonly sleepFn: (ms: number) => Promise<void>
   private beforeExecuteSlotHook?: (
+    platform: PlatformId,
+    slotKey: ChannelSlotKey,
+    subcommand: string
+  ) => Promise<void> | void
+  private beforeSpawnSlotHook?: (
     platform: PlatformId,
     slotKey: ChannelSlotKey,
     subcommand: string
@@ -7556,6 +7562,12 @@ export class NodeCliRunner {
     hook?: (platform: PlatformId, slotKey: ChannelSlotKey, subcommand: string) => Promise<void> | void
   ): void {
     this.beforeExecuteSlotHook = hook
+  }
+
+  setBeforeSpawnSlotHook(
+    hook?: (platform: PlatformId, slotKey: ChannelSlotKey, subcommand: string) => Promise<void> | void
+  ): void {
+    this.beforeSpawnSlotHook = hook
   }
 
   isAutoMarkReadEnabled(): boolean {
@@ -12676,6 +12688,17 @@ export class NodeCliRunner {
           ? Math.max(budget.timeoutMs, options.maxTimeoutMs)
           : budget.maxTimeoutMs
       const effectiveGracefulKillMs = options.gracefulKillMs ?? this.gracefulKillMs
+
+      // Item #540 P0-3: Final pre-spawn cooldown/clearing gate right before executor invocation
+      // after all async prep (auto-heal, pacing, CLI path resolution) so queued/retried commands
+      // can NEVER enter the CLI subprocess during clearing or post-clear cooldown.
+      if (!isClearHoldCommand) {
+        if (this.beforeSpawnSlotHook) {
+          await this.beforeSpawnSlotHook(platform, slotKey, cliSubcommand)
+        } else if (this.beforeExecuteSlotHook) {
+          await this.beforeExecuteSlotHook(platform, slotKey, cliSubcommand)
+        }
+      }
 
       this.activeCliCounts.set(platform, (this.activeCliCounts.get(platform) ?? 0) + 1)
       this.lastCliActivityAt.set(platform, Date.now())
