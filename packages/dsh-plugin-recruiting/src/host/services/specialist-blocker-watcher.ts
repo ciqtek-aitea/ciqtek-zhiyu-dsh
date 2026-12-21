@@ -550,6 +550,17 @@ export class SpecialistBlockerWatcher {
       slotKey: string
       category: string
       capturedEpoch: number
+      stopEventId?: string | null
+      stopHash?: string | null
+    }
+  >()
+  /** A07: Binds active stop alerts to the exact `(eventId, stopHash)` that triggered them so stale clears never wipe newer events. */
+  private readonly alertStopMeta = new Map<
+    string,
+    {
+      eventId: string | null
+      stopHash: string | null
+      category: 'auth' | 'risk'
     }
   >()
   private readonly slotCategoryEpoch = new Map<string, number>()
@@ -769,6 +780,7 @@ export class SpecialistBlockerWatcher {
         resolvedAt
       })
       this.activeAlerts.delete(id)
+      this.alertStopMeta.delete(id)
     }
   }
 
@@ -777,12 +789,16 @@ export class SpecialistBlockerWatcher {
     for (const [existingId, existing] of this.activeAlerts.entries()) {
       if (!existing.resolvedAt && existing.fingerprint === alert.fingerprint) {
         this.activeAlerts.delete(existingId)
+        this.alertStopMeta.delete(existingId)
       }
     }
     this.activeAlerts.set(alert.alertId, alert)
     if (this.activeAlerts.size > MAX_ACTIVE_ALERTS) {
       const oldestKey = this.activeAlerts.keys().next().value
-      if (oldestKey) this.activeAlerts.delete(oldestKey)
+      if (oldestKey) {
+        this.activeAlerts.delete(oldestKey)
+        this.alertStopMeta.delete(oldestKey)
+      }
     }
     this.emit({ type: 'blocker_alert', alert: { ...alert } })
   }
@@ -1049,6 +1065,8 @@ export class SpecialistBlockerWatcher {
       slotKey: string
       category: string
       stopVerifySync?: () => boolean
+      stopEventId?: string | null
+      stopHash?: string | null
     }
   ): void {
     if (this.disposed) return
@@ -1086,13 +1104,30 @@ export class SpecialistBlockerWatcher {
         }
       }
       const alert = buildAlert()
+      if (
+        (category === 'auth' || category === 'risk') &&
+        (meta?.stopEventId || meta?.stopHash)
+      ) {
+        this.alertStopMeta.set(alert.alertId, {
+          eventId: meta.stopEventId ?? null,
+          stopHash: meta.stopHash ?? null,
+          category
+        })
+      }
       void this.escalateAlert(alert, {
         healthyNativeRoute: false,
         epochGuard: { slotKey, category, capturedEpoch }
       })
     }, this.graceWindowMs)
     timer.unref?.()
-    this.graceTimers.set(graceKey, { timer, slotKey, category, capturedEpoch })
+    this.graceTimers.set(graceKey, {
+      timer,
+      slotKey,
+      category,
+      capturedEpoch,
+      stopEventId: meta?.stopEventId ?? null,
+      stopHash: meta?.stopHash ?? null
+    })
   }
 
   private listMonitoredSlotDirs(): Array<{
@@ -1719,6 +1754,8 @@ export class SpecialistBlockerWatcher {
             {
               slotKey,
               category: stopCategory,
+              stopEventId: stop.eventId,
+              stopHash: expectedStopHash,
               stopVerifySync: () =>
                 this.verifyStopFileSyncMatches(stopPath, stopCategory, expectedStopHash)
             }
@@ -2397,6 +2434,50 @@ export class SpecialistBlockerWatcher {
    * - When `incidentId` is supplied, duplicate recovery notifications (e.g., coordinator + HTTP double callback)
    *   are strictly idempotent no-ops so events arriving between callbacks are NEVER wiped.
    */
+  private inspectSlotLiveStopSync(
+    platform: PlatformId,
+    slotId: string
+  ): { present: boolean; readError?: boolean; eventId: string | null; stopHash: string | null } {
+    const slots = this.listMonitoredSlotDirs().filter(
+      (s) => s.platform === platform && s.accountId === slotId
+    )
+    for (const slot of slots) {
+      const candidates = [path.join(slot.dir, 'platform-stop.json')]
+      try {
+        for (const name of fsSync.readdirSync(slot.dir)) {
+          if (name.startsWith('platform-stop.claiming.') && name.endsWith('.json')) {
+            candidates.push(path.join(slot.dir, name))
+          }
+        }
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+          return { present: true, readError: true, eventId: null, stopHash: null }
+        }
+      }
+      for (const filePath of candidates) {
+        try {
+          const rawBuf = fsSync.readFileSync(filePath)
+          const stopHash = createHash('sha256').update(rawBuf).digest('hex')
+          let eventId: string | null = null
+          try {
+            const parsed = JSON.parse(rawBuf.toString('utf8')) as Record<string, unknown>
+            if (typeof parsed?.eventId === 'string' && parsed.eventId.trim()) {
+              eventId = parsed.eventId.trim()
+            }
+          } catch {
+            // Unparseable stop file is still an active stop!
+          }
+          return { present: true, eventId, stopHash }
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+            return { present: true, readError: true, eventId: null, stopHash: null }
+          }
+        }
+      }
+    }
+    return { present: false, eventId: null, stopHash: null }
+  }
+
   markPlatformRecovered(
     platform: PlatformId,
     accountSlotId?: string | null,
@@ -2404,6 +2485,11 @@ export class SpecialistBlockerWatcher {
       scope?: 'session_stop' | 'stop_only' | 'lock_only' | 'manual_clear' | 'all'
       incidentId?: string | null
       authEpoch?: number | null
+      /** A07: Exact event ID(s) / stop hash(es) cleared by this clear-stop call; newer events are NEVER wiped. */
+      clearedEventId?: string | null
+      clearedStopHash?: string | null
+      clearedEventIds?: readonly string[]
+      clearedStopHashes?: readonly string[]
     } = {}
   ): void {
     const slotId =
@@ -2479,27 +2565,100 @@ export class SpecialistBlockerWatcher {
     }
 
     if (scope === 'stop_only' || scope === 'manual_clear') {
-      this.platformStopPresent.set(slotKey, false)
-      this.slotStopCategory.delete(slotKey)
-      this.observedStopState.delete(slotKey)
-      this.bumpIncidentEpoch(slotKey, 'auth')
-      this.bumpIncidentEpoch(slotKey, 'risk')
-      cancelTimer(`grace:stop:${slotKey}:auth`)
-      cancelTimer(`grace:stop:${slotKey}:risk`)
-      cancelTimer(`grace:tool:${slotKey}:auth`)
-      cancelTimer(`grace:tool:${slotKey}:risk`)
-      this.resolveAlertsMatching(
-        (a) =>
-          a.platform === platform &&
-          (a.accountSlotId ?? DEFAULT_ACCOUNT_SLOT_ID) === slotId &&
-          (a.source === 'platform_stop' ||
-            (a.source === 'tool_blocker' &&
-              (a.fingerprint.endsWith(':auth') || a.fingerprint.endsWith(':risk'))))
+      const clearedIdSet = new Set<string>()
+      const clearedHashSet = new Set<string>()
+      if (typeof options.clearedEventId === 'string' && options.clearedEventId.trim()) {
+        clearedIdSet.add(options.clearedEventId.trim())
+      }
+      if (Array.isArray(options.clearedEventIds)) {
+        for (const id of options.clearedEventIds) {
+          if (typeof id === 'string' && id.trim()) clearedIdSet.add(id.trim())
+        }
+      }
+      if (typeof options.clearedStopHash === 'string' && options.clearedStopHash.trim()) {
+        clearedHashSet.add(options.clearedStopHash.trim())
+      }
+      if (Array.isArray(options.clearedStopHashes)) {
+        for (const h of options.clearedStopHashes) {
+          if (typeof h === 'string' && h.trim()) clearedHashSet.add(h.trim())
+        }
+      }
+      const hasClearedVersionScope = clearedIdSet.size > 0 || clearedHashSet.size > 0
+      const versionMatchesCleared = (
+        evId?: string | null,
+        hash?: string | null
+      ): boolean => {
+        if (!hasClearedVersionScope) return true
+        if (evId && clearedIdSet.has(evId)) return true
+        if (hash && clearedHashSet.has(hash)) return true
+        return false
+      }
+
+      // A07: Check live on-disk stop file AND observed stop state BEFORE clearing alerts/timers!
+      // If a newer/unmatched stop event is present on disk or in watcher state, preserve it completely!
+      const liveDiskStop = this.inspectSlotLiveStopSync(platform, slotId)
+      const currentObserved = this.observedStopState.get(slotKey)
+      const hasLiveUnmatchedDiskStop =
+        liveDiskStop.present &&
+        (liveDiskStop.readError === true ||
+          !hasClearedVersionScope ||
+          !versionMatchesCleared(liveDiskStop.eventId, liveDiskStop.stopHash))
+      const hasUnmatchedObservedStop = Boolean(
+        hasClearedVersionScope &&
+          currentObserved?.present &&
+          !versionMatchesCleared(currentObserved.eventId, currentObserved.stopHash)
       )
-      this.cooldownMap.delete(`platform:${slotKey}:incident:risk`)
-      this.cooldownMap.delete(`platform:${slotKey}:incident:auth`)
-      this.cooldownMap.delete(`platform:${slotKey}:stop:risk`)
-      this.cooldownMap.delete(`platform:${slotKey}:stop:session`)
+      const preserveNewerStopState = hasLiveUnmatchedDiskStop || hasUnmatchedObservedStop
+
+      const cancelTimerIfCleared = (key: string) => {
+        const entry = this.graceTimers.get(key)
+        if (!entry) return
+        if (preserveNewerStopState) {
+          if (!hasClearedVersionScope) return
+          if (!versionMatchesCleared(entry.stopEventId, entry.stopHash)) return
+        } else if (
+          hasClearedVersionScope &&
+          (entry.stopEventId || entry.stopHash) &&
+          !versionMatchesCleared(entry.stopEventId, entry.stopHash)
+        ) {
+          return
+        }
+        clearTimeout(entry.timer)
+        this.graceTimers.delete(key)
+        this.suppressedStaleGraceCount += 1
+      }
+
+      if (!preserveNewerStopState) {
+        this.platformStopPresent.set(slotKey, false)
+        this.slotStopCategory.delete(slotKey)
+        this.observedStopState.delete(slotKey)
+        this.bumpIncidentEpoch(slotKey, 'auth')
+        this.bumpIncidentEpoch(slotKey, 'risk')
+        this.cooldownMap.delete(`platform:${slotKey}:incident:risk`)
+        this.cooldownMap.delete(`platform:${slotKey}:incident:auth`)
+        this.cooldownMap.delete(`platform:${slotKey}:stop:risk`)
+        this.cooldownMap.delete(`platform:${slotKey}:stop:session`)
+      }
+      cancelTimerIfCleared(`grace:stop:${slotKey}:auth`)
+      cancelTimerIfCleared(`grace:stop:${slotKey}:risk`)
+      cancelTimerIfCleared(`grace:tool:${slotKey}:auth`)
+      cancelTimerIfCleared(`grace:tool:${slotKey}:risk`)
+
+      this.resolveAlertsMatching((a) => {
+        if (a.platform !== platform) return false
+        if ((a.accountSlotId ?? DEFAULT_ACCOUNT_SLOT_ID) !== slotId) return false
+        const isStopOrToolAlert =
+          a.source === 'platform_stop' ||
+          (a.source === 'tool_blocker' &&
+            (a.fingerprint.endsWith(':auth') || a.fingerprint.endsWith(':risk')))
+        if (!isStopOrToolAlert) return false
+        const meta = this.alertStopMeta.get(a.alertId)
+        if (meta && (meta.eventId || meta.stopHash)) {
+          return versionMatchesCleared(meta.eventId, meta.stopHash)
+        }
+        // Alert has no file-bound version metadata: NEVER clear it while a live unmatched stop exists!
+        return !preserveNewerStopState
+      })
       return
     }
 

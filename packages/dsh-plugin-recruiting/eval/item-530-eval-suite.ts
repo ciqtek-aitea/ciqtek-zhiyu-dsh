@@ -1294,8 +1294,8 @@ export async function runItem530GoldenEvalSuite(): Promise<Item530GoldenEvalRepo
             })
             await writeJson(path.join(botsCacheDir, 'topics.json'), {
               bots: {
-                'b-boss': { current: { sessionId: 'sess-boss-1', lastActiveAt: nowMs - 120_000, lastPrompt: 70_000, tasks: 1 } },
-                'b-boss2': { current: { sessionId: 'sess-boss-2', lastActiveAt: nowMs - 120_000, lastPrompt: 70_000, tasks: 1 } }
+                'b-boss': { current: { sessionId: 'sess-boss-1', topicId: 'topic-e530-b1', lastActiveAt: nowMs - 120_000, lastPrompt: 70_000, tasks: 1 } },
+                'b-boss2': { current: { sessionId: 'sess-boss-2', topicId: 'topic-e530-b2', lastActiveAt: nowMs - 120_000, lastPrompt: 70_000, tasks: 1 } }
               }
             })
             await writeJson(scheduleJsonPath, {
@@ -1307,6 +1307,7 @@ export async function runItem530GoldenEvalSuite(): Promise<Item530GoldenEvalRepo
                     target: { sessionId: 'sess-boss-1' },
                     lastDelivery: {
                       status: 'completed',
+                      topicId: 'topic-e530-b1',
                       completedAt: new Date(nowMs - 180_000).toISOString(),
                       deliveredAt: new Date(nowMs - 180_000).toISOString()
                     }
@@ -1317,6 +1318,7 @@ export async function runItem530GoldenEvalSuite(): Promise<Item530GoldenEvalRepo
                     target: { sessionId: 'sess-boss-2' },
                     lastDelivery: {
                       status: 'completed',
+                      topicId: 'topic-e530-b2',
                       completedAt: new Date(nowMs - 180_000).toISOString(),
                       deliveredAt: new Date(nowMs - 180_000).toISOString()
                     }

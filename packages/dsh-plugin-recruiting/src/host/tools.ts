@@ -2674,7 +2674,7 @@ export function createRecruitingToolRegistry(
       freshCards: compact.freshCount,
       visibleCards: compact.visibleCount,
       unshownFreshCards: compact.unshownFreshCount,
-      exhausted: compact.hardExhausted === true,
+      // A06: Local continuation / window replay MUST NEVER overwrite stream exhaustion (`observedStreams`)!
       localContinuation: true,
       ...(cachedBatch.plannedStreams ? { plannedStreams: cachedBatch.plannedStreams } : {})
     })

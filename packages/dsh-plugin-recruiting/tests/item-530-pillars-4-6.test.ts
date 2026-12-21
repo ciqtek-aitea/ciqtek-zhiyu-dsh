@@ -603,7 +603,7 @@ describe('Item #530 Pillars 4–6 Regression Suite (T-530-14 .. T-530-24)', () =
     await writeJson(path.join(botsCacheDir, 'topics.json'), {
       bots: {
         'bot-boss-s2': {
-          current: { sessionId: 'sess-s2', lastActiveAt: nowMs - 120_000, lastPrompt: 52_000, tasks: 1 }
+          current: { sessionId: 'sess-s2', topicId: 'topic-boss-s2', lastActiveAt: nowMs - 120_000, lastPrompt: 52_000, tasks: 1 }
         }
       }
     })
@@ -616,6 +616,7 @@ describe('Item #530 Pillars 4–6 Regression Suite (T-530-14 .. T-530-24)', () =
             target: { sessionId: 'sess-s2' },
             lastDelivery: {
               status: 'completed',
+              topicId: 'topic-boss-s2',
               completedAt: new Date(nowMs - 180_000).toISOString(),
               deliveredAt: new Date(nowMs - 180_000).toISOString()
             }

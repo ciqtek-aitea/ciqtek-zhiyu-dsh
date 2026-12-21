@@ -36,6 +36,60 @@ export interface WriteLiepinSessionOptions {
   userAgent: string
   forbiddenRoots?: readonly string[]
   nowMs?: number
+  /** A09: Optional slot identifier and monotonic sync epoch guard verified before lock & before final rename. */
+  accountSlotId?: string
+  syncEpoch?: number
+  isCurrentEpoch?: () => boolean
+}
+
+export const SYNC_EPOCH_SUPERSEDED_CODE = 'SYNC_EPOCH_SUPERSEDED'
+
+function createSyncEpochSupersededError(slotId?: string, syncEpoch?: number): Error & { code: string } {
+  const detail = slotId ? ` (${slotId}${syncEpoch !== undefined ? `#${syncEpoch}` : ''})` : ''
+  const err = new Error(`会话同步已被更新代次取代，已丢弃过期写入${detail}。`) as Error & {
+    code: string
+  }
+  err.code = SYNC_EPOCH_SUPERSEDED_CODE
+  return err
+}
+
+function assertEpochCurrentOrThrow(
+  isCurrentEpoch?: () => boolean,
+  slotId?: string,
+  syncEpoch?: number
+): void {
+  if (isCurrentEpoch && !isCurrentEpoch()) {
+    throw createSyncEpochSupersededError(slotId, syncEpoch)
+  }
+}
+
+async function acquireSessionFileLock(params: {
+  lockFile: string
+  lockBusyCode: string
+  isCurrentEpoch?: () => boolean
+  accountSlotId?: string
+  syncEpoch?: number
+  maxWaitMs?: number
+}): Promise<fs.FileHandle> {
+  const deadline = Date.now() + (params.maxWaitMs ?? (params.isCurrentEpoch ? 500 : 0))
+  for (;;) {
+    assertEpochCurrentOrThrow(params.isCurrentEpoch, params.accountSlotId, params.syncEpoch)
+    try {
+      return await fs.open(params.lockFile, 'wx', 0o600)
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'EEXIST') {
+        assertEpochCurrentOrThrow(params.isCurrentEpoch, params.accountSlotId, params.syncEpoch)
+        if (Date.now() < deadline) {
+          await new Promise((r) => setTimeout(r, 15))
+          continue
+        }
+        const busy = new Error(params.lockBusyCode) as Error & { code?: string }
+        busy.code = params.lockBusyCode
+        throw busy
+      }
+      throw err
+    }
+  }
 }
 
 export interface WriteLiepinSessionResult {
@@ -371,25 +425,23 @@ export async function writeLiepinSessionAtomically(
   const bytes = `${JSON.stringify(sessionData, null, 2)}\n`
   const sha256 = createHash('sha256').update(bytes).digest('hex')
 
+  assertEpochCurrentOrThrow(options.isCurrentEpoch, options.accountSlotId, options.syncEpoch)
   const parentDir = path.dirname(target)
   await fs.mkdir(parentDir, { recursive: true, mode: 0o700 })
   if (process.platform !== 'win32') {
     await fs.chmod(parentDir, 0o700)
   }
+  assertEpochCurrentOrThrow(options.isCurrentEpoch, options.accountSlotId, options.syncEpoch)
   await assertSafeSessionFilePath(target, options.forbiddenRoots)
 
   const lockFile = `${target}.lock`
-  let lockHandle: fs.FileHandle
-  try {
-    lockHandle = await fs.open(lockFile, 'wx', 0o600)
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'EEXIST') {
-      const busy = new Error('LIEPIN_SESSION_LOCKED') as Error & { code?: string }
-      busy.code = 'LIEPIN_SESSION_LOCKED'
-      throw busy
-    }
-    throw err
-  }
+  const lockHandle = await acquireSessionFileLock({
+    lockFile,
+    lockBusyCode: 'LIEPIN_SESSION_LOCKED',
+    isCurrentEpoch: options.isCurrentEpoch,
+    accountSlotId: options.accountSlotId,
+    syncEpoch: options.syncEpoch
+  })
 
   const tempFile = `${target}.pending-${randomUUID()}`
   let ownLockStat: Awaited<ReturnType<fs.FileHandle['stat']>> | null = null
@@ -397,6 +449,8 @@ export async function writeLiepinSessionAtomically(
 
   try {
     ownLockStat = await lockHandle.stat()
+    // A09: Re-verify epoch AFTER acquiring the per-file lock BEFORE staging temp file!
+    assertEpochCurrentOrThrow(options.isCurrentEpoch, options.accountSlotId, options.syncEpoch)
     await lockHandle.writeFile(
       JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString() }),
       'utf8'
@@ -412,6 +466,8 @@ export async function writeLiepinSessionAtomically(
     }
 
     await assertSafeSessionFilePath(target, options.forbiddenRoots)
+    // A09: Final commit-zone epoch check IMMEDIATELY before atomic rename; finally deletes staged tempFile!
+    assertEpochCurrentOrThrow(options.isCurrentEpoch, options.accountSlotId, options.syncEpoch)
     await fs.rename(tempFile, target)
     staged = false
     if (process.platform !== 'win32') {
@@ -543,29 +599,31 @@ async function writePrivateSessionBytesAtomically(params: {
   bytes: string
   forbiddenRoots?: readonly string[]
   lockBusyCode: string
+  accountSlotId?: string
+  syncEpoch?: number
+  isCurrentEpoch?: () => boolean
 }): Promise<{ sessionPath: string; sha256: string }> {
+  assertEpochCurrentOrThrow(params.isCurrentEpoch, params.accountSlotId, params.syncEpoch)
   const target = await assertSafeSessionFilePath(params.filePath, params.forbiddenRoots)
   const sha256 = createHash('sha256').update(params.bytes).digest('hex')
 
+  assertEpochCurrentOrThrow(params.isCurrentEpoch, params.accountSlotId, params.syncEpoch)
   const parentDir = path.dirname(target)
   await fs.mkdir(parentDir, { recursive: true, mode: 0o700 })
   if (process.platform !== 'win32') {
     await fs.chmod(parentDir, 0o700)
   }
+  assertEpochCurrentOrThrow(params.isCurrentEpoch, params.accountSlotId, params.syncEpoch)
   await assertSafeSessionFilePath(target, params.forbiddenRoots)
 
   const lockFile = `${target}.lock`
-  let lockHandle: fs.FileHandle
-  try {
-    lockHandle = await fs.open(lockFile, 'wx', 0o600)
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'EEXIST') {
-      const busy = new Error(params.lockBusyCode) as Error & { code?: string }
-      busy.code = params.lockBusyCode
-      throw busy
-    }
-    throw err
-  }
+  const lockHandle = await acquireSessionFileLock({
+    lockFile,
+    lockBusyCode: params.lockBusyCode,
+    isCurrentEpoch: params.isCurrentEpoch,
+    accountSlotId: params.accountSlotId,
+    syncEpoch: params.syncEpoch
+  })
 
   const tempFile = `${target}.pending-${randomUUID()}`
   let ownLockStat: Awaited<ReturnType<fs.FileHandle['stat']>> | null = null
@@ -573,6 +631,8 @@ async function writePrivateSessionBytesAtomically(params: {
 
   try {
     ownLockStat = await lockHandle.stat()
+    // A09: Re-verify epoch AFTER acquiring the per-file lock BEFORE staging temp file!
+    assertEpochCurrentOrThrow(params.isCurrentEpoch, params.accountSlotId, params.syncEpoch)
     await lockHandle.writeFile(
       JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString() }),
       'utf8'
@@ -588,6 +648,8 @@ async function writePrivateSessionBytesAtomically(params: {
     }
 
     await assertSafeSessionFilePath(target, params.forbiddenRoots)
+    // A09: Final commit-zone epoch check IMMEDIATELY before atomic rename; finally discards tempFile!
+    assertEpochCurrentOrThrow(params.isCurrentEpoch, params.accountSlotId, params.syncEpoch)
     await fs.rename(tempFile, target)
     staged = false
     if (process.platform !== 'win32') {
@@ -705,7 +767,10 @@ export async function writeBossSessionAtomically(
     filePath: options.filePath,
     bytes,
     forbiddenRoots: options.forbiddenRoots,
-    lockBusyCode: 'BOSS_SESSION_LOCKED'
+    lockBusyCode: 'BOSS_SESSION_LOCKED',
+    accountSlotId: options.accountSlotId,
+    syncEpoch: options.syncEpoch,
+    isCurrentEpoch: options.isCurrentEpoch
   })
 
   return {
@@ -824,7 +889,10 @@ export async function writeZhilianSessionAtomically(
     filePath: options.filePath,
     bytes,
     forbiddenRoots: options.forbiddenRoots,
-    lockBusyCode: 'ZHILIAN_SESSION_LOCKED'
+    lockBusyCode: 'ZHILIAN_SESSION_LOCKED',
+    accountSlotId: options.accountSlotId,
+    syncEpoch: options.syncEpoch,
+    isCurrentEpoch: options.isCurrentEpoch
   })
 
   return {
@@ -1065,6 +1133,7 @@ export async function write51jobSessionAtomically(
   const cleanUa = normalizeChromeUserAgent(options.userAgent)
   const updatedAt = new Date(nowMs).toISOString()
 
+  assertEpochCurrentOrThrow(options.isCurrentEpoch, options.accountSlotId, options.syncEpoch)
   let exchanged: Exchange51jobTokenResult | null = null
   if (!options.skipTokenExchange) {
     exchanged = await exchange51jobSessionTokens({
@@ -1074,6 +1143,7 @@ export async function write51jobSessionAtomically(
       nowMs,
       fetchImpl: options.fetchImpl
     })
+    assertEpochCurrentOrThrow(options.isCurrentEpoch, options.accountSlotId, options.syncEpoch)
   }
 
   const sessionData: FiftyOneJobSessionFileData = {
@@ -1103,7 +1173,10 @@ export async function write51jobSessionAtomically(
     filePath: options.filePath,
     bytes,
     forbiddenRoots: options.forbiddenRoots,
-    lockBusyCode: '51JOB_SESSION_LOCKED'
+    lockBusyCode: '51JOB_SESSION_LOCKED',
+    accountSlotId: options.accountSlotId,
+    syncEpoch: options.syncEpoch,
+    isCurrentEpoch: options.isCurrentEpoch
   })
 
   return {
@@ -1129,13 +1202,19 @@ export async function syncBrowserSnapshotToPlatformFile(params: {
   nowMs?: number
   fetchImpl?: typeof globalThis.fetch
   skip51jobTokenExchange?: boolean
+  accountSlotId?: string
+  syncEpoch?: number
+  isCurrentEpoch?: () => boolean
 }): Promise<WritePlatformSessionResult> {
   const baseOpts: WriteLiepinSessionOptions = {
     filePath: params.filePath,
     cookies: params.snapshot.cookies,
     userAgent: params.snapshot.userAgent,
     forbiddenRoots: params.forbiddenRoots,
-    nowMs: params.nowMs
+    nowMs: params.nowMs,
+    accountSlotId: params.accountSlotId,
+    syncEpoch: params.syncEpoch,
+    isCurrentEpoch: params.isCurrentEpoch
   }
   switch (params.platform) {
     case 'liepin':

@@ -671,7 +671,9 @@ export class RoundHygieneSupervisor {
           ? currentTopic.topicId.trim()
           : null
       const completionTopicMatches = (candidateTopicId?: string | null): boolean => {
-        if (!currentTopicId) return true
+        // B08: Fail-closed — when `currentTopic.topicId` is missing, topic ownership cannot be proven,
+        // so auto-rotation MUST NOT fire (`0` `topic/new` calls)!
+        if (!currentTopicId) return false
         const clean = typeof candidateTopicId === 'string' ? candidateTopicId.trim() : ''
         return clean.length > 0 && clean === currentTopicId
       }
@@ -752,10 +754,15 @@ export class RoundHygieneSupervisor {
         })
         if (hasLiveOpenTicket) continue
         const liveTopic = liveTopics?.bots?.[bot.id]?.current
+        const liveTopicId =
+          typeof liveTopic?.topicId === 'string' && liveTopic.topicId.trim()
+            ? liveTopic.topicId.trim()
+            : null
         if (
           !liveTopic ||
           liveTopic.sessionId !== topicSessionId ||
-          (currentTopic.topicId && liveTopic.topicId !== currentTopic.topicId) ||
+          !liveTopicId ||
+          liveTopicId !== currentTopicId ||
           Number(liveTopic.lastActiveAt ?? 0) !== lastActiveAt ||
           liveTopic.pendingConfirmation === true ||
           liveTopic.awaitingUserReply === true

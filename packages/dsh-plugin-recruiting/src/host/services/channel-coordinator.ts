@@ -5811,14 +5811,15 @@ export class ChannelSessionCoordinator {
     this.assertNotLockedByAiSession(slotKey)
     const slotWorkspace = this.getSlotWorkspaceDir(slotKey)
 
-    // A09: Register monotonic sync generation + snapshot fingerprint at entry BEFORE any await so
-    // late-arriving superseded syncs (success OR error) and different-snapshot background syncs
-    // can NEVER reuse stale identity or overwrite newer account bindings/states.
+    // A09: Register monotonic sync generation + snapshot fingerprint SYNCHRONOUSLY BEFORE any await
+    // so late-arriving superseded syncs (success, error, browser read, or pre-lock file write)
+    // can NEVER reuse stale identity or overwrite newer account disk files / states.
     const mySyncGen = (this.slotSyncEpochs.get(slotKey) ?? 0) + 1
     this.slotSyncEpochs.set(slotKey, mySyncGen)
-    let mySnapshotFingerprint: string | null = directSnapshot
-      ? await this.computeCurrentSlotSessionFingerprint(slotKey, directSnapshot)
+    const directCookiesFp = directSnapshot
+      ? this.computeCookiesFingerprint(directSnapshot.cookies)
       : null
+    let mySnapshotFingerprint: string | null = directCookiesFp ? `snap:${directCookiesFp}` : null
     if (mySnapshotFingerprint) {
       this.slotSnapshotFingerprints.set(slotKey, mySnapshotFingerprint)
     }
@@ -5826,6 +5827,7 @@ export class ChannelSessionCoordinator {
       (this.slotSyncEpochs.get(slotKey) ?? 0) !== mySyncGen ||
       (mySnapshotFingerprint !== null &&
         this.slotSnapshotFingerprints.get(slotKey) !== mySnapshotFingerprint)
+    const isCurrentSyncEpoch = () => !isStaleSync()
 
     const { accountId: stopAccountId, explicitSlotStateRoot } = this.getSlotStopOptions(slotKey)
     const stopScope = await this.resolveSlotStopScope(slotKey)
@@ -5863,7 +5865,9 @@ export class ChannelSessionCoordinator {
     // or active 401 stop so cooldown sync NEVER returns a stale unblocked `human_gui`.
     if (this.isSlotClearingInProgress(slotKey) || this.getPostClearCooldownRemainingMs(slotKey) > 0) {
       const syncedAt = await this.performOneWayBrowserSync(slotKey, directSnapshot, {
-        deferNetworkTokenExchange: true
+        deferNetworkTokenExchange: true,
+        syncEpoch: mySyncGen,
+        isCurrentEpoch: isCurrentSyncEpoch
       })
       if (isStaleSync()) return this.getStatus(slotKey)
       const postReadErr = this.getPersistedPostClearReadErrorSync(slotKey)
@@ -5896,7 +5900,11 @@ export class ChannelSessionCoordinator {
     }
 
     if (isStaleSync()) return this.getStatus(slotKey)
-    const syncedAt = await this.performOneWayBrowserSync(slotKey, directSnapshot)
+    const syncedAt = await this.performOneWayBrowserSync(slotKey, directSnapshot, {
+      syncEpoch: mySyncGen,
+      isCurrentEpoch: isCurrentSyncEpoch
+    })
+    if (isStaleSync()) return this.getStatus(slotKey)
     if (!mySnapshotFingerprint) {
       mySnapshotFingerprint = await this.computeCurrentSlotSessionFingerprint(
         slotKey,
@@ -9146,6 +9154,11 @@ export class ChannelSessionCoordinator {
     archived: boolean
     archivedPath: string | null
     postClearCooldownUntil?: string | null
+    /** A07: Exact stop event IDs / hashes cleared by this operation (for version-bound watcher recovery). */
+    clearedEventId?: string | null
+    clearedStopHash?: string | null
+    clearedEventIds?: string[]
+    clearedStopHashes?: string[]
   }> {
     const { platform, slotKey } = this.resolveSlotTarget(target, options.accountId)
     this.assertPlatformEnabled(platform)
@@ -9249,6 +9262,147 @@ export class ChannelSessionCoordinator {
           this.slotClearingInProgress.add(slotKey)
         })
 
+        const clearedEventIdSet = new Set<string>()
+        const clearedStopHashSet = new Set<string>()
+        const recordClearedStopIdentity = (
+          item?: { raw?: unknown; rawSha256?: string | null; fingerprint?: string | null } | null
+        ): void => {
+          if (!item) return
+          const rawObj =
+            item.raw && typeof item.raw === 'object' && !Array.isArray(item.raw)
+              ? (item.raw as Record<string, unknown>)
+              : null
+          const evId =
+            typeof rawObj?.eventId === 'string' && rawObj.eventId.trim()
+              ? rawObj.eventId.trim()
+              : null
+          if (evId) clearedEventIdSet.add(evId)
+          if (typeof item.rawSha256 === 'string' && item.rawSha256.trim()) {
+            clearedStopHashSet.add(item.rawSha256.trim())
+          }
+        }
+        const buildClearedIdentityMeta = () => {
+          const clearedEventIds = [...clearedEventIdSet]
+          const clearedStopHashes = [...clearedStopHashSet]
+          return {
+            ...(clearedEventIds.length > 0 ? { clearedEventId: clearedEventIds[0], clearedEventIds } : {}),
+            ...(clearedStopHashes.length > 0
+              ? { clearedStopHash: clearedStopHashes[0], clearedStopHashes }
+              : {})
+          }
+        }
+
+        const commitAfterNoLateStop = async <T>(
+          commitFn: () => T,
+          opts?: {
+            persistProtectiveCooldown?: boolean
+          }
+        ): Promise<T> => {
+          let remainingStops: PlatformStopInspection[] = []
+          let committed: { value: T } | null = null
+          try {
+            // A07: Serialize final commit-zone stop check AND memory-state transition together
+            // under the same per-slot `platform-stop.lock` AFTER all cooldown persistence /
+            // session sync / whoami async I/O completes!
+            await withDirectoryFileLock(
+              slotDir,
+              'platform-stop.lock',
+              {
+                timeoutCode: 'PLATFORM_STOP_LOCK_TIMEOUT',
+                timeoutMessage: '平台停机目录锁被占用，无法完成最终停机复检，已 fail-closed 维持人工介入。',
+                unsafeCode: 'PLATFORM_STOP_RECHECK_FAILED',
+                isPidAlive: this.isPidAlive
+              },
+              async () => {
+                remainingStops = await inspectAllPlatformStopFiles(
+                  platform,
+                  this.platformStateRoot,
+                  accountId,
+                  explicitSlotStateRoot,
+                  stopScope
+                )
+                if (remainingStops.length === 0) {
+                  committed = { value: commitFn() }
+                }
+              }
+            )
+          } catch (recheckErr) {
+            const errMsg =
+              recheckErr instanceof Error && recheckErr.message
+                ? recheckErr.message
+                : '解除暂停最终复检磁盘停机记录失败，已 fail-closed 维持人工介入状态。'
+            const errCode =
+              (recheckErr as { code?: string })?.code || 'PLATFORM_STOP_RECHECK_FAILED'
+            this.transition(slotKey, {
+              state: 'intervention_required',
+              interventionKind: 'risk_or_auth',
+              interventionCode: errCode,
+              interventionReason: errMsg,
+              workspaceWarning: {
+                code: errCode,
+                message: errMsg,
+                remediation: '请检查平台状态目录权限与停机文件完整性后重试解除暂停。',
+                canClearStop: true,
+                isRiskHold: true
+              },
+              officialViewLocked: false,
+              protocolAllowed: false
+            })
+            throw createCodedError(errCode, errMsg)
+          }
+          if (committed) {
+            return (committed as { value: T }).value
+          }
+          const lateStop =
+            remainingStops.find((item) => !item.isSessionExpiryOnly) ?? remainingStops[0] ?? null
+          if (!lateStop) {
+            return commitFn()
+          }
+
+          const effectiveStopCode = lateStop.code || lateStop.signal || 'NEW_RISK_STOP_DETECTED'
+          const conflictMsg = `解除暂停提交前检测到新到达或尚未清除的平台风控/停机记录（${effectiveStopCode}），已中止恢复并维持人工介入保护。`
+          let protectiveUntilIso: string | null = null
+          if (opts?.persistProtectiveCooldown !== false) {
+            const protectiveMs = pickRandomInRangeMs(this.postClearCooldownRangeMs)
+            const curUntil = Math.max(
+              existingCooldownUntilMs,
+              this.slotPostClearCooldownUntil.get(slotKey) ?? 0
+            )
+            const protectiveUntilMs = Math.max(
+              curUntil,
+              protectiveMs > 0 ? this.now() + protectiveMs : 0
+            )
+            protectiveUntilIso =
+              protectiveUntilMs > 0 ? new Date(protectiveUntilMs).toISOString() : null
+            if (protectiveUntilMs > 0) {
+              this.slotPostClearCooldownUntil.set(slotKey, protectiveUntilMs)
+              await withPostClearLock(() =>
+                this.persistPostClearCooldownToDisk(slotKey, protectiveUntilMs, ownerToken)
+              ).catch(() => undefined)
+            }
+          }
+          const stopWarning = await this.buildEnrichedWorkspaceWarning(
+            slotKey,
+            effectiveStopCode,
+            conflictMsg
+          )
+          this.transition(slotKey, {
+            state: 'intervention_required',
+            ...(protectiveUntilIso ? { postClearCooldownUntil: protectiveUntilIso } : {}),
+            interventionKind: 'risk_or_auth',
+            interventionCode: effectiveStopCode,
+            interventionReason: stopWarning.message,
+            workspaceWarning: {
+              ...stopWarning,
+              canClearStop: true,
+              isRiskHold: true
+            },
+            officialViewLocked: false,
+            protocolAllowed: false
+          })
+          throw createCodedError('NEW_RISK_STOP_DETECTED', conflictMsg)
+        }
+
         if (idempotentReuseUntilMs > 0) {
           this.slotPostClearCooldownUntil.set(slotKey, idempotentReuseUntilMs)
           const postClearCooldownUntil = new Date(idempotentReuseUntilMs).toISOString()
@@ -9261,31 +9415,36 @@ export class ChannelSessionCoordinator {
           } else {
             syncedAt = await this.readVerifiedLocalSessionSyncedAt(slotKey)
           }
-          const latestStatus = this.getStatus(slotKey)
-          const status =
-            latestStatus.state === 'intervention_required'
-              ? this.transition(slotKey, {
-                  lastSyncedAt: syncedAt,
-                  postClearCooldownUntil,
-                  protocolAllowed: false
-                })
-              : this.transition(slotKey, {
-                  state: 'human_gui',
-                  lastSyncedAt: syncedAt,
-                  postClearCooldownUntil,
-                  interventionKind: null,
-                  interventionCode: null,
-                  interventionReason: null,
-                  interventionDetails: null,
-                  workspaceWarning: null,
-                  officialViewLocked: false,
-                  protocolAllowed: false
-                })
+          const status = await commitAfterNoLateStop(
+            () => {
+              const latestStatus = this.getStatus(slotKey)
+              return latestStatus.state === 'intervention_required'
+                ? this.transition(slotKey, {
+                    lastSyncedAt: syncedAt,
+                    postClearCooldownUntil,
+                    protocolAllowed: false
+                  })
+                : this.transition(slotKey, {
+                    state: 'human_gui',
+                    lastSyncedAt: syncedAt,
+                    postClearCooldownUntil,
+                    interventionKind: null,
+                    interventionCode: null,
+                    interventionReason: null,
+                    interventionDetails: null,
+                    workspaceWarning: null,
+                    officialViewLocked: false,
+                    protocolAllowed: false
+                  })
+            },
+            { persistProtectiveCooldown: false }
+          )
           return {
             status,
             archived: false,
             archivedPath: null,
-            postClearCooldownUntil
+            postClearCooldownUntil,
+            ...buildClearedIdentityMeta()
           }
         }
 
@@ -9320,6 +9479,9 @@ export class ChannelSessionCoordinator {
         }
 
         try {
+          for (const preItem of preClearStops) {
+            recordClearedStopIdentity(preItem)
+          }
           archiveRes = await archivePlatformStopFile(platform, {
             archivedBy: 'hr-ui-confirmed',
             reason,
@@ -9328,6 +9490,7 @@ export class ChannelSessionCoordinator {
             explicitSlotStateRoot,
             scope: stopScope,
             onStopArchived: (item) => {
+              recordClearedStopIdentity(item)
               if (!item.isSessionExpiryOnly) {
                 anyRiskStopRemoved = true
                 keepPersistedMarkerOnError = true
@@ -9515,6 +9678,22 @@ export class ChannelSessionCoordinator {
               }
               const archivedList = Array.isArray(resData.archived) ? resData.archived : []
               cliArchivedCount = archivedList.length
+              for (const entry of archivedList) {
+                if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue
+                const rec = entry as Record<string, unknown>
+                if (typeof rec.eventId === 'string' && rec.eventId.trim()) {
+                  clearedEventIdSet.add(rec.eventId.trim())
+                }
+                const recHash =
+                  typeof rec.stopHash === 'string' && rec.stopHash.trim()
+                    ? rec.stopHash.trim()
+                    : typeof rec.rawSha256 === 'string' && rec.rawSha256.trim()
+                      ? rec.rawSha256.trim()
+                      : null
+                if (recHash) {
+                  clearedStopHashSet.add(recHash)
+                }
+              }
               const cliArchivedRisk = archivedList.some((entry) => {
                 if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return false
                 const rec = entry as Record<string, unknown>
@@ -9703,24 +9882,32 @@ export class ChannelSessionCoordinator {
             } else {
               syncedAt = await this.readVerifiedLocalSessionSyncedAt(slotKey)
             }
-            this.lastWhoamiTransportFailureAt.delete(slotKey)
-            const status = this.transition(slotKey, {
-              state: 'human_gui',
-              lastSyncedAt: syncedAt,
-              postClearCooldownUntil,
-              interventionKind: null,
-              interventionCode: null,
-              interventionReason: null,
-              interventionDetails: null,
-              workspaceWarning: null,
-              officialViewLocked: false,
-              protocolAllowed: false
-            })
+            // A07: Final commit-zone stop recheck + state transition atomically under `platform-stop.lock`
+            // AFTER cooldown persistence AND session sync!
+            const status = await commitAfterNoLateStop(
+              () => {
+                this.lastWhoamiTransportFailureAt.delete(slotKey)
+                return this.transition(slotKey, {
+                  state: 'human_gui',
+                  lastSyncedAt: syncedAt,
+                  postClearCooldownUntil,
+                  interventionKind: null,
+                  interventionCode: null,
+                  interventionReason: null,
+                  interventionDetails: null,
+                  workspaceWarning: null,
+                  officialViewLocked: false,
+                  protocolAllowed: false
+                })
+              },
+              { persistProtectiveCooldown: true }
+            )
             return {
               status,
               archived: archiveRes.archived || cliArchivedCount > 0,
               archivedPath: archiveRes.archivedPath,
-              postClearCooldownUntil
+              postClearCooldownUntil,
+              ...buildClearedIdentityMeta()
             }
           }
 
@@ -9794,17 +9981,32 @@ export class ChannelSessionCoordinator {
 
         if (options.snapshot) {
           const status = await this.syncFromBrowserSnapshot(slotKey, options.snapshot)
-          return { status, archived: effectiveArchived, archivedPath: archiveRes.archivedPath }
+          await commitAfterNoLateStop(() => status, { persistProtectiveCooldown: true })
+          return {
+            status,
+            archived: effectiveArchived,
+            archivedPath: archiveRes.archivedPath,
+            ...buildClearedIdentityMeta()
+          }
         }
 
         if (!client) {
-          const status = this.transition(slotKey, {
-            workspaceWarning: null,
-            interventionKind: null,
-            interventionCode: null,
-            interventionReason: null
-          })
-          return { status, archived: effectiveArchived, archivedPath: archiveRes.archivedPath }
+          const status = await commitAfterNoLateStop(
+            () =>
+              this.transition(slotKey, {
+                workspaceWarning: null,
+                interventionKind: null,
+                interventionCode: null,
+                interventionReason: null
+              }),
+            { persistProtectiveCooldown: true }
+          )
+          return {
+            status,
+            archived: effectiveArchived,
+            archivedPath: archiveRes.archivedPath,
+            ...buildClearedIdentityMeta()
+          }
         }
 
         const postClearReadErr = this.getPersistedPostClearReadErrorSync(slotKey)
@@ -9822,22 +10024,27 @@ export class ChannelSessionCoordinator {
         if (this.getPostClearCooldownRemainingMs(slotKey) > 0) {
           const untilMs = this.slotPostClearCooldownUntil.get(slotKey)!
           const postClearCooldownUntil = new Date(untilMs).toISOString()
-          const status = this.transition(slotKey, {
-            state: 'human_gui',
-            postClearCooldownUntil,
-            interventionKind: null,
-            interventionCode: null,
-            interventionReason: null,
-            interventionDetails: null,
-            workspaceWarning: null,
-            officialViewLocked: false,
-            protocolAllowed: false
-          })
+          const status = await commitAfterNoLateStop(
+            () =>
+              this.transition(slotKey, {
+                state: 'human_gui',
+                postClearCooldownUntil,
+                interventionKind: null,
+                interventionCode: null,
+                interventionReason: null,
+                interventionDetails: null,
+                workspaceWarning: null,
+                officialViewLocked: false,
+                protocolAllowed: false
+              }),
+            { persistProtectiveCooldown: true }
+          )
           return {
             status,
             archived: effectiveArchived,
             archivedPath: archiveRes.archivedPath,
-            postClearCooldownUntil
+            postClearCooldownUntil,
+            ...buildClearedIdentityMeta()
           }
         }
 
@@ -9849,22 +10056,27 @@ export class ChannelSessionCoordinator {
       if (isPostClearCooldownError(err)) {
         const untilMs = this.slotPostClearCooldownUntil.get(slotKey)
         const postClearCooldownUntil = untilMs ? new Date(untilMs).toISOString() : null
-        const status = this.transition(slotKey, {
-          state: 'human_gui',
-          postClearCooldownUntil,
-          interventionKind: null,
-          interventionCode: null,
-          interventionReason: null,
-          interventionDetails: null,
-          workspaceWarning: null,
-          officialViewLocked: false,
-          protocolAllowed: false
-        })
+        const status = await commitAfterNoLateStop(
+          () =>
+            this.transition(slotKey, {
+              state: 'human_gui',
+              postClearCooldownUntil,
+              interventionKind: null,
+              interventionCode: null,
+              interventionReason: null,
+              interventionDetails: null,
+              workspaceWarning: null,
+              officialViewLocked: false,
+              protocolAllowed: false
+            }),
+          { persistProtectiveCooldown: true }
+        )
         return {
           status,
           archived: archiveRes.archived,
           archivedPath: archiveRes.archivedPath,
-          postClearCooldownUntil
+          postClearCooldownUntil,
+          ...buildClearedIdentityMeta()
         }
       }
       throw err
@@ -9875,40 +10087,59 @@ export class ChannelSessionCoordinator {
       const resolvedAccountName =
         identity.accountName ??
         (identity.accountId ? `${defaultLabel} (${identity.accountId})` : defaultLabel)
-      const prev = this.getStatus(slotKey)
-      const status = this.transition(slotKey, {
-        state: 'human_gui',
-        accountName: resolvedAccountName,
-        accountId: identity.accountId ?? prev.accountId,
-        companyName: identity.companyName ?? prev.companyName,
-        lastSyncedAt: prev.lastSyncedAt ?? new Date().toISOString(),
-        interventionKind: null,
-        interventionCode: null,
-        interventionReason: null,
-        workspaceWarning: null,
-        officialViewLocked: false,
-        protocolAllowed: false
-      })
-      return { status, archived: archiveRes.archived, archivedPath: archiveRes.archivedPath }
+      const status = await commitAfterNoLateStop(
+        () => {
+          const prev = this.getStatus(slotKey)
+          return this.transition(slotKey, {
+            state: 'human_gui',
+            accountName: resolvedAccountName,
+            accountId: identity.accountId ?? prev.accountId,
+            companyName: identity.companyName ?? prev.companyName,
+            lastSyncedAt: prev.lastSyncedAt ?? new Date().toISOString(),
+            interventionKind: null,
+            interventionCode: null,
+            interventionReason: null,
+            workspaceWarning: null,
+            officialViewLocked: false,
+            protocolAllowed: false
+          })
+        },
+        { persistProtectiveCooldown: true }
+      )
+      return {
+        status,
+        archived: archiveRes.archived,
+        archivedPath: archiveRes.archivedPath,
+        ...buildClearedIdentityMeta()
+      }
     }
 
     if (isUnauthenticatedWhoamiFailure(whoamiRes)) {
-      const status = this.transition(slotKey, {
-        state: 'logged_out',
-        accountName: null,
-        accountId: null,
-        companyName: null,
-        quotaSummary: null,
-        lastSyncedAt: null,
-        interventionKind: null,
-        interventionCode: null,
-        interventionReason: null,
-        workspaceWarning: null,
-        officialViewLocked: false,
-        protocolAllowed: false,
-        sessionTurnActive: false
-      })
-      return { status, archived: archiveRes.archived, archivedPath: archiveRes.archivedPath }
+      const status = await commitAfterNoLateStop(
+        () =>
+          this.transition(slotKey, {
+            state: 'logged_out',
+            accountName: null,
+            accountId: null,
+            companyName: null,
+            quotaSummary: null,
+            lastSyncedAt: null,
+            interventionKind: null,
+            interventionCode: null,
+            interventionReason: null,
+            workspaceWarning: null,
+            officialViewLocked: false,
+            protocolAllowed: false,
+            sessionTurnActive: false
+          }),
+        { persistProtectiveCooldown: true }
+      )
+      return {
+        status,
+        archived: archiveRes.archived,
+        archivedPath: archiveRes.archivedPath,
+        ...buildClearedIdentityMeta()
+      }
     }
 
     if (whoamiRes.signal.isRiskBlocked || whoamiRes.signal.isAuthLost) {
@@ -9927,16 +10158,25 @@ export class ChannelSessionCoordinator {
       whoamiRes.errorMessage || whoamiRes.signal.chineseReason || `${label}身份核验失败，请稍后重试。`,
       whoamiRes.signal.remediation
     )
-    const status = this.transition(slotKey, {
-      state: 'human_gui',
-      interventionKind: null,
-      interventionCode: null,
-      interventionReason: null,
-      workspaceWarning: warning,
-      officialViewLocked: false,
-      protocolAllowed: false
-    })
-    return { status, archived: archiveRes.archived, archivedPath: archiveRes.archivedPath }
+    const status = await commitAfterNoLateStop(
+      () =>
+        this.transition(slotKey, {
+          state: 'human_gui',
+          interventionKind: null,
+          interventionCode: null,
+          interventionReason: null,
+          workspaceWarning: warning,
+          officialViewLocked: false,
+          protocolAllowed: false
+        }),
+      { persistProtectiveCooldown: true }
+    )
+    return {
+      status,
+      archived: archiveRes.archived,
+      archivedPath: archiveRes.archivedPath,
+      ...buildClearedIdentityMeta()
+    }
       },
       { label: 'clear-platform-stop', accountId: options.accountId }
     )
@@ -12084,9 +12324,15 @@ export class ChannelSessionCoordinator {
   private async performOneWayBrowserSync(
     target: ChannelTarget,
     directSnapshot?: BrowserSessionSnapshot,
-    options?: { deferNetworkTokenExchange?: boolean }
+    options?: {
+      deferNetworkTokenExchange?: boolean
+      syncEpoch?: number
+      isCurrentEpoch?: () => boolean
+    }
   ): Promise<string | null> {
-    const { platform, slotKey } = this.resolveSlotTarget(target)
+    const { platform, slotId, slotKey } = this.resolveSlotTarget(target)
+    const isEpochSuperseded = () => Boolean(options?.isCurrentEpoch && !options.isCurrentEpoch())
+    if (isEpochSuperseded()) return null
     const targetSessionPath = this.getPlatformSessionPath(slotKey)
     const shouldDefer51job = () =>
       platform === '51job' &&
@@ -12096,13 +12342,37 @@ export class ChannelSessionCoordinator {
         this.getPostClearCooldownRemainingMs(slotKey) > 0)
 
     const defer51jobSnapshot = async (snapshotToCache?: BrowserSessionSnapshot): Promise<string | null> => {
-      if (snapshotToCache) {
+      if (isEpochSuperseded()) return null
+      if (snapshotToCache && !isEpochSuperseded()) {
         this.lastSnapshots.set(slotKey, snapshotToCache)
       }
       // Item #540 Round 4 P1-6: Always verify that the local session file STILL exists on disk AND
       // parses into valid credentials before reusing `lastSyncedAt`. If the file is missing, deleted,
       // or corrupt JSON, strictly return `null` so the UI NEVER falsely shows "已同步"!
       return this.readVerifiedLocalSessionSyncedAt(slotKey)
+    }
+
+    const writeGuardedSnapshot = async (snapshot: BrowserSessionSnapshot): Promise<string | null> => {
+      if (isEpochSuperseded()) return null
+      try {
+        const result = await syncBrowserSnapshotToPlatformFile({
+          platform,
+          snapshot,
+          filePath: targetSessionPath,
+          forbiddenRoots: this.forbiddenRoots,
+          fetchImpl: this.fetchImpl,
+          skip51jobTokenExchange: this.skip51jobTokenExchange,
+          accountSlotId: slotId,
+          syncEpoch: options?.syncEpoch,
+          isCurrentEpoch: options?.isCurrentEpoch
+        })
+        return result.updatedAt
+      } catch (err) {
+        if ((err as { code?: unknown })?.code === 'SYNC_EPOCH_SUPERSEDED') {
+          return null
+        }
+        throw err
+      }
     }
 
     // Item #540 P0-4 & Round 2 P1-6: During post-clear cooldown or clearing, NEVER invoke 51job network
@@ -12118,6 +12388,7 @@ export class ChannelSessionCoordinator {
           source.getCookies(),
           source.getUserAgent()
         ])
+        if (isEpochSuperseded()) return null
         return defer51jobSnapshot({
           cookies,
           userAgent,
@@ -12131,15 +12402,7 @@ export class ChannelSessionCoordinator {
       if (shouldDefer51job()) {
         return defer51jobSnapshot(directSnapshot)
       }
-      const result = await syncBrowserSnapshotToPlatformFile({
-        platform,
-        snapshot: directSnapshot,
-        filePath: targetSessionPath,
-        forbiddenRoots: this.forbiddenRoots,
-        fetchImpl: this.fetchImpl,
-        skip51jobTokenExchange: this.skip51jobTokenExchange
-      })
-      return result.updatedAt
+      return writeGuardedSnapshot(directSnapshot)
     }
     const source = this.browserSources.get(slotKey)
     if (source) {
@@ -12147,6 +12410,8 @@ export class ChannelSessionCoordinator {
         source.getCookies(),
         source.getUserAgent()
       ])
+      // A09: Re-verify sync epoch IMMEDIATELY after browser source async read returns!
+      if (isEpochSuperseded()) return null
       const readSnapshot: BrowserSessionSnapshot = {
         cookies,
         userAgent,
@@ -12157,30 +12422,14 @@ export class ChannelSessionCoordinator {
       if (shouldDefer51job()) {
         return defer51jobSnapshot(readSnapshot)
       }
-      const result = await syncBrowserSnapshotToPlatformFile({
-        platform,
-        snapshot: readSnapshot,
-        filePath: targetSessionPath,
-        forbiddenRoots: this.forbiddenRoots,
-        fetchImpl: this.fetchImpl,
-        skip51jobTokenExchange: this.skip51jobTokenExchange
-      })
-      return result.updatedAt
+      return writeGuardedSnapshot(readSnapshot)
     }
     const cachedSnapshot = this.lastSnapshots.get(slotKey)
     if (cachedSnapshot) {
       if (shouldDefer51job()) {
         return defer51jobSnapshot(cachedSnapshot)
       }
-      const result = await syncBrowserSnapshotToPlatformFile({
-        platform,
-        snapshot: cachedSnapshot,
-        filePath: targetSessionPath,
-        forbiddenRoots: this.forbiddenRoots,
-        fetchImpl: this.fetchImpl,
-        skip51jobTokenExchange: this.skip51jobTokenExchange
-      })
-      return result.updatedAt
+      return writeGuardedSnapshot(cachedSnapshot)
     }
     if (this.hydratedDiskSessions.has(slotKey)) {
       const verifiedSyncedAt = await this.readVerifiedLocalSessionSyncedAt(slotKey)

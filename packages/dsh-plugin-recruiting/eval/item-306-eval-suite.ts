@@ -310,7 +310,7 @@ export async function runItem306GoldenEvalSuite(): Promise<Item306GoldenEvalRepo
             JSON.stringify({
               bots: {
                 'bot-boss': {
-                  current: { sessionId: 'sess-old', lastActiveAt: nowMs - 120_000, lastPrompt: 105_000, tasks: 3 }
+                  current: { sessionId: 'sess-old', topicId: 'topic-e306-boss', lastActiveAt: nowMs - 120_000, lastPrompt: 105_000, tasks: 3 }
                 }
               }
             })
@@ -347,6 +347,7 @@ export async function runItem306GoldenEvalSuite(): Promise<Item306GoldenEvalRepo
                     target: { sessionId: 'sess-old' },
                     lastDelivery: {
                       status: 'completed',
+                      topicId: 'topic-e306-boss',
                       completedAt: new Date(nowMs - 180_000).toISOString(),
                       deliveredAt: new Date(nowMs - 180_000).toISOString()
                     }

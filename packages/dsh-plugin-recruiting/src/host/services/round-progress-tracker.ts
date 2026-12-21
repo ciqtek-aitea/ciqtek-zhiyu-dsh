@@ -896,7 +896,10 @@ export class RoundProgressTracker {
           totalUnshown += Math.max(0, rem)
         }
         state.unshownFreshCards = totalUnshown
-        if (event.streamKey) {
+        // A06: ONLY fresh platform network responses may update `observedStreams` exhaustion flags!
+        // Local `batchToken`/`localOffset` continuations and replayed windows update delivery progress
+        // ONLY and MUST NEVER downgrade an already-exhausted stream back to `false`.
+        if (event.streamKey && !event.localContinuation) {
           state.observedStreams.set(event.streamKey, event.exhausted === true)
         }
         if (Array.isArray(event.plannedStreams)) {

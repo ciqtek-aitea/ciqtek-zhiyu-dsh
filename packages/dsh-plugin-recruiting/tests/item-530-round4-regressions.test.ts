@@ -1,7 +1,7 @@
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { pathToFileURL } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createRecruitingHostPlugin } from '../src/host/index.js'
 import {
@@ -39,7 +39,7 @@ import { ZhiyuClient } from '../src/host/services/zhiyu-client.js'
 import type { BrowserSessionSnapshot } from '../src/shared/types.js'
 
 const BUNDLED_SKILLS_ROOT = path.resolve(
-  path.dirname(new URL(import.meta.url).pathname),
+  path.dirname(fileURLToPath(import.meta.url)),
   '../vendor/recruiting-skills'
 )
 
@@ -582,10 +582,15 @@ describe('Item #530 Round 4 Surgical Closure Regressions (5 P0 + 5 P1)', () => {
     const stateRoot = path.join(dir, 'state')
     let calls = 0
     let resolveFirst!: (v: CliExecutionResult<{ accountId: string; accountName: string }>) => void
+    let markFirstEntered!: () => void
+    const firstEntered = new Promise<void>((r) => {
+      markFirstEntered = r
+    })
     const client: ChannelProtocolClient = {
       whoami: async () => {
         calls += 1
         if (calls === 1) {
+          markFirstEntered()
           return await new Promise((resolve) => {
             resolveFirst = resolve
           })
@@ -629,7 +634,7 @@ describe('Item #530 Round 4 Surgical Closure Regressions (5 P0 + 5 P1)', () => {
     const pA = coord.syncFromBrowserSnapshot('boss', bossSnap('snap-A'), undefined, {
       background: true
     })
-    await new Promise((r) => setTimeout(r, 20))
+    await firstEntered
     const stB = await coord.syncFromBrowserSnapshot('boss', bossSnap('snap-B'), undefined, {
       background: true
     })
@@ -654,6 +659,10 @@ describe('Item #530 Round 4 Surgical Closure Regressions (5 P0 + 5 P1)', () => {
     // Case 2: Identical snapshot synced twice concurrently in background -> coalesces to 1 probe!
     let sameCalls = 0
     let resolveSame!: (v: CliExecutionResult<{ accountId: string; accountName: string }>) => void
+    let markSameEntered!: () => void
+    const sameEntered = new Promise<void>((r) => {
+      markSameEntered = r
+    })
     const coord2 = new ChannelSessionCoordinator({
       liepinSessionPath: path.join(dir, 'lp2.json'),
       platformSessionPaths: { boss: path.join(dir, 'boss2.json') },
@@ -663,6 +672,7 @@ describe('Item #530 Round 4 Surgical Closure Regressions (5 P0 + 5 P1)', () => {
         boss: {
           whoami: async () => {
             sameCalls += 1
+            markSameEntered()
             return await new Promise((resolve) => {
               resolveSame = resolve
             })
@@ -685,7 +695,7 @@ describe('Item #530 Round 4 Surgical Closure Regressions (5 P0 + 5 P1)', () => {
     })
     const identical = bossSnap('same-X')
     const s1 = coord2.syncFromBrowserSnapshot('boss', identical, undefined, { background: true })
-    await new Promise((r) => setTimeout(r, 20))
+    await sameEntered
     const s2 = coord2.syncFromBrowserSnapshot('boss', identical, undefined, { background: true })
     await new Promise((r) => setTimeout(r, 20))
     expect(sameCalls).toBe(1)

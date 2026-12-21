@@ -11007,6 +11007,8 @@ export function extractSessionEventPayload(listenerArgs: unknown[]): {
   sessionId: string | null
   turnId: string | null
   topicId?: string
+  eventTopicId?: string
+  sessionTopicId?: string
 } {
   const first = listenerArgs[0]
   const second = listenerArgs[1]
@@ -11091,18 +11093,28 @@ export function extractSessionEventPayload(listenerArgs: unknown[]): {
     readTurn(event?.turn) ??
     null
   const eventType = typeof event?.type === 'string' ? event.type : null
-  const topicId =
+  const eventTopicId =
     readStr(event?.topicId) ??
     readStr(event?.topic?.id) ??
     readStr(event?.data?.topicId) ??
     readStr(event?.data?.topic?.id) ??
+    null
+  const sessionTopicId =
     readStr(event?.session?.topicId) ??
     readStr(event?.session?.header?.topicId) ??
     readStr(sessionObj?.topicId) ??
     readStr(sessionHeader?.topicId) ??
     readStr(firstObj?.topicId) ??
     null
-  return topicId ? { eventType, sessionId, turnId, topicId } : { eventType, sessionId, turnId }
+  const topicId = eventTopicId ?? sessionTopicId
+  return {
+    eventType,
+    sessionId,
+    turnId,
+    ...(topicId ? { topicId } : {}),
+    ...(eventTopicId ? { eventTopicId } : {}),
+    ...(sessionTopicId ? { sessionTopicId } : {})
+  }
 }
 
 /**
@@ -11628,7 +11640,13 @@ export async function apply(
   const lastRenderedJobKeyByScope = new Map<string, string>()
   const jobPromptOmissionCountByKey = new Map<string, number>()
   const sessionContextEpochCounter = new Map<string, number>()
-  const activeTurnTopicIdBySession = new Map<string, string | null>()
+  const activeTurnTopicByDelivery = new Map<string, string | null>()
+  const clearTurnTopicsForSession = (turnKey: string): void => {
+    const prefix = `${turnKey}::`
+    for (const key of [...activeTurnTopicByDelivery.keys()]) {
+      if (key.startsWith(prefix)) activeTurnTopicByDelivery.delete(key)
+    }
+  }
   const bumpSessionContextEpoch = (sessionId?: string | null): string => {
     const key = normalizeTrackerSessionKey(sessionId)
     const next = (sessionContextEpochCounter.get(key) ?? 0) + 1
@@ -12415,6 +12433,7 @@ export async function apply(
       if (activeChannelCalls.size === 0 && activeSessionTurns.size === 0) {
         for (const [sessKey, delId] of [...activeTurnDeliveryBySession.entries()]) {
           activeTurnDeliveryBySession.delete(sessKey)
+          activeTurnTopicByDelivery.delete(`${sessKey}::${delId}`)
           void host.roundProgressTracker.endTurnDelivery(sessKey, delId).catch(() => undefined)
         }
       }
@@ -13255,7 +13274,8 @@ export async function apply(
   ctx.effect(
     () =>
       ctx.on('session/event', (...listenerArgs: unknown[]) => {
-        const { eventType, sessionId, turnId, topicId } = extractSessionEventPayload(listenerArgs)
+        const { eventType, sessionId, turnId, topicId, eventTopicId, sessionTopicId } =
+          extractSessionEventPayload(listenerArgs)
         const rawSessionEvent =
           listenerArgs[1] && typeof listenerArgs[1] === 'object' && !Array.isArray(listenerArgs[1])
             ? (listenerArgs[1] as Record<string, unknown>)
@@ -13322,7 +13342,9 @@ export async function apply(
           }
           // P1-03: Bump context epoch on every new turn/delivery so jobPrompt cache is conservatively delivery-scoped
           bumpSessionContextEpoch(turnKey)
-          // B08: Capture original topicId at turn/start so scheduled completion binds strictly to THIS topic!
+          // P2-02: Generate opaque random deliveryId (NEVER embed full session key!)
+          const deliveryId = turnId?.trim() || generateOpaqueDeliveryId()
+          // B08: Lock original topicId at turn/start bound strictly to `(turnKey, deliveryId)` as SOLE truth!
           let capturedTopicId: string | null = topicId ?? null
           if (!capturedTopicId && sessionId) {
             const botForTopic = domainResolver.resolveBotForSession(sessionId)
@@ -13332,13 +13354,8 @@ export async function apply(
               )
             }
           }
-          if (capturedTopicId) {
-            activeTurnTopicIdBySession.set(turnKey, capturedTopicId)
-          } else {
-            activeTurnTopicIdBySession.delete(turnKey)
-          }
-          // P2-02: Generate opaque random deliveryId (NEVER embed full session key!)
-          const deliveryId = turnId?.trim() || generateOpaqueDeliveryId()
+          clearTurnTopicsForSession(turnKey)
+          activeTurnTopicByDelivery.set(`${turnKey}::${deliveryId}`, capturedTopicId)
           activeTurnDeliveryBySession.set(turnKey, deliveryId)
           host.roundProgressTracker.beginTurnDelivery(turnKey, deliveryId, Date.now())
           host.captureBatchStore.beginTurn(turnKey, turnId)
@@ -13373,24 +13390,44 @@ export async function apply(
             activeTurnDeliveryBySession.delete(turnKey)
           }
           const wasScheduledTurn = isScheduledTurnSource(activeAutomatedTurnsBySession.get(turnKey))
-          const capturedTurnTopicId = topicId ?? activeTurnTopicIdBySession.get(turnKey) ?? null
-          activeTurnTopicIdBySession.delete(turnKey)
+          // B08: `startedTopicId` locked at `turn/start` for this delivery is the SOLE source of truth!
+          // NEVER let `turn/end` event.topicId or the mutable session object's current topicId overwrite it.
+          // If `turn/end` or the session object carries a DIFFERENT topicId -> topic drift conflict -> skip!
+          const deliveryTopicKey = targetDeliveryId ? `${turnKey}::${targetDeliveryId}` : null
+          const startedTopicId = deliveryTopicKey
+            ? (activeTurnTopicByDelivery.get(deliveryTopicKey) ?? null)
+            : null
+          if (deliveryTopicKey) {
+            activeTurnTopicByDelivery.delete(deliveryTopicKey)
+          }
+          if (!targetDeliveryId || activeDeliveryId === targetDeliveryId) {
+            clearTurnTopicsForSession(turnKey)
+          }
+          const hasTopicDriftConflict = Boolean(
+            (eventTopicId && eventTopicId !== startedTopicId) ||
+              (sessionTopicId && sessionTopicId !== startedTopicId)
+          )
           if (sessionId) {
             const hadHm = activeDingTalkHmSessions.delete(turnKey)
             activeAutomatedTurnsBySession.delete(turnKey)
             if (hadHm) {
               scopedPromptRefreshers.get(sessionId)?.()
             }
-            if (wasScheduledTurn && eventType === 'turn/end') {
+            if (
+              wasScheduledTurn &&
+              eventType === 'turn/end' &&
+              Boolean(startedTopicId) &&
+              !hasTopicDriftConflict
+            ) {
               const bot = domainResolver.resolveBotForSession(sessionId)
               if (bot?.id) {
-                // B08: Strictly bind completion to the topicId captured at turn/start (or carried on turn/end);
-                // NEVER re-read topics.json at turn/end because a newer human topic may already have replaced it!
+                // B08: Strictly bind completion to `startedTopicId` locked at `turn/start`;
+                // missing `startedTopicId` or any end/session topic drift conflict -> skip!
                 host.roundHygieneSupervisor.recordScheduledDeliveryCompleted(
                   bot.id,
                   sessionId,
                   Date.now(),
-                  capturedTurnTopicId
+                  startedTopicId
                 )
               }
             }
@@ -13459,7 +13496,7 @@ export async function apply(
       activeDingTalkHmSessions.delete(turnKey)
       activeAutomatedTurnsBySession.delete(turnKey)
       activeSessionTurns.delete(turnKey)
-      activeTurnTopicIdBySession.delete(turnKey)
+      clearTurnTopicsForSession(turnKey)
       if (!targetDeliveryId || activeTurnDeliveryBySession.get(turnKey) === targetDeliveryId) {
         activeTurnDeliveryBySession.delete(turnKey)
       }
@@ -13493,7 +13530,7 @@ export async function apply(
       activeDingTalkHmSessions.clear()
       activeAutomatedTurnsBySession.clear()
       activeSessionTurns.clear()
-      activeTurnTopicIdBySession.clear()
+      activeTurnTopicByDelivery.clear()
       activeTurnDeliveryBySession.delete('default')
       host.coordinator.clearAllPlatformTasks()
       host.captureBatchStore.clearAllTurns()
@@ -13545,8 +13582,12 @@ export async function apply(
         }
         const targetDeliveryId = incomingTurnId || activeDeliveryId || null
         activeSessionTurns.delete(turnKey)
+        if (targetDeliveryId) {
+          activeTurnTopicByDelivery.delete(`${turnKey}::${targetDeliveryId}`)
+        }
         if (!targetDeliveryId || activeTurnDeliveryBySession.get(turnKey) === targetDeliveryId) {
           activeTurnDeliveryBySession.delete(turnKey)
+          clearTurnTopicsForSession(turnKey)
         }
         host.coordinator.releaseAllPlatformTasksForSession(sessionId)
         host.captureBatchStore.endTurn(sessionId)

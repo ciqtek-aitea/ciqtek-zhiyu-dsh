@@ -1581,7 +1581,11 @@ export function createRecruitingHttpRouter(
           })
           if (result.status.state !== 'intervention_required') {
             deps.blockerWatcher?.markPlatformRecovered(platform, result.status.slotId ?? accountId, {
-              scope: 'stop_only'
+              scope: 'stop_only',
+              clearedEventId: result.clearedEventId ?? null,
+              clearedStopHash: result.clearedStopHash ?? null,
+              clearedEventIds: result.clearedEventIds,
+              clearedStopHashes: result.clearedStopHashes
             })
           }
           return jsonOk({ ok: true, data: result })

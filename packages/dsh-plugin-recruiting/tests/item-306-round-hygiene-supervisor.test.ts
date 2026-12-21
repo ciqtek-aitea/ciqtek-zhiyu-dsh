@@ -49,6 +49,7 @@ describe('Item #306 Module 5: Plugin-side automatic session hygiene & zombie tic
         'bot-boss': {
           current: {
             sessionId: 'sess-boss-old',
+            topicId: 'topic-boss-306',
             startedAt: nowMs - 3_600_000,
             lastActiveAt: nowMs - 120_000,
             lastPrompt: 95_000,
@@ -84,6 +85,7 @@ describe('Item #306 Module 5: Plugin-side automatic session hygiene & zombie tic
             target: { sessionId: 'sess-boss-old' },
             lastDelivery: {
               status: 'completed',
+              topicId: 'topic-boss-306',
               completedAt: new Date(nowMs - 180_000).toISOString(),
               deliveredAt: new Date(nowMs - 180_000).toISOString()
             }
