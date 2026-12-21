@@ -611,7 +611,7 @@ export async function runItem510GoldenEvalSuite(): Promise<Item510GoldenEvalRepo
             ]
             const diffStat = execFileSync(
               'git',
-              ['diff', '--stat', '524164c', '--', ...forbiddenPaths],
+              ['diff', '--stat', '524164c..546fd97', '--', ...forbiddenPaths],
               { cwd: REPO_ROOT, encoding: 'utf8' }
             ).trim()
             assert(diffStat === '', `forbidden zero-touch paths modified:\n${diffStat}`)

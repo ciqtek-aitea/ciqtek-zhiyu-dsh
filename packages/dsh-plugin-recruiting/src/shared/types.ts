@@ -899,9 +899,16 @@ export type PushTransactionStatus =
   | 'unknown'
   | 'failed'
 
+export interface PushTransactionBatchContextSnapshot {
+  key: string
+  title: string
+  recruitmentType?: string | null
+}
+
 export interface PushTransaction {
   requestId: string
   platform: PlatformId
+  accountId?: string | null
   roundId: string
   sourceBatchId: string
   sourceRunId: string
@@ -911,6 +918,7 @@ export interface PushTransaction {
   sourceJobTitle?: string | null
   recommendedJobTitle?: string | null
   effectiveJobContextKey?: string | null
+  batchContextSnapshot?: PushTransactionBatchContextSnapshot | null
   pushMode?: CandidatePushMode | null
   autoPushJobKey?: string | null
   title: string

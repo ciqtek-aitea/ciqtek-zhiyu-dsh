@@ -1524,7 +1524,8 @@ export function describeShellLiepinCliAction(args?: Record<string, unknown> | un
 
 export function detectChannelMutexPlatform(
   toolName: string,
-  args?: Record<string, unknown> | unknown
+  args?: Record<string, unknown> | unknown,
+  options?: { boundPlatform?: PlatformId | null }
 ): PlatformId | null {
   const clean = (toolName || '').trim()
   if (LOCAL_READONLY_TOOLS.has(clean) || LOCAL_OFFLINE_CONTROLLED_TOOLS.has(clean)) {
@@ -1556,12 +1557,19 @@ export function detectChannelMutexPlatform(
   if (/^recruit[_-]?51job[_-]/i.test(clean)) {
     return '51job'
   }
+  if (clean === 'recruit_channel_accept_attachment') {
+    const rawPlat = typeof argObj?.platform === 'string' ? argObj.platform.trim() : ''
+    if (KNOWN_PLATFORM_SET.has(rawPlat as PlatformId)) {
+      return rawPlat as PlatformId
+    }
+    return 'boss'
+  }
   if (CHANNEL_READONLY_NETWORK_TOOLS.has(clean) || /^recruit[_-]?channel[_-]/i.test(clean)) {
     const rawPlat = typeof argObj?.platform === 'string' ? argObj.platform.trim() : ''
     if (KNOWN_PLATFORM_SET.has(rawPlat as PlatformId)) {
       return rawPlat as PlatformId
     }
-    return 'liepin'
+    return options?.boundPlatform ?? null
   }
   return detectShellPlatformCliInvocation(clean, args)
 }
@@ -1700,6 +1708,7 @@ function collectCandidateAliases(cand: Record<string, unknown>): string[] {
   pushStr(cand.uid)
   pushStr(cand.rawUid)
   pushStr(cand.userId)
+  pushStr(cand.userMasterId)
   pushStr(cand.geekId)
   pushStr(cand.encryptGeekId)
   pushStr(cand.securityId)
@@ -1797,7 +1806,8 @@ function readCandidateRefsFromJsonFile(
  */
 export function extractPlatformGreetExecuteTarget(
   toolName: string,
-  args?: Record<string, unknown> | unknown
+  args?: Record<string, unknown> | unknown,
+  options?: { boundPlatform?: PlatformId | null }
 ): PlatformGreetExecuteTarget {
   const cleanToolName = (toolName || '').trim()
 
@@ -1814,12 +1824,16 @@ export function extractPlatformGreetExecuteTarget(
       return { isGreetExecute: false }
     }
     const rawPlat = directMatch[1].toLowerCase()
-    const platform: PlatformId =
+    const rawArgPlat = typeof argObj?.platform === 'string' ? argObj.platform.trim() : ''
+    const platform: PlatformId | null =
       rawPlat === 'channel'
-        ? KNOWN_PLATFORM_SET.has(String(argObj?.platform ?? '') as PlatformId)
-          ? (String(argObj?.platform) as PlatformId)
-          : 'liepin'
+        ? KNOWN_PLATFORM_SET.has(rawArgPlat as PlatformId)
+          ? (rawArgPlat as PlatformId)
+          : (options?.boundPlatform ?? null)
         : (rawPlat as PlatformId)
+    if (!platform) {
+      return { isGreetExecute: false }
+    }
     const groups = argObj ? extractCandidateGroupsFromObject(argObj) : []
     const refs = [...new Set(groups.flat())]
     if (refs.length > 0) {

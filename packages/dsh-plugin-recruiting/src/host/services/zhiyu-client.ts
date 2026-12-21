@@ -38,6 +38,54 @@ export const COMMUNICATION_CONFIRMATIONS_REASON_HEADER =
 const MAX_REASON_COMM_BLOCK_CHARS = 1_200
 const MAX_REASON_COMM_ITEMS = 6
 
+export function isImmutableBatchAppendMismatchError(message: string | null | undefined): boolean {
+  const text = (message ?? '').trim()
+  if (!text) return false
+  return (
+    /补充资料不能改写原批次标题、评审背景或来源账号/.test(text) ||
+    /(?:append|补充资料).*(?:标题|评审背景|来源账号|context|account)/i.test(text)
+  )
+}
+
+function normalizeAccountSlotForBatch(accountId?: string | null): string | null {
+  const trimmed = accountId?.trim()
+  return trimmed ? trimmed : null
+}
+
+function isSameTransactionAccountScope(
+  item: PushTransaction,
+  currentAccount: string,
+  currentAccountId: string | null
+): boolean {
+  if (item.account !== currentAccount) return false
+  const itemAccountId = normalizeAccountSlotForBatch(item.accountId)
+  if (itemAccountId && currentAccountId) {
+    return itemAccountId === currentAccountId
+  }
+  if (currentAccountId && currentAccountId !== 'default' && !itemAccountId) {
+    return false
+  }
+  return true
+}
+
+function isSameBatchContext(
+  item: PushTransaction,
+  currentContext: { key: string; title: string; recruitmentType?: string | null }
+): boolean {
+  const snap = item.batchContextSnapshot
+  if (snap) {
+    if (snap.key !== currentContext.key) return false
+    if (snap.title !== currentContext.title) return false
+    if ((snap.recruitmentType ?? null) !== (currentContext.recruitmentType ?? null)) return false
+    return true
+  }
+  const legacyKey = item.effectiveJobContextKey?.trim()
+  if (legacyKey && legacyKey !== currentContext.key) {
+    return false
+  }
+  return true
+}
+
 export interface ZhiyuCandidateTimelineEntry {
   period?: string
   company?: string
@@ -404,6 +452,8 @@ export interface PushBatchParams {
   candidateUids: string[]
   reviewerIds: string[]
   account: string
+  /** Multi-account slot identifier (`default` / `slot-2` / etc.) for strict same-day batch isolation. */
+  accountId?: string | null
   title?: string
   reportMarkdown?: string
   confirmedByUser: boolean
@@ -1082,6 +1132,9 @@ export class ZhiyuClient {
     const nowDate = new Date()
     const now = nowDate.toISOString()
     const account = params.account?.trim() || `${params.platform}-account`
+    const normalizedAccountId = normalizeAccountSlotForBatch(
+      params.accountId ?? existingTx?.accountId ?? selectedCandidates[0]?.accountId ?? null
+    )
     const isDirectPush = isDirectPushRoundId(round.roundId)
     const explicitAppendTo = params.appendTo?.trim() || null
     const explicitRevisionReason = params.revisionReason?.trim() || null
@@ -1146,8 +1199,17 @@ export class ZhiyuClient {
     let title: string
     let resolvedAppendTo: string | null = null
     let resolvedRevisionReason: string | null = null
+    let effectiveSubmitRequestId = requestId
 
-    if (existingTx) {
+    const shouldResetPoisonedAppend = Boolean(
+      existingTx &&
+        existingTx.status === 'failed' &&
+        !existingTx.locked &&
+        existingTx.appendTo?.trim() &&
+        isImmutableBatchAppendMismatchError(existingTx.lastError)
+    )
+
+    if (existingTx && !shouldResetPoisonedAppend) {
       // Exact same requestId retry: preserve persisted sourceRunId/sourceBatchId/title/appendTo for idempotency
       sourceRunId = existingTx.sourceRunId
       sourceBatchId = existingTx.sourceBatchId
@@ -1158,17 +1220,33 @@ export class ZhiyuClient {
           explicitRevisionReason ||
           (isAutoPush ? DEFAULT_AUTO_PUSH_APPEND_REVISION_REASON : DEFAULT_APPEND_REVISION_REASON)
         : null
+    } else if (existingTx && shouldResetPoisonedAppend) {
+      // Previous failed retry was poisoned by immutable batch mismatch on appendTo:
+      // clear appendTo and cleanly fork into a standalone batch while reusing uploaded materialIds.
+      resolvedAppendTo = null
+      resolvedRevisionReason = null
+      effectiveSubmitRequestId = `${requestId}-standalone`
+      sourceRunId = isCrossJob
+        ? buildCrossJobDerivedSourceRunId(
+            round.roundId,
+            effectiveJobKey,
+            effectiveSubmitRequestId,
+            nowDate
+          )
+        : buildDatedDerivedSourceRunId(round.roundId, effectiveSubmitRequestId, nowDate)
+      sourceBatchId = `${params.platform}-${sourceRunId}`
+      title = defaultTitle
     } else if (isAutoPush && !explicitAppendTo) {
-      // Finalized-JD Auto-Push: Beijing same-day smart auto-append when ALL 6 keys match
-      // (platform, account, pushMode==='auto', autoPushJobKey, normalized target job title, sorted reviewerIds);
-      // automatically splits into a fresh batch on new Beijing day or changed reviewers / target job.
+      // Finalized-JD Auto-Push: Beijing same-day smart auto-append when ALL 8 keys match
+      // (platform, account + accountId slot, pushMode==='auto', autoPushJobKey, normalized target job title,
+      //  sorted reviewerIds, exact batchContextSnapshot/effectiveJobContext, same Beijing calendar day).
       const allTransactions = await this.configStore.listPushTransactions().catch(() => [])
       const todayBeijingDate = formatBeijingIsoDate(nowDate)
       const effectiveTargetNorm = normalizeJobTitleForComparison(effectiveJobTitle)
       const sameDayAutoSucceeded = allTransactions.find((item) => {
         if (item.status !== 'succeeded' || !item.batchId?.trim()) return false
         if (item.platform !== params.platform) return false
-        if (item.account !== account) return false
+        if (!isSameTransactionAccountScope(item, account, normalizedAccountId)) return false
         if (item.pushMode !== 'auto') return false
         if ((item.autoPushJobKey ?? null) !== autoPushJobKey) return false
         const itemTargetNorm = normalizeJobTitleForComparison(
@@ -1176,6 +1254,7 @@ export class ZhiyuClient {
         )
         if (itemTargetNorm !== effectiveTargetNorm) return false
         if (!sortedStringArraysEqual(item.reviewerIds, uniqueReviewerIds)) return false
+        if (!isSameBatchContext(item, effectiveJobContext)) return false
         return formatBeijingIsoDate(item.createdAt || item.updatedAt) === todayBeijingDate
       })
       if (sameDayAutoSucceeded?.batchId) {
@@ -1223,12 +1302,29 @@ export class ZhiyuClient {
           item.batchId === explicitAppendTo &&
           item.platform === params.platform
       )
+      if (parentTx && !isSameTransactionAccountScope(parentTx, account, normalizedAccountId)) {
+        throw new ZhiyuClientError(
+          'APPEND_ACCOUNT_MISMATCH',
+          `目标批次 ${explicitAppendTo} 属于来源账号「${parentTx.account}」，与当前账号「${account}」不一致，禁止跨账号追加至原批次。`,
+          { status: 400, requestId }
+        )
+      }
       resolvedAppendTo = explicitAppendTo
       resolvedRevisionReason = explicitRevisionReason || DEFAULT_APPEND_REVISION_REASON
       sourceRunId = parentTx?.sourceRunId ?? round.roundId
       sourceBatchId =
         parentTx?.sourceBatchId ?? `${params.platform}-${round.roundId}-${requestIdTail8}`
       title = parentTx?.title ?? defaultTitle
+      if (parentTx?.batchContextSnapshot) {
+        effectiveJobContext.key = parentTx.batchContextSnapshot.key
+        effectiveJobContext.title = parentTx.batchContextSnapshot.title
+        const snapRecType = parentTx.batchContextSnapshot.recruitmentType
+        if (snapRecType === 'social' || snapRecType === 'campus' || snapRecType === 'unknown') {
+          effectiveJobContext.recruitmentType = snapRecType
+        } else {
+          delete effectiveJobContext.recruitmentType
+        }
+      }
     } else if (isDirectPush) {
       // Synthetic direct-push round: derive unique dated sourceRunId per new push request
       sourceRunId = buildDatedDerivedSourceRunId(round.roundId, requestId, nowDate)
@@ -1236,7 +1332,7 @@ export class ZhiyuClient {
       title = defaultTitle
     } else {
       // Real sourcing round: auto-append within the same Beijing calendar day; auto-split across days
-      // Strictly exclude cross-job and auto-push transactions so manual pushes never collide with them
+      // Strictly exclude cross-job, auto-push, cross-account, and mismatched batch-context transactions
       const allTransactions = await this.configStore.listPushTransactions().catch(() => [])
       const roundJobNorm = normalizeJobTitleForComparison(round.jobContext.title)
       const matchingSucceeded = allTransactions.filter(
@@ -1245,9 +1341,10 @@ export class ZhiyuClient {
           Boolean(item.batchId && item.batchId.trim()) &&
           item.platform === params.platform &&
           item.roundId === round.roundId &&
-          item.account === account &&
+          isSameTransactionAccountScope(item, account, normalizedAccountId) &&
           item.pushMode !== 'auto' &&
           item.isCrossJob !== true &&
+          isSameBatchContext(item, effectiveJobContext) &&
           (!item.recommendedJobTitle ||
             normalizeJobTitleForComparison(item.recommendedJobTitle) === roundJobNorm)
       )
@@ -1273,6 +1370,11 @@ export class ZhiyuClient {
       }
     }
 
+    const batchContextSnapshot = {
+      key: effectiveJobContext.key,
+      title: effectiveJobContext.title,
+      recruitmentType: effectiveJobContext.recruitmentType ?? null
+    }
     const effectivePushMode: CandidatePushMode = isAutoPush ? 'auto' : 'manual'
     const tx: PushTransaction = {
       requestId,
@@ -1300,6 +1402,8 @@ export class ZhiyuClient {
       ...(autoPushJobKey ? { autoPushJobKey } : {}),
       title,
       account,
+      ...(normalizedAccountId ? { accountId: normalizedAccountId } : {}),
+      batchContextSnapshot,
       candidateUids: selectedCandidates.map((c) => c.uid),
       reviewerIds: uniqueReviewerIds,
       materialIds: existingTx?.materialIds ? { ...existingTx.materialIds } : {},
@@ -1444,13 +1548,20 @@ export class ZhiyuClient {
       return payloadCandidate
     })
 
-    const batchPayload = {
-      requestId,
-      ...(resolvedAppendTo ? { appendTo: resolvedAppendTo } : {}),
+    const buildUploadBatchPayload = (opts: {
+      submitRequestId: string
+      appendTo: string | null
+      revisionReason: string | null
+      batchSourceBatchId: string
+      batchSourceRunId: string
+      batchTitle: string
+    }) => ({
+      requestId: opts.submitRequestId,
+      ...(opts.appendTo ? { appendTo: opts.appendTo } : {}),
       batch: {
-        sourceBatchId,
-        sourceRunId,
-        title,
+        sourceBatchId: opts.batchSourceBatchId,
+        sourceRunId: opts.batchSourceRunId,
+        title: opts.batchTitle,
         platform: params.platform,
         account: tx.account,
         deviceId: uploaderDevice.id,
@@ -1458,20 +1569,78 @@ export class ZhiyuClient {
         uploaderDevice,
         context: { ...effectiveJobContext },
         reportMarkdown,
-        ...(resolvedAppendTo && resolvedRevisionReason
-          ? { revisionReason: resolvedRevisionReason }
-          : {}),
+        ...(opts.appendTo && opts.revisionReason ? { revisionReason: opts.revisionReason } : {}),
         reviewerIds: uniqueReviewerIds,
         candidates: batchCandidates
       }
-    }
+    })
+
+    const batchPayload = buildUploadBatchPayload({
+      submitRequestId: effectiveSubmitRequestId,
+      appendTo: resolvedAppendTo,
+      revisionReason: resolvedRevisionReason,
+      batchSourceBatchId: sourceBatchId,
+      batchSourceRunId: sourceRunId,
+      batchTitle: title
+    })
 
     // Step 3: Call screening_upload_batch with fixed Idempotency-Key
+    // If an implicit auto-append deterministically fails with HTTP 400 immutable-batch mismatch
+    // (NOT exitCode 4 / ZHIYU_WRITE_UNKNOWN!), perform a single safe downgrade to a standalone batch
+    // reusing already-uploaded materialIds so candidates are never deadlocked.
     try {
-      const res = await this.callSkillTool('screening_upload_batch', batchPayload, {
-        isWrite: true,
-        requestId
-      })
+      let res: Record<string, unknown>
+      try {
+        res = await this.callSkillTool('screening_upload_batch', batchPayload, {
+          isWrite: true,
+          requestId: effectiveSubmitRequestId
+        })
+      } catch (firstErr) {
+        const canSafeDowngradeToStandalone =
+          Boolean(resolvedAppendTo) &&
+          !explicitAppendTo &&
+          firstErr instanceof ZhiyuClientError &&
+          firstErr.exitCode !== 4 &&
+          firstErr.code !== 'ZHIYU_WRITE_UNKNOWN' &&
+          (firstErr.status === undefined || [400, 409, 422].includes(firstErr.status)) &&
+          isImmutableBatchAppendMismatchError(firstErr.message)
+        if (!canSafeDowngradeToStandalone) {
+          throw firstErr
+        }
+
+        const standaloneRequestId = `${requestId}-standalone`
+        const standaloneSourceRunId = isCrossJob
+          ? buildCrossJobDerivedSourceRunId(
+              round.roundId,
+              effectiveJobKey,
+              standaloneRequestId,
+              nowDate
+            )
+          : buildDatedDerivedSourceRunId(round.roundId, standaloneRequestId, nowDate)
+        const standaloneSourceBatchId = `${params.platform}-${standaloneSourceRunId}`
+        const standaloneTitle = defaultTitle
+
+        tx.appendTo = null
+        delete tx.revisionReason
+        tx.sourceRunId = standaloneSourceRunId
+        tx.sourceBatchId = standaloneSourceBatchId
+        tx.title = standaloneTitle
+        tx.updatedAt = new Date().toISOString()
+        await this.configStore.savePushTransaction(tx)
+
+        const standalonePayload = buildUploadBatchPayload({
+          submitRequestId: standaloneRequestId,
+          appendTo: null,
+          revisionReason: null,
+          batchSourceBatchId: standaloneSourceBatchId,
+          batchSourceRunId: standaloneSourceRunId,
+          batchTitle: standaloneTitle
+        })
+        res = await this.callSkillTool('screening_upload_batch', standalonePayload, {
+          isWrite: true,
+          requestId: standaloneRequestId
+        })
+      }
       const batchObj = isPlainObject(res.batch) ? res.batch : res
       const batchId = String(batchObj.batchId ?? batchObj.id ?? res.batchId ?? '')
       if (!batchId) {

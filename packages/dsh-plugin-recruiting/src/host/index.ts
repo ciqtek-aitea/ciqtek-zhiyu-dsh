@@ -154,6 +154,7 @@ export * from './services/round-hygiene-supervisor.js'
 export * from './services/local-ledger-aggregator.js'
 export * from './services/calibration-manage-service.js'
 export * from './services/zhiyu-query-service.js'
+export * from './services/boss-coexistence-receipt.js'
 
 export interface CreateRecruitingHostPluginOptions {
   hrWorkspace?: string

@@ -644,7 +644,7 @@ export const attachmentsInputSchema = z.object({
 
 export const saveReviewInputSchema = z.object({
   roundId: z.string().min(1).max(120),
-  platform: platformIdSchema.default('liepin'),
+  platform: platformIdSchema,
   account: optionalAccountField,
   jobContext: saveReviewJobContextInputSchema,
   candidates: saveReviewCandidatesInputSchema,
@@ -1315,15 +1315,42 @@ function extractJobTitleHint(data: unknown, extra?: Record<string, unknown>): st
   return null
 }
 
-function normalizeCandidateRecordIdentity(
+function readFirstNumericIdString(
+  obj: Record<string, unknown> | null | undefined,
+  keys: readonly string[]
+): string | null {
+  if (!obj) return null
+  for (const key of keys) {
+    const val = obj[key]
+    const str =
+      typeof val === 'string'
+        ? val.trim()
+        : typeof val === 'number' && Number.isFinite(val)
+          ? String(val)
+          : ''
+    if (str && /^\d+$/.test(str)) return str
+  }
+  return null
+}
+
+export function normalizeCandidateRecordIdentity(
   platform: PlatformId,
   item: unknown
 ): unknown {
   const obj = asPlainObject(item)
   if (!obj) return item
   const nestedCand = asPlainObject(obj.candidate) ?? asPlainObject(obj.geekCard)
+  const nestedUser = asPlainObject(obj.user)
+  const zhilianNumericUid =
+    platform === 'zhilian'
+      ? (readFirstNumericIdString(obj, ['userMasterId', 'userId', 'uid', 'rawUid']) ??
+        readFirstNumericIdString(nestedUser, ['userMasterId', 'userId', 'id', 'uid']) ??
+        readFirstNumericIdString(nestedCand, ['userMasterId', 'userId', 'uid']))
+      : null
   const uid =
+    zhilianNumericUid ??
     readFirstNonEmptyString(obj, [
+      'userMasterId',
       'uid',
       'rawUid',
       'userId',
@@ -1334,6 +1361,7 @@ function normalizeCandidateRecordIdentity(
       'candidateRef'
     ]) ??
     readFirstNonEmptyString(nestedCand, [
+      'userMasterId',
       'uid',
       'rawUid',
       'userId',
@@ -1341,6 +1369,7 @@ function normalizeCandidateRecordIdentity(
       'securityId',
       'candidateRef'
     ]) ??
+    readFirstNonEmptyString(nestedUser, ['userMasterId', 'userId', 'id', 'uid']) ??
     null
   const candidateRef =
     readFirstNonEmptyString(obj, [
@@ -1350,6 +1379,7 @@ function normalizeCandidateRecordIdentity(
       'resumeNumber',
       'uid',
       'rawUid',
+      'userMasterId',
       'userId'
     ]) ??
     readFirstNonEmptyString(nestedCand, ['candidateRef', 'securityId', 'resumeNumber', 'uid']) ??
@@ -1414,8 +1444,14 @@ export function normalizePlatformCandidatePayload(
     cloned.response = clonedResp
   }
 
+  const topZhilianNumericUid =
+    platform === 'zhilian'
+      ? readFirstNumericIdString(cloned, ['userMasterId', 'userId', 'uid', 'rawUid'])
+      : null
   const topUid =
+    topZhilianNumericUid ??
     readFirstNonEmptyString(cloned, [
+      'userMasterId',
       'uid',
       'rawUid',
       'userId',

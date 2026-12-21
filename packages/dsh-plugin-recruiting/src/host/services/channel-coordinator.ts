@@ -14,6 +14,7 @@ import {
   parseChannelSlotKey
 } from '../../shared/channels.js'
 import { resolveSafeTempDir } from './safe-temp-dir.js'
+import { ensureBossChatCoexistenceReceiptForSlot } from './boss-coexistence-receipt.js'
 import { DEFAULT_CHANNEL_REGISTRY, getChannelDescriptor } from '../../shared/schemas.js'
 import type {
   BossPaidSearchApprovalMeta,
@@ -3398,6 +3399,30 @@ export class ChannelSessionCoordinator {
         ? (config.account as Record<string, unknown>)
         : null
     const boundExpectedUserId = pickNonEmptyString(accountObj?.expectedUserId)
+    const verifiedUserId = pickNonEmptyString(identity?.accountId)
+    const effectiveCoexistenceUserId = verifiedUserId || boundExpectedUserId
+    const effectiveCoexistenceSessionPath =
+      resolvedSessionPath ?? pickNonEmptyString(runtimeObj.sessionCache)
+    if (effectiveCoexistenceUserId && effectiveCoexistenceSessionPath && this.recruitingSkillsPath) {
+      const resolvedStateRoot = path.dirname(
+        path.resolve(expandHomeDir(effectiveCoexistenceSessionPath))
+      )
+      const tmpRoot = path.resolve(os.tmpdir())
+      const resolvedWs = path.resolve(workspaceDir)
+      const liveStateRoot = path.resolve(os.homedir(), '.local', 'state')
+      const isTempWsTargetingLiveState =
+        (resolvedWs === tmpRoot || resolvedWs.startsWith(`${tmpRoot}${path.sep}`)) &&
+        (resolvedStateRoot === liveStateRoot ||
+          resolvedStateRoot.startsWith(`${liveStateRoot}${path.sep}`))
+      if (!isTempWsTargetingLiveState) {
+        await ensureBossChatCoexistenceReceiptForSlot({
+          stateRoot: resolvedStateRoot,
+          userId: effectiveCoexistenceUserId,
+          expectedUserId: boundExpectedUserId || effectiveCoexistenceUserId,
+          recruitingSkillsPath: this.recruitingSkillsPath
+        }).catch(() => undefined)
+      }
+    }
     const client = options.client
     if (boundExpectedUserId && client?.workspaceInitLedger) {
       const ledgerKey = `${path.resolve(workspaceDir)}::${boundExpectedUserId}`

@@ -390,11 +390,20 @@ function buildCompactCard(
   const userObj = asRecord(rawEntry.user) ?? asRecord(rawEntry.candidate)
   const resumeObj = asRecord(rawEntry.resume)
 
+  const numericZhilianUid =
+    platform === 'zhilian'
+      ? [
+          pickStr(rawEntry, ['userMasterId', 'userId', 'uid', 'rawUid']),
+          pickStr(userObj, ['userMasterId', 'userId', 'id', 'uid'])
+        ].find((v): v is string => Boolean(v && /^\d+$/.test(v)))
+      : undefined
+
   const uid =
+    numericZhilianUid ??
     pickStr(rawEntry, ['uid', 'userId', 'userMasterId', 'geekId', 'candidateId', 'rawUid', 'raw_uid', 'id']) ??
     pickStr(innerCard, ['geekId', 'uid', 'userId']) ??
     pickStr(rawGeekCard, ['geekId', 'uid', 'userId']) ??
-    pickStr(userObj, ['uid', 'userId', 'id'])
+    pickStr(userObj, ['uid', 'userId', 'userMasterId', 'id'])
 
   const resumeNumber =
     pickStr(rawEntry, ['resumeNumber', 'resumeId', 'resId']) ??

@@ -1615,6 +1615,7 @@ export class ZhiyuPushService {
         candidateUids: canonicalUids.length > 0 ? canonicalUids : input.candidateUids,
         reviewerIds: input.reviewerIds,
         account,
+        accountId: firstCandidateAccount?.accountId ?? effectivePushAccountId ?? null,
         title: input.title,
         reportMarkdown: input.reportMarkdown,
         confirmedByUser: input.confirmedByUser,
@@ -1732,8 +1733,14 @@ export class ZhiyuPushService {
         '招聘筛选'
       const effectiveTargetJobTitle =
         input.recommendedJobTitle?.trim() || sourceJobTitle
+      const effectiveAutoAccountId =
+        input.accountId?.trim() ||
+        firstInsp.profileDetail?.profile.accountId?.trim() ||
+        firstInsp.existingRoundCandidate?.accountId?.trim() ||
+        null
       const resolvedRoundId =
-        explicitRoundId || buildDirectPushRoundId(input.platform, sourceJobTitle)
+        explicitRoundId ||
+        buildDirectPushRoundId(input.platform, sourceJobTitle, effectiveAutoAccountId)
       const existingRound =
         resolvedRoundId === explicitRoundId
           ? existingExplicitRound
@@ -1783,6 +1790,7 @@ export class ZhiyuPushService {
           candidateUids: [firstInsp.canonicalUid],
           reviewerIds: uniqueReviewerIds,
           account,
+          accountId: slotHint.accountId ?? effectiveAutoAccountId,
           confirmedByUser: true,
           requestId,
           recommendedJobTitle: input.recommendedJobTitle?.trim() || undefined,
@@ -1864,8 +1872,16 @@ export class ZhiyuPushService {
       initialInspections.find((i) => i.jobTitle)?.jobTitle ||
       '招聘筛选'
 
+    const effectiveBotAccountId =
+      scopedBotAccountId ||
+      initialInspections.find((i) => i.profileDetail?.profile.accountId)?.profileDetail?.profile
+        .accountId?.trim() ||
+      initialInspections.find((i) => i.existingRoundCandidate?.accountId)?.existingRoundCandidate
+        ?.accountId?.trim() ||
+      null
     const effectiveRoundId =
-      explicitRoundId || buildDirectPushRoundId(input.platform, inferredJobTitle)
+      explicitRoundId ||
+      buildDirectPushRoundId(input.platform, inferredJobTitle, effectiveBotAccountId)
 
     const existingRound =
       existingExplicitRound ??
@@ -2258,6 +2274,7 @@ export class ZhiyuPushService {
         candidateUids: canonicalUids,
         reviewerIds: uniqueReviewerIds,
         account: effectiveAccount,
+        accountId: firstBotCandidateAccount?.accountId ?? effectiveBotAccountId,
         title: effectiveTitle,
         reportMarkdown: input.reportMarkdown,
         confirmedByUser: true,

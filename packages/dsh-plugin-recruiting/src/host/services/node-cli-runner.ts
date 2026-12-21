@@ -4,6 +4,8 @@ import { createHash, randomUUID } from 'node:crypto'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import { ensureBossChatCoexistenceReceiptForSlot } from './boss-coexistence-receipt.js'
 import {
   DEFAULT_ACCOUNT_SLOT_ID,
   PLATFORM_DISABLED_ON_DEVICE_CODE,
@@ -663,6 +665,8 @@ export interface NodeCliRunnerOptions {
   ) => Promise<void> | void
   isPlatformDisabled?: (platform: PlatformId) => boolean
   getDisabledPlatforms?: () => readonly PlatformId[]
+  /** 仅用于确定性单测：允许自定义 executor 下也执行 BOSS request/accept-attachment 缺 securityId 的历史/分页回查 */
+  enableBossAttachmentNetworkFallback?: boolean
   now?: () => number
   executor?: CommandExecutor
 }
@@ -3648,9 +3652,10 @@ function extractZhilianSourcingCandidateIds(cand: Record<string, unknown>): {
     [cand.resumeT, cand.t, resumeObj?.resumeT, resumeObj?.t].map(readClean).find(Boolean) ?? ''
   const resumeVersion =
     [cand.resumeVersion, resumeObj?.resumeVersion].map(readClean).find(Boolean) ?? ''
+  const preferredUid = uidCandidates.find((v) => /^\d+$/.test(v)) ?? uidCandidates[0] ?? ''
   const keys = [...new Set([...uidCandidates, ...resumeCandidates, ...extraCandidates])]
   return {
-    uid: uidCandidates[0] ?? '',
+    uid: preferredUid,
     resumeNumber: resumeCandidates[0] ?? '',
     resumeLanguage,
     resumeK,
@@ -3658,6 +3663,63 @@ function extractZhilianSourcingCandidateIds(cand: Record<string, unknown>): {
     resumeVersion,
     keys
   }
+}
+
+export function extractBossSecurityIdFromMessages(
+  messages: ReadonlyArray<Record<string, unknown>>
+): string | null {
+  const readValidSecId = (val: unknown): string | null => {
+    if (typeof val !== 'string') return null
+    const trimmed = val.trim()
+    return trimmed && !/^\d+$/.test(trimmed) ? trimmed : null
+  }
+  // Pass 1 (highest priority): latest attachment-invite dialog message (body.dialog.type === 2 / aid=41)
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const msg = messages[i]
+    if (!isPlainRecord(msg)) continue
+    const body = isPlainRecord(msg.body) ? msg.body : null
+    const dialog = isPlainRecord(body?.dialog) ? body.dialog : null
+    if (!dialog) continue
+    const dialogType = dialog.type
+    const isAttachmentInviteDialog =
+      dialogType === 2 ||
+      dialogType === '2' ||
+      String(dialog.url ?? dialog.actionUrl ?? dialog.text ?? '').includes('aid=41') ||
+      /附件简历|简历附件/.test(String(dialog.title ?? dialog.text ?? ''))
+    if (!isAttachmentInviteDialog) continue
+    const secId =
+      readValidSecId(msg.securityId) ??
+      readValidSecId(body?.securityId) ??
+      readValidSecId(dialog.securityId)
+    if (secId) return secId
+  }
+  // Pass 2 (fallback): latest message carrying a non-empty non-numeric securityId
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const msg = messages[i]
+    if (!isPlainRecord(msg)) continue
+    const body = isPlainRecord(msg.body) ? msg.body : null
+    const secId = readValidSecId(msg.securityId) ?? readValidSecId(body?.securityId)
+    if (secId) return secId
+  }
+  return null
+}
+
+function extractBossSecurityIdFromPayload(raw: unknown): string | null {
+  const readValidSecId = (val: unknown): string | null => {
+    if (typeof val !== 'string') return null
+    const trimmed = val.trim()
+    return trimmed && !/^\d+$/.test(trimmed) ? trimmed : null
+  }
+  if (!isPlainRecord(raw)) return null
+  const direct = readValidSecId(raw.securityId)
+  if (direct) return direct
+  for (const nestedKey of ['candidate', 'conversation', 'invite', 'raw', 'geekCard', 'friend']) {
+    const nested = raw[nestedKey]
+    if (!isPlainRecord(nested)) continue
+    const hit = readValidSecId(nested.securityId)
+    if (hit) return hit
+  }
+  return null
 }
 
 function extractZhilianSourcingListAndJob(
@@ -3892,6 +3954,7 @@ export class NodeCliRunner {
   ) => Promise<void> | void
   private readonly isPlatformDisabledFn?: (platform: PlatformId) => boolean
   private readonly getDisabledPlatformsFn?: () => readonly PlatformId[]
+  private readonly enableBossAttachmentNetworkFallback: boolean
   private readonly now: () => number
   private readonly executor: CommandExecutor
   private readonly platformQueues = new Map<ChannelSlotKey, Promise<void>>()
@@ -4447,6 +4510,7 @@ export class NodeCliRunner {
     resumeK: string
     resumeT: string
     resumeVersion: string
+    keys: string[]
   } | null> {
     if (candidateKeySet.size === 0) return null
     const artifactRelDir = this.zhilianArtifactRelDir(targetWs)
@@ -4612,7 +4676,8 @@ export class NodeCliRunner {
       resumeLanguage: fallbackMatch.resumeLanguage,
       resumeK: fallbackMatch.resumeK,
       resumeT: fallbackMatch.resumeT,
-      resumeVersion: fallbackMatch.resumeVersion
+      resumeVersion: fallbackMatch.resumeVersion,
+      keys: fallbackMatch.keys
     }
   }
 
@@ -5408,6 +5473,281 @@ export class NodeCliRunner {
     void this.persistBossDiskCache(workspaceDir)
   }
 
+  private upsertBossConversationSecurityId(
+    uid: string,
+    securityId: string,
+    extras?: { friendSource?: number; name?: string },
+    workspaceDir?: string
+  ): void {
+    const cleanUid = uid.trim()
+    const cleanSec = securityId.trim()
+    if (!cleanUid || !cleanSec || /^\d+$/.test(cleanSec)) return
+    const existing = this.bossConversationCache.get(this.scopedCacheKey('boss', cleanUid))
+    const merged: Record<string, unknown> = {
+      ...(existing ?? {}),
+      uid: cleanUid,
+      securityId: cleanSec
+    }
+    if (
+      extras?.friendSource !== undefined &&
+      Number.isInteger(extras.friendSource) &&
+      merged.friendSource === undefined
+    ) {
+      merged.friendSource = extras.friendSource
+    }
+    if (extras?.name && !merged.name) {
+      merged.name = extras.name
+    }
+    this.bossConversationCache.set(this.scopedCacheKey('boss', cleanUid), merged)
+    this.bossConversationCache.set(this.scopedCacheKey('boss', cleanSec), merged)
+    void this.persistBossDiskCache(workspaceDir)
+  }
+
+  private indexBossInboxSnapshot(
+    data: Record<string, unknown> | null | undefined,
+    workspaceDir?: string
+  ): void {
+    if (!data || typeof data !== 'object') return
+    const collections = [
+      data.items,
+      data.conversations,
+      data.rows,
+      data.unread,
+      data.pending,
+      data.pendingAttachments,
+      data.threads
+    ]
+    let updated = false
+    for (const coll of collections) {
+      if (!Array.isArray(coll)) continue
+      for (const item of coll) {
+        if (!isPlainRecord(item)) continue
+        const candObj = isPlainRecord(item.candidate) ? item.candidate : null
+        const convObj = isPlainRecord(item.conversation) ? item.conversation : null
+        const numericUid = this.extractNumericBossUidFromValues([
+          item.uid,
+          item.friendId,
+          item.geekId,
+          candObj?.uid,
+          candObj?.friendId,
+          convObj?.uid,
+          convObj?.friendId
+        ])
+        if (!numericUid) continue
+        const secId =
+          extractBossSecurityIdFromPayload(item) ??
+          (Array.isArray(item.messages)
+            ? extractBossSecurityIdFromMessages(
+                item.messages.filter((m): m is Record<string, unknown> => isPlainRecord(m))
+              )
+            : null)
+        if (!secId) continue
+        const rawFriendSource =
+          item.friendSource ?? convObj?.friendSource ?? candObj?.friendSource ?? item.geekSource
+        const friendSource =
+          rawFriendSource !== undefined && Number.isInteger(Number(rawFriendSource))
+            ? Number(rawFriendSource)
+            : undefined
+        const existing = this.bossConversationCache.get(this.scopedCacheKey('boss', numericUid))
+        const merged: Record<string, unknown> = {
+          ...(existing ?? {}),
+          ...item,
+          uid: numericUid,
+          securityId: secId,
+          ...(friendSource !== undefined ? { friendSource } : {})
+        }
+        this.bossConversationCache.set(this.scopedCacheKey('boss', numericUid), merged)
+        this.bossConversationCache.set(this.scopedCacheKey('boss', secId), merged)
+        updated = true
+      }
+    }
+    if (updated) {
+      void this.persistBossDiskCache(workspaceDir)
+    }
+  }
+
+  private async lookupBossSecurityIdFromLedger(
+    workspaceDir: string | undefined,
+    numericUid: string
+  ): Promise<string | null> {
+    const cleanUid = numericUid.trim()
+    if (!/^\d+$/.test(cleanUid)) return null
+    const targetWs = this.resolveEffectiveWorkspaceDir('boss', workspaceDir)
+    if (!targetWs) return null
+    if (this.executor !== defaultCommandExecutor) {
+      const liveWorkbench = path.resolve(os.homedir(), '.local', 'share', 'zhiyu-workbench')
+      const resolvedTarget = path.resolve(targetWs)
+      if (
+        resolvedTarget === liveWorkbench ||
+        resolvedTarget.startsWith(`${liveWorkbench}${path.sep}`)
+      ) {
+        return null
+      }
+    }
+
+    let dataRootRel = path.join('招聘档案', 'boss')
+    try {
+      const rawCfg = await fs.readFile(path.join(targetWs, '招聘配置', 'boss', '当前配置.json'), 'utf8')
+      const parsedCfg = JSON.parse(rawCfg) as unknown
+      if (isPlainRecord(parsedCfg) && isPlainRecord(parsedCfg.paths)) {
+        const cfgDataRoot = parsedCfg.paths.dataRoot
+        if (typeof cfgDataRoot === 'string' && cfgDataRoot.trim()) {
+          dataRootRel = cfgDataRoot.trim()
+        }
+      }
+    } catch {
+      // Use default dataRoot
+    }
+
+    const dbPath = path.resolve(targetWs, dataRootRel, 'boss-ledger.sqlite')
+    try {
+      await fs.access(dbPath)
+    } catch {
+      return null
+    }
+
+    let db: DatabaseSync | null = null
+    try {
+      db = new DatabaseSync(dbPath, { readOnly: true })
+      const tablesRows = db
+        .prepare("SELECT name FROM sqlite_master WHERE type='table'")
+        .all() as Array<{ name?: string }>
+      const tables = new Set(tablesRows.map((r) => String(r.name ?? '')))
+
+      const parseRowPayload = (jsonStr: unknown): string | null => {
+        if (typeof jsonStr !== 'string' || !jsonStr.trim()) return null
+        try {
+          return extractBossSecurityIdFromPayload(JSON.parse(jsonStr))
+        } catch {
+          return null
+        }
+      }
+
+      if (tables.has('contact_states')) {
+        const rows = db
+          .prepare('SELECT payload_json FROM contact_states WHERE uid = ? LIMIT 10')
+          .all(cleanUid) as Array<{ payload_json?: string }>
+        for (const row of rows) {
+          const hit = parseRowPayload(row.payload_json)
+          if (hit) return hit
+        }
+      }
+      if (tables.has('ledger_events')) {
+        const rows = db
+          .prepare(
+            'SELECT payload_json FROM ledger_events WHERE uid = ? ORDER BY recorded_at DESC LIMIT 20'
+          )
+          .all(cleanUid) as Array<{ payload_json?: string }>
+        for (const row of rows) {
+          const hit = parseRowPayload(row.payload_json)
+          if (hit) return hit
+        }
+      }
+      if (tables.has('candidates')) {
+        const colsRows = db.prepare('PRAGMA table_info(candidates)').all() as Array<{ name?: string }>
+        const cols = new Set(colsRows.map((c) => String(c.name ?? '')))
+        if (cols.has('security_id') && cols.has('uid')) {
+          const rows = db
+            .prepare('SELECT security_id FROM candidates WHERE uid = ? AND security_id IS NOT NULL LIMIT 5')
+            .all(cleanUid) as Array<{ security_id?: string }>
+          for (const row of rows) {
+            const s = typeof row.security_id === 'string' ? row.security_id.trim() : ''
+            if (s && !/^\d+$/.test(s)) return s
+          }
+        }
+        if (cols.has('payload_json') && cols.has('uid')) {
+          const rows = db
+            .prepare('SELECT payload_json FROM candidates WHERE uid = ? LIMIT 10')
+            .all(cleanUid) as Array<{ payload_json?: string }>
+          for (const row of rows) {
+            const hit = parseRowPayload(row.payload_json)
+            if (hit) return hit
+          }
+        }
+      }
+      return null
+    } catch {
+      return null
+    } finally {
+      try {
+        db?.close()
+      } catch {
+        // ignore close failure
+      }
+    }
+  }
+
+  private async ensureBossCoexistenceReceiptBeforeSend(
+    workspaceDir: string | undefined
+  ): Promise<void> {
+    if (!this.recruitingSkillsPath) return
+    const targetWs = this.resolveEffectiveWorkspaceDir('boss', workspaceDir)
+    const activeSlot = this.resolveActiveSlot('boss')
+    const slotKey = this.resolveActiveSlotKey('boss')
+    const isSecondarySlot = Boolean(activeSlot && activeSlot.accountId !== DEFAULT_ACCOUNT_SLOT_ID)
+    const explicitSessionPath =
+      this.slotSessionPaths.get(slotKey) ??
+      activeSlot?.sessionPath ??
+      (!isSecondarySlot ? this.platformSessionPaths.get('boss') : undefined)
+    const configSessionPath =
+      !isSecondarySlot && !explicitSessionPath
+        ? await readPlatformSessionCacheFromWorkspaceConfig(targetWs, 'boss')
+        : null
+    const bossStateRoot =
+      (isSecondarySlot && activeSlot?.stateRoot
+        ? path.resolve(expandHomeDir(activeSlot.stateRoot))
+        : null) ??
+      (explicitSessionPath ? path.dirname(path.resolve(expandHomeDir(explicitSessionPath))) : null) ??
+      (configSessionPath ? path.dirname(path.resolve(expandHomeDir(configSessionPath))) : null) ??
+      (this.platformStateRoot
+        ? path.join(path.resolve(expandHomeDir(this.platformStateRoot)), 'boss-operations')
+        : path.dirname(defaultPlatformSessionPath('boss')))
+
+    const liveStateRoot = path.resolve(os.homedir(), '.local', 'state')
+    const isLiveStateDir =
+      bossStateRoot === liveStateRoot || bossStateRoot.startsWith(`${liveStateRoot}${path.sep}`)
+    if (this.executor !== defaultCommandExecutor && isLiveStateDir) {
+      return
+    }
+
+    let expectedUserId = ''
+    try {
+      const rawCfg = await fs.readFile(path.join(targetWs, '招聘配置', 'boss', '当前配置.json'), 'utf8')
+      const parsedCfg = JSON.parse(rawCfg) as unknown
+      if (isPlainRecord(parsedCfg) && isPlainRecord(parsedCfg.account)) {
+        const rawExpected = parsedCfg.account.expectedUserId
+        if (rawExpected !== undefined && rawExpected !== null) {
+          expectedUserId = String(rawExpected).trim()
+        }
+      }
+    } catch {
+      // Fall back to whoami if config is absent
+    }
+
+    let userId = expectedUserId
+    if (!userId && this.executor === defaultCommandExecutor) {
+      try {
+        const whoRes = await this.channelWhoami('boss', workspaceDir)
+        const ident = isPlainRecord(whoRes.data?.identity) ? whoRes.data.identity : null
+        const rawUid = ident?.userId ?? whoRes.data?.userId ?? whoRes.data?.accountId
+        if (rawUid !== undefined && rawUid !== null) {
+          userId = String(rawUid).trim()
+        }
+      } catch {
+        // Non-fatal: let recruit-boss send report its own auth/coexistence diagnostic
+      }
+    }
+    if (!/^[1-9]\d*$/.test(userId)) return
+
+    await ensureBossChatCoexistenceReceiptForSlot({
+      stateRoot: bossStateRoot,
+      userId,
+      expectedUserId: expectedUserId || userId,
+      recruitingSkillsPath: this.recruitingSkillsPath,
+      slotKey
+    }).catch(() => undefined)
+  }
+
   private async hydrateBossWriteInput(
     subcommand: 'request-attachment' | 'accept-attachment' | 'send' | 'greet' | 'mark-read',
     rawInput: Record<string, unknown>,
@@ -5773,41 +6113,120 @@ export class NodeCliRunner {
           break
         }
       }
-      const existingHasNumericUid = Boolean(
-        this.extractNumericBossUidFromValues([
-          existingCand?.uid,
-          existingCand?.friendId,
-          existingCand?.rawUid,
-          existingCand?.geekId,
-          existingCand?.userId,
-          out.uid,
-          out.userId,
-          out.geekId,
-          convObj?.uid,
-          found?.uid,
-          found?.friendId,
-          found?.geekId
-        ])
-      )
-      const existingHasSecurityId = Boolean(
+      const existingNumericUid = this.extractNumericBossUidFromValues([
+        existingCand?.uid,
+        existingCand?.friendId,
+        existingCand?.rawUid,
+        existingCand?.geekId,
+        existingCand?.userId,
+        out.uid,
+        out.userId,
+        out.geekId,
+        convObj?.uid,
+        found?.uid,
+        found?.friendId,
+        found?.geekId
+      ])
+      const existingHasNumericUid = Boolean(existingNumericUid)
+      let hydratedSecurityId =
         pickNonEmptyStr([
           existingCand?.securityId,
           out.securityId,
           convObj?.securityId,
           found?.securityId
         ]) ?? pickSecurityIdToken([existingCand?.candidateRef, out.candidateRef])
-      )
+
+      // Tier 1 (0 network): check already-loaded bossHistoryCache for this candidate's invite/chat messages
+      if (!hydratedSecurityId && existingNumericUid) {
+        const cachedHistory = this.bossHistoryCache.get(this.scopedCacheKey('boss', existingNumericUid))
+        if (cachedHistory && cachedHistory.length > 0) {
+          const fromHistory = extractBossSecurityIdFromMessages(cachedHistory)
+          if (fromHistory) {
+            hydratedSecurityId = fromHistory
+            this.upsertBossConversationSecurityId(existingNumericUid, fromHistory, undefined, workspaceDir)
+            found = this.bossConversationCache.get(this.scopedCacheKey('boss', existingNumericUid)) ?? found
+          }
+        }
+      }
+
+      // Tier 2 (0 network): read-only fallback lookup from local boss-ledger.sqlite
+      if (!hydratedSecurityId && existingNumericUid) {
+        const fromLedger = await this.lookupBossSecurityIdFromLedger(workspaceDir, existingNumericUid)
+        if (fromLedger) {
+          hydratedSecurityId = fromLedger
+          this.upsertBossConversationSecurityId(existingNumericUid, fromLedger, undefined, workspaceDir)
+          found = this.bossConversationCache.get(this.scopedCacheKey('boss', existingNumericUid)) ?? found
+        }
+      }
+
+      const allowNetworkFallback =
+        this.executor === defaultCommandExecutor || this.enableBossAttachmentNetworkFallback
       if (
-        (!found || !existingHasNumericUid || !existingHasSecurityId) &&
+        (!found || !existingHasNumericUid || !hydratedSecurityId) &&
         lookupKeys.length > 0 &&
-        this.executor === defaultCommandExecutor
+        allowNetworkFallback
       ) {
-        await this.channelConversations('boss', { pageSize: 100, workspaceDir })
-        for (const key of lookupKeys) {
-          const hit = this.bossConversationCache.get(this.scopedCacheKey('boss', key))
-          if (hit) {
-            found = hit
-            break
+        // Tier 3 (1 targeted lightweight call): pull single-candidate chat history to extract live securityId
+        if (!hydratedSecurityId && existingNumericUid) {
+          const rawSrc =
+            existingCand?.friendSource ??
+            out.friendSource ??
+            convObj?.friendSource ??
+            found?.friendSource ??
+            existingCand?.geekSource ??
+            out.geekSource ??
+            found?.geekSource ??
+            0
+          const friendSrc = Number.isInteger(Number(rawSrc)) ? Number(rawSrc) : 0
+          await this.channelHistory('boss', {
+            uid: existingNumericUid,
+            input: { friendSource: friendSrc },
+            skipAutoMarkRead: true,
+            workspaceDir
+          })
+          const hitAfterHistory = this.bossConversationCache.get(
+            this.scopedCacheKey('boss', existingNumericUid)
+          )
+          if (hitAfterHistory) {
+            found = hitAfterHistory
+            const secFromHit = pickNonEmptyStr([hitAfterHistory.securityId])
+            if (secFromHit && !/^\d+$/.test(secFromHit)) {
+              hydratedSecurityId = secFromHit
+            }
+          }
+        }
+
+        // Tier 4 (bounded paginated conversations fallback, max 6 pages / 600 threads; breaks immediately on hit)
+        if (!found || !existingHasNumericUid || !hydratedSecurityId) {
+          const PAGE_SIZE = 100
+          const MAX_OFFSET = 500
+          for (let offset = 0; offset <= MAX_OFFSET; offset += PAGE_SIZE) {
+            const convRes = await this.channelConversations('boss', {
+              pageSize: PAGE_SIZE,
+              input: { offset },
+              workspaceDir
+            })
+            for (const key of lookupKeys) {
+              const hit = this.bossConversationCache.get(this.scopedCacheKey('boss', key))
+              if (hit) {
+                found = hit
+                const secFromHit = pickNonEmptyStr([hit.securityId])
+                if (secFromHit && !/^\d+$/.test(secFromHit)) {
+                  hydratedSecurityId = secFromHit
+                }
+                break
+              }
+            }
+            const hasUidNow = Boolean(
+              existingNumericUid ||
+                this.extractNumericBossUidFromValues([found?.uid, found?.friendId, found?.geekId])
+            )
+            if (found && hasUidNow && hydratedSecurityId) break
+            if (!convRes.ok) break
+            const convList = Array.isArray(convRes.data?.conversations)
+              ? convRes.data.conversations
+              : []
+            if (convList.length < PAGE_SIZE || convRes.data?.hasMore === false) break
           }
         }
       }
@@ -5845,7 +6264,8 @@ export class NodeCliRunner {
             existingCand?.securityId,
             out.securityId,
             convObj?.securityId,
-            found?.securityId
+            found?.securityId,
+            hydratedSecurityId
           ]) ?? pickSecurityIdToken([existingCand?.candidateRef, out.candidateRef])
         if (securityId) {
           mergedCand.securityId = securityId
@@ -6083,13 +6503,26 @@ export class NodeCliRunner {
       rawInput.candidate && typeof rawInput.candidate === 'object' && !Array.isArray(rawInput.candidate)
         ? (rawInput.candidate as Record<string, unknown>)
         : null
-    const explicitUid = String(
-      rawInput.uid ?? rawInput.userId ?? candObj?.userId ?? candObj?.userMasterId ?? candObj?.uid ?? ''
-    ).trim()
+    const rawExplicitUidCandidates = [
+      candObj?.userMasterId,
+      rawInput.userMasterId,
+      candObj?.userId,
+      rawInput.userId,
+      rawInput.uid,
+      candObj?.uid
+    ]
+      .map((v) => (v !== undefined && v !== null ? String(v).trim() : ''))
+      .filter(Boolean)
+    const explicitNumericUid = rawExplicitUidCandidates.find((v) => /^\d+$/.test(v)) ?? ''
+    const explicitUid = explicitNumericUid || (rawExplicitUidCandidates[0] ?? '')
     const resumeRef = String(
-      rawInput.resumeNumber ?? candObj?.resumeNumber ?? rawInput.candidateRef ?? candObj?.candidateRef ?? ''
+      rawInput.resumeNumber ??
+        candObj?.resumeNumber ??
+        rawInput.candidateRef ??
+        candObj?.candidateRef ??
+        (!explicitNumericUid && explicitUid ? explicitUid : '')
     ).trim()
-    let uid = explicitUid || resumeRef
+    let uid = explicitNumericUid || explicitUid || resumeRef
 
     const buildBlockedResult = (
       missingFields: string[],
@@ -6180,7 +6613,7 @@ export class NodeCliRunner {
         sourceFile = ''
         sourceIndex = -1
       } else if (subcommand === 'greet' && sourceIndex >= 0) {
-        // Verify index bounds if it's a standard sourcing JSON with list[]
+        // Verify index bounds AND candidate identity match if it's a standard sourcing JSON with list[]
         try {
           const parsed = JSON.parse(await fs.readFile(explicitAbs, 'utf8')) as unknown
           if (isPlainRecord(parsed)) {
@@ -6189,6 +6622,28 @@ export class NodeCliRunner {
               staleSourceFileDetected = true
               sourceFile = ''
               sourceIndex = -1
+            } else if (list.length > 0) {
+              const extractedAtIdx = extractZhilianSourcingCandidateIds(list[sourceIndex])
+              const idxMatched = extractedAtIdx.keys.some((k) => candidateKeys.has(k))
+              const numericConflict =
+                Boolean(explicitNumericUid) &&
+                Boolean(extractedAtIdx.uid) &&
+                explicitNumericUid !== extractedAtIdx.uid &&
+                !extractedAtIdx.keys.includes(explicitNumericUid)
+              if (!idxMatched || numericConflict) {
+                // Explicit sourceFile/sourceIndex points to a different candidate — discard and re-resolve
+                staleSourceFileDetected = true
+                sourceFile = ''
+                sourceIndex = -1
+              } else {
+                if (!jobNumber && fileJob) {
+                  jobNumber = fileJob
+                }
+                if (extractedAtIdx.uid) {
+                  // Authoritative sourcing userMasterId/userId (matches upstream contact.mjs:184)
+                  uid = extractedAtIdx.uid
+                }
+              }
             } else if (!jobNumber && fileJob) {
               jobNumber = fileJob
             }
@@ -6235,10 +6690,19 @@ export class NodeCliRunner {
             jobNumber || undefined
           )
           if (verified.valid) {
+            const numericConflict =
+              Boolean(explicitNumericUid) &&
+              Boolean(verified.uid) &&
+              explicitNumericUid !== verified.uid &&
+              !verified.keys.includes(explicitNumericUid)
+            if (numericConflict) {
+              continue
+            }
             sourceFile = verified.sourceFile
             sourceIndex = verified.sourceIndex
             if (!jobNumber) jobNumber = verified.jobNumber
-            if (!explicitUid && verified.uid) uid = verified.uid
+            // Authoritative sourcing userMasterId/userId ALWAYS overrides non-numeric resumeNumber passed in uid/userId
+            if (verified.uid) uid = verified.uid
             break
           }
           if (verified.reason === 'missing_file' || verified.reason === 'invalid_json') {
@@ -6261,10 +6725,17 @@ export class NodeCliRunner {
             }
           )
           if (recovered) {
-            sourceFile = recovered.sourceFile
-            sourceIndex = recovered.sourceIndex
-            if (!jobNumber) jobNumber = recovered.jobNumber
-            if (!explicitUid && recovered.uid) uid = recovered.uid
+            const numericConflict =
+              Boolean(explicitNumericUid) &&
+              Boolean(recovered.uid) &&
+              explicitNumericUid !== recovered.uid &&
+              !recovered.keys.includes(explicitNumericUid)
+            if (!numericConflict) {
+              sourceFile = recovered.sourceFile
+              sourceIndex = recovered.sourceIndex
+              if (!jobNumber) jobNumber = recovered.jobNumber
+              if (recovered.uid) uid = recovered.uid
+            }
             cacheMutated = false // recoverZhilianSourcingContextFromDisk already persisted
           }
         }
@@ -6273,7 +6744,25 @@ export class NodeCliRunner {
           await this.persistZhilianSourcingDiskCache(workspaceDir)
         }
       } else {
-        let hit = this.zhilianConversationCache.get(this.scopedCacheKey('zhilian', uid))
+        if (!explicitNumericUid) {
+          for (const key of candidateKeys) {
+            const mapped = this.zhilianResumeToUidCache.get(this.scopedCacheKey('zhilian', key))
+            if (mapped && /^\d+$/.test(mapped)) {
+              uid = mapped
+              break
+            }
+          }
+        }
+        const findZhilianConvHit = () => {
+          const direct = this.zhilianConversationCache.get(this.scopedCacheKey('zhilian', uid))
+          if (direct) return direct
+          for (const key of candidateKeys) {
+            const byAlias = this.zhilianConversationCache.get(this.scopedCacheKey('zhilian', key))
+            if (byAlias) return byAlias
+          }
+          return undefined
+        }
+        let hit = findZhilianConvHit()
         if (hit && !(await this.isExistingRegularFile(this.resolveWorkspaceFilePath(targetWs, hit.sourceFile)))) {
           staleSourceFileDetected = true
           this.zhilianConversationCache.delete(this.scopedCacheKey('zhilian', uid))
@@ -6287,7 +6776,7 @@ export class NodeCliRunner {
             pageSize: 50,
             workspaceDir
           })
-          hit = this.zhilianConversationCache.get(this.scopedCacheKey('zhilian', uid))
+          hit = findZhilianConvHit()
         }
         if (!hit) {
           await this.channelConversations('zhilian', {
@@ -6297,7 +6786,7 @@ export class NodeCliRunner {
             pageSize: 50,
             workspaceDir
           })
-          hit = this.zhilianConversationCache.get(this.scopedCacheKey('zhilian', uid))
+          hit = findZhilianConvHit()
         }
         if (hit && (await this.isExistingRegularFile(this.resolveWorkspaceFilePath(targetWs, hit.sourceFile)))) {
           sourceFile = hit.sourceFile
@@ -6732,6 +7221,7 @@ export class NodeCliRunner {
     this.beforeExecuteSlotHook = options.beforeExecuteSlot
     this.isPlatformDisabledFn = options.isPlatformDisabled
     this.getDisabledPlatformsFn = options.getDisabledPlatforms
+    this.enableBossAttachmentNetworkFallback = options.enableBossAttachmentNetworkFallback === true
     this.now = options.now ?? (() => Date.now())
   }
 
@@ -9434,6 +9924,21 @@ export class NodeCliRunner {
           count: msgs.length,
           observedAt: this.now()
         })
+        const secId =
+          extractBossSecurityIdFromMessages(msgs) ??
+          extractBossSecurityIdFromPayload(res.data)
+        if (secId) {
+          const parsedSrc =
+            effectiveSrc !== undefined && Number.isInteger(Number(effectiveSrc))
+              ? Number(effectiveSrc)
+              : undefined
+          this.upsertBossConversationSecurityId(
+            targetUid,
+            secId,
+            { friendSource: parsedSrc },
+            params.workspaceDir
+          )
+        }
       }
       return this.autoMarkConversationReadAfterChatAction('boss', res, {
         action: 'attachments',
@@ -9723,6 +10228,7 @@ export class NodeCliRunner {
             const rawSnapshot = await fs.readFile(outFile, 'utf8')
             const snapshot = JSON.parse(rawSnapshot) as Record<string, unknown>
             if (snapshot && typeof snapshot === 'object') {
+              this.indexBossInboxSnapshot(snapshot, params.workspaceDir)
               const effectiveIncremental =
                 typeof snapshot.incremental === 'boolean'
                   ? snapshot.incremental
@@ -9743,6 +10249,7 @@ export class NodeCliRunner {
             // Keep stdout summary if snapshot file wasn't written (e.g. mocked executor in tests)
           }
           if (res.data && typeof res.data === 'object') {
+            this.indexBossInboxSnapshot(res.data, params.workspaceDir)
             return {
               ...normalizedRes,
               data: {
@@ -10062,6 +10569,21 @@ export class NodeCliRunner {
           count: msgs.length,
           observedAt: this.now()
         })
+        const secId =
+          extractBossSecurityIdFromMessages(msgs) ??
+          extractBossSecurityIdFromPayload(res.data)
+        if (secId) {
+          const parsedSrc =
+            effectiveSrc !== undefined && Number.isInteger(Number(effectiveSrc))
+              ? Number(effectiveSrc)
+              : undefined
+          this.upsertBossConversationSecurityId(
+            targetUid,
+            secId,
+            { friendSource: parsedSrc },
+            params.workspaceDir
+          )
+        }
       }
       return this.autoMarkConversationReadAfterChatAction('boss', res, {
         action: 'history',
@@ -10867,6 +11389,9 @@ export class NodeCliRunner {
       )
       for (const k of Object.keys(normalizedWriteInput)) delete normalizedWriteInput[k]
       Object.assign(normalizedWriteInput, hydratedBoss)
+      if (subcommand === 'send') {
+        await this.ensureBossCoexistenceReceiptBeforeSend(params.workspaceDir)
+      }
     }
 
     const buildArgs = (inputFile?: string): string[] => {

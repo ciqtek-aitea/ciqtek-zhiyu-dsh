@@ -396,9 +396,16 @@ export const reviewRoundFileSchema = z.object({
   candidates: z.array(reviewCandidateSchema)
 })
 
+export const pushTransactionBatchContextSnapshotSchema = z.object({
+  key: z.string().min(1).max(200),
+  title: z.string().min(1).max(200),
+  recruitmentType: z.string().min(1).max(64).nullable().optional()
+})
+
 export const pushTransactionSchema = z.object({
   requestId: z.string().min(1).max(160),
   platform: platformIdSchema,
+  accountId: z.string().min(1).max(64).nullable().optional(),
   roundId: z.string().min(1),
   sourceBatchId: z.string().min(1),
   sourceRunId: z.string().min(1),
@@ -408,6 +415,7 @@ export const pushTransactionSchema = z.object({
   sourceJobTitle: z.string().min(1).max(200).nullable().optional(),
   recommendedJobTitle: z.string().min(1).max(200).nullable().optional(),
   effectiveJobContextKey: z.string().min(1).max(200).nullable().optional(),
+  batchContextSnapshot: pushTransactionBatchContextSnapshotSchema.nullable().optional(),
   pushMode: candidatePushModeSchema.nullable().optional(),
   autoPushJobKey: z.string().min(1).max(200).nullable().optional(),
   title: z.string().min(1),
@@ -986,7 +994,7 @@ const optionalAcceptAttachmentIdStringField = z
   .optional()
 
 export const channelAcceptAttachmentInputSchema = z.object({
-  platform: platformIdSchema,
+  platform: platformIdSchema.optional().default('boss'),
   account: z.string().trim().min(1).max(80).optional(),
   input: optionalAcceptAttachmentJsonObjectField,
   candidate: optionalAcceptAttachmentJsonObjectField,

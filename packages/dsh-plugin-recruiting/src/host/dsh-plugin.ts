@@ -585,12 +585,12 @@ export function buildRecruitingSystemPrompt(
   options?: RecruitingSystemPromptOptions
 ): string {
   const modeLine = dispatcherSummaryOnly
-    ? '9. 总控统一回复模式（当前实时状态：已开启 —— 最高优先级，覆盖人设与技能里的默认表述）：每次调用 `bot_send_message` 派新任务给任何专员（哪怕只派 1 位）一律必须显式传入 `report_to: "me"`，禁止专员直接气泡回复用户；常规 `progress` 与多路并行未齐时的部分 `done` 仍可静默输出 `NO_REPLY`，收齐后再统一由招聘总控 `@zp` 用极简 HR 业务人话总结回复给用户。**【卡点熔断特权（绝对高于等齐汇总，严禁输出 `NO_REPLY`）】**：凡收到任意专员的 `status: "blocked"`、`status: "question"`、任务失败/卡死、或系统注入的 `[URGENT_BLOCKER_ESCALATION]` 提醒（含任何平台风控/安全验证墙/登录态失效/写锁阻塞/额度耗尽/网络或工具失败/需用户拍板决策），**一律严禁输出 `NO_REPLY`、严禁等待其他并行专员跑完**！必须本轮秒级打断，立即在当前活跃主会话用 3~5 行醒目 HR 业务人话主动向用户发出独立提醒（写清：① 哪平台/哪账号出了什么卡点；② 已完成进度是否保底；③ 需要 HR 做什么操作，同时说明其他并行平台正常推进不受影响）。'
-    : '9. 总控统一回复模式（当前实时状态：已关闭 —— 最高优先级，覆盖人设与技能里的默认表述）：用户已主动关闭「总控统一回复」，本次调用 `bot_send_message` 派新任务给任何专员时**禁止传 `report_to: "me"`**，必须省略 `report_to`（或显式传 `report_to: "thread"`），让对应专员完成后直接把结果回复在对话里，总控发完简短派单说明后结束本轮即可。**【卡点熔断特权】**：凡收到系统注入的 `[URGENT_BLOCKER_ESCALATION]` 兜底卡点提醒或专员 `blocked`/`question`/任务失败汇报，总控仍须严禁输出 `NO_REPLY`，立即在当前活跃主会话用极简 HR 业务人话提醒用户。'
+    ? '9. 总控统一回复模式（当前实时状态：已开启 —— 最高优先级，覆盖人设与技能里的默认表述）：每次调用 `bot_send_message` 派新任务给任何专员（哪怕只派 1 位）一律必须显式传入 `report_to: "me"`，禁止专员直接气泡回复用户；常规 `progress` 与多路并行未齐时的部分 `done` 仍可静默输出 `NO_REPLY`，收齐后再统一由招聘总控 `@zp` 用极简 HR 业务人话总结回复给用户。**【卡点熔断特权（绝对高于等齐汇总，严禁输出 `NO_REPLY`）】**：凡收到任意专员的 `status: "blocked"`、`status: "question"`、任务失败/卡死、或系统注入的 `[URGENT_BLOCKER_ESCALATION]` 提醒（含任何平台风控/安全验证墙/登录态失效/写锁阻塞/额度耗尽/网络或工具失败/需用户拍板决策），**一律严禁输出 `NO_REPLY`、严禁等待其他并行专员跑完**！必须本轮秒级打断，立即在当前活跃主会话用 3~5 行醒目 HR 业务人话主动向用户发出独立提醒（写清：① 哪平台/哪账号出了什么卡点；② 已完成进度是否保底；③ 需要 HR 做什么操作，同时说明其他并行平台正常推进不受影响）。**【严禁反手发回执工单（零假红标铁律）】**：收到专员的 `done`/`blocked` 汇报或简报后，直接向 HR 汇总或静默等待即可，**严禁对专员调用 `bot_send_message` 派发「收到/已知悉/批复/维持暂停/保持 blocked」类纯回执新工单**（仅当向专员下达明确的新执行指令或参数调整时才允许开新单）。'
+    : '9. 总控统一回复模式（当前实时状态：已关闭 —— 最高优先级，覆盖人设与技能里的默认表述）：用户已主动关闭「总控统一回复」，本次调用 `bot_send_message` 派新任务给任何专员时**禁止传 `report_to: "me"`**，必须省略 `report_to`（或显式传 `report_to: "thread"`），让对应专员完成后直接把结果回复在对话里，总控发完简短派单说明后结束本轮即可。**【卡点熔断特权】**：凡收到系统注入的 `[URGENT_BLOCKER_ESCALATION]` 兜底卡点提醒或专员 `blocked`/`question`/任务失败汇报，总控仍须严禁输出 `NO_REPLY`，立即在当前活跃主会话用极简 HR 业务人话提醒用户。**【严禁反手发回执工单（零假红标铁律）】**：收到专员的 `done`/`blocked` 汇报后，严禁再对专员派发「收到/已知悉/批复/维持暂停/保持 blocked」类纯回执新工单。'
   const antiRiskLine =
     '10. 仿人类单账号单线串行寻聘防风控与禁发岗铁律（代码级与手册双硬约束）：(a) 同一账号单线串行（严禁并发，但同轮可串行推进多岗位）、同平台不同账号完全独立可并行：同一个招聘账号（`platform:accountId`）任意时刻仅允许 1 个请求/动作在途（严禁对同一账号并行调用多个工具、严禁同时跑搜索+聊天或多岗并发，严禁使用 `&`/`xargs -P`/`parallel`/后台进程并发跑同一账号 CLI），但**同一轮任务内同一个账号完全可以按顺序串行推进多个不同岗位**（如依次推进 A 岗 → B 岗 → C 岗，或串行衔接收件跟进与多岗寻聘）；而同一平台的不同账号拥有完全独立的会话/锁/工作区，互不阻塞且可并行调度；(b) 在线简历读取无固定份数人为上限，受限维度是打招呼/触达次数、平台真实额度与仿人类请求节拍：防风控依靠单账号严格串行、仿人类分层节拍（BOSS 8~15s；智联分层降速读 6~15s / 写 15~30s + 每 6~8 次拟人休息 90~180s + 日打招呼安全上限 35 次 + 取消打招呼自动导出 PDF + 持久化按需导出 15 次/日 + 解封后 48~72h 低频冷却；猎聘 20~45s+拟人休息；51job 15~30s+拟人休息）与合理的单轮打招呼/触达批次控制，绝不人为限制单轮在线简历读取次数；面对多岗位或高配额需求，可在同账号内按顺序串行推进多个岗位并按安全预算逐轮拆分，每轮完成后先向 HR 汇报再推进下一轮；(c) 全面禁止四平台岗位写操作（e1992）：严禁 AI Bot 在猎聘、BOSS直聘、智联招聘、前程无忧执行任何岗位创建/建草稿、发布、上线、下架、修改、复制、重开或删除操作（仅允许只读查岗），若用户提出发岗/改岗/上下架请求必须明确拒绝并引导用户自行在对应招聘平台或左侧内嵌平台页签手动操作；(d) 触发任何风控/安全验证（`ACCOUNT_ON_HOLD` / `*_RISK_BLOCKED` / `*_PLATFORM_PAUSED` / `PLATFORM_STOPPED` / `MULTI_DEVICE_COLLISION_SUSPECTED` / `ZHILIAN_ERROR_CIRCUIT_OPEN`）立即 0 重试硬停或尊重冷却窗口（不影响同平台其他正常账号），严禁尝试任何 `clear-hold` / `clear-stop` / 删改 `platform-stop.json`、`account-sessions/*.state.json`、`last-request.json` 或操作 SQLite `holds` 等自解绕过命令，严禁写 bash `sleep` / `for` 循环脚本绕过原生工具节拍器；(e) 死进程残留写锁受控离线清锁（仅限 `@zp` 本人，四重代码硬门禁）：0 字节/死进程只读对账锁与零副作用预提交/标已读锁会由宿主机静默自愈不弹窗打扰 HR；遇真实外发中断的 `WRITE_LOCK_PRESENT` / `UNRESOLVED_REQUESTS`（非风控锁）时，向 HR 汇报清晰说明「如果确认不要重发，你可以直接回我「清掉」，我就能帮你按不重发归档清锁」；当 HR 在主对话直接明确回复清锁/恢复指令（如「清掉」「去清除锁」「恢复」「按不重发归档」）后，严禁层层反问盘查，由 `@zp` 直接一次调用 `recruit_channel_clear_dead_lock({ platform, account?, confirmedByUser: true, reason })` 一次性彻底扫清该槽位全部死锁、未决意图与 SQLite `actions` 未决行，并用 2~3 行纯中文业务人话汇报恢复结果（不派工单给子专员、0 网络不重发、绝不碰风控锁或活跃进程锁、定时轮/自动唤醒硬禁）。'
   const specialistBlockerLine =
-    '11. 子专员卡点即时上报铁律（绝不静默停摆、绝不只吐普通文本）：各平台子专员（`@boss` / `@zhilian` / `@liepin` / `@job51` / `@beisen`）在工单会话中执行任务时，凡遇任何平台风控（安全验证墙/滑块/验证码/限流/暂停锁）、平台琐事（登录态失效/残留写锁 `account.lock`/未决写操作/额度耗尽/工具报错/网络失败）或需要用户拍板的业务决策（多账号歧义/重名面试官/缺附件原件是否先推/北森 HITL-2 外发确认），一律立即 0 重试停手并第一时间调用 `bot_send_message`（省略 `to`，必传 `status: "blocked"` 或 `status: "question"`）向 `@zp` 汇报（3 要素：哪平台哪账号卡在哪 / 已完成进度保底 / 需要 HR 做什么）；工单会话纯文本任何人都看不到，严禁只输出纯文本结束回合！'
+    '11. 子专员卡点即时上报铁律（绝不静默停摆、绝不只吐普通文本、绝不把回执标成 blocked）：各平台子专员（`@boss` / `@zhilian` / `@liepin` / `@job51` / `@beisen`）在工单会话中执行任务时，凡遇任何真实业务卡点（安全验证墙/滑块/验证码/限流/暂停锁、登录态失效/残留写锁 `account.lock`/未决写操作/额度耗尽/工具报错/网络失败、或需用户拍板的多账号歧义/重名面试官/缺附件原件是否先推/北森 HITL-2 确认），一律立即 0 重试停手并第一时间调用 `bot_send_message`（省略 `to`，必传 `status: "blocked"` 或 `status: "question"`）向 `@zp` 汇报（3 要素：哪平台哪账号卡在哪 / 已完成进度保底 / 需要 HR 做什么）；工单会话纯文本任何人都看不到，严禁只输出纯文本结束回合！**【严格区分 `blocked` 与 `done`】**：`status: "blocked"` 仅用于真实业务任务本身被未解决卡点阻断且确需 HR 介入；若收到总控的「继续等待/维持暂停/已知悉/批复确认」类通知且无新卡点，必须使用 `status: "done"` 正常结单退出，严禁以 `status: "blocked"` 结单制造任务页红色「失败」假警报！'
   const northStarCalibrationLine =
     '12. 审阅台准入、冷投递必评与定稿自动推知遇铁律（北极星极简闭环）：(a) **合适即打招呼再入审阅台，不打招呼的不进（主动寻聘推荐/搜索池）**：读完整在线简历（静默归档）→ 对照岗位 JD 初筛 → 合适则当场调用 `recruit_channel_greet(execute: true)` 打招呼并通过 `recruit_round_save_review` 保存 AI 评语自动进入前台审阅台；不合适则不打招呼、不进前台审阅台。新岗首次未定稿（`calibrationStatus !== "calibrated"`）时，仅提醒 HR 控制**首轮小批量（如先打 5~10 个招呼）**真刀真枪进审阅台校准 JD，严禁提供「只抓不打招呼堆满审阅台」的口子；(b) **主动沟通/冷投递 IM 附件必须全量评分入校准台**：所有主动沟通/冷投递发来附件原件的候选人，下载后 100% 自动入前台审阅台；若 `recruit_channel_download` 返回 `autoPushResult.skippedReason === "UNRATED_INBOUND_NEEDS_AI_SCREEN"`，必须调用 `recruit_calibration_get` 研读附件正文并对照岗位 JD 评分，调用 `recruit_round_save_review` 落盘（**无论高分低分都必须写入校准台留痕**；若该岗位已定稿并开启自动推知遇，判 `recommend` 时宿主机将自动发起知遇业务筛选，低分/`reject` 则留在审阅台供 HR 审阅，不打扰业务面试官）；(c) **定稿岗位宿主机自动推知遇防重推铁律**：当 `recruit_channel_download` / `recruit_round_save_review` / `recruit_channel_greet` 返回 `autoPushResult.doNotCallZhiyuPushAgain === true`（如 `status: "succeeded"`）时，**严禁再重复调用 `recruit_zhiyu_push`**，直接用极简 HR 人话汇报宿主机已自动发起知遇筛选（附面试官姓名与批次链接）；若返回 `status: "failed"`，清晰汇报失败原因并指引 HR 在校准台一键重试；(d) **审阅台简历深度分析/对比/出面试题（纯只读分析无需等待方案 B 二次确认）**：直接调用零网络只读工具 `recruit_calibration_list` + `recruit_calibration_get`（支持单人 `uid` 或最多 5 人 `uids`，自动返回完整在线简历全文、结构化分段、已核验 PDF/DOCX 附件正文与 AI/HR 评语）；(e) **校准台对外跟进方案 B 保守确认**：仅当 HR 要求对审阅台候选人执行外发平台写操作（如打招呼/索要附件简历/发消息）时，先调 `recruit_calibration_list` 查清原归属账号槽位、原件态与会话态，**先列简洁确认清单等 HR 明确回复「确认」后**再按原 `accountId` 槽位串行执行 `execute: true`！外部钉钉用人部门会话（`[DINGTALK_HM_SESSION]`）与销售提成 Bot（`@xs`）严禁调用 `recruit_calibration_list` / `recruit_calibration_get`。'
   const sections = [
@@ -680,6 +680,143 @@ export function evaluateDispatcherReplyModeGuard(
     }
   }
   return { allowed: true }
+}
+
+const RECRUITING_SPECIALIST_BASE_HANDLES = new Set([
+  'boss',
+  'zhilian',
+  'liepin',
+  'job51',
+  '51job',
+  'beisen'
+])
+
+const ZP_RECEIPT_TITLE_RE =
+  /^(?:【[^】]{1,24}】\s*)?(?:已)?(?:收到|已知悉|批复|确认(?:收到|知悉)|维持(?:暂停|blocked|等待)|保持(?:暂停|blocked|等待))/i
+const ZP_RECEIPT_OPENING_RE =
+  /^(?:【[^】]{1,24}】\s*)?(?:已)?(?:收到|已知悉|知悉|了解|明白|阅|好的(?:[，,。]?\s*(?:已)?收到)?|批复|回复(?:汇报|请示|简报|卡点|上报))/i
+const ZP_PASSIVE_HOLD_RE =
+  /(?:保持|维持|继续保持|继续维持|先保持|暂保持)\s*(?:blocked|暂停|硬停|停手|锁定|静默|现状|待命|原状|原样)|(?:无需|不用|不需要|暂不|不必|先不)(?:任何)?(?:新)?(?:操作|执行|动作|重试|处理|推进|开启|恢复)|(?:已知悉|已记录|已同步|已转告|已汇报给?\s*HR|辛苦了|保持\s*blocked\s*结单|下轮按原计划|本轮无新任务|不派新任务|无新增动作|等\s*HR\s*(?:处理|扫码|回复|解锁|放行|确认后再))/i
+const ZP_NEGATED_OR_DEFERRED_CLAUSE_RE =
+  /(?:无需|不用|不需要|暂不|不必|不要|切勿|严禁|停止|暂停|等\s*HR[^，。；\n]{0,20}(?:后再|再))[^，。；\n]{0,24}/gi
+const ZP_ACTIONABLE_DISPATCH_RE =
+  /(?:请|立即|立刻|马上|现在|开始|改用|切换|重新|重跑|续跑|上调|下调|锁定为|唯一目标|继续|执行|启动|恢复|推进|补充|顺手)[^，。；\n]{0,16}(?:搜索|寻源|寻聘|翻页|打招呼|读简历|收件|清点未读|下载|索要附件|接受附件|发消息|回复候选人|评分|落盘|推知遇|查岗|查额度|开启搜索池|切回免费|改关键词|换词|筛查|跟进|跑一轮|执行本轮|恢复寻聘|推进.{0,12}岗|用\s*(?:slot|推荐池|搜索池)|关键词改成|改为|目标)|(?:请|立即|立刻|马上)(?:把|将)[^，。；\n]{1,20}(?:改成|改为|切换为|调整为|上调|下调|重跑|续跑|复核|清理|归档)/i
+
+export function evaluateZpReceiptTicketGuard(
+  toolName: string,
+  args: Record<string, unknown> | undefined,
+  options: {
+    isDispatcherSession: boolean
+    isRecruitingSpecialistTarget?: (toHandle: string) => boolean
+  }
+): { allowed: true } | { allowed: false; code: string; reason: string } {
+  if (toolName !== 'bot_send_message' || !args || !options.isDispatcherSession) {
+    return { allowed: true }
+  }
+  const toRaw = typeof args.to === 'string' ? args.to.trim() : ''
+  if (!toRaw) return { allowed: true }
+  const toHandle = toRaw.replace(/^@+/, '').toLowerCase()
+  if (toHandle === 'zp' || toRaw === '招聘总控') return { allowed: true }
+  const isTargetSpecialist = options.isRecruitingSpecialistTarget
+    ? options.isRecruitingSpecialistTarget(toHandle)
+    : RECRUITING_SPECIALIST_BASE_HANDLES.has(toHandle)
+  if (!isTargetSpecialist) return { allowed: true }
+
+  const hasStatus = typeof args.status === 'string' && args.status.trim().length > 0
+  const hasTicket = typeof args.ticket === 'string' && args.ticket.trim().length > 0
+  if (hasStatus || hasTicket) return { allowed: true }
+
+  const title = typeof args.title === 'string' ? args.title.trim() : ''
+  const rawMessage = args.message ?? args.text ?? args.content ?? args.body
+  const message = typeof rawMessage === 'string' ? rawMessage.trim() : ''
+  const combined = [title, message].filter(Boolean).join('\n').trim()
+  if (!combined) return { allowed: true }
+
+  const hasReceiptFraming =
+    (title.length > 0 && ZP_RECEIPT_TITLE_RE.test(title)) ||
+    (message.length > 0 && ZP_RECEIPT_OPENING_RE.test(message))
+  if (!hasReceiptFraming) return { allowed: true }
+
+  const strippedForActionCheck = combined.replace(ZP_NEGATED_OR_DEFERRED_CLAUSE_RE, ' ')
+  if (ZP_ACTIONABLE_DISPATCH_RE.test(strippedForActionCheck)) {
+    return { allowed: true }
+  }
+
+  const hasPassiveHoldCue = ZP_PASSIVE_HOLD_RE.test(combined)
+  if (hasPassiveHoldCue || hasReceiptFraming) {
+    return {
+      allowed: false,
+      code: 'ZP_RECEIPT_TICKET_FORBIDDEN',
+      reason:
+        '禁止向专员开立「收到/已知悉/批复/维持暂停/保持 blocked」类纯回执新工单（这会触发专员反复回传并制造任务页红色失败警报风暴）。收到专员汇报后请直接向 HR 总结或结束回合；仅当下达明确的新执行动作/参数调整时才调用 bot_send_message 派单。'
+    }
+  }
+  return { allowed: true }
+}
+
+const SPECIALIST_RECEIPT_OPENING_RE =
+  /^(?:【[^】]{1,24}】\s*)?(?:已)?(?:收到(?:批复|批示|指令|通知|回复|确认)?|已知悉|批复已|总控批示已|按(?:您|总控)?(?:的)?指示|明白|好的|了解|遵命|遵照执行)/i
+const SPECIALIST_KEEP_BLOCKED_ACK_RE =
+  /(?:保持|维持|继续保持|继续维持)\s*(?:blocked|暂停|硬停|停手|待命|冻结|锁定)|(?:按批复|按指示|按令|按要求|遵照)?(?:保持|维持)?\s*blocked\s*结单|继续等待\s*(?:HR|人工|通知|放行|扫码)|不再占用任何动作|无新增动作|批复已逐项执行完毕/i
+const SPECIALIST_GENUINE_NEW_BLOCKER_RE =
+  /\b(?:ACCOUNT_ON_HOLD|ACCOUNT_LOCK_PRESENT|WRITE_LOCK_PRESENT|UNRESOLVED_REQUESTS|PLATFORM_STOPPED|PLATFORM_PAUSED|RISK_VERIFICATION_REQUIRED|SESSION_EXPIRED|SESSION_INVALID|ZHIYU_AUTH_REQUIRED|QUOTA_EXHAUSTED|ACCOUNT_DISAMBIGUATION_REQUIRED|SOURCE_CANDIDATE_MISMATCH|BOSS_CHAT_SESSION_COEXISTENCE_UNVERIFIED|[A-Z0-9_]+_RISK_BLOCKED|[A-Z0-9_]+_PLATFORM_PAUSED|[A-Z0-9_]+_SESSION_EXPIRED|[A-Z0-9_]+_WRITE_UNKNOWN|exitCode)\b|安全验证墙|触发(?:风控|滑块|验证码|限流)|掉登录|登录态(?:已)?失效|需要\s*HR\s*(?:扫码|过验证|确认|拍板|授权|解锁|选择账号)|残留写锁|工具报错|接口报错|网络超时|额度(?:不足|耗尽)|重名面试官/i
+
+export function evaluateSpecialistReceiptBlockedGuard(
+  toolName: string,
+  args: Record<string, unknown> | undefined,
+  options: { isDispatcherSession: boolean }
+): { allowed: true } | { allowed: false; code: string; reason: string } {
+  if (toolName !== 'bot_send_message' || !args || options.isDispatcherSession) {
+    return { allowed: true }
+  }
+  const status = typeof args.status === 'string' ? args.status.trim().toLowerCase() : ''
+  if (status !== 'blocked') return { allowed: true }
+
+  const rawMessage = args.message ?? args.text ?? args.content ?? args.body
+  const message = typeof rawMessage === 'string' ? rawMessage.trim() : ''
+  if (!message) return { allowed: true }
+  if (!SPECIALIST_RECEIPT_OPENING_RE.test(message)) return { allowed: true }
+
+  const isKeepBlockedEcho = SPECIALIST_KEEP_BLOCKED_ACK_RE.test(message)
+  const hasGenuineNewBlockerSignal = SPECIALIST_GENUINE_NEW_BLOCKER_RE.test(message)
+  if (isKeepBlockedEcho || (!hasGenuineNewBlockerSignal && message.length <= 160)) {
+    return {
+      allowed: false,
+      code: 'SPECIALIST_RECEIPT_MUST_USE_DONE',
+      reason:
+        '严禁将纯「收到批复/已知悉/维持暂停」类回执消息标为 status: "blocked"（会在任务页制造红色「失败」假警报）。请立即改用 status: "done" 正常结单，仅当真实业务任务被新的未决卡点阻断且确需 HR 介入时才使用 status: "blocked"。'
+    }
+  }
+  return { allowed: true }
+}
+
+function normalizeMissingPlatformArgs(
+  toolName: string,
+  rawArgs: Record<string, unknown> | undefined,
+  boundPlatform: PlatformId | null | undefined
+): Record<string, unknown> | undefined {
+  if (!rawArgs) return rawArgs
+  const rawPlat = typeof rawArgs.platform === 'string' ? rawArgs.platform.trim() : ''
+  if (
+    rawPlat === 'liepin' ||
+    rawPlat === 'boss' ||
+    rawPlat === 'zhilian' ||
+    rawPlat === '51job'
+  ) {
+    return rawArgs
+  }
+  const clean = toolName.trim()
+  if (clean === 'recruit_channel_accept_attachment') {
+    return { ...rawArgs, platform: 'boss' }
+  }
+  if (
+    boundPlatform &&
+    (clean === 'recruit_round_save_review' ||
+      (clean.startsWith('recruit_channel_') && clean !== 'recruit_channel_accounts'))
+  ) {
+    return { ...rawArgs, platform: boundPlatform }
+  }
+  return rawArgs
 }
 
 export const DINGTALK_HM_SESSION_MARKER = '[DINGTALK_HM_SESSION]'
@@ -5222,7 +5359,7 @@ export function buildRecruitingDshToolSpecs(
         platform: {
           type: 'string',
           enum: ['liepin', 'boss', 'zhilian', '51job'],
-          description: '来源招聘平台（默认 liepin）。'
+          description: '来源招聘平台（必填；专属平台专员省略时由宿主机自动按绑定平台补齐）。'
         },
         account: ACCOUNT_PARAM_SPEC,
         jobContext: {
@@ -6708,8 +6845,7 @@ export function buildRecruitingDshToolSpecs(
         platform: {
           type: 'string',
           enum: ['liepin', 'boss', 'zhilian', '51job'],
-          required: true,
-          description: '目标招聘平台标识（当前仅支持 "boss"）。'
+          description: '可选：目标招聘平台标识（默认 "boss"，当前仅支持 "boss"）。'
         },
         account: ACCOUNT_PARAM_SPEC,
         input: {
@@ -10561,6 +10697,7 @@ export function createRecruitingDshTools(
           }
         }
         // Code-level Bot-Account hard scope isolation in compile wrapper
+        let wrapperBoundPlatform: PlatformId | null = null
         {
           const domainResolver = host.commissionRuntimeManager.getDomainResolver()
           const resolvedBot = sessionId ? domainResolver.resolveBotForSession(sessionId) : null
@@ -10571,13 +10708,19 @@ export function createRecruitingDshTools(
             host.accountBotService.getBindingByBotSync(
               resolvedBot ?? (callerHandle ? { id: '', handle: callerHandle } : null)
             )
+          wrapperBoundPlatform = binding?.platform ?? null
           if (binding) {
             const boundStatus = host.coordinator.getStatus(binding.platform, binding.accountId)
             const slots = host.coordinator.getPlatformAccountSlots(binding.platform)
             const statuses = host.coordinator.getPlatformSlotStatuses(binding.platform)
+            const normalizedScopeArgs = normalizeMissingPlatformArgs(
+              spec.name,
+              args,
+              wrapperBoundPlatform
+            ) ?? args
             const scopeDecision = evaluateBotAccountScopeGuard({
               toolName: spec.name,
-              args,
+              args: normalizedScopeArgs,
               binding: {
                 platform: binding.platform,
                 accountId: binding.accountId,
@@ -10614,21 +10757,25 @@ export function createRecruitingDshTools(
             }
           }
         }
+        const effectiveArgs =
+          normalizeMissingPlatformArgs(spec.name, args, wrapperBoundPlatform) ?? args
         const argPlat =
-          typeof args.platform === 'string' &&
-          (args.platform === 'liepin' ||
-            args.platform === 'boss' ||
-            args.platform === 'zhilian' ||
-            args.platform === '51job')
-            ? (args.platform as PlatformId)
-            : detectChannelMutexPlatform(spec.name, args)
+          typeof effectiveArgs.platform === 'string' &&
+          (effectiveArgs.platform === 'liepin' ||
+            effectiveArgs.platform === 'boss' ||
+            effectiveArgs.platform === 'zhilian' ||
+            effectiveArgs.platform === '51job')
+            ? (effectiveArgs.platform as PlatformId)
+            : detectChannelMutexPlatform(spec.name, effectiveArgs, {
+                boundPlatform: wrapperBoundPlatform
+              })
         if (sessionId && argPlat) {
           host.captureBatchStore.bindPlatformSession(argPlat, sessionId)
         }
         try {
           return await host.captureBatchStore.runWithExecutionContext(
             { sessionId, platform: argPlat },
-            () => originalExecute(args, exec)
+            () => originalExecute(effectiveArgs, exec)
           )
         } catch (err) {
           const errorObj = err as Error & {
@@ -11266,6 +11413,36 @@ export async function apply(
               }
             }
           }
+          const isDispatcherForReceiptGuard = domainResolver.isDispatcherSession(execSessionId)
+          const zpReceiptDecision = evaluateZpReceiptTicketGuard(exec.name, argObj, {
+            isDispatcherSession: isDispatcherForReceiptGuard,
+            isRecruitingSpecialistTarget: (handle) =>
+              RECRUITING_SPECIALIST_BASE_HANDLES.has(handle) ||
+              Boolean(host.accountBotService.getBindingByBotSync({ id: '', handle }))
+          })
+          if (!zpReceiptDecision.allowed) {
+            return {
+              reason: zpReceiptDecision.reason,
+              info: {
+                name: 'RecruitingPolicyError',
+                code: zpReceiptDecision.code,
+                reason: zpReceiptDecision.reason
+              }
+            }
+          }
+          const specialistReceiptDecision = evaluateSpecialistReceiptBlockedGuard(exec.name, argObj, {
+            isDispatcherSession: isDispatcherForReceiptGuard
+          })
+          if (!specialistReceiptDecision.allowed) {
+            return {
+              reason: specialistReceiptDecision.reason,
+              info: {
+                name: 'RecruitingPolicyError',
+                code: specialistReceiptDecision.code,
+                reason: specialistReceiptDecision.reason
+              }
+            }
+          }
         }
         const blocked = evaluateSyncHardGuard(exec.name, exec.arguments)
         if (!blocked) return undefined
@@ -11707,10 +11884,48 @@ export async function apply(
                 }
               }
             }
+            const isDispatcherPreExec = domainResolver.isDispatcherSession(execSessionIdForGuard)
+            const zpReceiptPreDecision = evaluateZpReceiptTicketGuard(exec.name, argObj, {
+              isDispatcherSession: isDispatcherPreExec,
+              isRecruitingSpecialistTarget: (handle) =>
+                RECRUITING_SPECIALIST_BASE_HANDLES.has(handle) ||
+                Boolean(host.accountBotService.getBindingByBotSync({ id: '', handle }))
+            })
+            if (!zpReceiptPreDecision.allowed) {
+              return {
+                kind: 'deny',
+                reason: zpReceiptPreDecision.reason,
+                info: {
+                  name: 'RecruitingPolicyError',
+                  code: zpReceiptPreDecision.code,
+                  reason: zpReceiptPreDecision.reason
+                }
+              }
+            }
+            const specialistReceiptPreDecision = evaluateSpecialistReceiptBlockedGuard(
+              exec.name,
+              argObj,
+              { isDispatcherSession: isDispatcherPreExec }
+            )
+            if (!specialistReceiptPreDecision.allowed) {
+              return {
+                kind: 'deny',
+                reason: specialistReceiptPreDecision.reason,
+                info: {
+                  name: 'RecruitingPolicyError',
+                  code: specialistReceiptPreDecision.code,
+                  reason: specialistReceiptPreDecision.reason
+                }
+              }
+            }
           }
 
-          const rawArgsForGuard =
-            argObj ?? (exec.arguments as Record<string, unknown> | undefined)
+          const preBoundPlatform = scopePreDecision.binding?.platform ?? null
+          const rawArgsForGuard = normalizeMissingPlatformArgs(
+            exec.name,
+            argObj ?? (exec.arguments as Record<string, unknown> | undefined),
+            preBoundPlatform
+          )
           if (
             (exec.name === 'recruit_channel_greet' || exec.name === 'recruit_channel_send') &&
             rawArgsForGuard
@@ -11756,7 +11971,9 @@ export async function apply(
             }
           }
 
-          const preMutexPlatform = detectChannelMutexPlatform(exec.name, rawArgsForGuard)
+          const preMutexPlatform = detectChannelMutexPlatform(exec.name, rawArgsForGuard, {
+            boundPlatform: preBoundPlatform
+          })
           const preBoundAccountId =
             preMutexPlatform &&
             scopePreDecision.binding &&
@@ -11847,10 +12064,12 @@ export async function apply(
           // unless EVERY target candidate's full online resume has been read & archived for that platform!
           // Note: native `recruit_channel_greet` defaults to offline preview (`execute: false`), so only enforce Guard C when `execute === true`.
           const isChannelGreetPreview =
-            exec.name === 'recruit_channel_greet' && argObj?.execute !== true
+            exec.name === 'recruit_channel_greet' && rawArgsForGuard?.execute !== true
           const greetTarget = isChannelGreetPreview
             ? { isGreetExecute: false as const }
-            : extractPlatformGreetExecuteTarget(exec.name, argObj)
+            : extractPlatformGreetExecuteTarget(exec.name, rawArgsForGuard, {
+                boundPlatform: preBoundPlatform
+              })
           if (greetTarget.isGreetExecute) {
             const targetPlat = greetTarget.platform
             const errorCode = fullResumeRequiredErrorCode(targetPlat)
@@ -11930,7 +12149,9 @@ export async function apply(
             host.captureBatchStore.touchActiveSession(execSessionId)
           }
 
-          const mutexPlatform = detectChannelMutexPlatform(exec.name, argObj)
+          const mutexPlatform = detectChannelMutexPlatform(exec.name, rawArgsForGuard, {
+            boundPlatform: preBoundPlatform
+          })
           const targetSlot = mutexPlatform
             ? (preTargetSlot ??
               (await resolveTargetSlotForCall(
@@ -12089,9 +12310,18 @@ export async function apply(
         const trackedPlatform = trackedCall?.platform
         const trackedSlotKey = trackedCall?.slotKey
         const trackedSessionId = trackedCall?.sessionId ?? null
+        const resultSessIdEarly = exec ? extractSessionIdFromExec(exec) : null
+        const resultBotEarly = resultSessIdEarly
+          ? domainResolver.resolveBotForSession(resultSessIdEarly)
+          : null
+        const resultBindingEarly = host.accountBotService.getBindingByBotSync(resultBotEarly)
         const inferredPlatform =
           trackedPlatform ??
-          (exec?.name ? detectChannelMutexPlatform(exec.name, exec.arguments) : null)
+          (exec?.name
+            ? detectChannelMutexPlatform(exec.name, exec.arguments, {
+                boundPlatform: resultBindingEarly?.platform ?? null
+              })
+            : null)
         const inferredSlotKey: ChannelSlotKey | null = (() => {
           if (trackedSlotKey) return trackedSlotKey
           if (!inferredPlatform) return null
