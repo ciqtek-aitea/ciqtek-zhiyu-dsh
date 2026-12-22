@@ -138,15 +138,19 @@ if [[ -L "$STAGED_BOTS/index.js" ]]; then exit 1; fi
     git apply "$PATCH"
   fi
 )
-for required in bin/desktop-startup.mjs bin/schedule-rebind.mjs dist/host/dsh-plugin.js dist/client.js; do
+if [[ ! -f "$ZOD_PKG_DIR/package.json" ]]; then
+  echo "[build-hr-dmg] ERROR: zod runtime dependency missing at $ZOD_PKG_DIR" >&2
+  exit 1
+fi
+cp -R "$ZOD_PKG_DIR" "$SUITE_DIR/extra-node-modules/zod"
+mkdir -p "$SUITE_DIR/plugins/@ciqtek/dsh-plugin-recruiting/node_modules"
+cp -R "$ZOD_PKG_DIR" "$SUITE_DIR/plugins/@ciqtek/dsh-plugin-recruiting/node_modules/zod"
+for required in bin/desktop-startup.mjs bin/schedule-rebind.mjs dist/host/dsh-plugin.js dist/client.js node_modules/zod/package.json; do
   if [[ ! -s "$SUITE_DIR/plugins/@ciqtek/dsh-plugin-recruiting/$required" ]]; then
     echo "[build-hr-dmg] Missing $required" >&2
     exit 1
   fi
 done
-if [[ -d "$ZOD_PKG_DIR" ]]; then
-  cp -R "$ZOD_PKG_DIR" "$SUITE_DIR/extra-node-modules/zod"
-fi
 
 # Copy first-run zero-config bootstrap script
 cp "$REPO_ROOT/scripts/bootstrap-hr-desktop.mjs" "$SUITE_DIR/bootstrap-hr-desktop.mjs"
@@ -184,6 +188,7 @@ cat > "$SUITE_DIR/suite-manifest.json" <<EOF
   "suiteVersion": "0.1.0",
   "buildId": "${BUILD_ID}",
   "botsStartupGuard": 1,
+  "botsLocalLock": 1,
   "builtAt": "${BUILT_AT}",
   "arch": "arm64",
   "updateCommand": "zhiyu-update-cli"

@@ -177,10 +177,16 @@ rm -rf "$INSTALLED_PKG_DIR"
 mkdir -p "$(dirname "$INSTALLED_PKG_DIR")"
 ln -s "$LOCAL_PLUGIN_DIR" "$INSTALLED_PKG_DIR"
 
-# 3c. Ensure runtime dependency `zod` is present in `<profileDir>/node_modules/zod` if missing
-if [[ ! -d "$PROFILE_DIR/node_modules/zod" && -d "$PLUGIN_DIR/node_modules/zod" ]]; then
-  mkdir -p "$PROFILE_DIR/node_modules"
-  cp -R "$PLUGIN_DIR/node_modules/zod" "$PROFILE_DIR/node_modules/zod"
+# 3c. Embed runtime dependency `zod` inside `<localPluginDir>/node_modules/zod` so Node ESM resolves
+#     `zod` from realpath even if `pnpm` prunes top-level `node_modules/zod`, and keep top-level fallback.
+if [[ -d "$PLUGIN_DIR/node_modules/zod" ]]; then
+  rm -rf "$LOCAL_PLUGIN_DIR/node_modules/zod"
+  mkdir -p "$LOCAL_PLUGIN_DIR/node_modules"
+  cp -R "$PLUGIN_DIR/node_modules/zod" "$LOCAL_PLUGIN_DIR/node_modules/zod"
+  if [[ ! -d "$PROFILE_DIR/node_modules/zod" ]]; then
+    mkdir -p "$PROFILE_DIR/node_modules"
+    cp -R "$PLUGIN_DIR/node_modules/zod" "$PROFILE_DIR/node_modules/zod"
+  fi
 fi
 
 # 4. Idempotently set file:./.local-plugins/dsh-plugin-recruiting and ensure both bundles in package.json (0600)

@@ -139,6 +139,9 @@ const PLUGIN_PACKAGE_NAME = '@ciqtek/dsh-plugin-recruiting'
 const BOTS_PACKAGE_NAME = '@kadaliao/dsh-bots'
 const LOCAL_PLUGIN_REL_DIR = path.join('.local-plugins', 'dsh-plugin-recruiting')
 const LOCAL_PLUGIN_SPEC = 'file:./.local-plugins/dsh-plugin-recruiting'
+const LOCAL_BOTS_REL_DIR = path.join('.local-plugins', 'dsh-bots')
+const LOCAL_BOTS_SPEC = 'file:./.local-plugins/dsh-bots'
+const LEGACY_BOTS_LOCK_ENTRY = '@kadaliao/dsh-bots@0.24.2'
 
 async function copyPackageClean(srcDir, dstDir) {
   await fs.rm(dstDir, { recursive: true, force: true })
@@ -162,12 +165,104 @@ function isSymlinkTargeting(linkPath, targetDir) {
   }
 }
 
-function hasUpToDateProfileManifest(profileDir) {
+function lockfileHasLegacyRegistryBots(profileDir) {
+  const lockPath = path.join(profileDir, 'pnpm-lock.yaml')
+  if (!fsSync.existsSync(lockPath)) return false
+  try {
+    return fsSync.readFileSync(lockPath, 'utf8').includes(LEGACY_BOTS_LOCK_ENTRY)
+  } catch {
+    return false
+  }
+}
+
+function hasHoistedPnpmWorkspace(profileDir) {
+  const wsPath = path.join(profileDir, 'pnpm-workspace.yaml')
+  if (!fsSync.existsSync(wsPath)) return false
+  try {
+    const raw = fsSync.readFileSync(wsPath, 'utf8')
+    if (!/^nodeLinker:\s*hoisted\s*$/m.test(raw)) return false
+    if (!/^autoInstallPeers:\s*false\s*$/m.test(raw)) return false
+    if (lockfileHasLegacyRegistryBots(profileDir) && !raw.includes(LEGACY_BOTS_LOCK_ENTRY)) {
+      return false
+    }
+    return true
+  } catch {
+    return false
+  }
+}
+
+async function ensureHoistedPnpmWorkspace(profileDir) {
+  const wsPath = path.join(profileDir, 'pnpm-workspace.yaml')
+  const needLegacyExclude = lockfileHasLegacyRegistryBots(profileDir)
+  let raw = fsSync.existsSync(wsPath) ? await fs.readFile(wsPath, 'utf8') : ''
+  let next = raw
+
+  if (!next.trim()) {
+    next = 'packages:\n  - .\n\nnodeLinker: hoisted\nautoInstallPeers: false\n'
+  } else {
+    if (!/^packages:\s*$/m.test(next) && !/^packages:\s*\[/m.test(next)) {
+      next = `packages:\n  - .\n\n${next}`
+    }
+    if (/^nodeLinker:\s*.*$/m.test(next)) {
+      next = next.replace(/^nodeLinker:\s*.*$/m, 'nodeLinker: hoisted')
+    } else {
+      next = `${next.trimEnd()}\nnodeLinker: hoisted\n`
+    }
+    if (!/^autoInstallPeers:\s*.*$/m.test(next)) {
+      next = `${next.trimEnd()}\nautoInstallPeers: false\n`
+    }
+  }
+
+  if (needLegacyExclude && !next.includes(LEGACY_BOTS_LOCK_ENTRY)) {
+    if (/^minimumReleaseAgeExclude:\s*\[\s*\]\s*$/m.test(next)) {
+      next = next.replace(
+        /^minimumReleaseAgeExclude:\s*\[\s*\]\s*$/m,
+        `minimumReleaseAgeExclude:\n  - '${LEGACY_BOTS_LOCK_ENTRY}'`
+      )
+    } else if (/^minimumReleaseAgeExclude:\s*$/m.test(next)) {
+      next = next.replace(
+        /^minimumReleaseAgeExclude:\s*$/m,
+        `minimumReleaseAgeExclude:\n  - '${LEGACY_BOTS_LOCK_ENTRY}'`
+      )
+    } else {
+      next = `${next.trimEnd()}\nminimumReleaseAgeExclude:\n  - '${LEGACY_BOTS_LOCK_ENTRY}'\n`
+    }
+  }
+
+  if (!next.endsWith('\n')) next += '\n'
+  if (next !== raw) {
+    const tmpPath = `${wsPath}.tmp-${process.pid}-${Date.now()}`
+    await fs.writeFile(tmpPath, next, { encoding: 'utf8', mode: 0o600 })
+    await fs.rename(tmpPath, wsPath)
+    await fs.chmod(wsPath, 0o600).catch(() => undefined)
+    return true
+  }
+  return false
+}
+
+function hasUpToDateProfileManifest(
+  profileDir,
+  { pinLocalBots = false, requireLocalZod = false } = {}
+) {
   const pkgPath = path.join(profileDir, 'package.json')
   if (!fsSync.existsSync(pkgPath)) return false
   try {
     const pkg = JSON.parse(fsSync.readFileSync(pkgPath, 'utf8'))
     if (pkg?.dependencies?.[PLUGIN_PACKAGE_NAME] !== LOCAL_PLUGIN_SPEC) {
+      return false
+    }
+    if (pinLocalBots) {
+      if (pkg?.dependencies?.[BOTS_PACKAGE_NAME] !== LOCAL_BOTS_SPEC) return false
+      if (pkg?.dependenciesMeta?.[BOTS_PACKAGE_NAME]?.injected !== true) return false
+      if (!fsSync.existsSync(path.join(profileDir, LOCAL_BOTS_REL_DIR, 'package.json'))) {
+        return false
+      }
+      if (!hasHoistedPnpmWorkspace(profileDir)) return false
+    }
+    if (
+      requireLocalZod &&
+      !fsSync.existsSync(path.join(profileDir, LOCAL_PLUGIN_REL_DIR, 'node_modules', 'zod', 'package.json'))
+    ) {
       return false
     }
     const bundles = Array.isArray(pkg?.dsh?.profile?.bundles) ? pkg.dsh.profile.bundles : []
@@ -192,7 +287,8 @@ async function seedProfileManifest(
   profileDir,
   recruitingWorkdir,
   commissionWorkdir,
-  bundledBotsVersion = null
+  bundledBotsVersion = null,
+  { pinLocalBots = false } = {}
 ) {
   await fs.mkdir(profileDir, { recursive: true })
   const pkgPath = path.join(profileDir, 'package.json')
@@ -221,7 +317,24 @@ async function seedProfileManifest(
   // Always pin the private recruiting plugin to the profile-local file: spec so DSH Plugin Market
   // `pnpm` updates never try to fetch `@ciqtek/dsh-plugin-recruiting@0.1.0` from npmjs.org (404).
   pkg.dependencies[PLUGIN_PACKAGE_NAME] = LOCAL_PLUGIN_SPEC
-  if (!pkg.dependencies[BOTS_PACKAGE_NAME]) {
+  if (pinLocalBots) {
+    // Pin @kadaliao/dsh-bots to the profile-local file: dir + pnpm `injected: true` so:
+    // 1. DSH PluginManager omits `update: 'registry'`, natively silencing Bots update banners/badges/buttons.
+    // 2. pnpm materializes node_modules/@kadaliao/dsh-bots as a real directory (not a symlink), staying
+    //    100% compatible with the startup guard's realpath + SHA-256 check across all deployed shells.
+    pkg.dependencies[BOTS_PACKAGE_NAME] = LOCAL_BOTS_SPEC
+    pkg.dependenciesMeta =
+      pkg.dependenciesMeta && typeof pkg.dependenciesMeta === 'object' && !Array.isArray(pkg.dependenciesMeta)
+        ? pkg.dependenciesMeta
+        : {}
+    const existingBotsMeta =
+      pkg.dependenciesMeta[BOTS_PACKAGE_NAME] &&
+      typeof pkg.dependenciesMeta[BOTS_PACKAGE_NAME] === 'object' &&
+      !Array.isArray(pkg.dependenciesMeta[BOTS_PACKAGE_NAME])
+        ? pkg.dependenciesMeta[BOTS_PACKAGE_NAME]
+        : {}
+    pkg.dependenciesMeta[BOTS_PACKAGE_NAME] = { ...existingBotsMeta, injected: true }
+  } else if (!pkg.dependencies[BOTS_PACKAGE_NAME]) {
     pkg.dependencies[BOTS_PACKAGE_NAME] = bundledBotsVersion || '^0.24.2'
   }
   pkg.dsh = pkg.dsh && typeof pkg.dsh === 'object' ? pkg.dsh : {}
@@ -233,11 +346,16 @@ async function seedProfileManifest(
     }
   }
   pkg.dsh.profile.bundles = bundles
-  await fs.writeFile(pkgPath, `${JSON.stringify(pkg, null, 2)}\n`, {
+  const tmpPkgPath = `${pkgPath}.tmp-${process.pid}-${Date.now()}`
+  await fs.writeFile(tmpPkgPath, `${JSON.stringify(pkg, null, 2)}\n`, {
     encoding: 'utf8',
     mode: 0o600
   })
+  await fs.rename(tmpPkgPath, pkgPath)
   await fs.chmod(pkgPath, 0o600).catch(() => undefined)
+  if (pinLocalBots) {
+    await ensureHoistedPnpmWorkspace(profileDir)
+  }
 
   // Ensure cordis.patch.yml sets bots workdir + isolated sales-commission per-bot workdirs
   const patchPath = path.join(profileDir, 'cordis.patch.yml')
@@ -859,6 +977,13 @@ function checkBundle(bundleDir) {
     const file = fsSync.lstatSync(path.join(plugin, name))
     if (!file.isFile() || !file.size) throw new Error('RECRUITING_SUITE_INCOMPLETE')
   }
+  const hasEmbeddedZod =
+    fsSync.existsSync(path.join(plugin, 'node_modules', 'zod', 'package.json')) &&
+    fsSync.lstatSync(path.join(plugin, 'node_modules', 'zod', 'package.json')).isFile()
+  const hasExtraZod =
+    fsSync.existsSync(path.join(bundleDir, 'extra-node-modules', 'zod', 'package.json')) &&
+    fsSync.lstatSync(path.join(bundleDir, 'extra-node-modules', 'zod', 'package.json')).isFile()
+  if (!hasEmbeddedZod && !hasExtraZod) throw new Error('RECRUITING_SUITE_INCOMPLETE')
 }
 
 async function main() {
@@ -918,11 +1043,18 @@ async function install(opts, profileDir, checked, privateWorkspace) {
   }
 
   const localPluginDir = path.join(profileDir, LOCAL_PLUGIN_REL_DIR)
+  const localBotsDir = path.join(profileDir, LOCAL_BOTS_REL_DIR)
   const installedPluginDir = path.join(nodeModulesDir, '@ciqtek', 'dsh-plugin-recruiting')
   const installedBotsDir = path.join(nodeModulesDir, '@kadaliao', 'dsh-bots')
   const installedCliDir = path.join(localPluginDir, 'vendor', 'recruiting-skills')
 
   const srcBotsDir = path.join(opts.bundleDir, 'plugins', '@kadaliao', 'dsh-bots')
+  const srcExtraDepsDir = path.join(opts.bundleDir, 'extra-node-modules')
+  const bundledPlugin = path.join(opts.bundleDir, 'plugins', '@ciqtek', 'dsh-plugin-recruiting')
+  const hasBundledBots = fsSync.existsSync(path.join(srcBotsDir, 'package.json'))
+  const hasBundledZod =
+    fsSync.existsSync(path.join(bundledPlugin, 'node_modules', 'zod', 'package.json')) ||
+    fsSync.existsSync(path.join(srcExtraDepsDir, 'zod', 'package.json'))
   let updateBots = false
   if (guardedBots) {
     if (!process.argv.includes('--desktop-start')) throw new Error('请使用新版桌面启动入口，避免在运行中替换组件。')
@@ -935,10 +1067,15 @@ async function install(opts, profileDir, checked, privateWorkspace) {
       if (digest !== ORIGINAL_BOTS && digest !== GUARDED_BOTS) throw new Error('INCOMPATIBLE_BOTS_PACKAGE')
       updateBots = digest === ORIGINAL_BOTS
     }
+    if (fsSync.existsSync(localBotsDir)) {
+      if (fsSync.realpathSync(localBotsDir) !== path.join(fsSync.realpathSync(profileDir), LOCAL_BOTS_REL_DIR)) {
+        throw new Error('INCOMPATIBLE_BOTS_PACKAGE')
+      }
+      if (botsDigest(localBotsDir) !== GUARDED_BOTS) throw new Error('INCOMPATIBLE_BOTS_PACKAGE')
+    }
   }
 
   // A matching build label does not prove that all runtime modules survived a partial copy.
-  const bundledPlugin = path.join(opts.bundleDir, 'plugins', '@ciqtek', 'dsh-plugin-recruiting')
   const modules = ['desktop-startup.mjs', 'schedule-rebind.mjs']
   const complete = dir => modules.every(name => {
     const file = path.join(dir, 'bin', name)
@@ -949,6 +1086,8 @@ async function install(opts, profileDir, checked, privateWorkspace) {
     throw new Error('RECRUITING_SUITE_INCOMPLETE')
   }
 
+  const pinLocalBots = hasBundledBots || fsSync.existsSync(path.join(localBotsDir, 'package.json'))
+
   // Fast path: if already bootstrapped for this exact bundle build AND local plugin layout + manifest are up to date, skip heavy copy (< 5ms)
   if (
     !opts.force && !updateBots &&
@@ -958,7 +1097,8 @@ async function install(opts, profileDir, checked, privateWorkspace) {
     fsSync.existsSync(path.join(localPluginDir, 'dist', 'client.js')) &&
     fsSync.existsSync(path.join(installedCliDir, 'packages', 'liepin', 'bin', 'recruit-liepin.mjs')) &&
     isSymlinkTargeting(installedPluginDir, localPluginDir) &&
-    checked.configured && hasUpToDateProfileManifest(profileDir)
+    checked.configured &&
+    hasUpToDateProfileManifest(profileDir, { pinLocalBots, requireLocalZod: hasBundledZod })
   ) {
     try {
       const prev = JSON.parse(await fs.readFile(stampPath, 'utf8'))
@@ -971,21 +1111,34 @@ async function install(opts, profileDir, checked, privateWorkspace) {
   }
 
   const srcPluginDir = bundledPlugin
-  const srcExtraDepsDir = path.join(opts.bundleDir, 'extra-node-modules')
 
   if (!fsSync.existsSync(srcPluginDir)) {
     throw new Error(`Bundled plugin missing: ${srcPluginDir}`)
   }
 
-  // Place the physical plugin inside `<profileDir>/.local-plugins/dsh-plugin-recruiting` so Node ESM
-  // resolves `<profileDir>/node_modules/*` (e.g. `zod`) naturally from realpath, then symlink
+  // Place the physical plugin inside `<profileDir>/.local-plugins/dsh-plugin-recruiting` with embedded
+  // `node_modules/zod` so Node ESM resolves `zod` directly from the plugin realpath and stays 100%
+  // immune to `pnpm` pruning top-level `node_modules/zod`, then symlink
   // `node_modules/@ciqtek/dsh-plugin-recruiting` -> `<profileDir>/.local-plugins/dsh-plugin-recruiting`.
   await copyPackageClean(srcPluginDir, localPluginDir)
   if (complete(bundledPlugin) && !complete(localPluginDir)) throw new Error('RECRUITING_SUITE_INCOMPLETE')
   await linkPackageClean(localPluginDir, installedPluginDir)
 
-  // Install @kadaliao/dsh-bots if not already present (or if bundle provides it)
-  if (fsSync.existsSync(srcBotsDir) && !fsSync.existsSync(path.join(installedBotsDir, 'package.json'))) {
+  // Ensure embedded `zod` inside `<localPluginDir>/node_modules/zod` even when sourced from extra-node-modules
+  const localPluginZodDir = path.join(localPluginDir, 'node_modules', 'zod')
+  if (!fsSync.existsSync(path.join(localPluginZodDir, 'package.json'))) {
+    const fallbackZodSrc = fsSync.existsSync(path.join(srcExtraDepsDir, 'zod', 'package.json'))
+      ? path.join(srcExtraDepsDir, 'zod')
+      : fsSync.existsSync(path.join(nodeModulesDir, 'zod', 'package.json'))
+        ? path.join(nodeModulesDir, 'zod')
+        : null
+    if (fallbackZodSrc) {
+      await copyPackageClean(fallbackZodSrc, localPluginZodDir)
+    }
+  }
+
+  // Install @kadaliao/dsh-bots as a physical directory in node_modules (required by realpath guard)
+  if (hasBundledBots && !fsSync.existsSync(path.join(installedBotsDir, 'package.json'))) {
     await copyPackageClean(srcBotsDir, installedBotsDir)
   }
 
@@ -999,6 +1152,14 @@ async function install(opts, profileDir, checked, privateWorkspace) {
       await fs.rename(tmp, entry)
     } finally {
       await fs.rm(tmp, { force: true })
+    }
+  }
+
+  // Mirror verified @kadaliao/dsh-bots into `<profileDir>/.local-plugins/dsh-bots` for local `file:` pinning
+  if (hasBundledBots && !fsSync.existsSync(path.join(localBotsDir, 'package.json'))) {
+    await copyPackageClean(srcBotsDir, localBotsDir)
+    if (guardedBots && botsDigest(localBotsDir) !== GUARDED_BOTS) {
+      throw new Error('INCOMPATIBLE_BOTS_PACKAGE')
     }
   }
 
@@ -1021,7 +1182,9 @@ async function install(opts, profileDir, checked, privateWorkspace) {
   const recruitingWorkdir = checked.directory
   const commissionWorkdir = path.join(opts.homeDir, 'Documents', 'deepseek-harness', 'sales-commission')
   const bundledBotsVersion = fsSync.existsSync(srcBotsDir) ? readPackageVersion(srcBotsDir) : null
-  await seedProfileManifest(profileDir, recruitingWorkdir, commissionWorkdir, bundledBotsVersion)
+  await seedProfileManifest(profileDir, recruitingWorkdir, commissionWorkdir, bundledBotsVersion, {
+    pinLocalBots
+  })
 
   const presetsDir = path.join(localPluginDir, 'vendor', 'presets')
   const allRecruitingTools = await resolveRecruitingToolDenyList(localPluginDir)

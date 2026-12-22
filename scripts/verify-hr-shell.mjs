@@ -29,6 +29,26 @@ if (fs.existsSync(suite)) {
       verifySignature(file)
     }
   }
+  const manifestPath = path.join(suite, 'suite-manifest.json')
+  if (fs.existsSync(manifestPath)) {
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'))
+    if (manifest.botsStartupGuard === 1) {
+      const botsDir = path.join(suite, 'plugins', '@kadaliao', 'dsh-bots')
+      const botsPkg = JSON.parse(fs.readFileSync(path.join(botsDir, 'package.json'), 'utf8'))
+      const botsIndex = path.join(botsDir, 'index.js')
+      const GUARDED_BOTS = 'ef17e7814f1bc02d922847cea1b15e06e526d6ed8b58873a0704e6e16865131f'
+      if (botsPkg.version !== '0.24.2' || !fs.lstatSync(botsIndex).isFile() ||
+          createHash('sha256').update(fs.readFileSync(botsIndex)).digest('hex') !== GUARDED_BOTS) {
+        throw Error('Bundled @kadaliao/dsh-bots failed 0.24.2 guarded digest check')
+      }
+    }
+    if (manifest.botsLocalLock === 1) {
+      const embeddedZod = path.join(suite, 'plugins', '@ciqtek', 'dsh-plugin-recruiting', 'node_modules', 'zod', 'package.json')
+      if (!fs.existsSync(embeddedZod) || !fs.lstatSync(embeddedZod).isFile()) {
+        throw Error('Bundled recruiting plugin is missing embedded node_modules/zod')
+      }
+    }
+  }
 }
 
 const locked = JSON.parse(fs.readFileSync(new URL('../patches/UPSTREAM_REF.json', import.meta.url)))
