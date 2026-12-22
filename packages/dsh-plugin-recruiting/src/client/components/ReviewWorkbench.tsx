@@ -79,8 +79,10 @@ import {
   QUICK_CALIBRATION_REASONS,
   calibrationStatusLabel,
   computeCalibrationMetrics,
+  extractComparableRealJobId,
   humanVerdictLabel,
   isCandidateJobTitleTrusted,
+  isComparableRealJobIdConflict,
   isSinglePlatformId,
   resolveCalibrationNoteOrigin,
   scopeJobZhiyuConversionSummary
@@ -1506,6 +1508,7 @@ export function ReviewWorkbench({
     filterExplicitAccountId ??
     null
   const normFocusJob = focusJobTitle?.trim().replace(/\s+/g, ' ').toLowerCase() ?? ''
+  const focusRealJobId = extractComparableRealJobId(activeCandidate?.jobKey, null)
   const scopedForCalibration = normFocusJob
     ? allUniqueCandidates.filter((c) => {
         if (!isCandidateJobTitleTrusted(c)) return false
@@ -1520,50 +1523,79 @@ export function ReviewWorkbench({
         ) {
           return false
         }
+        if (
+          focusRealJobId &&
+          c.jobKey &&
+          isComparableRealJobIdConflict({
+            targetRealJobId: focusRealJobId,
+            targetPlatform: focusPlatform,
+            sampleJobKey: c.jobKey,
+            samplePlatform: c.platform ?? null
+          })
+        ) {
+          return false
+        }
         return true
       })
     : allUniqueCandidates
   const calMetrics = computeCalibrationMetrics(scopedForCalibration)
 
-  // Item #573 P0-2: Strict account-preserving target matching!
-  // Priority: (1) exact saved prompt for (focusPlatform, focusAccountId) -> (2) exact live/available option for (focusPlatform, focusAccountId) ->
-  // (3) NEVER hijack to another account's saved prompt; unified `all:title:...` only when NOT explicitly filtered to a single account.
+  // Item #573 P0-2 & R4 P0-2: Strict account- AND real-jobId-preserving target matching!
+  // Priority when real platform jobId (e.g. BK2) is known:
+  // (1) exact (platform, accountId, realJobId) saved prompt ->
+  // (2) exact (platform, accountId, realJobId) live/available option ->
+  // (3) independent draft for (platform, accountId, realJobId) — NEVER fall back to same-account different real ID (BK3) or another account!
   const hasExplicitAccountFilter = Boolean(filterExplicitAccountId || parsedSelectedJob?.accountId)
   const focusNormAcc = focusAccountId ? normalizeAccountId(focusAccountId) : null
   const exactAccountSavedPrompt =
     normFocusJob && focusPlatform && focusNormAcc
-      ? (jobPromptItems.find(
-          (p) =>
-            p.platform === focusPlatform &&
-            normalizeAccountId(p.accountId) === focusNormAcc &&
-            p.jobTitle.trim().replace(/\s+/g, ' ').toLowerCase() === normFocusJob &&
-            (!activeCandidate?.jobKey || p.jobKey === activeCandidate.jobKey)
-        ) ??
-        jobPromptItems.find(
-          (p) =>
-            p.platform === focusPlatform &&
-            normalizeAccountId(p.accountId) === focusNormAcc &&
-            p.jobTitle.trim().replace(/\s+/g, ' ').toLowerCase() === normFocusJob
-        ))
+      ? focusRealJobId
+        ? jobPromptItems.find(
+            (p) =>
+              p.platform === focusPlatform &&
+              normalizeAccountId(p.accountId) === focusNormAcc &&
+              p.jobTitle.trim().replace(/\s+/g, ' ').toLowerCase() === normFocusJob &&
+              (p.jobKey === activeCandidate?.jobKey ||
+                extractComparableRealJobId(p.jobKey, p.jobId) === focusRealJobId)
+          )
+        : (() => {
+            const titleAccPrompts = jobPromptItems.filter(
+              (p) =>
+                p.platform === focusPlatform &&
+                normalizeAccountId(p.accountId) === focusNormAcc &&
+                p.jobTitle.trim().replace(/\s+/g, ' ').toLowerCase() === normFocusJob
+            )
+            return titleAccPrompts.length === 1 ? titleAccPrompts[0] : undefined
+          })()
       : undefined
   const exactAccountAvailableJob =
     !exactAccountSavedPrompt && normFocusJob && focusPlatform && focusNormAcc
-      ? (availableJobs.find(
-          (opt) =>
-            opt.platform === focusPlatform &&
-            normalizeAccountId(opt.accountId) === focusNormAcc &&
-            opt.jobTitle.trim().replace(/\s+/g, ' ').toLowerCase() === normFocusJob &&
-            (!activeCandidate?.jobKey || opt.jobKey === activeCandidate.jobKey)
-        ) ??
-        availableJobs.find(
-          (opt) =>
-            opt.platform === focusPlatform &&
-            normalizeAccountId(opt.accountId) === focusNormAcc &&
-            opt.jobTitle.trim().replace(/\s+/g, ' ').toLowerCase() === normFocusJob
-        ))
+      ? focusRealJobId
+        ? availableJobs.find(
+            (opt) =>
+              opt.platform === focusPlatform &&
+              normalizeAccountId(opt.accountId) === focusNormAcc &&
+              opt.jobTitle.trim().replace(/\s+/g, ' ').toLowerCase() === normFocusJob &&
+              (opt.jobKey === activeCandidate?.jobKey ||
+                extractComparableRealJobId(opt.jobKey, opt.jobId) === focusRealJobId)
+          )
+        : (() => {
+            const titleAccOpts = availableJobs.filter(
+              (opt) =>
+                opt.platform === focusPlatform &&
+                normalizeAccountId(opt.accountId) === focusNormAcc &&
+                opt.jobTitle.trim().replace(/\s+/g, ' ').toLowerCase() === normFocusJob
+            )
+            return titleAccOpts.length === 1 ? titleAccOpts[0] : undefined
+          })()
       : undefined
+  const hasExplicitScopedRealId = Boolean(focusRealJobId && focusPlatform && focusNormAcc)
   const unifiedAllPrompt =
-    normFocusJob && !hasExplicitAccountFilter && !exactAccountSavedPrompt && !exactAccountAvailableJob
+    normFocusJob &&
+    !hasExplicitAccountFilter &&
+    !hasExplicitScopedRealId &&
+    !exactAccountSavedPrompt &&
+    !exactAccountAvailableJob
       ? jobPromptItems.find(
           (p) =>
             p.platform === 'all' &&
@@ -1573,6 +1605,7 @@ export function ReviewWorkbench({
   const compatibleLegacyPrompt =
     normFocusJob &&
     !hasExplicitAccountFilter &&
+    !hasExplicitScopedRealId &&
     !exactAccountSavedPrompt &&
     !exactAccountAvailableJob &&
     !unifiedAllPrompt
@@ -1580,16 +1613,21 @@ export function ReviewWorkbench({
           (p) =>
             p.jobTitle.trim().replace(/\s+/g, ' ').toLowerCase() === normFocusJob &&
             (!focusPlatform || p.platform === 'all' || p.platform === focusPlatform) &&
-            (!focusNormAcc || p.platform === 'all' || normalizeAccountId(p.accountId) === focusNormAcc)
+            (!focusNormAcc || p.platform === 'all' || normalizeAccountId(p.accountId) === focusNormAcc) &&
+            (!focusRealJobId ||
+              !extractComparableRealJobId(p.jobKey, p.jobId) ||
+              extractComparableRealJobId(p.jobKey, p.jobId) === focusRealJobId)
         )
       : undefined
   const matchedPromptRecord =
     (normFocusJob
       ? (exactAccountSavedPrompt ??
-        (exactAccountAvailableJob ? null : (unifiedAllPrompt ?? compatibleLegacyPrompt ?? null)))
+        (exactAccountAvailableJob || hasExplicitScopedRealId
+          ? null
+          : (unifiedAllPrompt ?? compatibleLegacyPrompt ?? null)))
       : (jobPromptItems.find((p) => p.platform === 'all') ?? jobPromptItems[0])) ?? null
 
-  // Item #573 P0-2 & P0-4: Canonical structured target identity shared across ALL review-workbench entries
+  // Item #573 P0-2 & P0-4 & R4 P0-2: Canonical structured target identity shared across ALL review-workbench entries
   const isUnifiedMatchedPrompt = Boolean(matchedPromptRecord && matchedPromptRecord.platform === 'all')
   const focusTargetRef: CalibrationTargetRef = exactAccountSavedPrompt
     ? {
@@ -1603,10 +1641,9 @@ export function ReviewWorkbench({
           jobTitle: focusJobTitle,
           jobKey: exactAccountAvailableJob.jobKey,
           platform: exactAccountAvailableJob.platform,
-          accountId: exactAccountAvailableJob.accountId ?? focusAccountId,
-          entryKey: `${exactAccountAvailableJob.platform}@${normalizeAccountId(exactAccountAvailableJob.accountId ?? focusAccountId)}::${normFocusJob}`
+          accountId: exactAccountAvailableJob.accountId ?? focusAccountId
         }
-      : isUnifiedMatchedPrompt && !hasExplicitAccountFilter
+      : isUnifiedMatchedPrompt && !hasExplicitAccountFilter && !hasExplicitScopedRealId
         ? {
             jobTitle: focusJobTitle,
             jobKey: matchedPromptRecord!.jobKey,
@@ -1623,7 +1660,11 @@ export function ReviewWorkbench({
                 matchedPromptRecord.platform === focusPlatform) &&
               (!focusNormAcc ||
                 matchedPromptRecord.platform === 'all' ||
-                normalizeAccountId(matchedPromptRecord.accountId) === focusNormAcc)
+                normalizeAccountId(matchedPromptRecord.accountId) === focusNormAcc) &&
+              (!focusRealJobId ||
+                !extractComparableRealJobId(matchedPromptRecord.jobKey, matchedPromptRecord.jobId) ||
+                extractComparableRealJobId(matchedPromptRecord.jobKey, matchedPromptRecord.jobId) ===
+                  focusRealJobId)
                 ? matchedPromptRecord.jobKey
                 : null) ??
               activeCandidate?.jobKey ??

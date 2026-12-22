@@ -587,23 +587,84 @@ export type AccountlessSinglePlatformAmbiguityResult =
   | { ambiguous: false }
   | {
       ambiguous: true
-      reason: 'multiple_accounts' | 'mixed_attributed_and_unattributed'
+      reason:
+        | 'multiple_accounts'
+        | 'mixed_attributed_and_unattributed'
+        | 'multiple_platforms'
+        | 'mixed_platform_attributed_and_unattributed'
+        | 'missing_platform_for_real_job_id'
+        | 'missing_account_for_real_job_id'
       message: string
     }
 
 /**
- * Shared fail-closed multi-account ambiguity check for legacy single-platform keys without explicit account lock
- * (e.g. `boss:BK1` or `zhilian:CC...`).
- * First recovers missing `accountId` from sample's own `jobKey` (`platform@acc:id`) when available;
- * rejects both multiple distinct accounts AND mixed explicit-account + unattributable-account batches.
+ * Shared fail-closed single-platform & single-account consistency check for:
+ * 1) Legacy single-platform keys without explicit account lock (e.g. `boss:BK1` or `zhilian:CC...`), AND
+ * 2) Raw real platform job IDs (`BK1`) even when target `platform` is `'all'` or omitted (Item #573 R4 P0-5).
+ * First recovers missing `platform` / `accountId` from sample's own `jobKey` (`platform@acc:id`) when available;
+ * rejects cross-platform mixes, cross-account mixes, and mixed attributed + unattributed batches.
+ * Genuine unified `all:title:...` targets (`platform === null && comparableRealJobId === null`) remain allowed to merge cross-platform samples.
  */
 export function checkAccountlessSinglePlatformAmbiguity(
-  samples: readonly { accountId?: string | null; jobKey?: string | null }[],
-  scope: { platform: PlatformId | null; accountId: string | null }
+  samples: readonly {
+    platform?: PlatformId | null
+    accountId?: string | null
+    jobKey?: string | null
+  }[],
+  scope: {
+    platform: PlatformId | null
+    accountId: string | null
+    comparableRealJobId?: string | null
+  }
 ): AccountlessSinglePlatformAmbiguityResult {
-  if (!scope.platform || scope.accountId) {
+  const hasRealJobIdWithoutPlatform = Boolean(!scope.platform && scope.comparableRealJobId)
+  if (!scope.platform && !hasRealJobIdWithoutPlatform) {
     return { ambiguous: false }
   }
+
+  // Raw real platform job ID without explicit target platform (e.g. `{ jobKey: 'BK1', platform: 'all' }`):
+  // MUST resolve all samples to ONE single concrete platform AND ONE single concrete account!
+  if (hasRealJobIdWithoutPlatform && samples.length > 0) {
+    const seenPlatforms = new Set<PlatformId>()
+    let hasUnattributedPlatform = false
+    for (const s of samples) {
+      const recoveredPlatform = s.platform ?? parseCalibrationJobKey(s.jobKey)?.platform ?? null
+      if (recoveredPlatform) {
+        seenPlatforms.add(recoveredPlatform)
+        if (seenPlatforms.size > 1) {
+          return {
+            ambiguous: true,
+            reason: 'multiple_platforms',
+            message:
+              '检测到带有真实职位 ID 的校准目标同时混入多个平台的反哺样本，无法确认是否属于同一平台，请先选择单一平台后重试。'
+          }
+        }
+      } else {
+        hasUnattributedPlatform = true
+      }
+    }
+    if (seenPlatforms.size >= 1 && hasUnattributedPlatform) {
+      return {
+        ambiguous: true,
+        reason: 'mixed_platform_attributed_and_unattributed',
+        message:
+          '检测到带有真实职位 ID 的校准目标同时混入明确平台与缺少平台归属的反哺样本，无法确认是否属于同一平台，已拦截。'
+      }
+    }
+    if (seenPlatforms.size === 0) {
+      return {
+        ambiguous: true,
+        reason: 'missing_platform_for_real_job_id',
+        message:
+          '检测到带有真实职位 ID 的校准目标缺少明确平台归属，无法确认样本来源，请先指定单一平台后重试。'
+      }
+    }
+  }
+
+  if (scope.accountId) {
+    return { ambiguous: false }
+  }
+
   const seenAccounts = new Set<string>()
   let hasUnattributed = false
   for (const s of samples) {
@@ -616,8 +677,9 @@ export function checkAccountlessSinglePlatformAmbiguity(
         return {
           ambiguous: true,
           reason: 'multiple_accounts',
-          message:
-            '检测到单平台旧画像同时混入多个账号的反哺样本，请先在左侧筛选单一账号后重新生成 Diff。'
+          message: hasRealJobIdWithoutPlatform
+            ? '检测到带有真实职位 ID 的校准目标同时混入多个账号的反哺样本，请先在左侧筛选单一账号后重新生成 Diff。'
+            : '检测到单平台旧画像同时混入多个账号的反哺样本，请先在左侧筛选单一账号后重新生成 Diff。'
         }
       }
     } else {
@@ -628,8 +690,17 @@ export function checkAccountlessSinglePlatformAmbiguity(
     return {
       ambiguous: true,
       reason: 'mixed_attributed_and_unattributed',
+      message: hasRealJobIdWithoutPlatform
+        ? '检测到带有真实职位 ID 的校准目标同时混入明确账号与缺少账号归属的反哺样本，无法确认是否属于同一账号，已拦截。'
+        : '检测到单平台旧画像同时混入明确账号与缺少账号归属的反哺样本，无法确认是否属于同一账号，请先在左侧筛选单一账号后重新生成 Diff。'
+    }
+  }
+  if (hasRealJobIdWithoutPlatform && samples.length > 0 && seenAccounts.size === 0) {
+    return {
+      ambiguous: true,
+      reason: 'missing_account_for_real_job_id',
       message:
-        '检测到单平台旧画像同时混入明确账号与缺少账号归属的反哺样本，无法确认是否属于同一账号，请先在左侧筛选单一账号后重新生成 Diff。'
+        '检测到带有真实职位 ID 的校准目标缺少明确账号归属，无法确认样本属于单一账号，请先指定具体账号后重试。'
     }
   }
   return { ambiguous: false }

@@ -1,4 +1,11 @@
 import type { CandidatePushState, PlatformId, PushTransaction } from './types.js'
+import {
+  isComparableRealJobIdConflict,
+  normalizeAccountScopeId,
+  normalizeCalibrationTitle,
+  normalizeOptionalAccountId,
+  parseCalibrationJobKey
+} from './calibration-scope.js'
 
 export function isValidIsoTimestamp(ts: string | null | undefined): ts is string {
   if (typeof ts !== 'string') return false
@@ -58,6 +65,8 @@ export function scorePushStateMetadata(state: CandidatePushState): number {
   return (
     (state.batchId ? 8 : 0) +
     (state.requestId ? 4 : 0) +
+    (state.pushedJobTitle?.trim() ? 2 : 0) +
+    (state.pushedJobKey?.trim() ? 1 : 0) +
     (isValidIsoTimestamp(state.pushedAt) ? 2 : 0) +
     (state.pushMode ? 2 : 0) +
     (state.reconciledAt || state.autoPushedAt || state.autoPushAttemptedAt ? 1 : 0)
@@ -66,8 +75,9 @@ export function scorePushStateMetadata(state: CandidatePushState): number {
 
 /**
  * Merges two same-rank `CandidatePushState` values without losing `pushedAt`,
- * `autoPushedAt`, `reconciledAt`, `batchId`, `requestId`, `pushMode`, or `fileSourceKind`.
- * Never overwrites an existing genuine `pushedAt` with a newer timestamp or null.
+ * `autoPushedAt`, `reconciledAt`, `batchId`, `requestId`, `pushMode`, `fileSourceKind`,
+ * or original push-time job attribution (`pushedJobTitle`/`pushedJobKey`/`pushedAccountId`/`pushedRoundId`/`pushedOrderNo`).
+ * Never overwrites an existing genuine `pushedAt` or original push-time job attribution with a newer job switch or null.
  */
 export function mergeSameRankPushStates(
   current: CandidatePushState,
@@ -87,6 +97,57 @@ export function mergeSameRankPushStates(
       : preferred.reconciledAt !== undefined
         ? preferred.reconciledAt
         : fallback.reconciledAt
+
+  // Preserve original push-time job attribution whenever the same batchId is merged (never overwrite with newer job)
+  const sameBatch = Boolean(
+    current.batchId?.trim() &&
+      incoming.batchId?.trim() &&
+      current.batchId.trim() === incoming.batchId.trim()
+  )
+  const pickPushAttr = (
+    curVal: string | null | undefined,
+    incVal: string | null | undefined,
+    prefVal: string | null | undefined,
+    fallVal: string | null | undefined
+  ): string | null | undefined => {
+    if (sameBatch) {
+      if (curVal?.trim()) return curVal.trim()
+      if (incVal?.trim()) return incVal.trim()
+    }
+    if (prefVal?.trim()) return prefVal.trim()
+    if (fallVal?.trim()) return fallVal.trim()
+    return prefVal !== undefined ? prefVal : fallVal
+  }
+  const mergedPushedJobTitle = pickPushAttr(
+    current.pushedJobTitle,
+    incoming.pushedJobTitle,
+    preferred.pushedJobTitle,
+    fallback.pushedJobTitle
+  )
+  const mergedPushedJobKey = pickPushAttr(
+    current.pushedJobKey,
+    incoming.pushedJobKey,
+    preferred.pushedJobKey,
+    fallback.pushedJobKey
+  )
+  const mergedPushedAccountId = pickPushAttr(
+    current.pushedAccountId,
+    incoming.pushedAccountId,
+    preferred.pushedAccountId,
+    fallback.pushedAccountId
+  )
+  const mergedPushedRoundId = pickPushAttr(
+    current.pushedRoundId,
+    incoming.pushedRoundId,
+    preferred.pushedRoundId,
+    fallback.pushedRoundId
+  )
+  const mergedPushedOrderNo = pickPushAttr(
+    current.pushedOrderNo,
+    incoming.pushedOrderNo,
+    preferred.pushedOrderNo,
+    fallback.pushedOrderNo
+  )
 
   const merged: CandidatePushState = {
     ...preferred,
@@ -117,9 +178,138 @@ export function mergeSameRankPushStates(
       ? { autoPushAttemptedAt: preferred.autoPushAttemptedAt }
       : fallback.autoPushAttemptedAt !== undefined
         ? { autoPushAttemptedAt: fallback.autoPushAttemptedAt }
-        : {})
+        : {}),
+    ...(mergedPushedJobTitle !== undefined ? { pushedJobTitle: mergedPushedJobTitle } : {}),
+    ...(mergedPushedJobKey !== undefined ? { pushedJobKey: mergedPushedJobKey } : {}),
+    ...(mergedPushedAccountId !== undefined ? { pushedAccountId: mergedPushedAccountId } : {}),
+    ...(mergedPushedRoundId !== undefined ? { pushedRoundId: mergedPushedRoundId } : {}),
+    ...(mergedPushedOrderNo !== undefined ? { pushedOrderNo: mergedPushedOrderNo } : {})
   }
   return merged
+}
+
+/**
+ * Stamps original push-time job attribution onto a non-`not_pushed` `CandidatePushState`
+ * ONLY for fields that are currently absent. Never overwrites existing push-time attribution
+ * when a candidate later switches to a new job.
+ */
+export function stampPushStateJobAttribution(
+  state: CandidatePushState,
+  ctx: {
+    jobKey?: string | null
+    jobTitle?: string | null
+    accountId?: string | null
+    roundId?: string | null
+    orderNo?: string | null
+  }
+): CandidatePushState {
+  if (state.status === 'not_pushed') {
+    return { ...state }
+  }
+  const existingTitle = state.pushedJobTitle?.trim() || null
+  const existingKey = state.pushedJobKey?.trim() || null
+  const existingAccount = normalizeOptionalAccountId(state.pushedAccountId)
+  const existingRound = state.pushedRoundId?.trim() || null
+  const existingOrderNo = state.pushedOrderNo?.trim() || null
+
+  const incomingTitle = ctx.jobTitle?.trim() || null
+  const incomingKey = ctx.jobKey?.trim() || null
+  const incomingAccount = normalizeOptionalAccountId(ctx.accountId)
+  const incomingRound = ctx.roundId?.trim() || null
+  const incomingOrderNo = ctx.orderNo?.trim() || null
+
+  const resolvedTitle = existingTitle ?? incomingTitle
+  const titlesCompatibleForKey =
+    !existingTitle ||
+    !incomingTitle ||
+    normalizeCalibrationTitle(existingTitle) === normalizeCalibrationTitle(incomingTitle)
+  const resolvedKey = existingKey ?? (titlesCompatibleForKey ? incomingKey : null)
+  const resolvedAccount = existingAccount ?? incomingAccount
+  const resolvedRound = existingRound ?? incomingRound
+  const resolvedOrderNo = existingOrderNo ?? incomingOrderNo
+
+  return {
+    ...state,
+    ...(resolvedTitle ? { pushedJobTitle: resolvedTitle } : {}),
+    ...(resolvedKey ? { pushedJobKey: resolvedKey } : {}),
+    ...(resolvedAccount ? { pushedAccountId: resolvedAccount } : {}),
+    ...(resolvedRound ? { pushedRoundId: resolvedRound } : {}),
+    ...(resolvedOrderNo ? { pushedOrderNo: resolvedOrderNo } : {})
+  }
+}
+
+/**
+ * Verifies whether a candidate's pushState can be attributed to a specific job context
+ * (used across TalentPoolStore, CaptureBatchStore, ZhiyuFeedbackSyncService, and local overview metrics).
+ * Prevents a historical push on Job B from leaking onto a newly evaluated Job A after a same-account job switch.
+ */
+export function isPushStateCompatibleWithJob(
+  state: CandidatePushState | null | undefined,
+  target: {
+    platform?: PlatformId | null
+    accountId?: string | null
+    jobTitle?: string | null
+    jobKey?: string | null
+    roundId?: string | null
+    evaluatedJobTitles?: readonly string[] | null
+  }
+): boolean {
+  if (!state || state.status === 'not_pushed') {
+    return true
+  }
+  const pAcc = normalizeOptionalAccountId(state.pushedAccountId)
+  const tAcc = normalizeOptionalAccountId(target.accountId)
+  if (pAcc && tAcc && normalizeAccountScopeId(pAcc) !== normalizeAccountScopeId(tAcc)) {
+    return false
+  }
+
+  const pTitle = normalizeCalibrationTitle(state.pushedJobTitle)
+  const tTitle = normalizeCalibrationTitle(target.jobTitle)
+  const pRound = state.pushedRoundId?.trim() || null
+  const tRound = target.roundId?.trim() || null
+
+  if (pTitle) {
+    if (tTitle) {
+      if (pTitle !== tTitle) return false
+    } else if (!(pRound && tRound && pRound === tRound)) {
+      return false
+    }
+  }
+
+  const pRealId = parseCalibrationJobKey(state.pushedJobKey)?.comparableRealJobId ?? null
+  if (pRealId && target.jobKey) {
+    if (
+      isComparableRealJobIdConflict({
+        targetRealJobId: pRealId,
+        targetPlatform: target.platform ?? null,
+        sampleJobKey: target.jobKey,
+        samplePlatform: target.platform ?? null
+      })
+    ) {
+      return false
+    }
+  }
+
+  // If pushState carries neither pushedJobTitle nor pushedJobKey real ID, reject auto-attribution
+  // when candidate has multi-job history unless roundId explicitly proves same-round origin.
+  if (!pTitle && !pRealId) {
+    if (pRound && tRound && pRound !== tRound && target.evaluatedJobTitles) {
+      const distinctJobs = new Set(
+        target.evaluatedJobTitles.map((t) => normalizeCalibrationTitle(t)).filter(Boolean)
+      )
+      if (distinctJobs.size > 1) return false
+    }
+    if (target.evaluatedJobTitles) {
+      const distinctJobs = new Set(
+        target.evaluatedJobTitles.map((t) => normalizeCalibrationTitle(t)).filter(Boolean)
+      )
+      if (distinctJobs.size > 1 && !(pRound && tRound && pRound === tRound)) {
+        return false
+      }
+    }
+  }
+
+  return true
 }
 
 function stripPlatformPrefixToken(rawUid: string, platform: PlatformId): string {

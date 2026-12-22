@@ -14,8 +14,16 @@ import {
 import { evaluateCrossPlatformPair } from '../../shared/dedup-semantics.js'
 import {
   extractGenuineTransactionPushTimestamp,
+  isPushStateCompatibleWithJob,
   mergeSameRankPushStates
 } from '../../shared/push-timestamp.js'
+import {
+  isComparableRealJobIdConflict,
+  normalizeAccountScopeId,
+  normalizeCalibrationTitle,
+  normalizeOptionalAccountId,
+  parseCalibrationJobKey
+} from '../../shared/calibration-scope.js'
 import {
   inferSourcingChannelFromIdentifier,
   normalizeSourcingChannel
@@ -483,6 +491,8 @@ interface CanonicalCandidateData {
   attachment: CandidateAttachment
   onlineResumeExport?: ReviewCandidateOnlineResumeExport | null
   pushState: CandidatePushState
+  evaluatedJobTitles?: string[]
+  pushedJobHistory?: NonNullable<TalentPoolIndexEntry['pushedJobHistory']>
   evaluationCount: number
   latestRoundId: string | null
   latestJobKey: string | null
@@ -1949,6 +1959,12 @@ export class CaptureBatchStore {
         attachment: buildCanonicalAttachmentFromPool(entry),
         onlineResumeExport: buildCanonicalOnlineResumeExportFromPool(entry),
         pushState: entryPushState,
+        ...(entry.evaluatedJobTitles?.length
+          ? { evaluatedJobTitles: [...entry.evaluatedJobTitles] }
+          : {}),
+        ...(entry.pushedJobHistory?.length
+          ? { pushedJobHistory: entry.pushedJobHistory.map((h) => ({ ...h })) }
+          : {}),
         evaluationCount: entry.evaluationCount,
         latestRoundId: entry.latestRoundId ?? null,
         latestJobKey:
@@ -2173,11 +2189,22 @@ export class CaptureBatchStore {
       }
     }
 
-    // Merge authoritative PushTransactions so exit-code-4 `unknown` and `succeeded` NEVER drift
+    // Merge authoritative PushTransactions so exit-code-4 `unknown` and `succeeded` NEVER drift,
+    // while strictly preserving push-time `(jobTitle, jobKey, accountId, roundId)` attribution!
     for (const tx of pushTransactions) {
       const txStatus: CandidatePushStatus =
         tx.status === 'pending' ? 'pushing' : tx.status
       const txPushedAt = extractGenuineTransactionPushTimestamp(tx)
+      const txSourceJobTitle =
+        normalizeOptionalString(tx.sourceJobTitle) ??
+        normalizeOptionalString(tx.batchContextSnapshot?.title) ??
+        normalizeOptionalString(tx.recommendedJobTitle)
+      const txSourceJobKey =
+        normalizeOptionalString(tx.effectiveJobContextKey) ??
+        normalizeOptionalString(tx.batchContextSnapshot?.key) ??
+        normalizeOptionalString(tx.autoPushJobKey)
+      const txAccountId = normalizeOptionalString(tx.accountId)
+      const txRoundId = normalizeOptionalString(tx.roundId)
       const txPushState: CandidatePushState = {
         status: txStatus,
         requestId: tx.requestId,
@@ -2194,13 +2221,41 @@ export class CaptureBatchStore {
               autoPushAttemptedAt: tx.updatedAt,
               autoPushError: tx.lastError
             }
-          : {})
+          : {}),
+        ...(txSourceJobTitle ? { pushedJobTitle: txSourceJobTitle } : {}),
+        ...(txSourceJobKey ? { pushedJobKey: txSourceJobKey } : {}),
+        ...(txAccountId ? { pushedAccountId: txAccountId } : {}),
+        ...(txRoundId ? { pushedRoundId: txRoundId } : {})
+      }
+      const applyTxToCanonicalEntry = (entry: CanonicalCandidateData) => {
+        entry.pushState = mergeCanonicalPushState(entry.pushState, txPushState)
+        if (txStatus === 'succeeded' && tx.batchId?.trim()) {
+          const hist = entry.pushedJobHistory ?? []
+          if (!hist.some((h) => h.batchId === tx.batchId!.trim())) {
+            hist.push({
+              batchId: tx.batchId.trim(),
+              jobTitle: txSourceJobTitle,
+              jobKey: txSourceJobKey,
+              accountId: txAccountId ?? entry.accountId ?? null,
+              roundId: txRoundId,
+              pushedAt: txPushedAt
+            })
+            entry.pushedJobHistory = hist
+          }
+        }
       }
       for (const uid of tx.candidateUids) {
         const exactRoundMatches: CanonicalCandidateData[] = []
         for (const entry of canonicalMap.values()) {
           if (entry.platform !== tx.platform) continue
           if (entry.latestRoundId !== tx.roundId) continue
+          if (
+            txAccountId &&
+            entry.accountId?.trim() &&
+            normalizeAccountScopeId(entry.accountId) !== normalizeAccountScopeId(txAccountId)
+          ) {
+            continue
+          }
           const entryKey = resolveCanonicalKey(entry.platform, entry.uid, entry.accountId)
           const txKeyForEntry = resolveCanonicalKey(tx.platform, uid, entry.accountId)
           if (entry.uid === uid || entryKey === txKeyForEntry) {
@@ -2209,14 +2264,14 @@ export class CaptureBatchStore {
         }
         if (exactRoundMatches.length > 0) {
           for (const entry of exactRoundMatches) {
-            entry.pushState = mergeCanonicalPushState(entry.pushState, txPushState)
+            applyTxToCanonicalEntry(entry)
           }
           continue
         }
-        const key = resolveCanonicalKey(tx.platform, uid)
+        const key = resolveCanonicalKey(tx.platform, uid, txAccountId)
         const existing = canonicalMap.get(key)
         if (existing) {
-          existing.pushState = mergeCanonicalPushState(existing.pushState, txPushState)
+          applyTxToCanonicalEntry(existing)
         }
       }
     }
@@ -2658,10 +2713,6 @@ export class CaptureBatchStore {
               sha256: null,
               filename: null
             }
-        const pushState: CandidatePushState = canonical?.pushState
-          ? { ...canonical.pushState }
-          : { status: 'not_pushed', requestId: null, batchId: null }
-
         const memberUnscored = member.score === null && member.evidence.length === 0
         const memberHasOwnCalibration = Boolean(
           (member.humanVerdict && member.humanVerdict !== 'unreviewed') ||
@@ -2760,6 +2811,68 @@ export class CaptureBatchStore {
             resolvedHumanVerdict = member.humanVerdict ?? undefined
             resolvedCalibrationNote = undefined
             resolvedCalibrationNoteSource = null
+          }
+        }
+
+        // Item #573 R4 P1-6 & P0-1: Attach pushState ONLY when push origin is compatible with THIS member's job!
+        const resolvedMemberAccountId = member.accountId ?? canonical?.accountId ?? batch.accountId ?? null
+        let pushState: CandidatePushState = {
+          status: 'not_pushed',
+          requestId: null,
+          batchId: null
+        }
+        if (
+          canonical?.pushState &&
+          isPushStateCompatibleWithJob(canonical.pushState, {
+            platform: batch.platform,
+            accountId: resolvedMemberAccountId,
+            jobTitle: ownMemberJobTitle,
+            jobKey: ownMemberJobKey,
+            roundId: memberRoundId,
+            evaluatedJobTitles: canonical.evaluatedJobTitles
+          })
+        ) {
+          pushState = { ...canonical.pushState }
+        } else if (canonical?.pushedJobHistory?.length) {
+          const normMemberTitle = normalizeCalibrationTitle(ownMemberJobTitle)
+          const matchedHist = canonical.pushedJobHistory.find((h) => {
+            const hAcc = normalizeOptionalAccountId(h.accountId)
+            const mAcc = normalizeOptionalAccountId(resolvedMemberAccountId)
+            if (hAcc && mAcc && normalizeAccountScopeId(hAcc) !== normalizeAccountScopeId(mAcc)) {
+              return false
+            }
+            const normHistTitle = normalizeCalibrationTitle(h.jobTitle)
+            if (normHistTitle) {
+              if (!normMemberTitle || normHistTitle !== normMemberTitle) return false
+            } else if (!(h.roundId && memberRoundId && h.roundId === memberRoundId)) {
+              return false
+            }
+            const hRealId = parseCalibrationJobKey(h.jobKey)?.comparableRealJobId ?? null
+            if (
+              hRealId &&
+              ownMemberJobKey &&
+              isComparableRealJobIdConflict({
+                targetRealJobId: hRealId,
+                targetPlatform: batch.platform,
+                sampleJobKey: ownMemberJobKey,
+                samplePlatform: batch.platform
+              })
+            ) {
+              return false
+            }
+            return true
+          })
+          if (matchedHist) {
+            pushState = {
+              status: 'succeeded',
+              requestId: null,
+              batchId: matchedHist.batchId,
+              ...(matchedHist.pushedAt ? { pushedAt: matchedHist.pushedAt } : {}),
+              ...(matchedHist.jobTitle ? { pushedJobTitle: matchedHist.jobTitle } : {}),
+              ...(matchedHist.jobKey ? { pushedJobKey: matchedHist.jobKey } : {}),
+              ...(matchedHist.accountId ? { pushedAccountId: matchedHist.accountId } : {}),
+              ...(matchedHist.roundId ? { pushedRoundId: matchedHist.roundId } : {})
+            }
           }
         }
 

@@ -59,12 +59,15 @@ import {
 import {
   buildSucceededPushTransactionIndex,
   extractGenuinePushStateTimestamp,
+  isPushStateCompatibleWithJob,
   isValidIsoTimestamp,
   matchSucceededPushTransaction,
   mergeSameRankPushStates,
   pickEarlierValidIso,
-  pickLaterValidIso
+  pickLaterValidIso,
+  stampPushStateJobAttribution
 } from '../../shared/push-timestamp.js'
+import { normalizeCalibrationTitle } from '../../shared/calibration-scope.js'
 import {
   extractSourcingChannelFromResumePayload,
   inferSourcingChannelFromIdentifier,
@@ -1767,6 +1770,159 @@ function mergeProfilePushState(
   return mergeSameRankPushStates(a, b)
 }
 
+function isEvaluationJobTrusted(ev: Pick<TalentPoolEvaluationRecord, 'jobTitle' | 'jobTitleSource'>): boolean {
+  if (ev.jobTitleSource === 'unattributed' || ev.jobTitleSource === 'batch_inferred') return false
+  return Boolean(asNonEmptyString(ev.jobTitle))
+}
+
+function collectDistinctEvaluatedJobTitles(profile: TalentPoolCandidateProfile): string[] {
+  const seen = new Set<string>()
+  const out: string[] = []
+  const pushTitle = (raw: string | null | undefined) => {
+    const clean = asNonEmptyString(raw)
+    if (!clean) return
+    const norm = normalizeCalibrationTitle(clean)
+    if (!norm || seen.has(norm)) return
+    seen.add(norm)
+    out.push(clean)
+  }
+  for (const ev of profile.evaluations) {
+    if (isEvaluationJobTrusted(ev)) {
+      pushTitle(ev.jobTitle)
+    }
+    if (ev.pushState?.pushedJobTitle) {
+      pushTitle(ev.pushState.pushedJobTitle)
+    }
+  }
+  if (
+    profile.evaluations.length === 0 &&
+    profile.latestJobTitleSource !== 'unattributed' &&
+    profile.latestJobTitleSource !== 'batch_inferred'
+  ) {
+    pushTitle(profile.latestJobTitle)
+  }
+  if (profile.latestPushState?.pushedJobTitle) {
+    pushTitle(profile.latestPushState.pushedJobTitle)
+  }
+  return out
+}
+
+function recoverPushStateAttributionFromEvaluations(
+  pushState: CandidatePushState | null | undefined,
+  evaluations: readonly TalentPoolEvaluationRecord[],
+  fallbackAccountId?: string | null
+): CandidatePushState | null {
+  if (!pushState) return null
+  if (pushState.status === 'not_pushed') return { ...pushState }
+  if (pushState.pushedJobTitle?.trim()) {
+    return stampPushStateJobAttribution(pushState, { accountId: fallbackAccountId })
+  }
+  const targetBatchId = asNonEmptyString(pushState.batchId)
+  const matchingEvals = evaluations.filter((ev) => {
+    if (ev.pushState.status !== pushState.status) return false
+    if (targetBatchId) {
+      return asNonEmptyString(ev.pushState.batchId) === targetBatchId
+    }
+    return true
+  })
+  const trustedFromMatches = matchingEvals
+    .map((ev) => ({
+      jobTitle:
+        asNonEmptyString(ev.pushState.pushedJobTitle) ??
+        (isEvaluationJobTrusted(ev) ? asNonEmptyString(ev.jobTitle) : null),
+      jobKey:
+        asNonEmptyString(ev.pushState.pushedJobKey) ??
+        (isEvaluationJobTrusted(ev) ? asNonEmptyString(ev.jobKey) : null),
+      accountId: asNonEmptyString(ev.pushState.pushedAccountId) ?? asNonEmptyString(fallbackAccountId),
+      roundId: asNonEmptyString(ev.pushState.pushedRoundId) ?? asNonEmptyString(ev.roundId)
+    }))
+    .filter((item) => Boolean(item.jobTitle))
+  const uniqueMatchTitles = new Set(
+    trustedFromMatches.map((m) => normalizeCalibrationTitle(m.jobTitle))
+  )
+  if (uniqueMatchTitles.size === 1 && trustedFromMatches.length > 0) {
+    return stampPushStateJobAttribution(pushState, trustedFromMatches[0]!)
+  }
+  if (matchingEvals.length === 0) {
+    const trustedAll = evaluations
+      .filter((ev) => isEvaluationJobTrusted(ev))
+      .map((ev) => ({
+        jobTitle: asNonEmptyString(ev.jobTitle),
+        jobKey: asNonEmptyString(ev.jobKey),
+        accountId: asNonEmptyString(fallbackAccountId),
+        roundId: asNonEmptyString(ev.roundId)
+      }))
+    const uniqueAllTitles = new Set(trustedAll.map((m) => normalizeCalibrationTitle(m.jobTitle)))
+    if (uniqueAllTitles.size === 1 && trustedAll.length > 0) {
+      return stampPushStateJobAttribution(pushState, trustedAll[0]!)
+    }
+  }
+  return stampPushStateJobAttribution(pushState, { accountId: fallbackAccountId })
+}
+
+function buildPushedJobHistoryFromProfile(
+  profile: TalentPoolCandidateProfile,
+  resolvedLatestPushState: CandidatePushState | null
+): NonNullable<TalentPoolIndexEntry['pushedJobHistory']> {
+  const byBatch = new Map<
+    string,
+    NonNullable<TalentPoolIndexEntry['pushedJobHistory']>[number]
+  >()
+  const upsertEntry = (entry: NonNullable<TalentPoolIndexEntry['pushedJobHistory']>[number]) => {
+    const prev = byBatch.get(entry.batchId)
+    if (!prev) {
+      byBatch.set(entry.batchId, entry)
+      return
+    }
+    byBatch.set(entry.batchId, {
+      batchId: entry.batchId,
+      jobTitle: prev.jobTitle ?? entry.jobTitle ?? null,
+      jobKey: prev.jobKey ?? entry.jobKey ?? null,
+      accountId: prev.accountId ?? entry.accountId ?? null,
+      roundId: prev.roundId ?? entry.roundId ?? null,
+      pushedAt: pickEarlierValidIso(prev.pushedAt, entry.pushedAt) ?? prev.pushedAt ?? entry.pushedAt ?? null
+    })
+  }
+
+  for (const ev of profile.evaluations) {
+    const ps = ev.pushState
+    if (!ps || ps.status !== 'succeeded' || !asNonEmptyString(ps.batchId)) continue
+    const trusted = isEvaluationJobTrusted(ev)
+    const jobTitle = asNonEmptyString(ps.pushedJobTitle) ?? (trusted ? asNonEmptyString(ev.jobTitle) : null)
+    const jobKey = asNonEmptyString(ps.pushedJobKey) ?? (trusted ? asNonEmptyString(ev.jobKey) : null)
+    upsertEntry({
+      batchId: ps.batchId!.trim(),
+      jobTitle,
+      jobKey,
+      accountId: asNonEmptyString(ps.pushedAccountId) ?? asNonEmptyString(profile.accountId),
+      roundId: asNonEmptyString(ps.pushedRoundId) ?? asNonEmptyString(ev.roundId),
+      pushedAt: ps.pushedAt ?? ps.autoPushedAt ?? ps.reconciledAt ?? null
+    })
+  }
+
+  if (
+    resolvedLatestPushState &&
+    resolvedLatestPushState.status === 'succeeded' &&
+    asNonEmptyString(resolvedLatestPushState.batchId)
+  ) {
+    upsertEntry({
+      batchId: resolvedLatestPushState.batchId!.trim(),
+      jobTitle: asNonEmptyString(resolvedLatestPushState.pushedJobTitle),
+      jobKey: asNonEmptyString(resolvedLatestPushState.pushedJobKey),
+      accountId:
+        asNonEmptyString(resolvedLatestPushState.pushedAccountId) ??
+        asNonEmptyString(profile.accountId),
+      roundId: asNonEmptyString(resolvedLatestPushState.pushedRoundId),
+      pushedAt:
+        resolvedLatestPushState.pushedAt ??
+        resolvedLatestPushState.autoPushedAt ??
+        resolvedLatestPushState.reconciledAt ??
+        null
+    })
+  }
+  return [...byBatch.values()]
+}
+
 function buildIndexEntryFromProfile(
   profile: TalentPoolCandidateProfile,
   dirName: string
@@ -1796,6 +1952,13 @@ function buildIndexEntryFromProfile(
     defaultPlatform: profile.platform
   })
   const safeHandoffProfile = sanitizeCandidateHandoffProfile(profile.handoffProfile)
+  const evaluatedJobTitles = collectDistinctEvaluatedJobTitles(profile)
+  const mergedLatestPushState = recoverPushStateAttributionFromEvaluations(
+    mergeProfilePushState(latestEval?.pushState, profile.latestPushState),
+    profile.evaluations,
+    profile.accountId
+  )
+  const pushedJobHistory = buildPushedJobHistoryFromProfile(profile, mergedLatestPushState)
   return {
     uid: profile.uid,
     dirName,
@@ -1870,7 +2033,9 @@ function buildIndexEntryFromProfile(
     ...(profile.greetedAccountId ? { greetedAccountId: profile.greetedAccountId } : {}),
     ...(profile.greetedAccountLabel ? { greetedAccountLabel: profile.greetedAccountLabel } : {}),
     ...(profile.contactMeta ? { contactMeta: profile.contactMeta } : {}),
-    latestPushState: mergeProfilePushState(latestEval?.pushState, profile.latestPushState),
+    latestPushState: mergedLatestPushState,
+    ...(evaluatedJobTitles.length > 0 ? { evaluatedJobTitles } : {}),
+    ...(pushedJobHistory.length > 0 ? { pushedJobHistory } : {}),
     evaluationCount: profile.evaluationCount,
     hasOriginalResume: profile.hasOriginalResume,
     originalResumeSha256: profile.originalResumeSha256,
@@ -1901,8 +2066,7 @@ function buildIndexEntryFromProfile(
     attachmentSizeBytes: profile.attachment.sizeBytes,
     attachmentReason: profile.attachment.reason ?? null,
     attachmentArchivedAt: profile.attachment.archivedAt ?? null,
-    latestPushStatus:
-      mergeProfilePushState(latestEval?.pushState, profile.latestPushState)?.status ?? null,
+    latestPushStatus: mergedLatestPushState?.status ?? null,
     firstSeenAt: profile.firstSeenAt,
     lastEvaluatedAt: profile.lastEvaluatedAt,
     updatedAt: profile.updatedAt
@@ -3441,10 +3605,27 @@ export class TalentPoolStore {
         return existingProfile
       }
 
-      const incomingPushState: CandidatePushState = { ...params.pushState }
+      const profileHasTrustedLatestJob =
+        existingProfile.latestJobTitleSource !== 'unattributed' &&
+        existingProfile.latestJobTitleSource !== 'batch_inferred' &&
+        Boolean(asNonEmptyString(existingProfile.latestJobTitle))
+      const incomingPushState: CandidatePushState = stampPushStateJobAttribution(
+        { ...params.pushState },
+        {
+          jobTitle: profileHasTrustedLatestJob ? existingProfile.latestJobTitle : null,
+          jobKey: profileHasTrustedLatestJob ? existingProfile.latestJobKey : null,
+          accountId: params.accountId ?? existingProfile.accountId ?? null,
+          roundId: existingProfile.latestRoundId ?? null
+        }
+      )
+      const recoveredExistingState = recoverPushStateAttributionFromEvaluations(
+        existingState,
+        existingProfile.evaluations,
+        existingProfile.accountId
+      )
       const nextPushState: CandidatePushState =
-        existingState && existingState.status === incomingPushState.status
-          ? (mergeProfilePushState(existingState, incomingPushState) ?? incomingPushState)
+        recoveredExistingState && recoveredExistingState.status === incomingPushState.status
+          ? (mergeProfilePushState(recoveredExistingState, incomingPushState) ?? incomingPushState)
           : incomingPushState
       const nextEvaluations = existingProfile.evaluations.map((ev, idx) =>
         idx === 0
@@ -4732,10 +4913,6 @@ export class TalentPoolStore {
 
       const prevEvaluations = existingProfile?.evaluations ?? []
       const prevEvalForRound = prevEvaluations.find((ev) => ev.roundId === round.roundId)
-      const mergedEvalPushState =
-        mergeProfilePushState(prevEvalForRound?.pushState, candidate.pushState) ?? {
-          ...candidate.pushState
-        }
       const incomingConfirmations = sanitizeCommunicationConfirmations(
         candidate.communicationConfirmations,
         { defaultPlatform: candidatePlatform }
@@ -4768,9 +4945,17 @@ export class TalentPoolStore {
       let evalJobTitleSource: 'candidate' | 'unattributed'
       if (cleanCandJobTitle) {
         evalJobTitle = cleanCandJobTitle
+        const roundTitle = asNonEmptyString(round.jobContext.title)
+        const matchesRoundTitle =
+          Boolean(roundTitle) &&
+          normalizeCalibrationTitle(cleanCandJobTitle) === normalizeCalibrationTitle(roundTitle)
         evalJobKey =
           cleanCandJobKey ??
-          (hasOwnJobKey && candidate.jobKey === null ? null : asNonEmptyString(round.jobContext.key))
+          (hasOwnJobKey && candidate.jobKey === null
+            ? null
+            : matchesRoundTitle
+              ? asNonEmptyString(round.jobContext.key)
+              : null)
         evalJobTitleSource = 'candidate'
       } else if (
         isExplicitUntrustedJob ||
@@ -4788,6 +4973,17 @@ export class TalentPoolStore {
         evalJobKey = evalJobTitle ? asNonEmptyString(round.jobContext.key) : null
         evalJobTitleSource = evalJobTitle ? 'candidate' : 'unattributed'
       }
+
+      const stampedIncomingPushState = stampPushStateJobAttribution(candidate.pushState, {
+        jobTitle: evalJobTitleSource === 'candidate' ? evalJobTitle : null,
+        jobKey: evalJobTitleSource === 'candidate' ? evalJobKey : null,
+        accountId: candidateAccountId,
+        roundId: round.roundId
+      })
+      const mergedEvalPushState =
+        mergeProfilePushState(prevEvalForRound?.pushState, stampedIncomingPushState) ?? {
+          ...stampedIncomingPushState
+        }
 
       const evaluation: TalentPoolEvaluationRecord = {
         roundId: round.roundId,
@@ -4947,7 +5143,11 @@ export class TalentPoolStore {
           ? { onlineResumeExport: existingProfile.onlineResumeExport }
           : {}),
         latestPushState: mergeProfilePushState(
-          existingProfile?.latestPushState,
+          recoverPushStateAttributionFromEvaluations(
+            existingProfile?.latestPushState,
+            prevEvaluations,
+            candidateAccountId
+          ),
           latestEval.pushState
         ),
         evaluationCount: mergedEvaluations.length,
@@ -5021,7 +5221,18 @@ export class TalentPoolStore {
           : {}),
         ...(mergedHandoffProfile ? { handoffProfile: mergedHandoffProfile } : {}),
         attachment: hydratedAttachment,
-        pushState: finalProfile.latestPushState ?? candidate.pushState,
+        pushState:
+          finalProfile.latestPushState &&
+          isPushStateCompatibleWithJob(finalProfile.latestPushState, {
+            platform: candidatePlatform,
+            accountId: candidateAccountId,
+            jobTitle: evalJobTitle,
+            jobKey: evalJobKey,
+            roundId: round.roundId,
+            evaluatedJobTitles: nextEntry.evaluatedJobTitles
+          })
+            ? finalProfile.latestPushState
+            : mergedEvalPushState,
         hasArchivedOriginalResume: hasOriginalResume,
         originalResumeSha256,
         originalResumeCharCount,
@@ -5373,8 +5584,17 @@ export class TalentPoolStore {
               ...(entry.attachmentReason !== undefined ? { reason: entry.attachmentReason } : {})
             }
           : candidate.attachment
-      const hydratedPushState: CandidatePushState =
-        mergeProfilePushState(entry?.latestPushState, candidate.pushState) ?? candidate.pushState
+      const entryPushMatchesCandidateJob = isPushStateCompatibleWithJob(entry?.latestPushState, {
+        platform: candidate.platform ?? options.platform ?? null,
+        accountId: candidate.accountId ?? entry?.accountId ?? null,
+        jobTitle: candidate.jobTitle ?? null,
+        jobKey: candidate.jobKey ?? null,
+        roundId: candidate.roundId ?? null,
+        evaluatedJobTitles: entry?.evaluatedJobTitles
+      })
+      const hydratedPushState: CandidatePushState = entryPushMatchesCandidateJob
+        ? (mergeProfilePushState(entry?.latestPushState, candidate.pushState) ?? candidate.pushState)
+        : candidate.pushState
       const preloadedConfirmations =
         entry?.communicationConfirmations && entry.communicationConfirmations.length > 0
           ? candidate.communicationConfirmations && candidate.communicationConfirmations.length > 0
@@ -5867,16 +6087,32 @@ export class TalentPoolStore {
           index.entries[entryKey] = buildIndexEntryFromProfile(profile, entry.dirName)
           continue
         }
-        const backfilledPushState: CandidatePushState = {
-          ...existingPushState,
-          status: 'succeeded',
-          requestId: existingPushState.requestId ?? matchedTx?.transaction.requestId ?? null,
-          batchId: existingPushState.batchId ?? matchedTx?.transaction.batchId ?? null,
-          pushedAt: genuinePushedAt,
-          ...(existingPushState.pushMode || matchedTx?.transaction.pushMode
-            ? { pushMode: existingPushState.pushMode ?? matchedTx?.transaction.pushMode }
-            : {})
-        }
+        const backfilledPushState: CandidatePushState = stampPushStateJobAttribution(
+          {
+            ...existingPushState,
+            status: 'succeeded',
+            requestId: existingPushState.requestId ?? matchedTx?.transaction.requestId ?? null,
+            batchId: existingPushState.batchId ?? matchedTx?.transaction.batchId ?? null,
+            pushedAt: genuinePushedAt,
+            ...(existingPushState.pushMode || matchedTx?.transaction.pushMode
+              ? { pushMode: existingPushState.pushMode ?? matchedTx?.transaction.pushMode }
+              : {})
+          },
+          {
+            jobTitle:
+              matchedTx?.transaction.sourceJobTitle ??
+              matchedTx?.transaction.batchContextSnapshot?.title ??
+              matchedTx?.transaction.recommendedJobTitle ??
+              null,
+            jobKey:
+              matchedTx?.transaction.effectiveJobContextKey ??
+              matchedTx?.transaction.batchContextSnapshot?.key ??
+              matchedTx?.transaction.autoPushJobKey ??
+              null,
+            accountId: matchedTx?.transaction.accountId ?? profile.accountId ?? null,
+            roundId: matchedTx?.transaction.roundId ?? null
+          }
+        )
         const backfilledEvaluations = profile.evaluations.map((ev) => {
           if (ev.pushState.status !== 'succeeded' || isValidIsoTimestamp(ev.pushState.pushedAt)) {
             return ev

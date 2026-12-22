@@ -186,7 +186,12 @@ export const candidatePushStateSchema = z.object({
   autoPushedAt: z.string().nullable().optional(),
   autoPushAttemptedAt: z.string().nullable().optional(),
   autoPushError: z.string().nullable().optional(),
-  autoPushErrorCode: z.string().nullable().optional()
+  autoPushErrorCode: z.string().nullable().optional(),
+  pushedJobKey: z.string().nullable().optional(),
+  pushedJobTitle: z.string().nullable().optional(),
+  pushedAccountId: z.string().nullable().optional(),
+  pushedRoundId: z.string().nullable().optional(),
+  pushedOrderNo: z.string().nullable().optional()
 })
 
 export const candidateResumeBlockSchema = z.object({

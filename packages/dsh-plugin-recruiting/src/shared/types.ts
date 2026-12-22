@@ -634,6 +634,16 @@ export interface CandidatePushState {
   autoPushAttemptedAt?: string | null
   autoPushError?: string | null
   autoPushErrorCode?: string | null
+  /** Original job key at push time so later job switches NEVER hijack historical push attribution. */
+  pushedJobKey?: string | null
+  /** Original job title at push time so later job switches NEVER hijack historical push attribution. */
+  pushedJobTitle?: string | null
+  /** Original account slot ID at push time. */
+  pushedAccountId?: string | null
+  /** Original review roundId at push time. */
+  pushedRoundId?: string | null
+  /** Optional external/platform push order number for audit correlation. */
+  pushedOrderNo?: string | null
 }
 
 export type CandidateDecision = 'recommend' | 'review' | 'reject'
@@ -1482,6 +1492,17 @@ export interface TalentPoolIndexEntry {
   greetedAccountLabel?: string | null
   contactMeta?: CandidateFollowUpHandle | null
   latestPushState?: CandidatePushState | null
+  /** Distinct trusted job titles observed across this candidate's historical evaluations (preserves multi-job history in index.json). */
+  evaluatedJobTitles?: string[]
+  /** Historical pushed batch attributions observed across evaluations (prevents single-job flattening on job switch). */
+  pushedJobHistory?: Array<{
+    batchId: string
+    jobTitle?: string | null
+    jobKey?: string | null
+    accountId?: string | null
+    roundId?: string | null
+    pushedAt?: string | null
+  }>
   zhiyuScreening?: CandidateZhiyuScreeningSnapshot | null
   evaluationCount: number
   hasOriginalResume: boolean

@@ -64,12 +64,14 @@ import {
   computePlatformFilterCounts,
   dedupeCandidatesForCalibration,
   doesSyntheticTitleKeyMatchTitle,
+  extractComparableRealJobId,
   filterCandidatesForCalibrationScope,
   filterHistoricalStandardsByAccount,
   filterUnifiedJobsByAccount,
   filterUnifiedJobsByPlatform,
   formatEmptyCalibrationNotePlaceholder,
   formatJobAccountDisplayName,
+  formatShortJobIdLabel,
   isCalibrationFeedbackItemMatchingScope,
   isSinglePlatformId,
   mergePlatformKeywords,
@@ -325,10 +327,6 @@ export function CalibrationDiffDrawer({
     }
     const norm = normalizeCalibrationTitleKey(cleanTitle)
     const normAcc = normalizeAccountId(cleanAcc)
-    const draftEntryKey = `${initialPlatformFilter}@${normAcc}::${norm}`
-    if (baseUnifiedJobs.some((j) => j.entryKey === draftEntryKey)) {
-      return baseUnifiedJobs
-    }
     const parsedInitKey = parseCalibrationJobKey(initialJobKey)
     const draftJobId =
       parsedInitKey &&
@@ -338,6 +336,13 @@ export function CalibrationDiffDrawer({
       (!parsedInitKey.accountId || normalizeAccountId(parsedInitKey.accountId) === normAcc)
         ? parsedInitKey.comparableRealJobId
         : null
+    const baseDraftEntryKey = `${initialPlatformFilter}@${normAcc}::${norm}`
+    const baseExists = baseUnifiedJobs.some((j) => j.entryKey === baseDraftEntryKey)
+    const draftEntryKey =
+      baseExists && draftJobId ? `${baseDraftEntryKey}#${draftJobId}` : baseDraftEntryKey
+    if (baseUnifiedJobs.some((j) => j.entryKey === draftEntryKey)) {
+      return baseUnifiedJobs
+    }
     const draftEntry: UnifiedJobEntry = {
       entryKey: draftEntryKey,
       normTitle: norm,
@@ -524,6 +529,15 @@ export function CalibrationDiffDrawer({
     if (selectedNormTitle !== null) {
       const exactEntry = unifiedJobs.find((j) => j.entryKey === selectedNormTitle)
       if (exactEntry) return exactEntry
+      // When async refreshJobPrompts loads a peer job with a different real ID on the same account and splits
+      // `platform@acc::title` into `platform@acc::title#<realId>`, re-anchor cleanly to the exact initialTargetResolution entry.
+      if (
+        initialTargetResolution.entry &&
+        (initialTargetResolution.entry.entryKey.startsWith(`${selectedNormTitle}#`) ||
+          selectedNormTitle.startsWith(`${initialTargetResolution.entry.entryKey}#`))
+      ) {
+        return initialTargetResolution.entry
+      }
       const titleMatches = unifiedJobs.filter((j) => j.normTitle === selectedNormTitle)
       if (titleMatches.length === 1) return titleMatches[0]!
       return null
@@ -546,9 +560,41 @@ export function CalibrationDiffDrawer({
     return initialTargetResolution.ambiguous.length > 1 ? initialTargetResolution.ambiguous : []
   }, [addingManual, selectedEntry, selectedNormTitle, initialTargetResolution.ambiguous])
 
+  const duplicateScopedTitleKeys = useMemo(() => {
+    const counts = new Map<string, number>()
+    for (const j of unifiedJobs) {
+      if (!j.scopedPlatform) continue
+      const k = `${j.scopedPlatform}@${j.accountId ?? 'default'}::${j.normTitle}`
+      counts.set(k, (counts.get(k) ?? 0) + 1)
+    }
+    const dups = new Set<string>()
+    for (const [k, cnt] of counts.entries()) {
+      if (cnt > 1) dups.add(k)
+    }
+    return dups
+  }, [unifiedJobs])
+
+  const getDistinctRealIdBadge = (job: UnifiedJobEntry): string | null => {
+    if (!job.scopedPlatform) return null
+    const k = `${job.scopedPlatform}@${job.accountId ?? 'default'}::${job.normTitle}`
+    if (!duplicateScopedTitleKeys.has(k)) return null
+    return formatShortJobIdLabel(
+      extractComparableRealJobId(job.masterRecord?.jobKey ?? job.legacyRecord?.jobKey, job.jobId)
+    )
+  }
+
   const baseActiveRecord = addingManual
     ? null
     : (selectedEntry?.masterRecord ?? selectedEntry?.legacyRecord ?? null)
+  const selectedEntryRealJobId = selectedEntry
+    ? extractComparableRealJobId(
+        selectedEntry.masterRecord?.jobKey ?? selectedEntry.legacyRecord?.jobKey,
+        selectedEntry.jobId
+      )
+    : null
+  const overrideRealJobId = boundRecordOverride
+    ? extractComparableRealJobId(boundRecordOverride.jobKey, boundRecordOverride.jobId)
+    : null
   const activeRecord =
     !addingManual &&
     boundRecordOverride &&
@@ -558,7 +604,10 @@ export function CalibrationDiffDrawer({
         (!selectedEntry.scopedPlatform ||
           boundRecordOverride.platform === selectedEntry.scopedPlatform) &&
         (!selectedEntry.accountId ||
-          (boundRecordOverride.accountId ?? 'default') === selectedEntry.accountId))) &&
+          (boundRecordOverride.accountId ?? 'default') === selectedEntry.accountId) &&
+        (!selectedEntryRealJobId ||
+          !overrideRealJobId ||
+          selectedEntryRealJobId === overrideRealJobId))) &&
     (!baseActiveRecord || boundRecordOverride.updatedAt >= baseActiveRecord.updatedAt)
       ? boundRecordOverride
       : baseActiveRecord
@@ -1452,6 +1501,20 @@ export function CalibrationDiffDrawer({
     const snapshotScoped = isScopedAccountJob
     const wasManualCreate = addingManual
     const targetKey = saveTargetJobKey
+    // Item #573 R4 P0-2: Re-verify real platform jobId before PUT so BK2 can NEVER overwrite BK3!
+    if (!wasManualCreate && snapshotEntry) {
+      const entryRealId = extractComparableRealJobId(
+        snapshotEntry.masterRecord?.jobKey ?? snapshotEntry.legacyRecord?.jobKey,
+        snapshotEntry.jobId
+      )
+      const targetRealId = extractComparableRealJobId(targetKey, snapshotEntry.jobId)
+      if (entryRealId && targetRealId && entryRealId !== targetRealId) {
+        setErrorMsg(
+          `检测到目标职位 ID 冲突（入口 ID「${entryRealId}」与保存键「${targetKey}」不一致），已拦截以防跨岗覆盖。`
+        )
+        return null
+      }
+    }
     if (wasManualCreate) {
       manualWorkBoundTitleRef.current = normalizeCalibrationTitleKey(title)
     }
@@ -1565,6 +1628,21 @@ export function CalibrationDiffDrawer({
     }
     const reqToken = captureAsyncToken()
     const snapshotAtRequest = currentTargetSnapshot
+    // Item #573 R4 P0-2: Pre-generate real-ID guard so BK2 can NEVER send BK3 to calibrate!
+    if (!addingManual && selectedEntry) {
+      const entryRealId = extractComparableRealJobId(
+        selectedEntry.masterRecord?.jobKey ?? selectedEntry.legacyRecord?.jobKey,
+        selectedEntry.jobId
+      )
+      const reqJobKey = snapshotAtRequest.calibrationJobKey ?? snapshotAtRequest.targetJobKey
+      const reqRealId = extractComparableRealJobId(reqJobKey, null)
+      if (entryRealId && reqRealId && entryRealId !== reqRealId) {
+        setErrorMsg(
+          `检测到目标职位 ID 冲突（入口 ID「${entryRealId}」与请求键「${reqJobKey}」不一致），已拦截以防跨岗污染。`
+        )
+        return
+      }
+    }
     if (addingManual) {
       manualWorkBoundTitleRef.current = normalizeCalibrationTitleKey(title)
     }
@@ -1937,15 +2015,19 @@ export function CalibrationDiffDrawer({
             {ambiguousTargetEntries.length > 1 && !selectedEntry && !addingManual && (
               <option value="">请选择目标岗位口径…</option>
             )}
-            {filteredJobs.map((job) => (
-              <option key={job.entryKey} value={job.entryKey}>
-                {job.scopedPlatform
-                  ? `[${PLATFORM_META_BY_ID[job.scopedPlatform].label}·${formatJobAccountDisplayName(job, configuredAccounts)}] `
-                  : ''}
-                {job.jobTitle}
-                {job.version > 0 ? ` (v${job.version})` : ''}
-              </option>
-            ))}
+            {filteredJobs.map((job) => {
+              const idBadge = getDistinctRealIdBadge(job)
+              return (
+                <option key={job.entryKey} value={job.entryKey}>
+                  {job.scopedPlatform
+                    ? `[${PLATFORM_META_BY_ID[job.scopedPlatform].label}·${formatJobAccountDisplayName(job, configuredAccounts)}] `
+                    : ''}
+                  {job.jobTitle}
+                  {idBadge ? ` [${idBadge}]` : ''}
+                  {job.version > 0 ? ` (v${job.version})` : ''}
+                </option>
+              )
+            })}
             <option value="__manual__">+ 新建手动岗位</option>
           </select>
         </div>
@@ -2291,11 +2373,21 @@ export function CalibrationDiffDrawer({
                         <span className="truncate text-[12.5px] font-medium text-text-primary">
                           {job.jobTitle}
                         </span>
-                        {job.version > 0 && (
-                          <span className="shrink-0 font-mono text-[10px] text-text-muted">
-                            v{job.version}
-                          </span>
-                        )}
+                        <div className="flex shrink-0 items-center gap-1">
+                          {getDistinctRealIdBadge(job) && (
+                            <span
+                              className="rounded bg-bg-inset px-1 py-0.5 font-mono text-[9.5px] text-text-muted"
+                              title={`平台职位 ID: ${job.jobId ?? ''}`}
+                            >
+                              #{getDistinctRealIdBadge(job)}
+                            </span>
+                          )}
+                          {job.version > 0 && (
+                            <span className="font-mono text-[10px] text-text-muted">
+                              v{job.version}
+                            </span>
+                          )}
+                        </div>
                       </div>
                       <div className="mt-1.5 flex flex-wrap items-center gap-1">
                         {job.platforms.length > 0 ? (
@@ -2453,6 +2545,7 @@ export function CalibrationDiffDrawer({
                       {entry.scopedPlatform
                         ? `${PLATFORM_META_BY_ID[entry.scopedPlatform].label} · ${formatJobAccountDisplayName(entry, configuredAccounts)}`
                         : '全平台通用主画像'}
+                      {getDistinctRealIdBadge(entry) ? ` · #${getDistinctRealIdBadge(entry)}` : ''}
                       {entry.version > 0 ? ` (v${entry.version})` : ''}
                     </button>
                   ))}

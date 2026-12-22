@@ -30,6 +30,7 @@ import {
   normalizeOptionalAccountId,
   parseCalibrationJobKey
 } from '../../shared/calibration-scope.js'
+import { isPushStateCompatibleWithJob } from '../../shared/push-timestamp.js'
 import type { ConfigStore } from './config-store.js'
 import { normalizeJobTitleForMatch } from './job-prompt-store.js'
 import type { TalentPoolStore } from './talent-pool-store.js'
@@ -142,6 +143,7 @@ interface DiscoveredLocalCandidate {
   normName: string
   jobKey: string | null
   jobTitle: string | null
+  attributionStrength: 'tx' | 'push_origin' | 'cache' | 'pool_unique' | 'unattributed'
   recommendedJobTitle: string | null
   materialId: string | null
   currentTitle?: string
@@ -434,16 +436,137 @@ export class ZhiyuFeedbackSyncService {
     return [...out]
   }
 
-  private async discoverPushedBatches(): Promise<{
+  private getDistinctPoolJobTitles(item: TalentPoolIndexEntry | null | undefined): string[] {
+    if (!item) return []
+    const seen = new Set<string>()
+    const out: string[] = []
+    const add = (raw: string | null | undefined) => {
+      const clean = cleanStr(raw)
+      if (!clean) return
+      const norm = normalizeJobTitleForMatch(clean)
+      if (!norm || seen.has(norm)) return
+      seen.add(norm)
+      out.push(clean)
+    }
+    for (const jt of item.evaluatedJobTitles ?? []) {
+      add(jt)
+    }
+    const latestUntrusted =
+      item.latestJobTitleSource === 'unattributed' || item.latestJobTitleSource === 'batch_inferred'
+    if (!latestUntrusted) {
+      add(item.latestJobTitle)
+    }
+    add(item.latestPushState?.pushedJobTitle)
+    for (const h of item.pushedJobHistory ?? []) {
+      add(h.jobTitle)
+    }
+    return out
+  }
+
+  private findPushOriginForBatch(
+    item: TalentPoolIndexEntry | null | undefined,
+    batchId: string
+  ): { jobTitle: string | null; jobKey: string | null } | null {
+    if (!item || !batchId.trim()) return null
+    const cleanBatchId = batchId.trim()
+    const histHit = (item.pushedJobHistory ?? []).find(
+      (h) => h.batchId.trim() === cleanBatchId && Boolean(cleanStr(h.jobTitle))
+    )
+    if (histHit && cleanStr(histHit.jobTitle)) {
+      return {
+        jobTitle: cleanStr(histHit.jobTitle),
+        jobKey: cleanStr(histHit.jobKey)
+      }
+    }
+    const ps = item.latestPushState
+    if (ps && ps.batchId?.trim() === cleanBatchId && cleanStr(ps.pushedJobTitle)) {
+      return {
+        jobTitle: cleanStr(ps.pushedJobTitle),
+        jobKey: cleanStr(ps.pushedJobKey)
+      }
+    }
+    return null
+  }
+
+  private async hydrateLegacyPoolJobHistoryIfMissing(
+    poolItems: readonly TalentPoolIndexEntry[]
+  ): Promise<TalentPoolIndexEntry[]> {
+    if (typeof this.talentPoolStore?.getTalentPoolCandidate !== 'function') {
+      return [...poolItems]
+    }
+    const out: TalentPoolIndexEntry[] = []
+    for (const item of poolItems) {
+      if (item.evaluatedJobTitles !== undefined && item.pushedJobHistory !== undefined) {
+        out.push(item)
+        continue
+      }
+      if ((item.evaluationCount ?? 0) <= 1) {
+        out.push(item)
+        continue
+      }
+      const detail = await this.talentPoolStore
+        .getTalentPoolCandidate(item.uid, item.platform, item.accountId ?? undefined)
+        .catch(() => null)
+      if (!detail?.profile?.evaluations?.length) {
+        out.push(item)
+        continue
+      }
+      const seenTitles = new Set<string>()
+      const evaluatedJobTitles: string[] = []
+      const pushedJobHistory: NonNullable<TalentPoolIndexEntry['pushedJobHistory']> = []
+      const seenBatches = new Set<string>()
+      for (const ev of detail.profile.evaluations) {
+        const trusted =
+          ev.jobTitleSource !== 'unattributed' &&
+          ev.jobTitleSource !== 'batch_inferred' &&
+          Boolean(cleanStr(ev.jobTitle))
+        if (trusted) {
+          const t = cleanStr(ev.jobTitle)!
+          const norm = normalizeJobTitleForMatch(t)
+          if (norm && !seenTitles.has(norm)) {
+            seenTitles.add(norm)
+            evaluatedJobTitles.push(t)
+          }
+        }
+        if (ev.pushState?.status === 'succeeded' && cleanStr(ev.pushState.batchId)) {
+          const bid = cleanStr(ev.pushState.batchId)!
+          if (!seenBatches.has(bid)) {
+            seenBatches.add(bid)
+            pushedJobHistory.push({
+              batchId: bid,
+              jobTitle: cleanStr(ev.pushState.pushedJobTitle) ?? (trusted ? cleanStr(ev.jobTitle) : null),
+              jobKey: cleanStr(ev.pushState.pushedJobKey) ?? (trusted ? cleanStr(ev.jobKey) : null),
+              accountId: cleanStr(ev.pushState.pushedAccountId) ?? item.accountId ?? null,
+              roundId: cleanStr(ev.pushState.pushedRoundId) ?? ev.roundId,
+              pushedAt: ev.pushState.pushedAt ?? ev.pushState.autoPushedAt ?? null
+            })
+          }
+        }
+      }
+      out.push({
+        ...item,
+        ...(item.evaluatedJobTitles === undefined && evaluatedJobTitles.length > 0
+          ? { evaluatedJobTitles }
+          : {}),
+        ...(item.pushedJobHistory === undefined && pushedJobHistory.length > 0
+          ? { pushedJobHistory }
+          : {})
+      })
+    }
+    return out
+  }
+
+  private async discoverPushedBatches(cache?: ZhiyuScreeningCacheFile): Promise<{
     batches: DiscoveredPushedBatch[]
     candidateByKey: Map<string, DiscoveredLocalCandidate>
     poolItems: TalentPoolIndexEntry[]
     transactions: PushTransaction[]
   }> {
-    const [transactions, poolItems] = await Promise.all([
+    const [transactions, rawPoolItems] = await Promise.all([
       this.safeListPushTransactions(),
       this.safeListTalentPool()
     ])
+    const poolItems = await this.hydrateLegacyPoolJobHistoryIfMissing(rawPoolItems)
 
     // Account-isolated pool indexes so identical UIDs across accounts NEVER overwrite each other
     const poolByAccountUid = new Map<string, TalentPoolIndexEntry>()
@@ -493,11 +616,12 @@ export class ZhiyuFeedbackSyncService {
       rawUid: string,
       poolEntry: TalentPoolIndexEntry | undefined,
       meta: {
-        jobKey?: string | null
-        jobTitle?: string | null
+        txJobKey?: string | null
+        txJobTitle?: string | null
+        pushOriginJobKey?: string | null
+        pushOriginJobTitle?: string | null
         recommendedJobTitle?: string | null
         materialId?: string | null
-        preferMetaJobOverPool?: boolean
       }
     ): DiscoveredLocalCandidate => {
       const accScope = normalizeAccountScopeId(accountId)
@@ -515,25 +639,68 @@ export class ZhiyuFeedbackSyncService {
         }
       }
       const displayName = poolEntry?.name?.trim() || canonicalUid
-      const metaJobTitle = cleanStr(meta.jobTitle)
-      const poolJobTitle =
+
+      // Item #573 R4 P0-1: Strict push-origin attribution priority:
+      // (1) PushTransaction explicit job > (2) Push-time evaluation / pushedJobHistory / pushedJobTitle >
+      // (3) Already-attributed scoped cache snapshot > (4) Single-job pool history ONLY (REFUSE on multi-job history!).
+      const txTitle = cleanStr(meta.txJobTitle)
+      const txKey = cleanStr(meta.txJobKey)
+      const poolPushOrigin = this.findPushOriginForBatch(poolEntry, batchId)
+      const pushOriginTitle = cleanStr(meta.pushOriginJobTitle) ?? poolPushOrigin?.jobTitle ?? null
+      const pushOriginKey = cleanStr(meta.pushOriginJobKey) ?? poolPushOrigin?.jobKey ?? null
+      const existingCachedSnap = cache?.byCandidateKey?.[key] ?? null
+      const cachedTitle = cleanStr(existingCachedSnap?.sourceJobTitle)
+      const cachedKey = cleanStr(existingCachedSnap?.sourceJobKey)
+
+      const poolUntrusted =
         poolEntry?.latestJobTitleSource === 'unattributed' ||
         poolEntry?.latestJobTitleSource === 'batch_inferred'
-          ? null
-          : cleanStr(poolEntry?.latestJobTitle)
-      // Item #573 P0-1: Push-time transaction jobTitle ALWAYS takes precedence over candidate's later job switch!
-      const resolvedJobTitle = meta.preferMetaJobOverPool
-        ? (metaJobTitle ?? poolJobTitle)
-        : (poolJobTitle ?? metaJobTitle)
-      const metaJobKey = cleanStr(meta.jobKey)
-      const poolMatchesResolvedJob =
-        Boolean(poolEntry?.latestJobKey) &&
-        (!resolvedJobTitle ||
-          !poolJobTitle ||
-          normalizeJobTitleForMatch(poolJobTitle) === normalizeJobTitleForMatch(resolvedJobTitle))
-      const resolvedJobKey = meta.preferMetaJobOverPool
-        ? (metaJobKey ?? (poolMatchesResolvedJob ? cleanStr(poolEntry?.latestJobKey) : null))
-        : (cleanStr(poolEntry?.latestJobKey) ?? metaJobKey)
+      const poolLatestTitle = poolUntrusted ? null : cleanStr(poolEntry?.latestJobTitle)
+      const poolLatestKey = poolLatestTitle ? cleanStr(poolEntry?.latestJobKey) : null
+      const distinctPoolJobs = this.getDistinctPoolJobTitles(poolEntry)
+
+      let resolvedJobTitle: string | null = null
+      let resolvedJobKey: string | null = null
+      let attributionStrength: DiscoveredLocalCandidate['attributionStrength'] = 'unattributed'
+
+      if (txTitle) {
+        resolvedJobTitle = txTitle
+        const poolKeyCompatible =
+          Boolean(poolLatestKey && poolLatestTitle) &&
+          normalizeJobTitleForMatch(poolLatestTitle) === normalizeJobTitleForMatch(txTitle)
+        const pushOriginKeyCompatible =
+          Boolean(pushOriginKey && pushOriginTitle) &&
+          normalizeJobTitleForMatch(pushOriginTitle) === normalizeJobTitleForMatch(txTitle)
+        const cachedKeyCompatible =
+          Boolean(cachedKey && cachedTitle) &&
+          normalizeJobTitleForMatch(cachedTitle) === normalizeJobTitleForMatch(txTitle)
+        resolvedJobKey =
+          txKey ??
+          (pushOriginKeyCompatible ? pushOriginKey : null) ??
+          (cachedKeyCompatible ? cachedKey : null) ??
+          (poolKeyCompatible ? poolLatestKey : null)
+        attributionStrength = 'tx'
+      } else if (pushOriginTitle) {
+        resolvedJobTitle = pushOriginTitle
+        const cachedKeyCompatible =
+          Boolean(cachedKey && cachedTitle) &&
+          normalizeJobTitleForMatch(cachedTitle) === normalizeJobTitleForMatch(pushOriginTitle)
+        resolvedJobKey = pushOriginKey ?? (cachedKeyCompatible ? cachedKey : null) ?? txKey
+        attributionStrength = 'push_origin'
+      } else if (cachedTitle) {
+        resolvedJobTitle = cachedTitle
+        resolvedJobKey = cachedKey ?? txKey
+        attributionStrength = 'cache'
+      } else if (poolLatestTitle && distinctPoolJobs.length <= 1) {
+        resolvedJobTitle = poolLatestTitle
+        resolvedJobKey = poolLatestKey ?? txKey
+        attributionStrength = 'pool_unique'
+      } else {
+        // Multi-job history without push-origin / tx / cached job attribution -> REFUSE auto-attribution!
+        resolvedJobTitle = null
+        resolvedJobKey = null
+        attributionStrength = 'unattributed'
+      }
 
       const cand: DiscoveredLocalCandidate = {
         key,
@@ -546,6 +713,7 @@ export class ZhiyuFeedbackSyncService {
         normName: normalizeNameForMatch(displayName),
         jobKey: resolvedJobKey,
         jobTitle: resolvedJobTitle,
+        attributionStrength,
         recommendedJobTitle: cleanStr(meta.recommendedJobTitle),
         materialId: cleanStr(meta.materialId),
         currentTitle: poolEntry?.currentTitle ?? undefined,
@@ -592,7 +760,11 @@ export class ZhiyuFeedbackSyncService {
             ...(poolListByPlatformAlias.get(`${tx.platform}:${cleanUid}`) ?? []),
             ...(poolListByPlatformAlias.get(`${tx.platform}:${bareUid}`) ?? [])
           ].filter((item, idx, arr) => arr.indexOf(item) === idx)
-          const byBatch = poolMatches.filter((item) => item.latestPushState?.batchId?.trim() === batchId)
+          const byBatch = poolMatches.filter(
+            (item) =>
+              item.latestPushState?.batchId?.trim() === batchId ||
+              (item.pushedJobHistory ?? []).some((h) => h.batchId.trim() === batchId)
+          )
           if (byBatch.length === 1) {
             poolEntry = byBatch[0]
           } else if (poolMatches.length === 1) {
@@ -604,11 +776,10 @@ export class ZhiyuFeedbackSyncService {
           txExplicitAccount ?? (poolEntry ? normalizeAccountScopeId(poolEntry.accountId) : 'default')
 
         const cand = buildLocalCandidate(tx.platform, resolvedAccountId, batchId, cleanUid, poolEntry, {
-          jobKey: txSourceJobKey,
-          jobTitle: txSourceJobTitle ?? cleanStr(tx.recommendedJobTitle),
+          txJobKey: txSourceJobKey,
+          txJobTitle: txSourceJobTitle ?? cleanStr(tx.recommendedJobTitle),
           recommendedJobTitle: tx.recommendedJobTitle ?? null,
-          materialId: tx.materialIds?.[cleanUid] ?? null,
-          preferMetaJobOverPool: true
+          materialId: tx.materialIds?.[cleanUid] ?? null
         })
         if (cand.jobTitle) batch.jobTitles.add(cand.jobTitle)
         const existing = batch.candidates.find((c) => c.key === cand.key)
@@ -624,26 +795,56 @@ export class ZhiyuFeedbackSyncService {
     }
 
     // Source 2: TalentPoolStore succeeded pushes (covers legacy/reconciled batches without local tx)
+    // Strictly uses push-origin attribution (pushedJobHistory / pushedJobTitle / authoritative cache) — NEVER latestJobTitle on multi-job candidates!
     for (const item of poolItems) {
-      const ps = item.latestPushState
-      if (!ps || ps.status !== 'succeeded' || !ps.batchId?.trim()) continue
-      const batchId = ps.batchId.trim()
       const accScope = normalizeAccountScopeId(item.accountId)
-      const pushedMs = parseIsoMs(ps.pushedAt || ps.autoPushedAt || ps.reconciledAt || item.updatedAt)
-      const batch = ensureBatch(batchId, item.platform, pushedMs)
-      const scopedKey = buildScopedZhiyuCacheKey(item.platform, accScope, item.uid, batchId)
-      const existing = batch.candidates.find((c) => c.key === scopedKey)
-      if (existing) {
-        for (const a of this.collectPoolAliases(item)) existing.aliases.add(a)
-        continue
+      const pushRecords: Array<{
+        batchId: string
+        jobTitle: string | null
+        jobKey: string | null
+        pushedAtMs: number
+      }> = []
+      const seenBatchIds = new Set<string>()
+      for (const h of item.pushedJobHistory ?? []) {
+        const bid = cleanStr(h.batchId)
+        if (!bid || seenBatchIds.has(bid)) continue
+        seenBatchIds.add(bid)
+        pushRecords.push({
+          batchId: bid,
+          jobTitle: cleanStr(h.jobTitle),
+          jobKey: cleanStr(h.jobKey),
+          pushedAtMs: parseIsoMs(h.pushedAt || item.updatedAt)
+        })
       }
-      const cand = buildLocalCandidate(item.platform, accScope, batchId, item.uid, item, {
-        jobKey: item.latestJobKey ?? null,
-        jobTitle: item.latestJobTitle ?? null,
-        preferMetaJobOverPool: false
-      })
-      if (cand.jobTitle) batch.jobTitles.add(cand.jobTitle)
-      batch.candidates.push(cand)
+      const ps = item.latestPushState
+      if (ps && ps.status === 'succeeded' && ps.batchId?.trim()) {
+        const bid = ps.batchId.trim()
+        if (!seenBatchIds.has(bid)) {
+          seenBatchIds.add(bid)
+          pushRecords.push({
+            batchId: bid,
+            jobTitle: cleanStr(ps.pushedJobTitle),
+            jobKey: cleanStr(ps.pushedJobKey),
+            pushedAtMs: parseIsoMs(ps.pushedAt || ps.autoPushedAt || ps.reconciledAt || item.updatedAt)
+          })
+        }
+      }
+
+      for (const rec of pushRecords) {
+        const batch = ensureBatch(rec.batchId, item.platform, rec.pushedAtMs)
+        const scopedKey = buildScopedZhiyuCacheKey(item.platform, accScope, item.uid, rec.batchId)
+        const existing = batch.candidates.find((c) => c.key === scopedKey)
+        if (existing) {
+          for (const a of this.collectPoolAliases(item)) existing.aliases.add(a)
+          continue
+        }
+        const cand = buildLocalCandidate(item.platform, accScope, rec.batchId, item.uid, item, {
+          pushOriginJobKey: rec.jobKey,
+          pushOriginJobTitle: rec.jobTitle
+        })
+        if (cand.jobTitle) batch.jobTitles.add(cand.jobTitle)
+        batch.candidates.push(cand)
+      }
     }
 
     const batches = [...batchMap.values()].sort((a, b) => b.latestPushedAtMs - a.latestPushedAtMs)
@@ -983,7 +1184,7 @@ export class ZhiyuFeedbackSyncService {
     ]
     const focusNormJob = normalizeJobTitleForMatch(input.jobTitle)
 
-    const { batches: discoveredBatches } = await this.discoverPushedBatches()
+    const { batches: discoveredBatches, candidateByKey } = await this.discoverPushedBatches(cache)
     const totalTrackedBatches = discoveredBatches.length
     const hasCachedData = Object.keys(cache.byCandidateKey).length > 0
 
@@ -1103,11 +1304,31 @@ export class ZhiyuFeedbackSyncService {
 
           const matchOut = this.matchBatchCandidates(batch, remoteCandidates, batchTitle, nowIso)
           for (const entry of matchOut.matched) {
-            nextByCandidateKey[entry.key] = entry.snapshot
-            // Clean up any obsolete legacy bare `${platform}:${uid}` entry for this same batchId so it cannot cross-leak
-            if (entry.snapshot.platform && entry.snapshot.candidateUid) {
-              const bareKey1 = `${entry.snapshot.platform}:${entry.snapshot.candidateUid}`
-              const bareKey2 = `${entry.snapshot.platform}:${stripPlatformPrefix(entry.snapshot.candidateUid, entry.snapshot.platform)}`
+            const prevSnap = cache.byCandidateKey[entry.key]
+            const matchedLocalCand = candidateByKey.get(entry.key)
+            // Item #573 R4 P0-1: NEVER let a re-sync overwrite an already-attributed cache snapshot's
+            // original job source (`sourceJobTitle` / `sourceJobKey`) unless an authoritative PushTransaction overrides it!
+            const prevSourceTitle = cleanStr(prevSnap?.sourceJobTitle)
+            const prevSourceKey = cleanStr(prevSnap?.sourceJobKey)
+            const keepPrevAttribution =
+              Boolean(prevSourceTitle) &&
+              (matchedLocalCand?.attributionStrength !== 'tx' || !cleanStr(entry.snapshot.sourceJobTitle))
+            const nextSnapshot: CandidateZhiyuScreeningSnapshot = keepPrevAttribution
+              ? {
+                  ...entry.snapshot,
+                  sourceJobTitle: prevSourceTitle,
+                  sourceJobKey: prevSourceKey ?? entry.snapshot.sourceJobKey ?? null
+                }
+              : entry.snapshot
+            nextByCandidateKey[entry.key] = nextSnapshot
+            // Clean up any obsolete legacy bare `${platform}:${uid}` entry for this same batchId ONLY when attributed
+            if (
+              cleanStr(nextSnapshot.sourceJobTitle) &&
+              nextSnapshot.platform &&
+              nextSnapshot.candidateUid
+            ) {
+              const bareKey1 = `${nextSnapshot.platform}:${nextSnapshot.candidateUid}`
+              const bareKey2 = `${nextSnapshot.platform}:${stripPlatformPrefix(nextSnapshot.candidateUid, nextSnapshot.platform)}`
               for (const legacyKey of [bareKey1, bareKey2]) {
                 if (
                   legacyKey !== entry.key &&
@@ -1273,11 +1494,19 @@ export class ZhiyuFeedbackSyncService {
               null
           }
         }
+        if (!jobTitle && poolEntry && batchId) {
+          const pushOrigin = this.findPushOriginForBatch(poolEntry, batchId)
+          if (pushOrigin?.jobTitle) {
+            jobTitle = pushOrigin.jobTitle
+            jobKey = jobKey ?? pushOrigin.jobKey
+          }
+        }
         if (!jobTitle && poolEntry) {
           const poolUntrusted =
             poolEntry.latestJobTitleSource === 'unattributed' ||
             poolEntry.latestJobTitleSource === 'batch_inferred'
-          if (!poolUntrusted && cleanStr(poolEntry.latestJobTitle)) {
+          const distinctPoolJobs = this.getDistinctPoolJobTitles(poolEntry)
+          if (!poolUntrusted && distinctPoolJobs.length <= 1 && cleanStr(poolEntry.latestJobTitle)) {
             jobTitle = cleanStr(poolEntry.latestJobTitle)
             jobKey = jobKey ?? cleanStr(poolEntry.latestJobKey)
           }
@@ -1353,14 +1582,37 @@ export class ZhiyuFeedbackSyncService {
             continue
           }
         }
-        const txJobTitle =
+        let txJobTitle =
           cleanStr(matchingTxs[0]!.sourceJobTitle) ??
           cleanStr(matchingTxs[0]!.batchContextSnapshot?.title) ??
           cleanStr(matchingTxs[0]!.recommendedJobTitle)
-        const txJobKey =
+        let txJobKey =
           cleanStr(matchingTxs[0]!.effectiveJobContextKey) ??
           cleanStr(matchingTxs[0]!.batchContextSnapshot?.key) ??
           null
+        if (!txJobTitle) {
+          // Incomplete PushTransaction (has accountId but no jobTitle): NEVER auto-attribute across multi-job history!
+          const distinctPoolJobs = this.getDistinctPoolJobTitles(poolEntry)
+          if (distinctPoolJobs.length > 1) {
+            continue
+          }
+          const pushOrigin = this.findPushOriginForBatch(poolEntry, batchId)
+          if (pushOrigin?.jobTitle) {
+            txJobTitle = pushOrigin.jobTitle
+            txJobKey = txJobKey ?? pushOrigin.jobKey
+          } else if (
+            poolEntry &&
+            distinctPoolJobs.length === 1 &&
+            poolEntry.latestJobTitleSource !== 'unattributed' &&
+            poolEntry.latestJobTitleSource !== 'batch_inferred' &&
+            cleanStr(poolEntry.latestJobTitle)
+          ) {
+            txJobTitle = cleanStr(poolEntry.latestJobTitle)
+            txJobKey = txJobKey ?? cleanStr(poolEntry.latestJobKey)
+          } else {
+            continue
+          }
+        }
         const aliases = new Set<string>([rawUid, bareUid])
         if (poolEntry) {
           for (const a of this.collectPoolAliases(poolEntry)) aliases.add(a)
@@ -1380,9 +1632,15 @@ export class ZhiyuFeedbackSyncService {
         continue
       }
 
-      // No matching PushTransaction: check pool items uniquely matching `batchId` first
+      // Legacy bare `${platform}:${uid}` entry without matching PushTransaction:
+      // Refuse auto-attribution whenever candidate spans multiple accounts OR multiple distinct jobs in history!
       const byBatchPool = batchId
-        ? matchingPool.filter((p) => p.latestPushState?.status === 'succeeded' && p.latestPushState?.batchId?.trim() === batchId)
+        ? matchingPool.filter(
+            (p) =>
+              (p.latestPushState?.status === 'succeeded' &&
+                p.latestPushState?.batchId?.trim() === batchId) ||
+              (p.pushedJobHistory ?? []).some((h) => h.batchId.trim() === batchId)
+          )
         : []
       let uniquePool: TalentPoolIndexEntry | null = null
       if (byBatchPool.length === 1) {
@@ -1396,12 +1654,21 @@ export class ZhiyuFeedbackSyncService {
         continue
       }
 
+      const distinctPoolJobs = this.getDistinctPoolJobTitles(uniquePool)
+      if (distinctPoolJobs.length > 1) {
+        // Item #573 R4 P0-1: Legacy version:1 bare cache + multi-job history -> REFUSE auto-attribution!
+        continue
+      }
+
       const accScope = normalizeAccountScopeId(uniquePool.accountId)
       const poolUntrusted =
         uniquePool.latestJobTitleSource === 'unattributed' ||
         uniquePool.latestJobTitleSource === 'batch_inferred'
       const jobTitle = poolUntrusted ? null : cleanStr(uniquePool.latestJobTitle)
-      const jobKey = jobTitle ? cleanStr(uniquePool.latestJobKey) : null
+      if (!jobTitle) {
+        continue
+      }
+      const jobKey = cleanStr(uniquePool.latestJobKey)
       const aliases = new Set<string>([rawUid, bareUid, ...this.collectPoolAliases(uniquePool)])
       out.push({
         cacheKey,
@@ -1458,6 +1725,13 @@ export class ZhiyuFeedbackSyncService {
       if (targetAccScope !== null && r.accountId !== targetAccScope) continue
 
       const snapNormJob = normalizeJobTitleForMatch(r.jobTitle)
+      if (!snapNormJob) {
+        // Never attach an unattributed snapshot (e.g. incomplete tx + multi-job history) to a named job!
+        if (targetNormJob) continue
+        if (target.requireJobMatchWhenNull && (!targetPushBatchId || targetPushBatchId !== r.batchId)) {
+          continue
+        }
+      }
       if (snapNormJob && targetNormJob && snapNormJob !== targetNormJob) {
         continue
       }
@@ -1516,10 +1790,11 @@ export class ZhiyuFeedbackSyncService {
     }
   ): Promise<CandidateZhiyuScreeningSnapshot | null> {
     const cache = await this.ensureCacheLoaded()
-    const [poolItems, transactions] = await Promise.all([
+    const [rawPoolItems, transactions] = await Promise.all([
       this.safeListTalentPool(),
       this.safeListPushTransactions()
     ])
+    const poolItems = await this.hydrateLegacyPoolJobHistoryIfMissing(rawPoolItems)
     const resolved = this.resolveCachedSnapshots(cache, poolItems, transactions)
     return this.findBestSnapshotForTarget(resolved, {
       platform,
@@ -1551,10 +1826,11 @@ export class ZhiyuFeedbackSyncService {
    */
   async enrichCaptureBatches(list: CaptureBatchListResponse): Promise<CaptureBatchListResponse> {
     const cache = await this.ensureCacheLoaded()
-    const [poolItems, transactions] = await Promise.all([
+    const [rawPoolItems, transactions] = await Promise.all([
       this.safeListTalentPool(),
       this.safeListPushTransactions()
     ])
+    const poolItems = await this.hydrateLegacyPoolJobHistoryIfMissing(rawPoolItems)
     const resolved = this.resolveCachedSnapshots(cache, poolItems, transactions)
     const enrichedBatches: CaptureBatchView[] = list.batches.map((batch) => ({
       ...batch,
@@ -1562,6 +1838,13 @@ export class ZhiyuFeedbackSyncService {
         const plat = cand.platform ?? batch.platform
         const untrustedJob =
           cand.jobTitleSource === 'batch_inferred' || cand.jobTitleSource === 'unattributed'
+        const pushCompatible = isPushStateCompatibleWithJob(cand.pushState, {
+          platform: plat,
+          accountId: cand.accountId ?? batch.accountId ?? null,
+          jobTitle: untrustedJob ? null : (cand.jobTitle ?? null),
+          jobKey: untrustedJob ? null : (cand.jobKey ?? null),
+          roundId: cand.roundId ?? batch.roundId ?? null
+        })
         const snap = this.findBestSnapshotForTarget(resolved, {
           platform: plat,
           uid: cand.uid,
@@ -1570,7 +1853,7 @@ export class ZhiyuFeedbackSyncService {
           jobTitle: untrustedJob ? null : (cand.jobTitle ?? null),
           requireJobMatchWhenNull: true,
           jobKey: untrustedJob ? null : (cand.jobKey ?? null),
-          pushBatchId: cand.pushState?.batchId ?? null
+          pushBatchId: pushCompatible ? (cand.pushState?.batchId ?? null) : null
         })
         return snap ? { ...cand, zhiyuScreening: snap } : cand
       })
@@ -1589,11 +1872,12 @@ export class ZhiyuFeedbackSyncService {
    */
   async enrichTalentPoolList(list: TalentPoolListResponse): Promise<TalentPoolListResponse> {
     const cache = await this.ensureCacheLoaded()
-    const [poolItems, transactions] = await Promise.all([
+    const [rawPoolItems, transactions] = await Promise.all([
       this.safeListTalentPool(),
       this.safeListPushTransactions()
     ])
-    const effectivePool = poolItems.length > 0 ? poolItems : list.items
+    const effectiveRawPool = rawPoolItems.length > 0 ? rawPoolItems : list.items
+    const effectivePool = await this.hydrateLegacyPoolJobHistoryIfMissing(effectiveRawPool)
     const resolved = this.resolveCachedSnapshots(cache, effectivePool, transactions)
     return {
       ...list,
@@ -1601,6 +1885,14 @@ export class ZhiyuFeedbackSyncService {
         const untrustedJob =
           item.latestJobTitleSource === 'batch_inferred' ||
           item.latestJobTitleSource === 'unattributed'
+        const pushCompatible = isPushStateCompatibleWithJob(item.latestPushState, {
+          platform: item.platform,
+          accountId: item.accountId ?? null,
+          jobTitle: untrustedJob ? null : (item.latestJobTitle ?? null),
+          jobKey: untrustedJob ? null : (item.latestJobKey ?? null),
+          roundId: item.latestRoundId ?? null,
+          evaluatedJobTitles: item.evaluatedJobTitles
+        })
         const snap = this.findBestSnapshotForTarget(resolved, {
           platform: item.platform,
           uid: item.uid,
@@ -1610,7 +1902,7 @@ export class ZhiyuFeedbackSyncService {
           jobTitle: untrustedJob ? null : (item.latestJobTitle ?? null),
           requireJobMatchWhenNull: true,
           jobKey: untrustedJob ? null : (item.latestJobKey ?? null),
-          pushBatchId: item.latestPushState?.batchId ?? null
+          pushBatchId: pushCompatible ? (item.latestPushState?.batchId ?? null) : null
         })
         return snap ? { ...item, zhiyuScreening: snap } : item
       })
@@ -1624,6 +1916,26 @@ export class ZhiyuFeedbackSyncService {
     const untrustedJob =
       detail.profile.latestJobTitleSource === 'batch_inferred' ||
       detail.profile.latestJobTitleSource === 'unattributed'
+    const distinctTitles = [
+      ...new Set(
+        detail.profile.evaluations
+          .filter(
+            (ev) =>
+              ev.jobTitleSource !== 'unattributed' &&
+              ev.jobTitleSource !== 'batch_inferred' &&
+              Boolean(cleanStr(ev.jobTitle))
+          )
+          .map((ev) => cleanStr(ev.jobTitle)!)
+      )
+    ]
+    const pushCompatible = isPushStateCompatibleWithJob(detail.profile.latestPushState, {
+      platform: detail.profile.platform,
+      accountId: detail.profile.accountId ?? null,
+      jobTitle: untrustedJob ? null : (detail.profile.latestJobTitle ?? null),
+      jobKey: untrustedJob ? null : (detail.profile.latestJobKey ?? null),
+      roundId: detail.profile.latestRoundId ?? null,
+      evaluatedJobTitles: distinctTitles
+    })
     const snap = await this.getCandidateScreeningSnapshot(
       detail.profile.platform,
       detail.profile.uid,
@@ -1637,7 +1949,7 @@ export class ZhiyuFeedbackSyncService {
         accountId: detail.profile.accountId ?? null,
         jobTitle: untrustedJob ? null : (detail.profile.latestJobTitle ?? null),
         jobKey: untrustedJob ? null : (detail.profile.latestJobKey ?? null),
-        pushBatchId: detail.profile.latestPushState?.batchId ?? null
+        pushBatchId: pushCompatible ? (detail.profile.latestPushState?.batchId ?? null) : null
       }
     )
     if (!snap) return detail
@@ -1657,7 +1969,8 @@ export class ZhiyuFeedbackSyncService {
     accountId?: string
   } = {}): Promise<JobZhiyuConversionSummary[]> {
     const cache = await this.ensureCacheLoaded()
-    const { batches: discoveredBatches, poolItems, transactions } = await this.discoverPushedBatches()
+    const { batches: discoveredBatches, poolItems, transactions } =
+      await this.discoverPushedBatches(cache)
     const resolvedSnapshots = this.resolveCachedSnapshots(cache, poolItems, transactions)
 
     const snapshotByScopedKey = new Map<string, ResolvedCachedSnapshot>()
@@ -1693,21 +2006,36 @@ export class ZhiyuFeedbackSyncService {
     const coveredPoolKeys = new Set<string>()
 
     // Source 1: Discovered pushed candidates (preserves exact push-time accountId, jobTitle, jobKey, batchId!)
+    // Authoritative cached snapshot job attribution MUST NEVER be overwritten by a candidate's later job switch!
     for (const batch of discoveredBatches) {
       for (const local of batch.candidates) {
         const scopedKey = buildScopedZhiyuCacheKey(local.platform, local.accountId, local.uid, batch.batchId)
         coveredScopedKeys.add(scopedKey)
         coveredPoolKeys.add(`${local.platform}@${local.accountId}:${local.uid}`)
+        const directResolved = snapshotByScopedKey.get(scopedKey) ?? null
+        const preferCachedJob =
+          Boolean(directResolved?.jobTitle) &&
+          (local.attributionStrength !== 'tx' || !local.jobTitle)
+        const effectiveJobTitle = preferCachedJob
+          ? directResolved!.jobTitle
+          : local.jobTitle
+        const effectiveJobKey = preferCachedJob
+          ? (directResolved!.jobKey ?? local.jobKey)
+          : local.jobKey
+        if (!effectiveJobTitle) {
+          // Ambiguous / unattributed push (e.g. incomplete tx + multi-job history) -> NEVER fabricate job bucket!
+          continue
+        }
         const matchedSnap =
-          snapshotByScopedKey.get(scopedKey)?.snapshot ??
+          directResolved?.snapshot ??
           this.findBestSnapshotForTarget(resolvedSnapshots, {
             platform: local.platform,
             uid: local.uid,
             aliases: [...local.aliases],
             accountId: local.accountId,
             requireAccountMatch: true,
-            jobTitle: local.jobTitle,
-            jobKey: local.jobKey,
+            jobTitle: effectiveJobTitle,
+            jobKey: effectiveJobKey,
             pushBatchId: batch.batchId
           })
         pushedRecords.push({
@@ -1715,8 +2043,8 @@ export class ZhiyuFeedbackSyncService {
           accountId: local.accountId,
           uid: local.uid,
           batchId: batch.batchId,
-          jobTitle: local.jobTitle,
-          jobKey: local.jobKey,
+          jobTitle: effectiveJobTitle,
+          jobKey: effectiveJobKey,
           name: local.name,
           currentTitle: local.currentTitle,
           company: local.company,
@@ -1731,6 +2059,7 @@ export class ZhiyuFeedbackSyncService {
     // Source 2: Remaining unambiguously attributed cached snapshots not covered by Source 1
     // (e.g. pre-populated cache files without latestPushState.status === 'succeeded')
     for (const r of resolvedSnapshots) {
+      if (!r.jobTitle) continue
       const scopedKey = r.batchId
         ? buildScopedZhiyuCacheKey(r.platform, r.accountId, r.uid, r.batchId)
         : ''

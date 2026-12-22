@@ -9,6 +9,14 @@ import {
   isVisibleInCalibrationWorkbench
 } from '../shared/calibration-semantics.js'
 import {
+  doesSyntheticTitleKeyMatchTitle,
+  isComparableRealJobIdConflict,
+  normalizeAccountScopeId,
+  normalizeCalibrationTitle,
+  normalizeOptionalAccountId,
+  parseCalibrationJobKey
+} from '../shared/calibration-scope.js'
+import {
   PLATFORM_DISPLAY_LABELS,
   PLATFORM_DISABLED_ON_DEVICE_CODE,
   formatPlatformDisabledMessage
@@ -4782,11 +4790,85 @@ export function createRecruitingToolRegistry(
                 }
               : baseJobContext
 
-        // Stamp explicit candidate-level job attribution on freshly evaluated candidates while preserving any
-        // explicit per-candidate attribution (or explicit null/unattributed markers) untouched.
+        // Item #573 R4 P0-3: Strict distinction between:
+        // (1) Pure legacy whole-round single-job call (ALL candidates omit jobTitle, jobKey, and jobTitleSource), vs
+        // (2) Mixed / explicit per-candidate attribution input (ANY candidate carries jobTitle, jobKey, or jobTitleSource).
+        // In mixed/keyed mode, omitted jobTitle is treated identically to `null` (`unattributed`) and foreign jobKeys
+        // NEVER receive the round's jobTitle + `'candidate'` trust stamp.
+        const candHasExplicitJobTitle = (c: ReviewCandidate): boolean =>
+          Object.prototype.hasOwnProperty.call(c, 'jobTitle') && c.jobTitle !== undefined
+        const candHasExplicitJobKey = (c: ReviewCandidate): boolean =>
+          Object.prototype.hasOwnProperty.call(c, 'jobKey') && c.jobKey !== undefined
+        const candHasExplicitJobSource = (c: ReviewCandidate): boolean =>
+          Object.prototype.hasOwnProperty.call(c, 'jobTitleSource') && c.jobTitleSource !== undefined
+
+        const batchHasExplicitCandidateJob = dedupedBatch.some(
+          (c) =>
+            candHasExplicitJobTitle(c) || candHasExplicitJobKey(c) || candHasExplicitJobSource(c)
+        )
+        const cleanRoundTitle =
+          typeof auditedJobContext.title === 'string' ? auditedJobContext.title.trim() : ''
+        const cleanRoundKey =
+          typeof auditedJobContext.key === 'string' && auditedJobContext.key.trim()
+            ? auditedJobContext.key.trim()
+            : null
+        const normRoundTitle = normalizeCalibrationTitle(cleanRoundTitle)
+        const parsedRoundKey = parseCalibrationJobKey(cleanRoundKey)
+
+        const isCandidateKeyCompatibleWithRound = (ownKey: string): boolean => {
+          if (!cleanRoundKey || !parsedRoundKey) return false
+          const parsedOwn = parseCalibrationJobKey(ownKey)
+          if (!parsedOwn) return false
+          if (parsedOwn.platform && parsedRoundKey.platform && parsedOwn.platform !== parsedRoundKey.platform) {
+            return false
+          }
+          if (
+            parsedOwn.accountId &&
+            parsedRoundKey.accountId &&
+            normalizeAccountScopeId(parsedOwn.accountId) !==
+              normalizeAccountScopeId(parsedRoundKey.accountId)
+          ) {
+            return false
+          }
+          const roundAcc = normalizeOptionalAccountId(resolvedReviewAccountId)
+          if (
+            parsedOwn.accountId &&
+            roundAcc &&
+            normalizeAccountScopeId(parsedOwn.accountId) !== normalizeAccountScopeId(roundAcc)
+          ) {
+            return false
+          }
+          if (
+            parsedRoundKey.comparableRealJobId &&
+            isComparableRealJobIdConflict({
+              targetRealJobId: parsedRoundKey.comparableRealJobId,
+              targetPlatform: parsedRoundKey.platform ?? input.platform,
+              sampleJobKey: ownKey,
+              samplePlatform: parsedOwn.platform ?? input.platform
+            })
+          ) {
+            return false
+          }
+          if (
+            parsedOwn.comparableRealJobId &&
+            !parsedRoundKey.comparableRealJobId &&
+            !parsedRoundKey.isUnifiedAll
+          ) {
+            return false
+          }
+          if (
+            parsedOwn.isSyntheticTitleKey &&
+            cleanRoundTitle &&
+            !doesSyntheticTitleKeyMatchTitle(parsedOwn, cleanRoundTitle)
+          ) {
+            return false
+          }
+          return true
+        }
+
         const attributedBatch: ReviewCandidate[] = dedupedBatch.map((cand) => {
-          const hasOwnTitle = Object.prototype.hasOwnProperty.call(cand, 'jobTitle')
-          const hasOwnKey = Object.prototype.hasOwnProperty.call(cand, 'jobKey')
+          const hasOwnTitle = candHasExplicitJobTitle(cand)
+          const hasOwnKey = candHasExplicitJobKey(cand)
           const isExplicitUntrusted =
             cand.jobTitleSource === 'batch_inferred' || cand.jobTitleSource === 'unattributed'
           if (isExplicitUntrusted) {
@@ -4807,12 +4889,16 @@ export function createRecruitingToolRegistry(
                 jobTitleSource: 'unattributed' as const
               }
             }
+            const matchesRoundTitle =
+              Boolean(normRoundTitle) && normalizeCalibrationTitle(cleanOwnTitle) === normRoundTitle
             const cleanOwnKey =
               hasOwnKey && typeof cand.jobKey === 'string' && cand.jobKey.trim()
                 ? cand.jobKey.trim()
                 : hasOwnKey && cand.jobKey === null
                   ? null
-                  : auditedJobContext.key
+                  : matchesRoundTitle
+                    ? cleanRoundKey
+                    : null
             return {
               ...cand,
               jobTitle: cleanOwnTitle,
@@ -4820,13 +4906,47 @@ export function createRecruitingToolRegistry(
               jobTitleSource: 'candidate' as const
             }
           }
+          // Candidate omitted `jobTitle`:
+          // - If candidate carries an explicit foreign/incompatible `jobKey`, OR batch is in mixed/explicit mode,
+          //   treat identically to explicit `null` -> `unattributed` (NEVER stamp round title + `'candidate'`).
+          if (hasOwnKey) {
+            const rawOwnKey = typeof cand.jobKey === 'string' ? cand.jobKey.trim() : ''
+            if (!rawOwnKey || !isCandidateKeyCompatibleWithRound(rawOwnKey)) {
+              return {
+                ...cand,
+                jobTitle: null,
+                jobKey: null,
+                jobTitleSource: 'unattributed' as const
+              }
+            }
+            return {
+              ...cand,
+              jobTitle: null,
+              jobKey: null,
+              jobTitleSource: 'unattributed' as const
+            }
+          }
+          if (batchHasExplicitCandidateJob) {
+            return {
+              ...cand,
+              jobTitle: null,
+              jobKey: null,
+              jobTitleSource: 'unattributed' as const
+            }
+          }
+          // Pure legacy single-job round where EVERY candidate omitted both jobTitle and jobKey
+          if (!cleanRoundTitle) {
+            return {
+              ...cand,
+              jobTitle: null,
+              jobKey: null,
+              jobTitleSource: 'unattributed' as const
+            }
+          }
           return {
             ...cand,
-            jobTitle: auditedJobContext.title,
-            jobKey:
-              hasOwnKey && typeof cand.jobKey === 'string' && cand.jobKey.trim()
-                ? cand.jobKey.trim()
-                : auditedJobContext.key,
+            jobTitle: cleanRoundTitle,
+            jobKey: cleanRoundKey,
             jobTitleSource: 'candidate' as const
           }
         })

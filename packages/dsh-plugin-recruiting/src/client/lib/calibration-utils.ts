@@ -26,13 +26,16 @@ import {
 import {
   buildJobPromptKeyShared,
   checkAccountlessSinglePlatformAmbiguity,
+  isComparableRealJobIdConflict,
   normalizeAccountScopeId,
   normalizeCalibrationTitle,
   normalizeOptionalAccountId,
+  parseCalibrationJobKey,
   resolveCalibrationNoteOrigin,
   resolveTargetCalibrationScope,
   validateCalibrationSampleAgainstScope
 } from '../../shared/calibration-scope.js'
+import { isPushStateCompatibleWithJob } from '../../shared/push-timestamp.js'
 export {
   buildJobPromptKeyShared,
   checkAccountlessSinglePlatformAmbiguity,
@@ -233,6 +236,23 @@ export function buildAccountScopedJobKey(
   return buildJobPromptKeyShared(platform, jobId, jobTitle, accountId)
 }
 
+export function extractComparableRealJobId(
+  jobKey?: string | null,
+  jobId?: string | null
+): string | null {
+  const fromKey = parseCalibrationJobKey(jobKey)?.comparableRealJobId ?? null
+  if (fromKey) return fromKey
+  const clean = typeof jobId === 'string' ? jobId.trim() : ''
+  if (!clean || clean.startsWith('title:')) return null
+  return clean
+}
+
+export function formatShortJobIdLabel(jobId?: string | null): string | null {
+  const clean = typeof jobId === 'string' ? jobId.trim() : ''
+  if (!clean || clean.startsWith('title:')) return null
+  return clean.length > 8 ? `…${clean.slice(-6)}` : clean
+}
+
 export function formatJobAccountDisplayName(
   entry: {
     platform?: JobPromptPlatform | null
@@ -305,6 +325,60 @@ export function aggregateUnifiedJobs(
     }
   }
 
+  // Item #573 R4 P0-2: Detect same-(platform, accountId, normTitle) groups that have >= 2 distinct real job IDs
+  // (e.g. saved BK3 + live BK2 on boss_acc_2) so they ALWAYS remain independent rows and NEVER merge or hijack each other!
+  const savedRealIdsByScopeTitle = new Map<string, Set<string>>()
+  const allRealIdsByScopeTitle = new Map<string, Set<string>>()
+  const unpromptedLiveRealIdsByScopeTitle = new Map<string, Set<string>>()
+  const addRealId = (
+    targetMap: Map<string, Set<string>>,
+    scopeKey: string,
+    realId: string
+  ) => {
+    let set = targetMap.get(scopeKey)
+    if (!set) {
+      set = new Set<string>()
+      targetMap.set(scopeKey, set)
+    }
+    set.add(realId)
+  }
+  for (const item of items) {
+    if (!isSinglePlatformId(item.platform)) continue
+    const norm = normalizeCalibrationTitleKey(item.jobTitle)
+    const realId = extractComparableRealJobId(item.jobKey, item.jobId)
+    if (!norm || !realId) continue
+    const scopeKey = `${item.platform}@${normalizeAccountScope(item.accountId)}::${norm}`
+    addRealId(savedRealIdsByScopeTitle, scopeKey, realId)
+    addRealId(allRealIdsByScopeTitle, scopeKey, realId)
+  }
+  for (const opt of availableJobs) {
+    if (!isSinglePlatformId(opt.platform)) continue
+    const norm = normalizeCalibrationTitleKey(opt.jobTitle)
+    const realId = extractComparableRealJobId(opt.jobKey, opt.jobId)
+    if (!norm || !realId) continue
+    const scopeKey = `${opt.platform}@${normalizeAccountScope(opt.accountId)}::${norm}`
+    addRealId(allRealIdsByScopeTitle, scopeKey, realId)
+    if (!opt.hasPrompt) {
+      addRealId(unpromptedLiveRealIdsByScopeTitle, scopeKey, realId)
+    }
+  }
+  const splitRealIdScopes = new Set<string>()
+  for (const [scopeKey, idSet] of allRealIdsByScopeTitle.entries()) {
+    if (idSet.size <= 1) continue
+    const plat = scopeKey.split('@')[0] as PlatformId
+    const savedIds = savedRealIdsByScopeTitle.get(scopeKey)
+    const unpromptedIds = unpromptedLiveRealIdsByScopeTitle.get(scopeKey)
+    // On multi-account platforms ALWAYS split distinct real IDs;
+    // on legacy single-account platforms split whenever >=2 saved prompts have distinct real IDs OR an unprompted live job (hasPrompt=false) has a distinct real ID.
+    if (
+      multiAccountPlatforms.has(plat) ||
+      (savedIds && savedIds.size > 1) ||
+      (unpromptedIds && unpromptedIds.size > 0)
+    ) {
+      splitRealIdScopes.add(scopeKey)
+    }
+  }
+
   const map = new Map<string, UnifiedJobEntry>()
   const platformSets = new Map<string, Set<PlatformId>>()
 
@@ -316,12 +390,17 @@ export function aggregateUnifiedJobs(
       accountLabel?: string | null
       accountName?: string | null
       jobId?: string | null
+      realJobId?: string | null
     }
   ): UnifiedJobEntry | null => {
     const clean = jobTitle.trim()
     if (!clean) return null
     const norm = normalizeCalibrationTitleKey(clean)
-    const entryKey = scope ? `${scope.platform}@${scope.accountId}::${norm}` : norm
+    const baseScopedKey = scope ? `${scope.platform}@${scope.accountId}::${norm}` : norm
+    const splitByRealId = Boolean(
+      scope && scope.realJobId && splitRealIdScopes.has(baseScopedKey)
+    )
+    const entryKey = splitByRealId ? `${baseScopedKey}#${scope!.realJobId}` : baseScopedKey
     let entry = map.get(entryKey)
     if (!entry) {
       entry = {
@@ -339,7 +418,7 @@ export function aggregateUnifiedJobs(
               accountId: scope.accountId,
               accountLabel: scope.accountLabel ?? null,
               accountName: scope.accountName ?? null,
-              jobId: scope.jobId ?? null
+              jobId: scope.realJobId ?? scope.jobId ?? null
             }
           : {}),
         isManualOnly: true,
@@ -353,22 +432,35 @@ export function aggregateUnifiedJobs(
     } else if (scope) {
       if (!entry.accountLabel && scope.accountLabel) entry.accountLabel = scope.accountLabel
       if (!entry.accountName && scope.accountName) entry.accountName = scope.accountName
-      if (!entry.jobId && scope.jobId) entry.jobId = scope.jobId
+      if (!entry.jobId && (scope.realJobId ?? scope.jobId)) {
+        entry.jobId = scope.realJobId ?? scope.jobId ?? null
+      }
     }
     return entry
   }
 
   for (const item of items) {
-    const isScoped = isSinglePlatformId(item.platform) && multiAccountPlatforms.has(item.platform)
+    const itemNorm = normalizeCalibrationTitleKey(item.jobTitle)
+    const itemAcc = normalizeAccountScope(item.accountId)
+    const itemScopeTitleKey = isSinglePlatformId(item.platform)
+      ? `${item.platform}@${itemAcc}::${itemNorm}`
+      : ''
+    const isScoped =
+      isSinglePlatformId(item.platform) &&
+      (multiAccountPlatforms.has(item.platform) || splitRealIdScopes.has(itemScopeTitleKey))
+    const itemRealJobId = isSinglePlatformId(item.platform)
+      ? extractComparableRealJobId(item.jobKey, item.jobId)
+      : null
     const entry = ensure(
       item.jobTitle,
       isScoped && isSinglePlatformId(item.platform)
         ? {
             platform: item.platform,
-            accountId: normalizeAccountScope(item.accountId),
+            accountId: itemAcc,
             accountLabel: item.accountLabel ?? null,
             accountName: item.accountName ?? null,
-            jobId: item.jobId ?? null
+            jobId: item.jobId ?? null,
+            realJobId: itemRealJobId
           }
         : undefined
     )
@@ -409,16 +501,27 @@ export function aggregateUnifiedJobs(
   }
 
   for (const opt of availableJobs) {
-    const isScoped = isSinglePlatformId(opt.platform) && multiAccountPlatforms.has(opt.platform)
+    const optNorm = normalizeCalibrationTitleKey(opt.jobTitle)
+    const optAcc = normalizeAccountScope(opt.accountId)
+    const optScopeTitleKey = isSinglePlatformId(opt.platform)
+      ? `${opt.platform}@${optAcc}::${optNorm}`
+      : ''
+    const isScoped =
+      isSinglePlatformId(opt.platform) &&
+      (multiAccountPlatforms.has(opt.platform) || splitRealIdScopes.has(optScopeTitleKey))
+    const optRealJobId = isSinglePlatformId(opt.platform)
+      ? extractComparableRealJobId(opt.jobKey, opt.jobId)
+      : null
     const entry = ensure(
       opt.jobTitle,
       isScoped && isSinglePlatformId(opt.platform)
         ? {
             platform: opt.platform,
-            accountId: normalizeAccountScope(opt.accountId),
+            accountId: optAcc,
             accountLabel: opt.accountLabel ?? null,
             accountName: opt.accountName ?? null,
-            jobId: opt.jobId ?? null
+            jobId: opt.jobId ?? null,
+            realJobId: optRealJobId
           }
         : undefined
     )
@@ -468,7 +571,9 @@ export function aggregateUnifiedJobs(
     if (rDiff !== 0) return rDiff
     const titleDiff = a.jobTitle.localeCompare(b.jobTitle, 'zh-CN')
     if (titleDiff !== 0) return titleDiff
-    return (a.accountId ?? '').localeCompare(b.accountId ?? '', 'zh-CN')
+    const accDiff = (a.accountId ?? '').localeCompare(b.accountId ?? '', 'zh-CN')
+    if (accDiff !== 0) return accDiff
+    return (a.jobId ?? '').localeCompare(b.jobId ?? '', 'zh-CN')
   })
 }
 
@@ -895,14 +1000,30 @@ export function resolveUnifiedJobEntryTarget(
     ? target.platform
     : null
   const cleanAccountId = normalizeOptionalAccountId(target.accountId)
+  const cleanJobKey = target.jobKey?.trim() || ''
+  const targetRealJobId = extractComparableRealJobId(cleanJobKey, null)
+
+  const getEntryRealJobId = (j: UnifiedJobEntry): string | null =>
+    extractComparableRealJobId(
+      j.masterRecord?.jobKey ?? j.legacyRecord?.jobKey ?? null,
+      j.jobId ?? j.masterRecord?.jobId ?? j.legacyRecord?.jobId ?? null
+    )
+
+  // Item #573 R4 P0-2: When target carries a real platform job ID (e.g. BK2), NEVER match a different real ID (e.g. BK3)!
+  const isEntryRealIdCompatible = (j: UnifiedJobEntry): boolean => {
+    if (!targetRealJobId) return true
+    const entryRealId = getEntryRealJobId(j)
+    return !entryRealId || entryRealId === targetRealJobId
+  }
 
   const cleanEntryKey = target.entryKey?.trim() || ''
   if (cleanEntryKey) {
     const exactEntry = unifiedJobs.find((j) => j.entryKey === cleanEntryKey)
-    if (exactEntry) return { entry: exactEntry, ambiguous: [] }
+    if (exactEntry && isEntryRealIdCompatible(exactEntry)) {
+      return { entry: exactEntry, ambiguous: [] }
+    }
   }
 
-  const cleanJobKey = target.jobKey?.trim() || ''
   if (cleanJobKey) {
     const exactKey = unifiedJobs.find(
       (j) =>
@@ -918,6 +1039,42 @@ export function resolveUnifiedJobEntryTarget(
         (!singlePlatform || !j.scopedPlatform || j.scopedPlatform === singlePlatform)
     )
     if (exactKey) return { entry: exactKey, ambiguous: [] }
+
+    if (targetRealJobId) {
+      const realIdMatches = unifiedJobs.filter((j) => {
+        const entryRealId = getEntryRealJobId(j)
+        if (entryRealId !== targetRealJobId) return false
+        if (
+          singlePlatform &&
+          j.scopedPlatform &&
+          j.scopedPlatform !== singlePlatform
+        ) {
+          return false
+        }
+        if (
+          singlePlatform &&
+          !j.scopedPlatform &&
+          j.platforms.length > 0 &&
+          !j.platforms.includes(singlePlatform)
+        ) {
+          return false
+        }
+        if (
+          cleanAccountId &&
+          (j.scopedPlatform || j.accountId) &&
+          normalizeAccountId(j.accountId) !== normalizeAccountId(cleanAccountId)
+        ) {
+          return false
+        }
+        return true
+      })
+      if (realIdMatches.length === 1) {
+        return { entry: realIdMatches[0]!, ambiguous: [] }
+      }
+      if (realIdMatches.length > 1) {
+        return { entry: null, ambiguous: realIdMatches }
+      }
+    }
   }
 
   const normTitle = normalizeCalibrationTitle(target.jobTitle)
@@ -926,25 +1083,38 @@ export function resolveUnifiedJobEntryTarget(
   }
 
   // Stage 3: explicit (normTitle + singlePlatform + accountId)
-  // Item #573 P0-2: NEVER fall through to hijack another account's saved prompt or unified prompt!
+  // Item #573 P0-2 & R4 P0-2: NEVER hijack another account's prompt AND NEVER hijack another real job ID on the same account!
   if (singlePlatform && cleanAccountId) {
     const normAcc = normalizeAccountId(cleanAccountId)
-    const exactAccount = unifiedJobs.find(
+    const exactAccountMatches = unifiedJobs.filter(
       (j) =>
         j.normTitle === normTitle &&
         ((j.scopedPlatform === singlePlatform && normalizeAccountId(j.accountId) === normAcc) ||
           (!j.scopedPlatform &&
             j.masterRecord?.platform !== 'all' &&
             j.platforms.includes(singlePlatform) &&
-            normalizeAccountId(j.accountId) === normAcc))
+            normalizeAccountId(j.accountId) === normAcc)) &&
+        isEntryRealIdCompatible(j)
     )
-    return { entry: exactAccount ?? null, ambiguous: [] }
+    if (targetRealJobId) {
+      const strictRealMatch = exactAccountMatches.find(
+        (j) => getEntryRealJobId(j) === targetRealJobId
+      )
+      return { entry: strictRealMatch ?? null, ambiguous: [] }
+    }
+    if (exactAccountMatches.length === 1) {
+      return { entry: exactAccountMatches[0]!, ambiguous: [] }
+    }
+    if (exactAccountMatches.length > 1) {
+      return { entry: null, ambiguous: exactAccountMatches }
+    }
+    return { entry: null, ambiguous: [] }
   }
 
   // Stage 4: explicit unified target (`platform === 'all'` or `all:` jobKey) -> unified row only, NEVER hijack by account row
   const explicitlyUnified =
     target.platform === 'all' || (cleanJobKey.length > 0 && cleanJobKey.startsWith('all:'))
-  if (explicitlyUnified && !cleanAccountId) {
+  if (explicitlyUnified && !cleanAccountId && !targetRealJobId) {
     const unifiedRow = unifiedJobs.find(
       (j) =>
         j.normTitle === normTitle &&
@@ -959,13 +1129,17 @@ export function resolveUnifiedJobEntryTarget(
       (j) =>
         j.normTitle === normTitle &&
         (j.scopedPlatform === singlePlatform ||
-          (!j.scopedPlatform && j.platforms.includes(singlePlatform)))
+          (!j.scopedPlatform && j.platforms.includes(singlePlatform))) &&
+        isEntryRealIdCompatible(j)
     )
     if (platMatches.length === 1) {
       return { entry: platMatches[0]!, ambiguous: [] }
     }
     if (platMatches.length > 1) {
       return { entry: null, ambiguous: platMatches }
+    }
+    if (targetRealJobId) {
+      return { entry: null, ambiguous: [] }
     }
     const unifiedOnly = unifiedJobs.filter(
       (j) => j.normTitle === normTitle && !j.scopedPlatform && j.masterRecord?.platform === 'all'
@@ -976,8 +1150,10 @@ export function resolveUnifiedJobEntryTarget(
     return { entry: null, ambiguous: [] }
   }
 
-  // Stage 6: normTitle-only fallback MUST be globally unique
-  const titleMatches = unifiedJobs.filter((j) => j.normTitle === normTitle)
+  // Stage 6: normTitle-only fallback MUST be globally unique (and real-ID compatible)
+  const titleMatches = unifiedJobs.filter(
+    (j) => j.normTitle === normTitle && isEntryRealIdCompatible(j)
+  )
   if (titleMatches.length === 1) {
     return { entry: titleMatches[0]!, ambiguous: [] }
   }
@@ -1543,9 +1719,15 @@ export function extractZhiyuRejectFeedbackItems(params: {
  */
 export function computeJobZhiyuMetrics(
   candidates: readonly ReviewCandidate[],
-  jobTitle?: string | null
+  jobTitle?: string | null,
+  options?: {
+    platform?: PlatformId | null
+    accountId?: string | null
+    jobKey?: string | null
+  }
 ): JobZhiyuConversionSummary | null {
   const normJob = jobTitle?.trim().replace(/\s+/g, ' ').toLowerCase() ?? ''
+  const targetRealJobId = extractComparableRealJobId(options?.jobKey, null)
   const unique = new Map<string, ReviewCandidate>()
   for (const c of candidates) {
     if (normJob) {
@@ -1553,7 +1735,29 @@ export function computeJobZhiyuMetrics(
       const cJob = (c.jobTitle ?? '').trim().replace(/\s+/g, ' ').toLowerCase()
       if (cJob !== normJob) continue
     }
-    if (c.pushState.status !== 'succeeded' && !c.zhiyuScreening) continue
+    if (
+      targetRealJobId &&
+      c.jobKey &&
+      isComparableRealJobIdConflict({
+        targetRealJobId,
+        targetPlatform: options?.platform ?? c.platform ?? null,
+        sampleJobKey: c.jobKey,
+        samplePlatform: c.platform ?? null
+      })
+    ) {
+      continue
+    }
+    // Item #573 R4 P1-6: Only count local `pushState.status === 'succeeded'` when push attribution is compatible with THIS job!
+    const pushBelongsToJob =
+      c.pushState.status === 'succeeded' &&
+      isPushStateCompatibleWithJob(c.pushState, {
+        platform: options?.platform ?? c.platform ?? null,
+        accountId: options?.accountId ?? c.accountId ?? null,
+        jobTitle: jobTitle ?? c.jobTitle ?? null,
+        jobKey: options?.jobKey ?? c.jobKey ?? null,
+        roundId: c.roundId ?? null
+      })
+    if (!pushBelongsToJob && !c.zhiyuScreening) continue
     const compositeKey = `${c.platform ?? ''}:${normalizeAccountScopeId(c.accountId)}:${c.uid}`
     if (!unique.has(compositeKey)) unique.set(compositeKey, c)
   }
@@ -1695,7 +1899,12 @@ export function scopeJobZhiyuConversionSummary(
     : options.candidates
   const localFallback = computeJobZhiyuMetrics(
     localCandidates,
-    options.jobTitle?.trim() || null
+    options.jobTitle?.trim() || null,
+    {
+      platform: singlePlatform,
+      accountId: scopedAccountNorm,
+      jobKey: options.jobKey
+    }
   )
 
   if (!rawServerSummary) return localFallback
