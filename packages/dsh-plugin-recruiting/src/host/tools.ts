@@ -1292,6 +1292,8 @@ export interface InvokeToolOptions extends EvaluatePreExecuteGuardOptions {
   deliveryId?: string | null
   /** Turn start timestamp (ms) paired with `deliveryId`. */
   deliveryStartedAtMs?: number | null
+  /** Verbatim raw text of the current human turn when captured at runtime. */
+  currentUserTurnText?: string | null
 }
 
 const ambientInvokeToolOptions = new AsyncLocalStorage<InvokeToolOptions>()
@@ -9403,7 +9405,8 @@ export function createRecruitingToolRegistry(
           ? `ticket:${ticketOrigin.via ?? ticketOrigin.requesterKind ?? 'schedule'}`
           : null),
       isTicketSession: ticketOrigin?.isTicketSession === true,
-      isScheduleOriginatedTicket: ticketOrigin?.isScheduleOriginated === true
+      isScheduleOriginatedTicket: ticketOrigin?.isScheduleOriginated === true,
+      currentUserTurnText: ambient?.currentUserTurnText ?? null
     })
     if (!decision.allowed) {
       const err = new Error(decision.reason) as Error & { code?: string }
@@ -9417,7 +9420,7 @@ export function createRecruitingToolRegistry(
   > = {
     name: CHANNEL_HANDOVER_CONTROL_TOOL_NAME,
     description:
-      '【@zp 与已启用 BOSS/智联专员受控入口】查看账号状态（status）、切换人工接管/归还 AI（takeover_human / release_to_ai，仅 @zp），或在 HR 本轮直接明确回复恢复指令（如「恢复 BOSS」「智联已经正常了，继续刚才的任务」）时执行本地过期暂停正规核验恢复（verify_and_recover，须传 confirmedByUser: true 与 reason）。铁律：仅在同账号同槽经平台正规核验有效且无真实风控/验证码/在途未知写入时解除本地过期暂停，绝不解除真实风控锁、不改绑账号、不自动发起新外联；定时、后台、仅问状态、引用文本或模型自发严禁触发。',
+      '【@zp 与已启用 BOSS/智联专员受控入口】查看账号状态（status）、切换人工接管/归还 AI（takeover_human / release_to_ai，仅 @zp），或在 HR 本轮直接明确回复肯定恢复指令（如「恢复 BOSS」「智联已经正常了，继续刚才的任务」）时执行本地过期暂停正规核验恢复（verify_and_recover，须传 confirmedByUser: true、原样 userCommandQuote 与 reason）。铁律：仅在同账号同槽经平台正规核验有效且无真实风控/验证码/在途未知写入时解除本地过期暂停，绝不解除真实风控锁、不改绑账号、不自动发起新外联；省略摘录、定时、后台、问状态、否定、引用/转述或模型自发严禁触发。',
     readOnly: false,
     inputSchema: channelHandoverControlInputSchema,
     execute: async (input) => {

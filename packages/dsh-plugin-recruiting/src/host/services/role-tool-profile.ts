@@ -209,16 +209,19 @@ export function resolveRoleToolProfile(params: {
   }
 
   let allowedSet: Set<string>
+  const disabled = new Set(params.disabledPlatforms ?? [])
   if (role === 'boss') {
     allowedSet = new Set<string>([
       ...SHARED_SPECIALIST_CHANNEL_TOOLS,
       'recruit_channel_accept_attachment',
-      'recruit_channel_mark_read'
+      'recruit_channel_mark_read',
+      ...(!disabled.has('boss') ? ['recruit_channel_handover_control'] : [])
     ])
   } else if (role === 'zhilian') {
     allowedSet = new Set<string>([
       ...SHARED_SPECIALIST_CHANNEL_TOOLS,
-      'recruit_channel_mark_read'
+      'recruit_channel_mark_read',
+      ...(!disabled.has('zhilian') ? ['recruit_channel_handover_control'] : [])
     ])
   } else if (role === '51job') {
     allowedSet = new Set<string>(SHARED_SPECIALIST_CHANNEL_TOOLS)
@@ -235,7 +238,6 @@ export function resolveRoleToolProfile(params: {
     allowedSet = new Set<string>(
       ALL_RECRUITING_TOOL_NAMES.filter((name) => !LEGACY_LIEPIN_SET.has(name))
     )
-    const disabled = new Set(params.disabledPlatforms ?? [])
     if (disabled.has('boss')) {
       allowedSet.delete('recruit_channel_accept_attachment')
     }

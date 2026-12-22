@@ -170,6 +170,12 @@ export async function buildConfiguredAccountsSnapshot(deps: {
         ) {
           if (warningCode && AUTH_EXPIRED_CODE_RE.test(warningCode)) {
             loginState = 'logged_out'
+          } else if (
+            warningCode === 'BOSS_SLOT_COEXISTENCE_MISMATCH' &&
+            !liveStatus.accountId &&
+            !liveStatus.accountName
+          ) {
+            loginState = 'unknown'
           } else {
             loginState = 'logged_in'
           }

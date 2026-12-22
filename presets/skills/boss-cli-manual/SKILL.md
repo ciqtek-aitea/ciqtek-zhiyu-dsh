@@ -13,7 +13,7 @@ description: BOSS直聘（boss）27 原生工具与 recruit-boss CLI 精确参�
 
 1. **查账号与核验身份**：多账号场景先零网络调 `recruit_channel_accounts({ platform: "boss" })` 查看各槽位备注名/实名与在线态；所有 `recruit_channel_*` 工具均支持可选 `account` 参数（槽位 ID、备注名或实名；写操作多号歧义时返回 `ACCOUNT_DISAMBIGUATION_REQUIRED` 需向 HR 确认）；核验身份调 `recruit_channel_whoami({ platform: "boss" })`
    - **账号状态判读铁律**：`recruit_channel_accounts` 返回 `state: "human_gui"` 且 `aiCanExecute: true` 时表示**正常空闲就绪**（非人工接管阻塞），直接调用 `search`/`recommend`/`resume`/`greet` 等寻聘工具即可自动托管，**严禁谎报“人工接管/AI 未接管”或催 HR 去页面点恢复按钮**！只有 `aiCanExecute: false` 时才按 `blockedReason` 汇报真卡点。
-   - **BOSS 风控敏感**：一旦 `whoami` 或任何接口返回掉线、验证码、滑块风控 → **0 重试立即停止**，汇报总控并引导 HR 在官方页面完成扫码/验证后直接在对话中告诉 `@zp` 或本专员恢复（走统一 `recruit_channel_handover_control(action: "verify_and_recover", confirmedByUser: true, reason)` 正规核验，无需页面点击）。
+   - **BOSS 风控敏感**：一旦 `whoami` 或任何接口返回掉线、验证码、滑块风控 → **0 重试立即停止**，汇报总控并引导 HR 在官方页面完成扫码/验证后直接在对话中告诉 `@zp` 或本专员恢复（走统一 `recruit_channel_handover_control(action: "verify_and_recover", platform: "boss", confirmedByUser: true, userCommandQuote: "<HR本轮原话>", reason)` 正规核验，仅受理 HR 本轮直接明确肯定恢复指令，无需页面点击）。
 2. **定位职位与主画像**：
    - `recruit_channel_jobs({ platform: "boss" })` → 获取真实 `jobId`（`encryptJobId`）与 `jobPrompt`。
    - `recruit_job_prompt_get({ jobTitle: "<岗位名>", platform: "boss" })`（或优先核对引擎搜前自动注入的校准台真源快照）→ 获取统一主画像 + BOSS 极简检索词；**以校准台最新界定与 `platformKeywords.boss` 为唯一口径真源**，自动覆盖定时任务或历史对话中的旧初筛要求与旧词表（仅校准台为空时回退任务文案）。

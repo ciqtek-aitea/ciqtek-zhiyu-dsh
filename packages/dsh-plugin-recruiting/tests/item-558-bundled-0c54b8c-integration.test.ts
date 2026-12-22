@@ -510,6 +510,16 @@ describe.skipIf(!HAS_BUNDLED_0C54B8C)(
           })
           expect(revRes.status).toBe(409)
           expect(await fs.readFile(receipt2, 'utf8')).toBe(legacyBadReceipt)
+          expect(hostB.coordinator.getStatus('boss:slot-2').state).toBe('logged_out')
+          const badSnap = await buildConfiguredAccountsSnapshot({
+            configStore: hostB.configStore,
+            coordinator: hostB.coordinator,
+            isPidAlive: () => false
+          })
+          const badView = badSnap.boss?.find((s) => s.accountId === 'slot-2')
+          expect(badView?.loginState).toBe('logged_out')
+          expect(badView?.healthStatus).not.toBe('healthy')
+          expect(badView?.schedulable).toBe(false)
           expect(seenWriteSubcommands).toEqual([])
         }
 
@@ -554,6 +564,74 @@ describe.skipIf(!HAS_BUNDLED_0C54B8C)(
         expect(seenWriteSubcommands).toEqual([])
       } finally {
         hostB.dispose()
+      }
+
+      // Part D (R2 exact deny-empty-coex): bound secondary slot WITH session.json and NO prior coexistence receipt
+      // calling reverify-coexistence under isLoggedIn=false MUST persist logged_out & NEVER project logged_in/healthy/schedulable=true!
+      const wsRootD = path.join(root, 'part d empty coex')
+      await fs.mkdir(wsRootD, { recursive: true, mode: 0o700 })
+      const hostD = makeHost(wsRootD)
+      try {
+        await hostD.configStore.updateConfig({ disabledPlatforms: ['liepin', '51job'] })
+        const slot2 = await hostD.configStore.addChannelAccountSlot('boss', {
+          accountId: 'slot-2',
+          label: '无旧凭证副号'
+        })
+        hostD.coordinator.registerAccountSlot(slot2)
+        const ws2 = hostD.coordinator.getSlotWorkspaceDir('boss:slot-2')
+        const sd2 = hostD.coordinator.getSlotStateDir('boss:slot-2')
+        const sess2 = hostD.coordinator.getPlatformSessionPath('boss:slot-2')
+        const receipt2 = path.join(sd2, 'chat-coexistence-verification.json')
+        await fs.mkdir(path.join(ws2, '招聘配置', 'boss'), { recursive: true, mode: 0o700 })
+        await fs.mkdir(sd2, { recursive: true, mode: 0o700 })
+        await fs.chmod(sd2, 0o700)
+        await fs.writeFile(
+          path.join(ws2, '招聘配置', 'boss', '当前配置.json'),
+          JSON.stringify({
+            schemaVersion: 1,
+            workspaceId: 'ws-slot-2-d',
+            roles: [],
+            account: { expectedUserId: uid, label: '无旧凭证副号' },
+            runtime: { sessionCache: sess2 }
+          }),
+          { mode: 0o600 }
+        )
+        await fs.writeFile(
+          path.join(ws2, '招聘配置', 'boss', '面试分流.json'),
+          JSON.stringify({ rules: [] }),
+          { mode: 0o600 }
+        )
+        const origSessD = JSON.stringify({
+          source: 'dsh-browser-oneway-sync',
+          updatedAt: new Date(Date.now() - 3600_000).toISOString(),
+          cookie: 'wt2=orig-d; zp_stoken=stoken-d',
+          userAgent: 'Mozilla/5.0 Chrome/134.0'
+        })
+        await fs.writeFile(sess2, origSessD, { mode: 0o600 })
+        await hostD.coordinator.hydrateFromExistingSession('boss:slot-2')
+        expect(fsSync.existsSync(receipt2)).toBe(false)
+
+        runMode.current = 'code0_logged_out'
+        const revEmpty = await hostD.httpRouter.handleRequest({
+          method: 'POST',
+          path: '/api/recruiting/channels/boss/reverify-coexistence',
+          body: { accountId: 'slot-2', reason: 'ui_channel_tab_reverify' }
+        })
+        expect(revEmpty.status).toBe(409)
+        expect(fsSync.existsSync(receipt2)).toBe(false)
+        expect(await fs.readFile(sess2, 'utf8')).toBe(origSessD)
+        expect(hostD.coordinator.getStatus('boss:slot-2').state).toBe('logged_out')
+        const snapD = await buildConfiguredAccountsSnapshot({
+          configStore: hostD.configStore,
+          coordinator: hostD.coordinator,
+          isPidAlive: () => false
+        })
+        const viewD = snapD.boss?.find((s) => s.accountId === 'slot-2')
+        expect(viewD?.loginState).toBe('logged_out')
+        expect(viewD?.healthStatus).toBe('logged_out')
+        expect(viewD?.schedulable).toBe(false)
+      } finally {
+        hostD.dispose()
       }
     }, 30_000)
 

@@ -9608,8 +9608,33 @@ export class ChannelSessionCoordinator {
         whoamiRes.signal.isAuthLost ||
         isUnauthenticatedWhoamiFailure(whoamiRes)
       ) {
-        const st = this.getStatus(slotKey)
         const isRisk = whoamiRes.signal.isRiskBlocked
+        const failCode = isRisk
+          ? 'REAL_PLATFORM_RISK_PRESERVED'
+          : whoamiRes.errorCode || whoamiRes.signal.code || 'CHANNEL_AUTH_REQUIRED'
+        if (!isRisk && !preSessionStop && statusSnapshot.state !== 'intervention_required') {
+          this.transition(slotKey, {
+            state: 'logged_out',
+            accountName: null,
+            accountId: null,
+            companyName: null,
+            quotaSummary: null,
+            lastSyncedAt: null,
+            interventionKind: null,
+            interventionCode: null,
+            interventionReason: null,
+            workspaceWarning: {
+              code: failCode,
+              message: `${label}平台当前仍未登录或登录态未生效，请先在官方页面重新扫码登录当前账号，完成后再告诉我核验恢复。`,
+              remediation: `请在${label}官方页面重新扫码登录当前绑定账号，完成后直接在对话中告诉 @zp 核验恢复。`
+            },
+            aiStartedAt: null,
+            officialViewLocked: false,
+            protocolAllowed: false,
+            sessionTurnActive: false
+          })
+        }
+        const st = this.getStatus(slotKey)
         return {
           ok: false,
           action: 'verify_and_recover',
@@ -9622,9 +9647,7 @@ export class ChannelSessionCoordinator {
           state: st.state,
           lockMode: st.lockMode,
           aiCanExecute: false,
-          code: isRisk
-            ? 'REAL_PLATFORM_RISK_PRESERVED'
-            : whoamiRes.errorCode || whoamiRes.signal.code || 'CHANNEL_AUTH_REQUIRED',
+          code: failCode,
           message: isRisk
             ? `${label}核验返回平台风险或安全验证限制，已保留暂停状态，请先在官方页面完成验证处理。`
             : `${label}平台当前仍未登录或登录态未生效，已保留原状态；请先在官方页面重新扫码登录当前账号，完成后再告诉我核验恢复。`
@@ -10193,25 +10216,60 @@ export class ChannelSessionCoordinator {
 
     const whoRes = await client.whoami()
     if (!whoRes.ok || whoRes.signal.isRiskBlocked || whoRes.signal.isAuthLost) {
+      const failReason = whoRes.signal.isRiskBlocked
+        ? 'PLATFORM_STOP_PRESENT'
+        : whoRes.errorCode === 'BOSS_SESSION_INVALID' ||
+            whoRes.errorCode === 'ACCOUNT_IDENTITY_CONFLICT' ||
+            whoRes.errorCode === 'ACCOUNT_IDENTITY_MISSING' ||
+            whoRes.errorCode === 'LOGIN_IDENTITY_MISMATCH' ||
+            whoRes.errorCode === 'SESSION_EXPIRED'
+          ? whoRes.errorCode
+          : 'BOSS_IDENTITY_UNVERIFIED'
+      const failDetail =
+        whoRes.errorMessage ||
+        whoRes.signal.chineseReason ||
+        'BOSS 当前槽位未登录或权威身份核验失败，旧凭证已原样保留，请先完成本账号正规登录后再核验。'
+      if (whoRes.signal.isRiskBlocked) {
+        await this.enterInterventionRequired(
+          slotKey,
+          whoRes.errorCode || whoRes.signal.code || 'BOSS_RISK_CONFIRMATION_REQUIRED',
+          failDetail,
+          'risk_or_auth',
+          { lastSyncedAt: this.getStatus(slotKey).lastSyncedAt }
+        )
+      } else {
+        // Item #558 R2 fix: NEVER leave stale `human_gui` / `logged_in` / `healthy` / `schedulable=true`
+        // after coexistence re-verification fails with unauthenticated / unverified / conflicting identity
+        // (whether or not a legacy wrong-slot coexistence receipt existed on disk!).
+        this.transition(slotKey, {
+          state: 'logged_out',
+          accountName: null,
+          accountId: null,
+          companyName: null,
+          quotaSummary: null,
+          lastSyncedAt: null,
+          interventionKind: null,
+          interventionCode: null,
+          interventionReason: null,
+          workspaceWarning: {
+            code: failReason,
+            message: failDetail,
+            remediation: '请在 BOSS 官方页面确认已登录当前绑定账号，完成后在对话中告诉 @zp 核验恢复。'
+          },
+          aiStartedAt: null,
+          officialViewLocked: false,
+          protocolAllowed: false,
+          sessionTurnActive: false
+        })
+      }
       return {
         ok: false,
         status: 'blocked',
-        reason: whoRes.signal.isRiskBlocked
-          ? 'PLATFORM_STOP_PRESENT'
-          : whoRes.errorCode === 'BOSS_SESSION_INVALID' ||
-              whoRes.errorCode === 'ACCOUNT_IDENTITY_CONFLICT' ||
-              whoRes.errorCode === 'ACCOUNT_IDENTITY_MISSING' ||
-              whoRes.errorCode === 'LOGIN_IDENTITY_MISMATCH' ||
-              whoRes.errorCode === 'SESSION_EXPIRED'
-            ? whoRes.errorCode
-            : 'BOSS_IDENTITY_UNVERIFIED',
+        reason: failReason,
         preservedExisting: true,
         slotKey,
         accountId: targetAccountId,
-        detail:
-          whoRes.errorMessage ||
-          whoRes.signal.chineseReason ||
-          'BOSS 当前槽位未登录或权威身份核验失败，旧凭证已原样保留，请先完成本账号正规登录后再核验。'
+        detail: failDetail
       }
     }
 
@@ -10221,24 +10279,71 @@ export class ChannelSessionCoordinator {
       requireNumericBossUserId: true
     })
     if (!authCheck.ok || !authCheck.accountId) {
+      const failReason = authCheck.isRiskBlocked
+        ? 'PLATFORM_STOP_PRESENT'
+        : authCheck.reasonCode ?? 'BOSS_IDENTITY_UNVERIFIED'
+      const failDetail =
+        authCheck.detail ?? 'BOSS 当前槽位身份核验未通过权威一致性校验，旧凭证已原样保留。'
+      if (authCheck.isRiskBlocked) {
+        await this.enterInterventionRequired(
+          slotKey,
+          authCheck.reasonCode ?? 'BOSS_RISK_CONFIRMATION_REQUIRED',
+          failDetail,
+          'risk_or_auth',
+          { lastSyncedAt: this.getStatus(slotKey).lastSyncedAt }
+        )
+      } else {
+        this.transition(slotKey, {
+          state: 'logged_out',
+          accountName: null,
+          accountId: null,
+          companyName: null,
+          quotaSummary: null,
+          lastSyncedAt: null,
+          interventionKind: null,
+          interventionCode: null,
+          interventionReason: null,
+          workspaceWarning: {
+            code: failReason,
+            message: failDetail,
+            remediation: '请在 BOSS 官方页面确认已登录当前绑定账号，完成后在对话中告诉 @zp 核验恢复。'
+          },
+          aiStartedAt: null,
+          officialViewLocked: false,
+          protocolAllowed: false,
+          sessionTurnActive: false
+        })
+      }
       return {
         ok: false,
         status: 'blocked',
-        reason: authCheck.isRiskBlocked
-          ? 'PLATFORM_STOP_PRESENT'
-          : authCheck.reasonCode ?? 'BOSS_IDENTITY_UNVERIFIED',
+        reason: failReason,
         preservedExisting: true,
         slotKey,
         accountId: targetAccountId,
-        detail:
-          authCheck.detail ??
-          'BOSS 当前槽位身份核验未通过权威一致性校验，旧凭证已原样保留。'
+        detail: failDetail
       }
     }
     const verifiedUserId = authCheck.accountId
 
     const postExpectedUserId = await readBoundBossExpectedUserId()
     if ((expectedUserId && postExpectedUserId !== expectedUserId) || (postExpectedUserId && postExpectedUserId !== verifiedUserId)) {
+      this.transition(slotKey, {
+        state: 'logged_out',
+        accountName: null,
+        accountId: null,
+        companyName: null,
+        quotaSummary: null,
+        lastSyncedAt: null,
+        workspaceWarning: {
+          code: 'LOGIN_IDENTITY_MISMATCH',
+          message: '复验期间检测到当前槽位绑定账号发生变化或不匹配，已中止替换并原样保留旧凭证。',
+          remediation: '请在 BOSS 官方页面切回原绑定账号，完成后在对话中告诉 @zp 核验恢复。'
+        },
+        officialViewLocked: false,
+        protocolAllowed: false,
+        sessionTurnActive: false
+      })
       return {
         ok: false,
         status: 'blocked',
@@ -10274,9 +10379,26 @@ export class ChannelSessionCoordinator {
     })
     if (res.ok) {
       const cur = this.getStatus(slotKey)
-      if (cur.workspaceWarning?.code === 'BOSS_SLOT_COEXISTENCE_MISMATCH') {
-        this.transition(slotKey, { workspaceWarning: null })
-      }
+      this.transition(slotKey, {
+        state: 'human_gui',
+        accountId: verifiedUserId,
+        accountName: authCheck.accountName ?? cur.accountName ?? `BOSS直聘账号 (${verifiedUserId})`,
+        companyName: authCheck.companyName ?? cur.companyName,
+        lastSyncedAt: new Date(this.now()).toISOString(),
+        interventionKind: null,
+        interventionCode: null,
+        interventionReason: null,
+        workspaceWarning:
+          cur.workspaceWarning?.code === 'BOSS_SLOT_COEXISTENCE_MISMATCH' ||
+          (cur.workspaceWarning?.code &&
+            /SESSION_INVALID|IDENTITY_UNVERIFIED|IDENTITY_CONFLICT|IDENTITY_MISSING|LOGIN_IDENTITY_MISMATCH|SESSION_EXPIRED/i.test(
+              cur.workspaceWarning.code
+            ))
+            ? null
+            : cur.workspaceWarning,
+        officialViewLocked: false,
+        protocolAllowed: false
+      })
     }
     return {
       ...res,
@@ -11160,7 +11282,7 @@ export class ChannelSessionCoordinator {
           code: 'BOSS_SLOT_COEXISTENCE_MISMATCH',
           message:
             coexCheck.detail ??
-            'BOSS 共存收据与当前槽位或账号不匹配，已原样保留旧凭证并阻断外发，请点击「重新核验本槽共存状态」完成复验。'
+            'BOSS 共存收据与当前槽位或账号不匹配，已原样保留旧凭证并阻断外发，请在官方页面确认当前绑定账号登录后，在对话中告诉 @zp 核验恢复。'
         }
       }
     }
@@ -11282,7 +11404,7 @@ export class ChannelSessionCoordinator {
         (holdDetailMatch?.[1] && isRiskBlockingHoldCode(holdDetailMatch[1]))
     )
     const friendlyMessage = inspection?.isSessionExpiryOnly
-      ? `${label}上次登录已过期，系统已自动暂停访问。请在下方官网确认已重新登录，然后点击右侧按钮一键恢复。`
+      ? `${label}上次登录已过期，系统已自动暂停访问。请在下方官网确认已重新登录后，直接在对话中告诉 @zp 核验恢复。`
       : `${label}之前触发了安全暂停保护（${detailSummary}），已暂时停止自动访问。`
     const friendlyRemediation = isRiskHold
       ? `请先在独立常规浏览器或官方 App 核验${label}账号状态、完成安全验证并等待充分冷却期，确认后再勾选核验并解除暂停（解除后将进入 15~30 秒静默冷静期，不会立即自动发包）。`

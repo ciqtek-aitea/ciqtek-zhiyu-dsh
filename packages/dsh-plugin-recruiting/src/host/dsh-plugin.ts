@@ -53,6 +53,8 @@ import {
   evaluateDisabledPlatformGuard,
   evaluatePreExecuteGuard,
   evaluateSyncHardGuard,
+  extractCurrentHumanTurnTextFromExec,
+  extractDirectUserMessageTextFromEvent,
   extractPlatformGreetExecuteTarget,
   fullResumeRequiredErrorCode,
   hasAuthoritativeHumanCurrentTurnInExec
@@ -344,7 +346,7 @@ export interface DshToolsModuleLike {
  */
 const RECRUITING_SYSTEM_PROMPT_BASE = [
   '## 知遇 · AI 招聘工作台操作规范（四平台统一完整读写 + 附件原件自动入库 + 岗位提示词优先 + 先读全文再打招呼 + 分批增量落盘 + 审阅台强制关联 + 抗上下文膨胀 + 模式 B 受控直推知遇）',
-  '1. 四平台（猎聘 `liepin` / BOSS直聘 `boss` / 智联招聘 `zhilian` / 前程无忧 `51job`）与知遇/北森/钉钉已启用持久化内置浏览器与完整原生工具集（共 59 个工具，跨平台统一传 `platform: "liepin" | "boss" | "zhilian" | "51job"`，支持同平台多账号槽位并可通过可选参数 `account` 指定槽位 ID、备注名或登录人姓名，支持 `@zp` 调 `recruit_account_bot_provision` 为多账号一键热建一账号一专属 Bot）：只读与下载工具包括 `recruit_channel_accounts`、`recruit_channel_whoami`、`recruit_channel_jobs`、`recruit_channel_quota`、`recruit_channel_recommend`、`recruit_channel_search`、`recruit_channel_inbox`、`recruit_channel_conversations`、`recruit_channel_history`、`recruit_channel_resume`、`recruit_channel_attachments`、`recruit_channel_download`、`recruit_channel_cursors`；受控沟通写工具包括 `recruit_channel_request_attachment`、`recruit_channel_accept_attachment`（BOSS直聘专用：自动接受候选人主动发来的附件简历邀请）、`recruit_channel_send`、`recruit_channel_greet`、`recruit_channel_mark_read`（均默认 `execute: false` 预览，仅按用户明确指令传 `execute: true`；同平台多账号且无唯一岗位/候选人归属时写操作会返回 `ACCOUNT_DISAMBIGUATION_REQUIRED`，必须向 HR 明确确认目标账号后再重试）；`@zp` 专属大管家治理与秒查工具（8 个，均硬禁止子专员/`@xs`/外部钉钉调用）包括：`recruit_account_bot_provision`（一键热建/恢复多账号专属 Bot）、`recruit_channel_clear_dead_lock`（四重硬门禁离线清死进程写锁）、`recruit_channel_handover_control`（托管/人工接管安全切换，严禁解风控锁）、`recruit_ops_control`（定时任务与滞留工单统一大盘及安全治理）、`recruit_local_ledger_summary`（100% 离线 <100ms 四平台本地总账与收班日报）、`recruit_local_candidate_lookup`（100% 离线跨平台历史触达秒查）、`recruit_calibration_manage`（对话式校准台标记/定稿自动推知遇开关/失败重试/草稿清理）、`recruit_zhiyu_query`（本人 OneID 严格只读直查知遇筛选进展与面试官待筛统计）；审阅台与知遇工具包括 `recruit_calibration_list`、`recruit_calibration_get`、`recruit_round_save_review`、`recruit_job_prompt_get`、`recruit_job_prompt_save`、`recruit_workbench_import_resumes`、`recruit_zhiyu_reviewers`、`recruit_zhiyu_push`；北森双引擎与 Mavens+ AI 电话外呼工具包括官方 OpenAPI（`recruit_beisen_list_actions`、`recruit_beisen_describe`、`recruit_beisen_call`，已代码级硬封禁全部 Offer 写/发动作）+ 个人北森私有通道（`recruit_beisen_web_status`、`recruit_beisen_web_search_screener`、`recruit_beisen_web_screen_candidate`、`recruit_beisen_offer_meta`、`recruit_beisen_offer_list`、`recruit_beisen_offer_draft`、`recruit_beisen_offer_preview`、`recruit_beisen_offer_action`）+ 面试结果评价回读与巡检（`recruit_beisen_interview_summary`）+ 北森 Mavens+ AI 电话外呼（`recruit_beisen_phone_status`、`recruit_beisen_phone_readback`、`recruit_beisen_phone_call`，仅限 `@beisen`/`@zp`，两段式 HITL 确认 + 09:00–21:00 时段门禁 + 稳定 `operationId` 0 重试防重 + 严禁裸手机号与批量外呼），以及钉钉/CLI 与原 8 个 `recruit_liepin_*` 兼容工具。',
+  '1. 四平台（猎聘 `liepin` / BOSS直聘 `boss` / 智联招聘 `zhilian` / 前程无忧 `51job`）与知遇/北森/钉钉已启用持久化内置浏览器与完整原生工具集（共 59 个工具，跨平台统一传 `platform: "liepin" | "boss" | "zhilian" | "51job"`，支持同平台多账号槽位并可通过可选参数 `account` 指定槽位 ID、备注名或登录人姓名，支持 `@zp` 调 `recruit_account_bot_provision` 为多账号一键热建一账号一专属 Bot）：只读与下载工具包括 `recruit_channel_accounts`、`recruit_channel_whoami`、`recruit_channel_jobs`、`recruit_channel_quota`、`recruit_channel_recommend`、`recruit_channel_search`、`recruit_channel_inbox`、`recruit_channel_conversations`、`recruit_channel_history`、`recruit_channel_resume`、`recruit_channel_attachments`、`recruit_channel_download`、`recruit_channel_cursors`；受控沟通写工具包括 `recruit_channel_request_attachment`、`recruit_channel_accept_attachment`（BOSS直聘专用：自动接受候选人主动发来的附件简历邀请）、`recruit_channel_send`、`recruit_channel_greet`、`recruit_channel_mark_read`（均默认 `execute: false` 预览，仅按用户明确指令传 `execute: true`；同平台多账号且无唯一岗位/候选人归属时写操作会返回 `ACCOUNT_DISAMBIGUATION_REQUIRED`，必须向 HR 明确确认目标账号后再重试）；`@zp` 专属大管家治理与秒查工具（8 个，均硬禁止子专员/`@xs`/外部钉钉调用）包括：`recruit_account_bot_provision`（一键热建/恢复多账号专属 Bot）、`recruit_channel_clear_dead_lock`（四重硬门禁离线清死进程写锁）、`recruit_channel_handover_control`（托管/人工接管安全切换仅 `@zp`，`verify_and_recover` 本地过期暂停对话核验恢复同步开放给 `@zp` 与已启用 BOSS/智联专员的本平台直接对话，须原样传入非空 `userCommandQuote`、严禁解风控锁）、`recruit_ops_control`（定时任务与滞留工单统一大盘及安全治理）、`recruit_local_ledger_summary`（100% 离线 <100ms 四平台本地总账与收班日报）、`recruit_local_candidate_lookup`（100% 离线跨平台历史触达秒查）、`recruit_calibration_manage`（对话式校准台标记/定稿自动推知遇开关/失败重试/草稿清理）、`recruit_zhiyu_query`（本人 OneID 严格只读直查知遇筛选进展与面试官待筛统计）；审阅台与知遇工具包括 `recruit_calibration_list`、`recruit_calibration_get`、`recruit_round_save_review`、`recruit_job_prompt_get`、`recruit_job_prompt_save`、`recruit_workbench_import_resumes`、`recruit_zhiyu_reviewers`、`recruit_zhiyu_push`；北森双引擎与 Mavens+ AI 电话外呼工具包括官方 OpenAPI（`recruit_beisen_list_actions`、`recruit_beisen_describe`、`recruit_beisen_call`，已代码级硬封禁全部 Offer 写/发动作）+ 个人北森私有通道（`recruit_beisen_web_status`、`recruit_beisen_web_search_screener`、`recruit_beisen_web_screen_candidate`、`recruit_beisen_offer_meta`、`recruit_beisen_offer_list`、`recruit_beisen_offer_draft`、`recruit_beisen_offer_preview`、`recruit_beisen_offer_action`）+ 面试结果评价回读与巡检（`recruit_beisen_interview_summary`）+ 北森 Mavens+ AI 电话外呼（`recruit_beisen_phone_status`、`recruit_beisen_phone_readback`、`recruit_beisen_phone_call`，仅限 `@beisen`/`@zp`，两段式 HITL 确认 + 09:00–21:00 时段门禁 + 稳定 `operationId` 0 重试防重 + 严禁裸手机号与批量外呼），以及钉钉/CLI 与原 8 个 `recruit_liepin_*` 兼容工具。',
   '2. 遵循用户明确指令（附件简历 vs 在线简历）与会话默认自动标已读：严格按用户任务目标执行——若用户明确要求收集/导入「附件简历原件」（PDF/Word），先调用 `recruit_channel_attachments` / `recruit_channel_history` 核查已收附件或待接受邀请；BOSS直聘如发现候选人主动发来待接受的附件简历请求，直接调用 `recruit_channel_accept_attachment({ platform: "boss", uid, securityId, friendSource: 0, execute: true })` 接受后，立即调用 `recruit_channel_download` 下载原件（自动校验 SHA-256 并无损入库到「招聘审阅台」解锁 PDF 原件视图，完成评分入台后已开启定稿自动推则由宿主机自动推送，手工推知遇统一转交 `@zp` 带齐原件核验与二次确认上下文执行），若用户要求向候选人索要附件则调用 `recruit_channel_request_attachment`；若用户要求抓取/审阅「在线简历」，则调用 `recruit_channel_resume`；绝不擅自拦截或替代用户指定的抓取类型。另：CLI 封装层已默认开启「处理聊天即自动标已读」——只要成功调用单会话聊天工具（`recruit_channel_history` / `recruit_channel_attachments` / `recruit_channel_download` / `recruit_channel_request_attachment` / `recruit_channel_accept_attachment` / `recruit_channel_send`），宿主机即像真人点进聊天窗口一样默认自动把该会话未读消息置为已读（猎聘/BOSS/智联自动生效并回传 `autoMarkRead`；前程无忧因上游 CLI 暂未暴露 `mark-read` 自动跳过不报错），无需用户提示也无需重复手动调用 `recruit_channel_mark_read`。',
   '3. 审阅台强制关联红线（严禁绕开原生工具）：无论从推荐、搜索还是未读沟通/会话列表（`recruit_channel_inbox` / `recruit_channel_conversations` / `recruit_channel_history`）抓简历或下载附件，1~20 人小批量严禁手写 bash/node 脚本绕开原生工具，必须直接调用 `recruit_channel_resume` / `recruit_channel_download`（可配 `recruit_round_save_review`），让右侧「招聘审阅台」实时展示转动圆圈「正在抓取简历 / 正在下载附件简历原件」并逐人入库；若超大批量确实通过脚本调用 `recruit-<platform>.mjs resume/download --out <dir>`，完成后必须调用 `recruit_workbench_import_resumes` 导入审阅台，绝不可仅输出 `.md`/`.csv` 文件。',
   '4. 抗上下文膨胀硬规范（严禁源码翻找）：所有推荐/搜索/未读沟通/会话/聊天记录/简历/附件工具返回均已显式标准化并精简上下文；查询搜索筛选项请直接调用 `recruit_channel_search({ platform, schemaOnly: true })`；`recruit_channel_conversations` 支持 `action: "schema" | "filters" | "count" | "search" | "quick-greetings"` 及智联聊天筛选参数（`tab`、`tag`、`unread`、`jobId`、`keyword`、`messageType`、`contact`、`messageTime`、`chatStatus`），查聊天筛选项直接调 `action: "schema"`（离线零网络）。严禁调用 Shell/bash/grep/cat/read 去翻阅或检索 `recruiting-skills` 仓库源码（如 `store.mjs`、`cli/*.mjs`、`operations.mjs`）来猜测 `candidateRef` 或内部字段！',
@@ -4876,6 +4878,8 @@ export function buildRecruitingDshToolSpecs(
     maxJobPromptOmissionsPerDelivery?: number
     /** Optional resolver returning the current context/compaction epoch for a session (forces full prompt refresh on new delivery/compaction). */
     resolveContextEpoch?: (sessionId: string) => string
+    /** Optional resolver returning the current open human turn's verbatim user message text for strict recovery intent validation. */
+    resolveCurrentUserTurnText?: (sessionId: string | null, exec: unknown) => string | null
   }
 ): DshDefineToolOptions[] {
   const MAX_JOB_PROMPT_DIGEST_CACHE_ENTRIES = 200
@@ -10477,7 +10481,7 @@ export function buildRecruitingDshToolSpecs(
     {
       name: CHANNEL_HANDOVER_CONTROL_TOOL_NAME,
       description:
-        '【@zp 与已启用 BOSS/智联专员受控入口】查看账号状态（status）、切换人工接管/归还 AI（takeover_human / release_to_ai，仅 @zp），或在 HR 本轮明确回复恢复指令时通过 verify_and_recover（须 confirmedByUser: true 与 reason）执行无须页面点击的正规核验恢复（绝不解除真实风控/验证码/未知写锁，定时与自动回合硬禁）。',
+        '【@zp 与已启用 BOSS/智联专员受控入口】查看账号状态（status）、切换人工接管/归还 AI（takeover_human / release_to_ai，仅 @zp），或在 HR 本轮直接明确回复肯定恢复指令时通过 verify_and_recover（须传 confirmedByUser: true、非空原样 userCommandQuote 与 reason）执行无须页面点击的正规核验恢复（绝不解除真实风控/验证码/未知写锁，省略摘录/问状态/否定/引用转述/定时与自动回合硬禁）。',
       environment: 'independent',
       timeoutMs: 30_000,
       isConcurrencySafe: () => false,
@@ -10500,7 +10504,7 @@ export function buildRecruitingDshToolSpecs(
         },
         userCommandQuote: {
           type: 'string',
-          description: '可选：HR 本轮明确恢复指令原话摘录（仅用于防问状态/引用误触发校验）。'
+          description: 'verify_and_recover 必填：HR 本轮直接明确肯定恢复指令的原话摘录（严禁省略、置空或改写；问状态/否定/引用/候选人转述一律拒）。'
         },
         reason: {
           type: 'string',
@@ -10519,6 +10523,9 @@ export function buildRecruitingDshToolSpecs(
         const sessionId = extractSessionIdFromExec(exec)
         const callerBotHandle = extractCallerBotHandleFromExec(exec)
         const automatedSource = detectAutomatedTurnSource(exec)
+        const currentUserTurnText =
+          specOptions?.resolveCurrentUserTurnText?.(sessionId, exec) ??
+          extractCurrentHumanTurnTextFromExec(exec)
         const res = await host.toolRegistry.invokeTool(
           CHANNEL_HANDOVER_CONTROL_TOOL_NAME,
           parsed.data as Record<string, unknown>,
@@ -10527,7 +10534,8 @@ export function buildRecruitingDshToolSpecs(
             callerBotHandle,
             isDingTalkHmSession: hasDingTalkHmSessionMarker(exec),
             isAutomatedTurn: automatedSource !== null,
-            automatedTurnSource: automatedSource
+            automatedTurnSource: automatedSource,
+            currentUserTurnText
           }
         )
         return toLosslessJson(res)
@@ -11225,6 +11233,7 @@ export function createRecruitingDshTools(
       isDingTalkHmSession?: boolean
       isAutomatedTurn?: boolean
       automatedTurnSource?: string | null
+      currentUserTurnText?: string | null
     }
   }
 ): DshToolDefinition[] {
@@ -11232,7 +11241,10 @@ export function createRecruitingDshTools(
     sessionJobPromptDigestCache: options?.sessionJobPromptDigestCache,
     lastRenderedJobKeyByScope: options?.lastRenderedJobKeyByScope,
     jobPromptOmissionCountByKey: options?.jobPromptOmissionCountByKey,
-    resolveContextEpoch: options?.resolveContextEpoch
+    resolveContextEpoch: options?.resolveContextEpoch,
+    resolveCurrentUserTurnText: (sessionId, exec) =>
+      options?.resolveSessionGuardFlags?.(sessionId, exec)?.currentUserTurnText ??
+      extractCurrentHumanTurnTextFromExec(exec)
   })
   return specs.map((spec) => {
     assertExplicitAdditionalProperties(spec.output.schema, `${spec.name}.output.schema`)
@@ -11312,7 +11324,9 @@ export function createRecruitingDshTools(
             isAutomatedTurn: sessionFlags?.isAutomatedTurn === true || autoSrc !== null,
             automatedTurnSource: autoSrc,
             isTicketSession: ticketOrigin.isTicketSession,
-            isScheduleOriginatedTicket: ticketOrigin.isScheduleOriginated
+            isScheduleOriginatedTicket: ticketOrigin.isScheduleOriginated,
+            currentUserTurnText:
+              sessionFlags?.currentUserTurnText ?? extractCurrentHumanTurnTextFromExec(exec)
           })
           if (!cosDecision.allowed) {
             const err = new Error(cosDecision.reason) as Error & { code?: string }
@@ -11557,6 +11571,7 @@ export async function apply(
   let activeSessionController: DshSessionControllerLike | null = null
   const activeDingTalkHmSessions = new Set<string>()
   const activeAutomatedTurnsBySession = new Map<string, string>()
+  const activeUserTurnTextBySession = new Map<string, string>()
   const scopedPromptRefreshers = new Map<string, () => void>()
 
   // ConfigStore synchronously reads .workbench/config.json in its constructor. Gate it first.
@@ -11823,10 +11838,17 @@ export async function apply(
         ? null
         : activeAutomatedTurnsBySession.get(canonicalSession) ?? null
       const automatedTurnSource = directAutoSource ?? trackedAutoSource
+      const currentUserTurnText =
+        automatedTurnSource !== null
+          ? null
+          : extractCurrentHumanTurnTextFromExec(exec) ??
+            activeUserTurnTextBySession.get(canonicalSession) ??
+            null
       return {
         isDingTalkHmSession,
         isAutomatedTurn: automatedTurnSource !== null,
-        automatedTurnSource
+        automatedTurnSource,
+        currentUserTurnText
       }
     }
   })
@@ -11896,6 +11918,21 @@ export async function apply(
     })
   }
 
+  const resolveCurrentUserTurnTextForExec = (
+    exec: DshToolExecution,
+    sessionId: string | null
+  ): string | null => {
+    const fromExec = extractCurrentHumanTurnTextFromExec(exec)
+    if (fromExec) return fromExec
+    if (sessionId && activeUserTurnTextBySession.has(sessionId)) {
+      return activeUserTurnTextBySession.get(sessionId) ?? null
+    }
+    if (!sessionId && activeUserTurnTextBySession.has('__default__')) {
+      return activeUserTurnTextBySession.get('__default__') ?? null
+    }
+    return null
+  }
+
   const evaluateChiefOfStaffGuardForExec = (
     exec: DshToolExecution,
     argObj: Record<string, unknown> | undefined,
@@ -11912,6 +11949,8 @@ export async function apply(
       (resolvedBot?.handle ? String(resolvedBot.handle).replace(/^@+/, '').toLowerCase() : null) ??
       ticketOrigin.botHandle
     const automatedTurnSource = resolveAutomatedTurnSourceForExec(exec, sessionId)
+    const currentUserTurnText =
+      automatedTurnSource !== null ? null : resolveCurrentUserTurnTextForExec(exec, sessionId)
     return evaluateChiefOfStaffToolGuard({
       toolName: exec.name,
       args: argObj,
@@ -11926,7 +11965,8 @@ export async function apply(
           ? `ticket:${ticketOrigin.via ?? ticketOrigin.requesterKind ?? 'schedule'}`
           : null),
       isTicketSession: ticketOrigin.isTicketSession,
-      isScheduleOriginatedTicket: ticketOrigin.isScheduleOriginated
+      isScheduleOriginatedTicket: ticketOrigin.isScheduleOriginated,
+      currentUserTurnText
     })
   }
 
@@ -13477,6 +13517,9 @@ export async function apply(
           const source = activeAutomatedTurnsBySession.get(pendingKey)
           if (source) activeAutomatedTurnsBySession.set(sessionId, source)
           activeAutomatedTurnsBySession.delete(pendingKey)
+          const pendingUserText = activeUserTurnTextBySession.get(pendingKey)
+          if (pendingUserText) activeUserTurnTextBySession.set(sessionId, pendingUserText)
+          activeUserTurnTextBySession.delete(pendingKey)
           const oldTopic = activeTurnTopicByDelivery.get(`${pendingKey}::${deliveryId}`)
           activeTurnTopicByDelivery.delete(`${pendingKey}::${deliveryId}`)
           activeTurnTopicByDelivery.set(`${sessionId}::${deliveryId}`, oldTopic ?? topicId ?? null)
@@ -13523,9 +13566,18 @@ export async function apply(
             : null
           if (automatedEventSource) {
             activeAutomatedTurnsBySession.set(hmKey, automatedEventSource)
+            activeUserTurnTextBySession.delete(hmKey)
           } else {
-            // Fresh direct human turn clears any stale automated-turn marker from a previous turn
+            // Fresh direct human turn clears any stale automated-turn marker and previous turn text
             activeAutomatedTurnsBySession.delete(hmKey)
+            const startText = rawSessionEvent
+              ? extractDirectUserMessageTextFromEvent(rawSessionEvent)
+              : null
+            if (startText) {
+              activeUserTurnTextBySession.set(hmKey, startText)
+            } else {
+              activeUserTurnTextBySession.delete(hmKey)
+            }
           }
         } else if (eventType === 'user/message' || !eventType) {
           const automatedEventSource = rawSessionEvent
@@ -13533,8 +13585,17 @@ export async function apply(
             : null
           if (automatedEventSource) {
             activeAutomatedTurnsBySession.set(hmKey, automatedEventSource)
-          } else if (sessionId && eventType === 'user/message') {
-            host.roundHygieneSupervisor.recordHumanInteraction(sessionId, Date.now())
+            activeUserTurnTextBySession.delete(hmKey)
+          } else {
+            const directText = rawSessionEvent
+              ? extractDirectUserMessageTextFromEvent(rawSessionEvent)
+              : null
+            if (directText) {
+              activeUserTurnTextBySession.set(hmKey, directText)
+            }
+            if (sessionId && eventType === 'user/message') {
+              host.roundHygieneSupervisor.recordHumanInteraction(sessionId, Date.now())
+            }
           }
         }
         // Sales Commission sessions live in an isolated domain: NEVER lock HR's recruiting browsers
@@ -13626,6 +13687,7 @@ export async function apply(
           if (sessionId) {
             const hadHm = activeDingTalkHmSessions.delete(turnKey)
             activeAutomatedTurnsBySession.delete(turnKey)
+            activeUserTurnTextBySession.delete(turnKey)
             if (hadHm) {
               scopedPromptRefreshers.get(sessionId)?.()
             }
@@ -13663,6 +13725,7 @@ export async function apply(
             if (targetDeliveryId) emptySessions.delete(targetDeliveryId)
             activeDingTalkHmSessions.delete(turnKey)
             activeAutomatedTurnsBySession.delete(turnKey)
+            activeUserTurnTextBySession.delete(turnKey)
             activeSessionTurns.delete(turnKey)
             host.captureBatchStore.endTurn(turnKey)
             void host.roundProgressTracker
@@ -13705,6 +13768,7 @@ export async function apply(
     if (sessionId) {
       activeDingTalkHmSessions.delete(turnKey)
       activeAutomatedTurnsBySession.delete(turnKey)
+      activeUserTurnTextBySession.delete(turnKey)
       activeSessionTurns.delete(turnKey)
       clearTurnTopicsForSession(turnKey)
       if (!targetDeliveryId || activeTurnDeliveryBySession.get(turnKey) === targetDeliveryId) {
@@ -14544,6 +14608,7 @@ export async function apply(
       activeSessionTurns.clear()
       activeDingTalkHmSessions.clear()
       activeAutomatedTurnsBySession.clear()
+      activeUserTurnTextBySession.clear()
       activeTurnSessionId = null
       host.captureBatchStore.clearAllTurns()
       for (const cleanup of [...activeSseCleanups]) {
