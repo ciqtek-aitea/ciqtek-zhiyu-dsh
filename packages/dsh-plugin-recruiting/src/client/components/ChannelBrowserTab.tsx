@@ -1767,6 +1767,11 @@ export function ChannelBrowserTab({
     Partial<Record<ChannelSlotKey, boolean>>
   >({})
   const acknowledgingCollision = Boolean(acknowledgingCollisionBySlot[activeSlotKey])
+  const [reverifyingCoexistenceBySlot, setReverifyingCoexistenceBySlot] = useState<
+    Partial<Record<ChannelSlotKey, boolean>>
+  >({})
+  const reverifyCoexistenceInFlightRef = useRef<Partial<Record<ChannelSlotKey, boolean>>>({})
+  const reverifyingCoexistence = Boolean(reverifyingCoexistenceBySlot[activeSlotKey])
   const [riskUnlockConfirmedBySlot, setRiskUnlockConfirmedBySlot] = useState<
     Record<string, boolean>
   >({})
@@ -1919,6 +1924,40 @@ export function ChannelBrowserTab({
       setSlotActionError(targetSlotKey, (err as Error).message || '消除碰撞预警失败，请稍后重试')
     } finally {
       setAcknowledgingCollisionBySlot((prev) => ({ ...prev, [targetSlotKey]: false }))
+    }
+  }
+
+  const handleReverifyBossCoexistence = async () => {
+    const targetPlatform = activePlatform
+    const targetSlotKey = activeSlotKey
+    const targetAccountId = activeAccountId
+    if (
+      targetPlatform !== 'boss' ||
+      reverifyCoexistenceInFlightRef.current[targetSlotKey] ||
+      reverifyingCoexistenceBySlot[targetSlotKey] ||
+      modeSwitching ||
+      !apiClient.reverifyBossCoexistence
+    ) {
+      return
+    }
+    reverifyCoexistenceInFlightRef.current[targetSlotKey] = true
+    setReverifyingCoexistenceBySlot((prev) => ({ ...prev, [targetSlotKey]: true }))
+    setSlotActionError(targetSlotKey, null)
+    try {
+      await apiClient.reverifyBossCoexistence({
+        ...(targetAccountId !== DEFAULT_ACCOUNT_SLOT_ID ? { accountId: targetAccountId } : {}),
+        reason: 'ui_channel_tab_reverify'
+      })
+      await refreshChannels()
+    } catch (err) {
+      setSlotActionError(
+        targetSlotKey,
+        (err as Error).message || 'BOSS 共存凭证重新核验未通过，旧凭证已原样保留。'
+      )
+      await refreshChannels().catch(() => undefined)
+    } finally {
+      reverifyCoexistenceInFlightRef.current[targetSlotKey] = false
+      setReverifyingCoexistenceBySlot((prev) => ({ ...prev, [targetSlotKey]: false }))
     }
   }
 
@@ -3219,6 +3258,8 @@ export function ChannelBrowserTab({
           !isProtectiveCooldown && MULTI_DEVICE_COLLISION_CODE_RE.test(warn.code)
         const isMultiDevice401Collision =
           !isProtectiveCooldown && /^MULTI_DEVICE_COLLISION_SUSPECTED$/i.test(warn.code)
+        const isBossCoexistenceMismatch =
+          activePlatform === 'boss' && /^BOSS_SLOT_COEXISTENCE_MISMATCH$/i.test(warn.code)
         const isStopPause =
           !isProtectiveCooldown &&
           !isMultiDeviceCollision &&
@@ -3245,20 +3286,22 @@ export function ChannelBrowserTab({
                 ? `${activePlatform}-protective-cooldown-banner`
                 : isMultiDeviceCollision
                   ? `${activePlatform}-multi-device-collision-banner`
-                  : isStopPause
-                    ? `${activePlatform}-stop-pause-banner`
-                    : isWriteLockWarning
-                      ? `${activePlatform}-stale-lock-banner`
-                      : undefined
+                  : isBossCoexistenceMismatch
+                    ? 'boss-coexistence-mismatch-banner'
+                    : isStopPause
+                      ? `${activePlatform}-stop-pause-banner`
+                      : isWriteLockWarning
+                        ? `${activePlatform}-stale-lock-banner`
+                        : undefined
             }
             className={`flex shrink-0 flex-wrap items-center justify-between gap-3 border-b px-3 py-2 text-[11.5px] ${
-              isStopPause || isWriteLockWarning || isMultiDeviceCollision
+              isStopPause || isWriteLockWarning || isMultiDeviceCollision || isBossCoexistenceMismatch
                 ? 'border-status-warning-border bg-status-warning-bg/85 text-status-warning'
                 : 'border-border-default bg-bg-subtle text-text-secondary'
             }`}
           >
             <div className="flex min-w-0 flex-1 items-start gap-2">
-              {isStopPause || isWriteLockWarning || isMultiDeviceCollision ? (
+              {isStopPause || isWriteLockWarning || isMultiDeviceCollision || isBossCoexistenceMismatch ? (
                 <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-status-warning" />
               ) : (
                 <Info className="mt-0.5 h-4 w-4 shrink-0 text-accent-ai" />
@@ -3273,7 +3316,11 @@ export function ChannelBrowserTab({
                       ? `${activeDescriptor.label}${
                           hasMultipleSlotsOnActivePlatform ? ` · ${activeSlotDisplayName}` : ''
                         }多设备登录碰撞预警（${warn.code}）`
-                      : isStopPause
+                      : isBossCoexistenceMismatch
+                        ? `${activeDescriptor.label}${
+                            hasMultipleSlotsOnActivePlatform ? ` · ${activeSlotDisplayName}` : ''
+                          }共存凭证需重新核验（旧凭证已原样保留，未自动覆盖）`
+                        : isStopPause
                         ? `${activeDescriptor.label}${
                             hasMultipleSlotsOnActivePlatform ? ` · ${activeSlotDisplayName}` : ''
                           }安全暂停保护（已暂停自动访问${
@@ -3392,6 +3439,20 @@ export function ChannelBrowserTab({
                 )}
               </div>
             </div>
+            {isBossCoexistenceMismatch && apiClient.reverifyBossCoexistence && (
+              <button
+                type="button"
+                data-testid="boss-reverify-coexistence-btn"
+                disabled={reverifyingCoexistence || modeSwitching}
+                onClick={() => void handleReverifyBossCoexistence()}
+                className="inline-flex h-[28px] shrink-0 items-center gap-1.5 rounded-md bg-action-primary-bg px-3 text-[11.5px] font-medium text-action-primary-text hover:bg-action-primary-hover disabled:opacity-50"
+              >
+                <RefreshCw className={`h-3 w-3 ${reverifyingCoexistence ? 'animate-spin' : ''}`} />
+                <span>
+                  {reverifyingCoexistence ? '正在核验共存状态…' : '重新核验本槽共存状态'}
+                </span>
+              </button>
+            )}
             {isMultiDevice401Collision && apiClient.acknowledgeChannelCollision && (
               <button
                 type="button"

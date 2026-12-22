@@ -2146,4 +2146,297 @@ describe('EmbeddedRecruitingSuiteOverlay & 6-tab keep-alive / URL memory / Home 
       await fsMod.rm(tmpRoot, { recursive: true, force: true }).catch(() => undefined)
     }
   })
+
+  it('Item #558 BOSS coexistence UI entry: hydrates BOSS_SLOT_COEXISTENCE_MISMATCH visibly, refuses under lock without overwriting receipt, and recovers cleanly on single click with double-click dedup', async () => {
+    const fsMod = await import('node:fs/promises')
+    const osMod = await import('node:os')
+    const pathMod = await import('node:path')
+    const { createRecruitingHostPlugin } = await import('../src/host/index.js')
+    const { VERIFIED_BOSS_CHAT_MQTT_SHA256_ALLOWLIST, computeBossChatMqttProtocolHash } =
+      await import('../src/host/services/boss-coexistence-receipt.js')
+
+    const tmpRoot = await fsMod.mkdtemp(pathMod.join(osMod.tmpdir(), 'item558-coex-ui-'))
+    const skillsDir = pathMod.join(tmpRoot, 'skills')
+    const mqttPath = pathMod.join(skillsDir, 'packages', 'boss', 'protocol', 'scripts', 'boss', 'lib', 'chat-mqtt.mjs')
+    const bridgePath = pathMod.join(skillsDir, 'packages', 'boss', 'scripts', 'bridge.mjs')
+    await fsMod.mkdir(pathMod.dirname(mqttPath), { recursive: true })
+    await fsMod.mkdir(pathMod.dirname(bridgePath), { recursive: true })
+    await fsMod.writeFile(mqttPath, '// synthetic-coex-ui-protocol\n', 'utf8')
+    await fsMod.writeFile(bridgePath, '// dsh_protocol_baseline_allowlist\n', 'utf8')
+    const { sha256: protoSha } = await computeBossChatMqttProtocolHash(skillsDir)
+    const allowlistMut = VERIFIED_BOSS_CHAT_MQTT_SHA256_ALLOWLIST as Set<string>
+    const hadProto = allowlistMut.has(protoSha!)
+    allowlistMut.add(protoSha!)
+
+    const seenCli: string[] = []
+    let reverifyCalls = 0
+    const host = createRecruitingHostPlugin({
+      hrWorkspace: tmpRoot,
+      platformStateRoot: pathMod.join(tmpRoot, 'state'),
+      recruitingSkillsPath: skillsDir,
+      secretStoreOptions: { mode: 'memory' },
+      skipMobileBridge: true,
+      isPidAlive: () => false,
+      sleep: async () => {},
+      cliExecutor: async ({ args, env }) => {
+        seenCli.push(args[1] ?? '')
+        const isDefaultSlot = env?.RECRUITING_SLOT_KEY === 'boss:default'
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            ok: true,
+            data: isDefaultSlot
+              ? { accountId: '100001', accountName: '主号HR' }
+              : { accountId: '200002', accountName: '副号HR' }
+          }),
+          stderr: ''
+        }
+      }
+    })
+    try {
+      const slot2 = await host.configStore.addChannelAccountSlot('boss', {
+        accountId: 'slot-2',
+        label: '副号'
+      })
+      host.coordinator.registerAccountSlot(slot2)
+
+      // Seed boss:default with legacy receipt MISSING slotKey (matches Supplychain primary slot)
+      const ws1 = host.coordinator.getSlotWorkspaceDir('boss:default')
+      const sd1 = host.coordinator.getSlotStateDir('boss:default')
+      const sess1 = host.coordinator.getPlatformSessionPath('boss:default')
+      await fsMod.mkdir(pathMod.join(ws1, '招聘配置', 'boss'), { recursive: true })
+      await fsMod.mkdir(sd1, { recursive: true })
+      await fsMod.writeFile(
+        pathMod.join(ws1, '招聘配置', 'boss', '当前配置.json'),
+        JSON.stringify({
+          workspaceId: 'ws-default',
+          account: { expectedUserId: '100001' },
+          runtime: { sessionCache: sess1 }
+        }),
+        'utf8'
+      )
+      await fsMod.writeFile(
+        sess1,
+        JSON.stringify({ source: 'dsh-browser-oneway-sync', updatedAt: new Date().toISOString(), cookie: 'wt2=a1; zp_stoken=b1', userAgent: 'Mozilla/5.0' }),
+        'utf8'
+      )
+      const receipt1Path = pathMod.join(sd1, 'chat-coexistence-verification.json')
+      const badReceipt1Bytes = JSON.stringify({
+        schemaVersion: 1,
+        userId: '100001',
+        protocolSha256: protoSha
+      })
+      await fsMod.writeFile(receipt1Path, badReceipt1Bytes, 'utf8')
+
+      // Seed boss:slot-2 with legacy receipt WRONGLY tagged slotKey='boss:default' (matches Supplychain secondary slot)
+      const ws2 = host.coordinator.getSlotWorkspaceDir('boss:slot-2')
+      const sd2 = host.coordinator.getSlotStateDir('boss:slot-2')
+      const sess2 = host.coordinator.getPlatformSessionPath('boss:slot-2')
+      await fsMod.mkdir(pathMod.join(ws2, '招聘配置', 'boss'), { recursive: true })
+      await fsMod.mkdir(sd2, { recursive: true })
+      await fsMod.writeFile(
+        pathMod.join(ws2, '招聘配置', 'boss', '当前配置.json'),
+        JSON.stringify({
+          workspaceId: 'ws-slot-2',
+          account: { expectedUserId: '200002' },
+          runtime: { sessionCache: sess2 }
+        }),
+        'utf8'
+      )
+      await fsMod.writeFile(
+        sess2,
+        JSON.stringify({ source: 'dsh-browser-oneway-sync', updatedAt: new Date().toISOString(), cookie: 'wt2=a; zp_stoken=b', userAgent: 'Mozilla/5.0' }),
+        'utf8'
+      )
+      const receiptPath = pathMod.join(sd2, 'chat-coexistence-verification.json')
+      const badReceiptBytes = JSON.stringify({
+        schemaVersion: 1,
+        slotKey: 'boss:default',
+        userId: '200002',
+        protocolSha256: protoSha
+      })
+      await fsMod.writeFile(receiptPath, badReceiptBytes, 'utf8')
+
+      // Hydrate must detect mismatch read-only on BOTH slots and leave both receipts untouched
+      await host.coordinator.hydrateFromExistingSession('boss:default')
+      await host.coordinator.hydrateFromExistingSession('boss:slot-2')
+      expect(host.coordinator.getStatus('boss:default').workspaceWarning?.code).toBe(
+        'BOSS_SLOT_COEXISTENCE_MISMATCH'
+      )
+      expect(host.coordinator.getStatus('boss:slot-2').workspaceWarning?.code).toBe(
+        'BOSS_SLOT_COEXISTENCE_MISMATCH'
+      )
+      expect(await fsMod.readFile(receipt1Path, 'utf8')).toBe(badReceipt1Bytes)
+      expect(await fsMod.readFile(receiptPath, 'utf8')).toBe(badReceiptBytes)
+
+      const lockPath = pathMod.join(sd2, 'account.lock')
+
+      const wiredApiClient = {
+        getChannels: async () => {
+          const r = await host.httpRouter.handleRequest({ method: 'GET', path: '/api/recruiting/channels' })
+          return (r.body as { data: ChannelListResponse }).data
+        },
+        listChannelAccounts: async () => {
+          const r = await host.httpRouter.handleRequest({
+            method: 'GET',
+            path: '/api/recruiting/channels/accounts'
+          })
+          return (r.body as { data: unknown }).data
+        },
+        reverifyBossCoexistence: async (options = {}) => {
+          reverifyCalls += 1
+          const r = await host.httpRouter.handleRequest({
+            method: 'POST',
+            path: '/api/recruiting/channels/boss/reverify-coexistence',
+            body: options
+          })
+          if (r.status >= 400) {
+            throw new Error(
+              (r.body as { error?: { message?: string } })?.error?.message || `HTTP ${r.status}`
+            )
+          }
+          return (r.body as { data: { ok: boolean } }).data
+        },
+        getChannelEventsUrl: () => '/api/recruiting/channels/events'
+      } as unknown as RecruitingApiClient
+
+      const { bridge } = createMockBrowserBridge()
+      await act(async () => {
+        root = createRoot(mountContainer as unknown as Element)
+        root.render(
+          createElement(ChannelBrowserTab, {
+            apiClient: wiredApiClient,
+            browserBridge: bridge,
+            isActive: true,
+            singlePlatform: 'boss'
+          })
+        )
+        await flushMicrotasks()
+      })
+      const slotDeadline = Date.now() + 1000
+      while (
+        !mountContainer!.querySelector('[data-testid="channel-account-pill-boss:slot-2"]') &&
+        Date.now() < slotDeadline
+      ) {
+        await act(async () => {
+          await new Promise((r) => setTimeout(r, 15))
+          await flushMicrotasks()
+        })
+      }
+
+      // 0. Default slot (missing slotKey) shows banner + button -> 1-click reverify fixes boss:default ONLY and leaves slot-2 untouched
+      const defaultBanner = mountContainer!.querySelector('[data-testid="boss-coexistence-mismatch-banner"]')
+      const defaultBtn = mountContainer!.querySelector(
+        '[data-testid="boss-reverify-coexistence-btn"]'
+      ) as FakeElement | null
+      expect(defaultBanner).not.toBeNull()
+      expect(defaultBtn).not.toBeNull()
+      await act(async () => {
+        defaultBtn!.dispatchEvent(new FakeEvent('click', { bubbles: true }))
+        await flushMicrotasks()
+      })
+      const defaultClearDeadline = Date.now() + 1000
+      while (
+        mountContainer!.querySelector('[data-testid="boss-coexistence-mismatch-banner"]') &&
+        Date.now() < defaultClearDeadline
+      ) {
+        await act(async () => {
+          await new Promise((r) => setTimeout(r, 15))
+          await flushMicrotasks()
+        })
+      }
+      expect(reverifyCalls).toBe(1)
+      expect(Boolean(mountContainer!.querySelector('[data-testid="boss-coexistence-mismatch-banner"]'))).toBe(false)
+      const updatedReceipt1 = JSON.parse(await fsMod.readFile(receipt1Path, 'utf8')) as Record<string, unknown>
+      expect(updatedReceipt1.slotKey).toBe('boss:default')
+      expect(updatedReceipt1.userId).toBe('100001')
+      expect(await fsMod.readFile(receiptPath, 'utf8')).toBe(badReceiptBytes)
+
+      const slot2Pill = mountContainer!.querySelector(
+        '[data-testid="channel-account-pill-boss:slot-2"]'
+      ) as FakeElement | null
+      expect(Boolean(slot2Pill)).toBe(true)
+      await act(async () => {
+        slot2Pill!.dispatchEvent(new FakeEvent('click', { bubbles: true }))
+        await flushMicrotasks()
+      })
+
+      const banner = mountContainer!.querySelector('[data-testid="boss-coexistence-mismatch-banner"]')
+      const btn = mountContainer!.querySelector(
+        '[data-testid="boss-reverify-coexistence-btn"]'
+      ) as FakeElement | null
+      expect(Boolean(banner)).toBe(true)
+      expect(Boolean(btn)).toBe(true)
+      expect(btn?.textContent).toContain('重新核验本槽共存状态')
+
+      // 1. Concurrent active account.lock arrives right before click -> refused (409), receipt untouched, 0 business sends
+      await fsMod.writeFile(lockPath, JSON.stringify({ pid: process.pid, phase: 'write' }), 'utf8')
+      await act(async () => {
+        btn!.dispatchEvent(new FakeEvent('click', { bubbles: true }))
+        await new Promise((r) => setTimeout(r, 40))
+        await flushMicrotasks()
+      })
+      expect(reverifyCalls).toBe(2)
+      expect(await fsMod.readFile(receiptPath, 'utf8')).toBe(badReceiptBytes)
+      expect(seenCli).toEqual(['whoami', 'whoami'])
+
+      // 2. Remove lock, refresh slot-2 status, then double-click synchronously -> ONLY 1 additional POST, banner clears, new receipt has boss:slot-2, 0 business sends!
+      await fsMod.unlink(lockPath)
+      const defaultPill = mountContainer!.querySelector(
+        '[data-testid="channel-account-pill-boss:default"]'
+      ) as FakeElement | null
+      await act(async () => {
+        defaultPill?.dispatchEvent(new FakeEvent('click', { bubbles: true }))
+        await flushMicrotasks()
+      })
+      await act(async () => {
+        slot2Pill!.dispatchEvent(new FakeEvent('click', { bubbles: true }))
+        await new Promise((r) => setTimeout(r, 40))
+        await flushMicrotasks()
+      })
+      const restoreDeadline = Date.now() + 1000
+      while (
+        !mountContainer!.querySelector('[data-testid="boss-reverify-coexistence-btn"]') &&
+        Date.now() < restoreDeadline
+      ) {
+        await act(async () => {
+          await new Promise((r) => setTimeout(r, 20))
+          await flushMicrotasks()
+        })
+      }
+      const btn2 = mountContainer!.querySelector(
+        '[data-testid="boss-reverify-coexistence-btn"]'
+      ) as FakeElement | null
+      expect(Boolean(btn2)).toBe(true)
+      await act(async () => {
+        btn2!.dispatchEvent(new FakeEvent('click', { bubbles: true }))
+        btn2!.dispatchEvent(new FakeEvent('click', { bubbles: true }))
+        await new Promise((r) => setTimeout(r, 40))
+        await flushMicrotasks()
+      })
+      const clearDeadline = Date.now() + 1000
+      while (
+        mountContainer!.querySelector('[data-testid="boss-coexistence-mismatch-banner"]') &&
+        Date.now() < clearDeadline
+      ) {
+        await act(async () => {
+          await new Promise((r) => setTimeout(r, 20))
+          await flushMicrotasks()
+        })
+      }
+      expect(reverifyCalls).toBe(3)
+      expect(
+        Boolean(mountContainer!.querySelector('[data-testid="boss-coexistence-mismatch-banner"]'))
+      ).toBe(false)
+      const updatedReceipt = JSON.parse(await fsMod.readFile(receiptPath, 'utf8')) as Record<string, unknown>
+      expect(updatedReceipt.slotKey).toBe('boss:slot-2')
+      expect(updatedReceipt.userId).toBe('200002')
+      expect(seenCli).toEqual(['whoami', 'whoami', 'whoami'])
+      expect(seenCli.filter((c) => c === 'send' || c === 'greet')).toEqual([])
+    } finally {
+      if (!hadProto && protoSha) allowlistMut.delete(protoSha)
+      host.dispose()
+      await fsMod.rm(tmpRoot, { recursive: true, force: true }).catch(() => undefined)
+    }
+  })
 })

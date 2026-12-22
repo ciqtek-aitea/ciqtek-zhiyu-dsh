@@ -415,6 +415,16 @@ export interface RecruitingApiClient {
     diagnosticsPath: string
     status: ChannelSessionStatus
   }>
+  reverifyBossCoexistence?: (options?: {
+    accountId?: string
+    reason?: string
+  }) => Promise<{
+    ok: boolean
+    slotKey?: ChannelSlotKey
+    archivedPath?: string | null
+    reason?: string
+    detail?: string
+  }>
   getChannelEventsUrl?: () => string
   getZhiyuAuth: (verifyRemote?: boolean) => Promise<ZhiyuAuthStatus>
   startZhiyuDeviceAuth: (deviceName?: string) => Promise<ZhiyuDeviceAuthStartResult>
@@ -989,6 +999,17 @@ export function createFetchRecruitingApiClient(
           body: JSON.stringify(options)
         }
       ),
+    reverifyBossCoexistence: (options = {}) =>
+      fetchJsonEnvelope<{
+        ok: boolean
+        slotKey?: ChannelSlotKey
+        archivedPath?: string | null
+        reason?: string
+        detail?: string
+      }>(fetchImpl, `${prefix}/api/recruiting/channels/boss/reverify-coexistence`, {
+        method: 'POST',
+        body: JSON.stringify(options)
+      }),
     getChannelEventsUrl: () => `${prefix}/api/recruiting/channels/events`,
     getZhiyuAuth: (verifyRemote = false) =>
       fetchJsonEnvelope<ZhiyuAuthStatus>(

@@ -9864,7 +9864,8 @@ export class ChannelSessionCoordinator {
               latestWarn.code === 'ACCOUNT_DIAGNOSTICS_CORRUPT' ||
               latestWarn.code === 'ACCOUNT_DIAGNOSTICS_UNAVAILABLE' ||
               latestWarn.code === 'ACCOUNT_DIAGNOSTICS_UNSAFE_PATH' ||
-              latestWarn.code === 'ACCOUNT_DIAGNOSTICS_READ_FAILED')
+              latestWarn.code === 'ACCOUNT_DIAGNOSTICS_READ_FAILED' ||
+              latestWarn.code === 'BOSS_SLOT_COEXISTENCE_MISMATCH')
         )
         if (residualWarning) {
           if (!latestWarn || latestIsManagedHealthOrLock) {
@@ -9970,6 +9971,37 @@ export class ChannelSessionCoordinator {
           message: health.multiAccountCollision.message,
           remediation: health.multiAccountCollision.remediation,
           canClearStop: false
+        }
+      }
+    }
+    if (platform === 'boss') {
+      const boundExpectedUid = slotWorkspace
+        ? await fs
+            .readFile(path.join(slotWorkspace, '招聘配置', 'boss', '当前配置.json'), 'utf8')
+            .then((rawCfg) => {
+              const cfg = JSON.parse(rawCfg) as Record<string, unknown>
+              const acc =
+                cfg?.account && typeof cfg.account === 'object' && !Array.isArray(cfg.account)
+                  ? (cfg.account as Record<string, unknown>)
+                  : null
+              return typeof acc?.expectedUserId === 'string' && acc.expectedUserId.trim()
+                ? acc.expectedUserId.trim()
+                : null
+            })
+            .catch(() => null)
+        : null
+      const sessionDir = path.dirname(path.resolve(expandHomeDir(this.getPlatformSessionPath(slotKey))))
+      const coexCheck = await inspectExistingBossCoexistenceReceiptForSlot({
+        stateRoot: sessionDir || slotDir,
+        slotKey,
+        expectedUserId: boundExpectedUid
+      }).catch(() => null)
+      if (coexCheck && !coexCheck.ok) {
+        return {
+          code: 'BOSS_SLOT_COEXISTENCE_MISMATCH',
+          message:
+            coexCheck.detail ??
+            'BOSS 共存收据与当前槽位或账号不匹配，已原样保留旧凭证并阻断外发，请点击「重新核验本槽共存状态」完成复验。'
         }
       }
     }
