@@ -1268,4 +1268,176 @@ describe('Item #558 P0: SQLite overwrite protection & read-only dead-lock settle
       host.dispose()
     }
   })
+
+  it('P0-12 (Legacy 7-col/8-col action_events without role_key column: recovers sql-json-final-and-unfinished ONLY when peer request JSON uniquely proves roleKey with zero conflicts; still blocks role conflict, missing JSON role, row-level NULL role_key when column exists, and ledger_records role conflict)', async () => {
+    const dir = await makeTempDir('p0-legacy-rolekey-schema-')
+    const stateRoot = path.join(dir, 'state')
+    const writeCalls: string[][] = []
+    const planPath = path.join(dir, 'plan.json')
+    await fs.writeFile(planPath, '{}', 'utf8')
+
+    const host = createRecruitingHostPlugin({
+      hrWorkspace: dir,
+      platformStateRoot: stateRoot,
+      recruitingSkillsPath: path.join(dir, 'dummy-skills'),
+      secretStoreOptions: { mode: 'memory' },
+      skipMobileBridge: true,
+      handoverCooldownRangeMs: [0, 0],
+      isPidAlive: () => false,
+      commissionOptions: { homeDir: dir },
+      cliExecutor: async ({ args }) => {
+        if (args.includes('--execute')) writeCalls.push(args)
+        return { exitCode: 0, stdout: JSON.stringify({ ok: true, data: {} }), stderr: '' }
+      }
+    })
+    try {
+      const slot2 = await host.configStore.addChannelAccountSlot('zhilian', { accountId: 'slot-2', label: '副号' })
+      host.coordinator.registerAccountSlot(slot2)
+      const ws2 = host.coordinator.getSlotWorkspaceDir('zhilian:slot-2')!
+      const sd2 = host.coordinator.getSlotStateDir('zhilian:slot-2')
+      await host.coordinator.syncFromBrowserSnapshot(
+        'zhilian',
+        {
+          url: 'https://rd6.zhaopin.com/app/index',
+          userAgent: 'Mozilla/5.0 Chrome/134.0',
+          cookies: [
+            { name: 'at', value: 'fake-at-2', domain: '.zhaopin.com', path: '/' },
+            { name: 'rt', value: 'fake-rt-2', domain: '.zhaopin.com', path: '/' }
+          ]
+        },
+        'slot-2'
+      )
+      await writeZhilianWorkspaceConfig(ws2, '2002', '副号')
+
+      const dbPath = path.join(ws2, '招聘档案', 'zhilian', 'zhilian-ledger.sqlite')
+      await fs.mkdir(path.dirname(dbPath), { recursive: true })
+      const reqFile = path.join(sd2, 'requests', 'r1.json')
+      const unfFile = path.join(sd2, 'unfinished-contacts', 'r1.json')
+      await fs.mkdir(path.dirname(reqFile), { recursive: true })
+      await fs.mkdir(path.dirname(unfFile), { recursive: true })
+      await fs.writeFile(
+        unfFile,
+        JSON.stringify({
+          accountId: '2002',
+          requestId: 'r1',
+          status: 'unknown',
+          action: 'request-attachment',
+          uid: '880000',
+          jobNumber: 'J1',
+          roleKey: 'A',
+          startedAt: '2026-01-01T00:00:00.000Z'
+        }),
+        'utf8'
+      )
+
+      const probe = async () => {
+        const snap = await buildConfiguredAccountsSnapshot({
+          configStore: host.configStore,
+          coordinator: host.coordinator,
+          isPidAlive: () => false
+        })
+        const s2 = snap.zhilian?.find((s) => s.accountId === 'slot-2')
+        const before = writeCalls.length
+        const ra = await host.toolRegistry.invokeTool('recruit_channel_request_attachment', {
+          platform: 'zhilian',
+          account: 'slot-2',
+          uid: '880000',
+          input: { plan: planPath },
+          execute: true
+        })
+        return { health: s2?.healthStatus, schedulable: s2?.schedulable, raOk: ra.ok, writes: writeCalls.length - before }
+      }
+
+      // 1. Standard 7-col action_events (NO role_key column) + matching full request JSON with roleKey='A' -> POSITIVE recovers!
+      let db = new DatabaseSync(dbPath)
+      db.exec(`
+        CREATE TABLE action_events (account_id TEXT, request_id TEXT, status TEXT, action TEXT, recorded_at TEXT, uid TEXT, job_number TEXT);
+        INSERT INTO action_events VALUES ('2002', 'r1', 'confirmed', 'request-attachment', '2026-01-01T00:05:00.000Z', '880000', 'J1');
+      `)
+      db.close()
+      await fs.writeFile(
+        reqFile,
+        JSON.stringify({
+          accountId: '2002',
+          requestId: 'r1',
+          status: 'confirmed',
+          action: 'request-attachment',
+          uid: '880000',
+          jobNumber: 'J1',
+          roleKey: 'A',
+          finishedAt: '2026-01-01T00:05:00.000Z'
+        }),
+        'utf8'
+      )
+      expect(await probe()).toEqual({ health: 'healthy', schedulable: true, raOk: true, writes: 1 })
+
+      // 2. Negative A: same 7-col DB, but request JSON has CONFLICTING roleKey='B' -> BLOCKED!
+      await fs.writeFile(
+        reqFile,
+        JSON.stringify({
+          accountId: '2002',
+          requestId: 'r1',
+          status: 'confirmed',
+          action: 'request-attachment',
+          uid: '880000',
+          jobNumber: 'J1',
+          roleKey: 'B',
+          finishedAt: '2026-01-01T00:05:00.000Z'
+        }),
+        'utf8'
+      )
+      expect(await probe()).toEqual({ health: 'write_blocked', schedulable: false, raOk: false, writes: 0 })
+
+      // 3. Negative B: same 7-col DB, but request JSON OMITS roleKey (insufficient attribution) -> BLOCKED!
+      await fs.writeFile(
+        reqFile,
+        JSON.stringify({
+          accountId: '2002',
+          requestId: 'r1',
+          status: 'confirmed',
+          action: 'request-attachment',
+          uid: '880000',
+          jobNumber: 'J1',
+          finishedAt: '2026-01-01T00:05:00.000Z'
+        }),
+        'utf8'
+      )
+      expect(await probe()).toEqual({ health: 'write_blocked', schedulable: false, raOk: false, writes: 0 })
+
+      // 4. Negative C: same 7-col DB + valid request JSON roleKey='A', but `ledger_records` has conflicting role_key='B' -> BLOCKED!
+      await fs.writeFile(
+        reqFile,
+        JSON.stringify({
+          accountId: '2002',
+          requestId: 'r1',
+          status: 'confirmed',
+          action: 'request-attachment',
+          uid: '880000',
+          jobNumber: 'J1',
+          roleKey: 'A',
+          finishedAt: '2026-01-01T00:05:00.000Z'
+        }),
+        'utf8'
+      )
+      db = new DatabaseSync(dbPath)
+      db.exec(`
+        CREATE TABLE ledger_records (account_id TEXT, request_id TEXT, role_key TEXT);
+        INSERT INTO ledger_records VALUES ('2002', 'r1', 'B');
+      `)
+      db.close()
+      expect(await probe()).toEqual({ health: 'write_blocked', schedulable: false, raOk: false, writes: 0 })
+
+      // 5. Negative D: action_events table HAS role_key column, but row value is NULL (row-level empty != missing column!) -> BLOCKED!
+      await fs.unlink(dbPath)
+      db = new DatabaseSync(dbPath)
+      db.exec(`
+        CREATE TABLE action_events (account_id TEXT, request_id TEXT, status TEXT, action TEXT, recorded_at TEXT, uid TEXT, job_number TEXT, role_key TEXT);
+        INSERT INTO action_events VALUES ('2002', 'r1', 'confirmed', 'request-attachment', '2026-01-01T00:05:00.000Z', '880000', 'J1', NULL);
+      `)
+      db.close()
+      expect(await probe()).toEqual({ health: 'write_blocked', schedulable: false, raOk: false, writes: 0 })
+    } finally {
+      host.dispose()
+    }
+  })
 })

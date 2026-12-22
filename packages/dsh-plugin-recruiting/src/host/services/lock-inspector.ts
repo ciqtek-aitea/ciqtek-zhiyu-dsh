@@ -1731,13 +1731,14 @@ export async function inspectSlotLocksAndIntents(
       uid?: string | null
       jobNumber?: string | null
       roleKey?: string | null
+      roleKeyColumnAbsent?: boolean
       recordedAt?: string | null
       completionTimestampsMs?: number[]
       timestampInvalid?: boolean
       fileMtimeMs?: number | null
       fromRequestJson?: boolean
     },
-    _optionsMatch: { requireTimestampOrder?: boolean } = {}
+    optionsMatch: { requireTimestampOrder?: boolean; allowRoleKeyCorroboratedByPeer?: boolean } = {}
   ): boolean => {
     if (terminalRec.requestId !== unknownRec.requestId) return false
     // Strict account ownership: missing terminal accountId NEVER clears a known-account unresolved record!
@@ -1754,8 +1755,19 @@ export async function inspectSlotLocksAndIntents(
     if (unknownRec.jobNumber && (!terminalRec.jobNumber || unknownRec.jobNumber !== terminalRec.jobNumber)) {
       return false
     }
-    if (unknownRec.roleKey && (!terminalRec.roleKey || unknownRec.roleKey !== terminalRec.roleKey)) {
-      return false
+    if (unknownRec.roleKey) {
+      if (terminalRec.roleKey) {
+        if (unknownRec.roleKey !== terminalRec.roleKey) return false
+      } else {
+        // Distinguish schema lacking `role_key` column (standard 8-col / legacy 7-col `action_events`)
+        // from a row-level NULL or missing JSON field: ONLY allow when schema physically lacks the
+        // `role_key` column AND a reliable peer source (`requests/<reqId>.json`) uniquely corroborated
+        // the exact same `roleKey` with zero conflicts!
+        const schemaLacksColWithPeerProof = Boolean(
+          terminalRec.roleKeyColumnAbsent === true && optionsMatch.allowRoleKeyCorroboratedByPeer === true
+        )
+        if (!schemaLacksColWithPeerProof) return false
+      }
     }
     // Reject contradictory or unparseable terminal timestamps unconditionally
     if (terminalRec.timestampInvalid === true) return false
@@ -1790,9 +1802,11 @@ export async function inspectSlotLocksAndIntents(
     uid: string | null
     jobNumber: string | null
     roleKey: string | null
+    roleKeyColumnAbsent: boolean
     recordedAt: string | null
     status: string
   }> = []
+  const sqliteLedgerRoleKeysByRequest = new Map<string, Set<string>>()
   let zhilianActionEventsDbChecked = false
   let zhilianActionEventsTablePresent = false
 
@@ -1857,6 +1871,7 @@ export async function inspectSlotLocksAndIntents(
 
         const colRows = db.prepare('PRAGMA table_info(action_events)').all() as Array<{ name?: string }>
         const colNames = new Set(colRows.map((c) => String(c.name ?? '').toLowerCase()))
+        const hasRoleKeyCol = colNames.has('role_key')
         const selectFields = [
           'request_id',
           'status',
@@ -1868,8 +1883,41 @@ export async function inspectSlotLocksAndIntents(
             : colNames.has('job_id')
               ? 'job_id AS job_number'
               : 'NULL AS job_number',
-          colNames.has('role_key') ? 'role_key' : 'NULL AS role_key'
+          hasRoleKeyCol ? 'role_key' : 'NULL AS role_key'
         ].join(', ')
+
+        // Also read any `role_key` recorded in `ledger_records` (present in standard 8-col Zhilian ledger)
+        // so cross-table role conflicts are ALWAYS caught even when `action_events` has no `role_key` column!
+        const hasLedgerRecordsTable = Boolean(
+          db
+            .prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'ledger_records' LIMIT 1`)
+            .get()
+        )
+        if (hasLedgerRecordsTable) {
+          const lrCols = new Set(
+            (db.prepare('PRAGMA table_info(ledger_records)').all() as Array<{ name?: string }>).map((c) =>
+              String(c.name ?? '').toLowerCase()
+            )
+          )
+          if (lrCols.has('account_id') && lrCols.has('request_id') && lrCols.has('role_key')) {
+            const lrRows = db
+              .prepare(
+                `SELECT request_id, role_key FROM ledger_records WHERE account_id = ? AND request_id IS NOT NULL AND role_key IS NOT NULL`
+              )
+              .all(resolvedExpectedUserId) as Array<{ request_id?: unknown; role_key?: unknown }>
+            for (const lr of lrRows) {
+              const rId = sanitizeSafeToken(lr.request_id)
+              const rKey = sanitizeSafeToken(lr.role_key)
+              if (!rId || !rKey) continue
+              let set = sqliteLedgerRoleKeysByRequest.get(rId)
+              if (!set) {
+                set = new Set<string>()
+                sqliteLedgerRoleKeysByRequest.set(rId, set)
+              }
+              set.add(rKey)
+            }
+          }
+        }
 
         // Read ALL rows for this account without arbitrary LIMIT 100 truncation!
         const allAccountRows = db
@@ -1916,13 +1964,19 @@ export async function inspectSlotLocksAndIntents(
           if (lowerSt === 'unknown' || lowerSt === 'submitted_or_unknown') {
             unknownRows.push(parsedRow)
           } else if (SETTLED_TERMINAL_REQUEST_STATUSES.has(lowerSt)) {
+            const ledgerRoles = sqliteLedgerRoleKeysByRequest.get(reqId)
+            const singleLedgerRole =
+              !hasRoleKeyCol && ledgerRoles && ledgerRoles.size === 1
+                ? [...ledgerRoles][0]!
+                : null
             sqliteTerminalEvents.push({
               accountId: resolvedExpectedUserId,
               requestId: reqId,
               operation: parsedRow.operation,
               uid: parsedRow.uid,
               jobNumber: parsedRow.jobNumber,
-              roleKey: parsedRow.roleKey,
+              roleKey: hasRoleKeyCol ? parsedRow.roleKey : singleLedgerRole,
+              roleKeyColumnAbsent: !hasRoleKeyCol && !singleLedgerRole,
               recordedAt: parsedRow.recordedAt,
               status: lowerSt
             })
@@ -2184,13 +2238,32 @@ export async function inspectSlotLocksAndIntents(
           roleKey: entryRoleKey,
           recordedAt: entryStartedAt
         }
-        const confirmedInJson = settledOriginalRequests.some(
-          (s) => s.fromRequestJson === true && matchesOriginalWriteEvidence(probeRec, s)
+        const matchingJsonSettlements = settledOriginalRequests.filter(
+          (s) => s.fromRequestJson === true && s.requestId === reqId
         )
+        const hasConflictingJsonRole = Boolean(
+          entryRoleKey &&
+            matchingJsonSettlements.some((s) => s.roleKey && s.roleKey !== entryRoleKey)
+        )
+        const ledgerRolesForReq = sqliteLedgerRoleKeysByRequest.get(reqId)
+        const hasConflictingLedgerRole = Boolean(
+          entryRoleKey &&
+            ledgerRolesForReq &&
+            [...ledgerRolesForReq].some((rk) => rk !== entryRoleKey)
+        )
+        const confirmedInJson =
+          !hasConflictingJsonRole &&
+          !hasConflictingLedgerRole &&
+          matchingJsonSettlements.some((s) => matchesOriginalWriteEvidence(probeRec, s))
         const confirmedInSqlite =
           !zhilianActionEventsDbChecked ||
           !zhilianActionEventsTablePresent ||
-          sqliteTerminalEvents.some((t) => matchesOriginalWriteEvidence(probeRec, t))
+          (!hasConflictingLedgerRole &&
+            sqliteTerminalEvents.some((t) =>
+              matchesOriginalWriteEvidence(probeRec, t, {
+                allowRoleKeyCorroboratedByPeer: confirmedInJson
+              })
+            ))
         if (confirmedInJson && confirmedInSqlite) {
           return
         }
