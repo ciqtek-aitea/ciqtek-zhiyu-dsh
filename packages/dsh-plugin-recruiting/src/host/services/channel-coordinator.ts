@@ -6608,29 +6608,44 @@ export class ChannelSessionCoordinator {
       return this.transitionCooldownSnapshotSync(slotKey, syncedAt, untilIso)
     }
     if (!whoamiRes.ok && preSyncStopInspection) {
-      const isStopOrProbeFailure =
-        whoamiRes.errorCode === 'RECOVERY_PROBE_UNSUPPORTED' ||
-        /PLATFORM_PAUSED|PLATFORM_STOPPED/i.test(
-          `${whoamiRes.errorCode ?? ''} ${whoamiRes.signal.code ?? ''}`
-        )
-      if (isStopOrProbeFailure) {
-        return this.enterInterventionRequired(
-          slotKey,
-          whoamiRes.errorCode === 'RECOVERY_PROBE_UNSUPPORTED'
-            ? 'RECOVERY_PROBE_UNSUPPORTED'
-            : preSyncStopInspection.code || whoamiRes.errorCode || 'PLATFORM_STOPPED',
-          whoamiRes.errorCode === 'RECOVERY_PROBE_UNSUPPORTED'
-            ? `${platformDisplayName(platform)}当前运行组件尚不支持在不删除停机记录的情况下核验登录状态，已保留原有保护状态；请勿重复点击，请联系管理员升级组件后再核验。`
+      const lateProbeRiskOnFail =
+        platform === 'boss'
+          ? await inspectBossSessionProbeRiskFiles(this.getSlotStateDir(slotKey), preSyncStopInspection.stopHash)
+          : null
+      if (lateProbeRiskOnFail) {
+        const riskCode = lateProbeRiskOnFail.code || 'BOSS_RISK_CONFIRMATION_REQUIRED'
+        const riskMsg = lateProbeRiskOnFail.unreadable
+          ? '核验期间读取 BOSS 直聘风险限制证据失败，已保留暂停状态，请在官方客户端核对账号状态。'
+          : '核验期间检测到 BOSS 直聘平台风险或验证限制，已保留暂停状态，请在官方客户端核对限制与账号状态。'
+        return this.enterInterventionRequired(slotKey, riskCode, riskMsg, 'risk_or_auth', {
+          lastSyncedAt: this.getStatus(slotKey).lastSyncedAt
+        })
+      }
+      const errCode = whoamiRes.errorCode || whoamiRes.signal.code || preSyncStopInspection.code || 'PLATFORM_STOPPED'
+      const effectiveCode =
+        errCode === 'RECOVERY_PROBE_UNSUPPORTED'
+          ? 'RECOVERY_PROBE_UNSUPPORTED'
+          : whoamiRes.signal.isRiskBlocked
+            ? errCode
+            : preSyncStopInspection.isSessionExpiryOnly &&
+                /^(?:BOSS_PROBE_|BOSS_RELOGIN_REQUIRED|BOSS_SESSION_INVALID|ACCOUNT_IDENTITY_MISMATCH)/i.test(errCode)
+              ? errCode
+              : preSyncStopInspection.code || errCode
+      const effectiveMsg =
+        errCode === 'RECOVERY_PROBE_UNSUPPORTED'
+          ? `${platformDisplayName(platform)}当前运行组件尚不支持在不删除停机记录的情况下核验登录状态，已保留原有保护状态；请勿重复点击，请联系管理员升级组件后再核验。`
+          : whoamiRes.signal.isRiskBlocked
+            ? whoamiRes.signal.chineseReason || preSyncStopInspection.summary
             : preSyncStopInspection.isSessionExpiryOnly
               ? sanitizeSessionExpirySummaryForHr(
                   platform,
-                  whoamiRes.signal.chineseReason || preSyncStopInspection.summary
+                  whoamiRes.errorMessage || whoamiRes.signal.chineseReason || preSyncStopInspection.summary
                 )
-              : whoamiRes.signal.chineseReason || preSyncStopInspection.summary,
-          'risk_or_auth',
-          { lastSyncedAt: this.getStatus(slotKey).lastSyncedAt, upstreamDetails: sanitizeUpstreamDetails(whoamiRes.errorMeta) }
-        )
-      }
+              : whoamiRes.signal.chineseReason || preSyncStopInspection.summary
+      return this.enterInterventionRequired(slotKey, effectiveCode, effectiveMsg, 'risk_or_auth', {
+        lastSyncedAt: this.getStatus(slotKey).lastSyncedAt,
+        upstreamDetails: sanitizeUpstreamDetails(whoamiRes.errorMeta)
+      })
     }
     if (whoamiRes.signal.isRiskBlocked || whoamiRes.signal.isAuthLost) {
       return this.enterInterventionRequired(
