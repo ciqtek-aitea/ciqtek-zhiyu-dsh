@@ -929,21 +929,6 @@ export async function inspectSlotLocksAndIntents(
     staleLockThresholdMs?: number
   } = {}
 ): Promise<SlotLockInspectionResult> {
-  const empty: SlotLockInspectionResult = {
-    locks: [],
-    staleLocks: [],
-    suppressedMarkReadLocks: [],
-    selfHealingLocks: [],
-    activePidLocks: [],
-    unresolvedIntents: [],
-    allUnresolvedIntents: [],
-    reconciledSqliteRequestIds: [],
-    pendingDownloadFailures: [],
-    sqliteInspectionError: null,
-    ignoredForeignJournalDirs: 0,
-    ignoredForeignAccountFiles: 0
-  }
-
   let stateDirAccessible = false
   try {
     const rootStat = await fs.lstat(dir)

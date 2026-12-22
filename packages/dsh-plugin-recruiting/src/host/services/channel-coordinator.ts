@@ -6610,9 +6610,12 @@ export class ChannelSessionCoordinator {
     if (!whoamiRes.ok && preSyncStopInspection) {
       const lateProbeRiskOnFail =
         platform === 'boss'
-          ? await inspectBossSessionProbeRiskFiles(this.getSlotStateDir(slotKey), preSyncStopInspection.stopHash)
+          ? await inspectBossSessionProbeRiskFiles(
+              [frozenStateRoot, frozenStopDir, this.getSlotStateDir(slotKey)],
+              frozenStopHash
+            )
           : null
-      if (lateProbeRiskOnFail) {
+      if (lateProbeRiskOnFail?.riskPresent) {
         const riskCode = lateProbeRiskOnFail.code || 'BOSS_RISK_CONFIRMATION_REQUIRED'
         const riskMsg = lateProbeRiskOnFail.unreadable
           ? '核验期间读取 BOSS 直聘风险限制证据失败，已保留暂停状态，请在官方客户端核对账号状态。'
