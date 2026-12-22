@@ -50,6 +50,10 @@ export interface InspectedLockRecord {
   lockKind: InspectedLockKind
   requestId: string | null
   operation: string | null
+  /** Item #558 P1-4: Upstream doctor write/read lock phase (`phase === 'write'` blocks even when `requestId` is lost). */
+  phase: 'write' | 'read' | null
+  /** Item #558 P1-4: True when a dead non-idempotent write lock (with or without requestId) requires manual review. */
+  requiresManualReview: boolean
   pid: number | null
   pidAlive: boolean | null
   hasSubmission: boolean
@@ -483,12 +487,13 @@ function parseLockContent(raw: string): {
   pid: number | null
   requestId: string | null
   operation: string | null
+  phase: 'write' | 'read' | null
   startedAt: string | null
   unreadable: boolean
 } {
   const trimmed = raw.trim()
   if (!trimmed) {
-    return { pid: null, requestId: null, operation: null, startedAt: null, unreadable: false }
+    return { pid: null, requestId: null, operation: null, phase: null, startedAt: null, unreadable: false }
   }
   if (/^\d+$/.test(trimmed)) {
     const num = Number(trimmed)
@@ -496,6 +501,7 @@ function parseLockContent(raw: string): {
       pid: Number.isInteger(num) && num > 0 ? num : null,
       requestId: null,
       operation: null,
+      phase: null,
       startedAt: null,
       unreadable: false
     }
@@ -504,7 +510,7 @@ function parseLockContent(raw: string): {
     try {
       const parsed = JSON.parse(trimmed) as unknown
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-        return { pid: null, requestId: null, operation: null, startedAt: null, unreadable: true }
+        return { pid: null, requestId: null, operation: null, phase: null, startedAt: null, unreadable: true }
       }
       const rec = parsed as Record<string, unknown>
       const rawPid = rec.pid ?? rec.ownerPid
@@ -514,13 +520,21 @@ function parseLockContent(raw: string): {
       const operation = sanitizeSafeToken(
         rec.operation ?? rec.action ?? rec.kind ?? rec.mode
       )
+      const rawPhase = typeof rec.phase === 'string' ? rec.phase.trim().toLowerCase() : ''
+      const rawMode = typeof rec.mode === 'string' ? rec.mode.trim().toLowerCase() : ''
+      const phase: 'write' | 'read' | null =
+        rawPhase === 'write' || rawPhase === 'read'
+          ? rawPhase
+          : rawMode === 'write'
+            ? 'write'
+            : null
       const startedAt = sanitizeIsoTimestamp(rec.startedAt ?? rec.at ?? rec.createdAt)
-      return { pid, requestId, operation, startedAt, unreadable: false }
+      return { pid, requestId, operation, phase, startedAt, unreadable: false }
     } catch {
-      return { pid: null, requestId: null, operation: null, startedAt: null, unreadable: true }
+      return { pid: null, requestId: null, operation: null, phase: null, startedAt: null, unreadable: true }
     }
   }
-  return { pid: null, requestId: null, operation: null, startedAt: null, unreadable: true }
+  return { pid: null, requestId: null, operation: null, phase: null, startedAt: null, unreadable: true }
 }
 
 const UNRESOLVED_INTENT_STATUSES = new Set([
@@ -917,7 +931,17 @@ export async function inspectSlotLocksAndIntents(
         !unreadable &&
         stale &&
         pidAlive === false &&
+        parsedLock.phase !== 'write' &&
         isIdempotentReadStateOperation(operation)
+      // Item #558 P1-4: Mirror upstream zhilian doctor.mjs — a promoted write lock (`phase === 'write'`)
+      // MUST require manual review even when `requestId` is lost!
+      const requiresManualReview = Boolean(
+        !isPacingMutex &&
+          !isReconcileMutex &&
+          stale &&
+          !suppressedIdempotentMarkRead &&
+          (parsedLock.phase === 'write' || Boolean(requestId) || unreadable)
+      )
 
       const lowerIntentStatus = intentStatus?.toLowerCase() ?? ''
       const provenPreSubmission = Boolean(
@@ -945,6 +969,8 @@ export async function inspectSlotLocksAndIntents(
         lockKind,
         requestId,
         operation,
+        phase: parsedLock.phase,
+        requiresManualReview,
         pid,
         pidAlive,
         hasSubmission,
@@ -1234,7 +1260,7 @@ export async function inspectSlotLocksAndIntents(
           !lock.hasSubmission &&
           primaryIntent.provenPreSubmission
       )
-    } else if (lock.pidAlive === false && !lock.unreadable) {
+    } else if (lock.pidAlive === false && !lock.unreadable && lock.phase !== 'write') {
       lock.suppressedSelfHealing = true
     }
   }

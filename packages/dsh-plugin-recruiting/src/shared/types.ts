@@ -525,6 +525,20 @@ export interface ChannelAccountsListResponse {
 }
 
 /** Read-only configured account slot projection shared across Desktop APIs and Mobile Bridge. */
+export type ConfiguredAccountLoginState = 'logged_in' | 'logged_out' | 'unknown'
+export type ConfiguredAccountWriteBlockKind =
+  | 'stale_lock'
+  | 'active_lock'
+  | 'unresolved_intent'
+  | 'risk_hold'
+  | 'none'
+export type ConfiguredAccountHealthStatus =
+  | 'healthy'
+  | 'write_blocked'
+  | 'risk_hold'
+  | 'logged_out'
+  | 'unknown'
+
 export interface ConfiguredAccountProjection {
   platform: PlatformId
   accountId: string
@@ -535,6 +549,18 @@ export interface ConfiguredAccountProjection {
   displayName: string
   isDefault: boolean
   state: ChannelControlState
+  /** Item #558 P1-4: Strictly separates login state from schedulability & write-lock blocks. */
+  loginState?: ConfiguredAccountLoginState
+  /** Item #558 P1-4: True ONLY when logged in with zero risk holds and zero write blocks. */
+  schedulable?: boolean
+  riskHold?: boolean
+  riskCode?: string | null
+  writeBlocked?: boolean
+  writeBlockKind?: ConfiguredAccountWriteBlockKind
+  writeBlockCode?: string | null
+  writeBlockReason?: string | null
+  requiresManualReview?: boolean
+  healthStatus?: ConfiguredAccountHealthStatus
 }
 
 export type ConfiguredAccountsByPlatform = Partial<Record<PlatformId, ConfiguredAccountProjection[]>>

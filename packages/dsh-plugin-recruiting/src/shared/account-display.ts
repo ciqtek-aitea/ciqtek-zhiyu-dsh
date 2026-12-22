@@ -1,7 +1,10 @@
 import {
   DEFAULT_ACCOUNT_SLOT_ID,
   type ChannelControlState,
+  type ConfiguredAccountHealthStatus,
+  type ConfiguredAccountLoginState,
   type ConfiguredAccountProjection,
+  type ConfiguredAccountWriteBlockKind,
   type ConfiguredAccountsByPlatform,
   type PlatformId
 } from './types.js'
@@ -74,6 +77,16 @@ export interface RawAccountSlotProjectionInput {
   accountName?: string | null
   isDefault?: boolean
   state?: ChannelControlState
+  loginState?: ConfiguredAccountLoginState
+  schedulable?: boolean
+  riskHold?: boolean
+  riskCode?: string | null
+  writeBlocked?: boolean
+  writeBlockKind?: ConfiguredAccountWriteBlockKind
+  writeBlockCode?: string | null
+  writeBlockReason?: string | null
+  requiresManualReview?: boolean
+  healthStatus?: ConfiguredAccountHealthStatus
 }
 
 /**
@@ -104,6 +117,16 @@ export function buildDisambiguatedPlatformAccountProjections(
       accountName,
       isDefault,
       state: slot.state ?? 'human_gui',
+      ...(slot.loginState !== undefined ? { loginState: slot.loginState } : {}),
+      ...(slot.schedulable !== undefined ? { schedulable: slot.schedulable } : {}),
+      ...(slot.riskHold !== undefined ? { riskHold: slot.riskHold } : {}),
+      ...(slot.riskCode !== undefined ? { riskCode: slot.riskCode } : {}),
+      ...(slot.writeBlocked !== undefined ? { writeBlocked: slot.writeBlocked } : {}),
+      ...(slot.writeBlockKind !== undefined ? { writeBlockKind: slot.writeBlockKind } : {}),
+      ...(slot.writeBlockCode !== undefined ? { writeBlockCode: slot.writeBlockCode } : {}),
+      ...(slot.writeBlockReason !== undefined ? { writeBlockReason: slot.writeBlockReason } : {}),
+      ...(slot.requiresManualReview !== undefined ? { requiresManualReview: slot.requiresManualReview } : {}),
+      ...(slot.healthStatus !== undefined ? { healthStatus: slot.healthStatus } : {}),
       baseDisplayName
     }
   })
@@ -135,7 +158,17 @@ export function buildDisambiguatedPlatformAccountProjections(
       accountName: item.accountName,
       displayName,
       isDefault: item.isDefault,
-      state: item.state
+      state: item.state,
+      ...(item.loginState !== undefined ? { loginState: item.loginState } : {}),
+      ...(item.schedulable !== undefined ? { schedulable: item.schedulable } : {}),
+      ...(item.riskHold !== undefined ? { riskHold: item.riskHold } : {}),
+      ...(item.riskCode !== undefined ? { riskCode: item.riskCode } : {}),
+      ...(item.writeBlocked !== undefined ? { writeBlocked: item.writeBlocked } : {}),
+      ...(item.writeBlockKind !== undefined ? { writeBlockKind: item.writeBlockKind } : {}),
+      ...(item.writeBlockCode !== undefined ? { writeBlockCode: item.writeBlockCode } : {}),
+      ...(item.writeBlockReason !== undefined ? { writeBlockReason: item.writeBlockReason } : {}),
+      ...(item.requiresManualReview !== undefined ? { requiresManualReview: item.requiresManualReview } : {}),
+      ...(item.healthStatus !== undefined ? { healthStatus: item.healthStatus } : {})
     }
   })
 }

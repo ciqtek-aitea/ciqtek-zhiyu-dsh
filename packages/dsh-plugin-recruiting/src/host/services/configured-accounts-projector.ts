@@ -4,11 +4,15 @@ import {
   normalizeAccountId,
   resolveBaseAccountDisplayName
 } from '../../shared/account-display.js'
+import { makeChannelSlotKey } from '../../shared/channels.js'
 import type {
   ArchivedJobSnapshot,
   AvailableJobOption,
   CaptureBatchListResponse,
   CaptureBatchView,
+  ConfiguredAccountHealthStatus,
+  ConfiguredAccountLoginState,
+  ConfiguredAccountWriteBlockKind,
   ConfiguredAccountsByPlatform,
   HistoricalStandardEntry,
   JobPromptListResponse,
@@ -16,27 +20,228 @@ import type {
   PlatformId,
   ReviewCandidate
 } from '../../shared/types.js'
-import type { ChannelSessionCoordinator } from './channel-coordinator.js'
+import {
+  inspectPlatformStopFile,
+  type ChannelSessionCoordinator
+} from './channel-coordinator.js'
 import type { ConfigStore } from './config-store.js'
+import {
+  formatLockTelemetrySummary,
+  inspectSlotLocksAndIntents,
+  isWriteLockErrorCode
+} from './lock-inspector.js'
+
+/** Read-only lock & readiness snapshot shaped like upstream `recruit-zhilian doctor` output. */
+export interface DoctorReadOnlyLockEntry {
+  readonly name?: string
+  readonly phase?: string | null
+  readonly alive?: boolean | null
+  readonly requiresManualReview?: boolean
+  readonly requestId?: string | null
+  readonly action?: string | null
+}
+
+export interface DoctorReadOnlySnapshot {
+  readonly ready?: boolean
+  readonly locks?: readonly DoctorReadOnlyLockEntry[]
+  readonly unresolvedRequests?: readonly { requestId?: string | null; action?: string | null; status?: string | null }[]
+}
+
+const AUTH_EXPIRED_CODE_RE = /(?:LOGIN|AUTH|EXPIRED|SESSION_REQUIRED|COOKIE|401|UNAUTHORIZED)/i
 
 /**
  * Builds the read-only `configuredAccounts` projection snapshot for all enabled platforms
- * (strictly omitting device-disabled platforms).
+ * (strictly omitting device-disabled platforms) while aggregating 0-network disk lock/stop
+ * telemetry & optional read-only doctor snapshots so write-blocked or risk-held slots are
+ * NEVER misreported as healthy or schedulable even when logged in (Item #558 P1-4).
  */
 export async function buildConfiguredAccountsSnapshot(deps: {
   configStore: ConfigStore
   coordinator?: ChannelSessionCoordinator | null
+  /** Optional read-only doctor snapshots keyed by `<platform>:<accountId>` (e.g. `zhilian:slot-2`). */
+  doctorSnapshots?: Readonly<Record<string, DoctorReadOnlySnapshot | undefined>>
+  /** Optional injectable PID liveness checker for deterministic lock-exposure tests. */
+  isPidAlive?: (pid: number) => boolean
+  /** Optional injectable clock for deterministic tests. */
+  now?: () => number
 }): Promise<ConfiguredAccountsByPlatform> {
   const enabledPlatforms = deps.configStore.getEnabledPlatformsSync()
   const allSlots = await deps.configStore.listAllAccountSlots().catch(() => null)
+  const stateRootOverride = deps.coordinator?.getPlatformStateRoot() ?? null
   const result: ConfiguredAccountsByPlatform = {}
 
   for (const platform of enabledPlatforms) {
     const slots = allSlots?.[platform] ?? []
     if (slots.length === 0) continue
-    result[platform] = buildDisambiguatedPlatformAccountProjections(
-      slots.map((slot) => {
+    const projectedSlots = await Promise.all(
+      slots.map(async (slot) => {
+        const slotKey = makeChannelSlotKey(platform, slot.accountId)
         const liveStatus = deps.coordinator?.getStatus(platform, slot.accountId)
+        const slotDir = deps.coordinator?.getSlotStateDir(slotKey) ?? slot.stateRoot
+        const slotWorkspace = deps.coordinator?.getSlotWorkspaceDir?.(slotKey) ?? slot.workspaceDir
+        const doctor = deps.doctorSnapshots?.[slotKey]
+
+        const [lockInspection, platformStop] = await Promise.all([
+          slotDir
+            ? inspectSlotLocksAndIntents(slotDir, {
+                platform,
+                workspaceDir: slotWorkspace,
+                isPidAlive: deps.isPidAlive,
+                now: deps.now
+              }).catch(() => null)
+            : Promise.resolve(null),
+          inspectPlatformStopFile(
+            platform,
+            stateRootOverride,
+            slot.accountId,
+            slotDir
+          ).catch(() => null)
+        ])
+
+        const interventionCode = liveStatus?.interventionCode ?? null
+        const warningCode = liveStatus?.workspaceWarning?.code ?? null
+        const isLiveWriteLockCode =
+          isWriteLockErrorCode(interventionCode) || isWriteLockErrorCode(warningCode)
+
+        // 1. Login state (strictly separated from write-block and risk-hold!)
+        let loginState: ConfiguredAccountLoginState = 'unknown'
+        if (!liveStatus) {
+          loginState = 'unknown'
+        } else if (liveStatus.state === 'logged_out') {
+          loginState = 'logged_out'
+        } else if (
+          liveStatus.state === 'human_gui' ||
+          liveStatus.state === 'ai_running' ||
+          liveStatus.state === 'syncing_to_ai'
+        ) {
+          loginState = 'logged_in'
+        } else if (liveStatus.state === 'intervention_required') {
+          if (
+            (interventionCode && AUTH_EXPIRED_CODE_RE.test(interventionCode)) ||
+            platformStop?.isSessionExpiryOnly === true
+          ) {
+            loginState = 'logged_out'
+          } else if (liveStatus.accountName || liveStatus.accountId) {
+            loginState = 'logged_in'
+          } else {
+            loginState = 'unknown'
+          }
+        }
+
+        // 2. Risk hold (non-session-expiry platform-stop.json or risk intervention)
+        const hasDiskRiskStop = Boolean(platformStop && !platformStop.isSessionExpiryOnly)
+        const hasLiveRiskHold = Boolean(
+          liveStatus?.workspaceWarning?.isRiskHold ||
+            liveStatus?.workspaceWarning?.canClearStop ||
+            (liveStatus?.state === 'intervention_required' &&
+              !isLiveWriteLockCode &&
+              loginState !== 'logged_out')
+        )
+        const riskHold = hasDiskRiskStop || hasLiveRiskHold
+        const riskCode = hasDiskRiskStop
+          ? (platformStop?.code ?? 'PLATFORM_STOP_PRESENT')
+          : hasLiveRiskHold
+            ? (interventionCode ?? warningCode ?? 'INTERVENTION_REQUIRED')
+            : null
+
+        // 3. Write block aggregation (disk locks/intents + upstream doctor read-only locks + live warning)
+        const staleLock = lockInspection?.staleLocks[0] ?? null
+        const unresolvedIntent = lockInspection?.unresolvedIntents[0] ?? null
+        const activeLock = lockInspection?.activePidLocks[0] ?? null
+
+        const doctorManualLock =
+          doctor?.locks?.find(
+            (l) => l.requiresManualReview === true || (l.phase === 'write' && l.alive !== true)
+          ) ?? null
+        const doctorActiveLock =
+          doctor?.locks?.find((l) => l.alive === true && l.phase === 'write') ??
+          doctor?.locks?.find((l) => l.alive === true) ??
+          null
+        const doctorUnresolved = doctor?.unresolvedRequests?.[0] ?? null
+
+        let writeBlocked = false
+        let writeBlockKind: ConfiguredAccountWriteBlockKind = 'none'
+        let writeBlockCode: string | null = null
+        let writeBlockReason: string | null = null
+        let requiresManualReview = false
+
+        if (riskHold) {
+          writeBlocked = true
+          writeBlockKind = 'risk_hold'
+          writeBlockCode = riskCode ?? 'RISK_HOLD'
+          writeBlockReason =
+            platformStop?.summary ??
+            liveStatus?.interventionReason ??
+            liveStatus?.workspaceWarning?.message ??
+            '账号存在平台安全暂停/风控验证，需人工确认解除。'
+          requiresManualReview = true
+        } else if (staleLock || doctorManualLock) {
+          writeBlocked = true
+          writeBlockKind = 'stale_lock'
+          const missingReqWriteFence = Boolean(
+            (staleLock && staleLock.phase === 'write' && !staleLock.requestId) ||
+              (doctorManualLock && !doctorManualLock.requestId)
+          )
+          writeBlockCode = 'ACCOUNT_LOCK_UNRESOLVED'
+          writeBlockReason = staleLock
+            ? missingReqWriteFence
+              ? `存在写阶段遗留账号锁（缺少请求号，原进程已退出，需人工核对写入结果，严禁自动清锁或重发；${formatLockTelemetrySummary(staleLock)}）`
+              : `存在未释放写锁（${formatLockTelemetrySummary(staleLock)}），需人工核对写入结果后处理。`
+            : missingReqWriteFence
+              ? 'doctor 检测到写阶段残留账号锁且缺少请求号（原进程已退出），须人工核对写入结果，禁止自动清锁或重发。'
+              : `doctor 检测到未释放写锁（requestId=${doctorManualLock?.requestId ?? '未知'}），须人工核对后处理。`
+          requiresManualReview = true
+        } else if (unresolvedIntent || doctorUnresolved) {
+          writeBlocked = true
+          writeBlockKind = 'unresolved_intent'
+          const reqId = unresolvedIntent?.requestId ?? doctorUnresolved?.requestId ?? null
+          const op = unresolvedIntent?.operation ?? doctorUnresolved?.action ?? '未知写操作'
+          writeBlockCode = 'UNRESOLVED_REQUEST_INTENT'
+          writeBlockReason = reqId
+            ? `存在未决外部写入（${op}，requestId=${reqId}），写入结果未知前禁止新写入或自动重发。`
+            : `存在未决外部写入（${op}，缺少请求号），须人工核对结果后处理。`
+          requiresManualReview = true
+        } else if (activeLock || doctorActiveLock) {
+          writeBlocked = true
+          writeBlockKind = 'active_lock'
+          writeBlockCode = 'ACCOUNT_LOCKED'
+          writeBlockReason = activeLock
+            ? `当前有活跃进程持有账号写锁（${formatLockTelemetrySummary(activeLock)}），等待其自然结束。`
+            : 'doctor 检测到活跃进程持有账号锁，暂不可并发调度。'
+          requiresManualReview = false
+        } else if (isLiveWriteLockCode) {
+          writeBlocked = true
+          writeBlockKind = 'stale_lock'
+          writeBlockCode = interventionCode ?? warningCode ?? 'ACCOUNT_LOCK_UNRESOLVED'
+          writeBlockReason =
+            liveStatus?.interventionReason ??
+            liveStatus?.workspaceWarning?.message ??
+            '账号存在写入阻塞，暂不可调度。'
+          requiresManualReview = true
+        } else if (doctor?.ready === false) {
+          writeBlocked = true
+          writeBlockKind = 'unresolved_intent'
+          writeBlockCode = 'DOCTOR_NOT_READY'
+          writeBlockReason = 'doctor 报告当前账号槽位未就绪，暂不可调度。'
+          requiresManualReview = true
+        }
+
+        // 4. Unified health status & schedulability (NEVER report write-blocked or unknown as healthy!)
+        let healthStatus: ConfiguredAccountHealthStatus
+        if (riskHold) {
+          healthStatus = 'risk_hold'
+        } else if (writeBlocked) {
+          healthStatus = 'write_blocked'
+        } else if (loginState === 'logged_out') {
+          healthStatus = 'logged_out'
+        } else if (loginState === 'unknown') {
+          healthStatus = 'unknown'
+        } else {
+          healthStatus = 'healthy'
+        }
+
+        const schedulable = healthStatus === 'healthy'
+
         return {
           platform,
           accountId: slot.accountId,
@@ -44,10 +249,21 @@ export async function buildConfiguredAccountsSnapshot(deps: {
           labelCustomized: slot.labelCustomized,
           accountName: liveStatus?.accountName ?? null,
           isDefault: slot.isDefault,
-          state: liveStatus?.state ?? 'human_gui'
+          state: liveStatus?.state ?? 'human_gui',
+          loginState,
+          schedulable,
+          riskHold,
+          riskCode,
+          writeBlocked,
+          writeBlockKind,
+          writeBlockCode,
+          writeBlockReason,
+          requiresManualReview,
+          healthStatus
         }
       })
     )
+    result[platform] = buildDisambiguatedPlatformAccountProjections(projectedSlots)
   }
 
   return result
