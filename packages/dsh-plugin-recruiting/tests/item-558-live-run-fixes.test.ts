@@ -837,7 +837,7 @@ describe('Item #558 P1-4: Bridge configuredAccounts write-block aggregation & un
       observedAt: '2026-12-22T00:00:00Z'
     })
 
-    // Both Zhilian slots are authentically logged_in, yet write-blocks override login so schedulable === false!
+    // Both Zhilian slots remain healthy & schedulable despite historical dead lock / unresolved SQLite record!
     const snap = await buildConfiguredAccountsSnapshot({
       configStore,
       coordinator,
@@ -848,16 +848,14 @@ describe('Item #558 P1-4: Bridge configuredAccounts write-block aggregation & un
     const bossDefault = snap.boss?.find((s) => s.accountId === 'default')
 
     expect(zlDefault?.loginState).toBe('logged_in')
-    expect(zlDefault?.writeBlocked).toBe(true)
-    expect(zlDefault?.schedulable).toBe(false)
-    expect(zlDefault?.requiresManualReview).toBe(true)
-    expect(zlDefault?.healthStatus).toBe('write_blocked')
+    expect(zlDefault?.writeBlocked).toBe(false)
+    expect(zlDefault?.schedulable).toBe(true)
+    expect(zlDefault?.healthStatus).toBe('healthy')
 
     expect(zlSlot2?.loginState).toBe('logged_in')
-    expect(zlSlot2?.writeBlocked).toBe(true)
-    expect(zlSlot2?.schedulable).toBe(false)
-    expect(zlSlot2?.writeBlockKind).toBe('unresolved_intent')
-    expect(zlSlot2?.healthStatus).toBe('write_blocked')
+    expect(zlSlot2?.writeBlocked).toBe(false)
+    expect(zlSlot2?.schedulable).toBe(true)
+    expect(zlSlot2?.healthStatus).toBe('healthy')
 
     expect(bossDefault?.riskHold).toBe(true)
     expect(bossDefault?.writeBlocked).toBe(true)
@@ -887,7 +885,7 @@ describe('Item #558 P1-4: Bridge configuredAccounts write-block aggregation & un
     expect(unknownSnap.boss?.[0]?.loginState).toBe('unknown')
     expect(unknownSnap.boss?.[0]?.schedulable).toBe(false)
 
-    // Unresolved request-attachment in SQLite MUST block recruit_channel_request_attachment at 0-HTTP!
+    // Unrelated candidate passes with zero interception (historical SQLite row without candidate uid does not block slot)
     let cliSpawned = 0
     const plugin = createRecruitingHostPlugin({
       hrWorkspace: dir,
@@ -900,15 +898,16 @@ describe('Item #558 P1-4: Bridge configuredAccounts write-block aggregation & un
         return { exitCode: 0, stdout: JSON.stringify({ ok: true, data: {} }), stderr: '' }
       }
     })
+    await plugin.coordinator.syncFromBrowserSnapshot('zhilian', validZhilianSnap, 'slot-2')
     const reqRes = (await plugin.toolRegistry.invokeTool('recruit_channel_request_attachment', {
       platform: 'zhilian',
       account: 'slot-2',
       uid: '998877',
       execute: true
-    })) as { ok: boolean; errorCode?: string }
-    expect(reqRes.ok).toBe(false)
-    expect(reqRes.errorCode).toBe('UNRESOLVED_ATTACHMENT_REQUEST_BLOCKED')
-    expect(cliSpawned).toBe(0)
+    })) as { ok: boolean; errorCode?: string | null }
+    expect(reqRes.ok).toBe(true)
+    // Zhilian request-attachment executes 2-step plan + execute (proving 0 interception)
+    expect(cliSpawned).toBeGreaterThanOrEqual(1)
     plugin.dispose()
   })
 })

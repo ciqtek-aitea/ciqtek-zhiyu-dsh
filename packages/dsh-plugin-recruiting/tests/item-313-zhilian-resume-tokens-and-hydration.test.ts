@@ -657,19 +657,30 @@ describe('Item #313 P0 Hotfix: Zhilian resumeK/resumeT preservation, 4-platform 
       isPidAlive: () => false
     })
     try {
-      await host.coordinator.refreshResidualLockWarnings({ platforms: ['boss'], force: true })
-      const bossStatus = host.coordinator.getStatus('boss')
-      expect(bossStatus.workspaceWarning).not.toBeNull()
-      expect(bossStatus.workspaceWarning?.code).toBe('WRITE_LOCK_PRESENT')
-      expect(bossStatus.workspaceWarning?.canReconcileStaleLock).toBe(true)
-      expect(bossStatus.workspaceWarning?.lockOperation).toBe('greet')
-      expect(bossStatus.workspaceWarning?.lockRequestId).toBe('req-synth-dead-greet-01')
-      expect(bossStatus.workspaceWarning?.lockPidAlive).toBe(false)
-
-      // Once lock is removed, subsequent refresh clears the stale lock warning automatically
-      await fs.unlink(path.join(lockDir, 'account.lock'))
+      // Dead-PID historical lock stays non-blocking on status refresh (never locks whole account)
       await host.coordinator.refreshResidualLockWarnings({ platforms: ['boss'], force: true })
       expect(host.coordinator.getStatus('boss').workspaceWarning).toBeNull()
+
+      // Live-PID active lock STILL surfaces ACCOUNT_LOCK_ACTIVE_PID warning
+      const liveHost = createRecruitingHostPlugin({
+        hrWorkspace: dir,
+        platformStateRoot: stateRoot,
+        secretStoreOptions: { mode: 'memory' },
+        isPidAlive: () => true
+      })
+      try {
+        await liveHost.coordinator.refreshResidualLockWarnings({ platforms: ['boss'], force: true })
+        const liveStatus = liveHost.coordinator.getStatus('boss')
+        expect(liveStatus.workspaceWarning?.code).toBe('ACCOUNT_LOCK_ACTIVE_PID')
+        expect(liveStatus.workspaceWarning?.lockPidAlive).toBe(true)
+
+        // Once lock is removed, subsequent refresh clears the active lock warning automatically
+        await fs.unlink(path.join(lockDir, 'account.lock'))
+        await liveHost.coordinator.refreshResidualLockWarnings({ platforms: ['boss'], force: true })
+        expect(liveHost.coordinator.getStatus('boss').workspaceWarning).toBeNull()
+      } finally {
+        liveHost.dispose()
+      }
     } finally {
       host.dispose()
     }
@@ -769,24 +780,20 @@ describe('Item #313 P0 Hotfix: Zhilian resumeK/resumeT preservation, 4-platform 
       isPidAlive: () => false
     })
     try {
-      // 1. Sync BOSS into human_gui -> dead lock must surface immediately
+      // 1. Sync BOSS into human_gui -> dead lock stays non-blocking (workspaceWarning=null)
       await seedLock()
       await host.coordinator.syncFromBrowserSnapshot('boss', {
         url: 'https://www.zhipin.com/web/boss/index',
         cookies: [{ name: 'wt2', value: 'synth-wt2', domain: '.zhipin.com', path: '/' }]
       })
       expect(host.coordinator.getStatus('boss').state).toBe('human_gui')
-      expect(host.coordinator.getStatus('boss').workspaceWarning?.code).toBe('WRITE_LOCK_PRESENT')
-      expect(host.coordinator.getStatus('boss').workspaceWarning?.canReconcileStaleLock).toBe(true)
+      expect(host.coordinator.getStatus('boss').workspaceWarning).toBeNull()
 
-      // 2. Enter ai_running (idle between turns) -> dead lock MUST STILL surface on status refresh
+      // 2. Enter ai_running (idle between turns) -> dead lock remains non-blocking
       await host.coordinator.enterAiMode('boss')
       expect(host.coordinator.getStatus('boss').state).toBe('ai_running')
       await host.coordinator.refreshResidualLockWarnings({ platforms: ['boss'], force: true })
-      const aiStatus = host.coordinator.getStatus('boss')
-      expect(aiStatus.workspaceWarning?.code).toBe('WRITE_LOCK_PRESENT')
-      expect(aiStatus.workspaceWarning?.canReconcileStaleLock).toBe(true)
-      expect(aiStatus.workspaceWarning?.lockOperation).toBe('greet')
+      expect(host.coordinator.getStatus('boss').workspaceWarning).toBeNull()
 
       // 3. While an active turn IS running (sessionTurnActive=true), reconcile MUST refuse with CHANNEL_LOCKED_BY_AI_SESSION
       host.coordinator.acquireSessionTurnLock('boss')

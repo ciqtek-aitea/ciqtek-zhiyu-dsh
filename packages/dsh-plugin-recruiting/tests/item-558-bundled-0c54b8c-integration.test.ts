@@ -47,7 +47,7 @@ describe.skipIf(!HAS_BUNDLED_0C54B8C)(
         'utf8'
       )
       const manifest = JSON.parse(manifestRaw) as Record<string, unknown>
-      expect(manifest.commitSha).toBe('1f996939da16')
+      expect(manifest.commitSha).toBe('611fc2d22006')
       expect(
         fsSync.existsSync(
           path.join(BUNDLED_SKILLS, 'packages', 'zhilian', 'scripts', 'communication-recovery.mjs')
@@ -776,32 +776,42 @@ describe.skipIf(!HAS_BUNDLED_0C54B8C)(
           const secAcct = zhilianAccts.find((a) => a.accountId === 'slot-2')
           expect(defAcct?.healthStatus).toBe('healthy')
           expect(defAcct?.schedulable).toBe(true)
-          expect(secAcct?.healthStatus).toBe('write_blocked')
-          expect(secAcct?.schedulable).toBe(false)
-          expect(secAcct?.writeBlockKind).toBe('unresolved_intent')
+          expect(secAcct?.healthStatus).toBe('healthy')
+          expect(secAcct?.schedulable).toBe(true)
+          expect(secAcct?.writeBlockKind).toBe('none')
 
-          // Verify write gates block request_attachment & send on slot-2 at 0 outbound CLI calls
+          // Verify write gates skip ONLY matching candidate `880001` non-fatally at 0 outbound CLI calls
           const planPath = path.join(root, 'plan.json')
           await fs.writeFile(planPath, '{}', { mode: 0o600 })
-          const reqBlocked = await host.toolRegistry.invokeTool('recruit_channel_request_attachment', {
+          const reqSkipped = (await host.toolRegistry.invokeTool('recruit_channel_request_attachment', {
             platform: 'zhilian',
             account: 'slot-2',
             uid: '880001',
             input: { plan: planPath },
             execute: true
+          })) as { ok: boolean; errorCode: string | null; data?: Record<string, unknown> }
+          expect(reqSkipped.ok).toBe(true)
+          expect(reqSkipped.data).toMatchObject({
+            skipped: true,
+            skipCandidate: true,
+            accountBlocked: false,
+            code: 'CANDIDATE_PRIOR_ACTION_UNKNOWN_SKIP'
           })
-          expect(reqBlocked.ok).toBe(false)
-          expect(reqBlocked.errorCode).toBe('UNRESOLVED_ATTACHMENT_REQUEST_BLOCKED')
 
-          const sendBlocked = await host.toolRegistry.invokeTool('recruit_channel_send', {
+          const sendSkipped = (await host.toolRegistry.invokeTool('recruit_channel_send', {
             platform: 'zhilian',
             account: 'slot-2',
             uid: '880001',
             input: { plan: planPath },
             execute: true
+          })) as { ok: boolean; errorCode: string | null; data?: Record<string, unknown> }
+          expect(sendSkipped.ok).toBe(true)
+          expect(sendSkipped.data).toMatchObject({
+            skipped: true,
+            skipCandidate: true,
+            accountBlocked: false,
+            code: 'CANDIDATE_PRIOR_ACTION_UNKNOWN_SKIP'
           })
-          expect(sendBlocked.ok).toBe(false)
-          expect(sendBlocked.errorCode).toBe('UNRESOLVED_WRITE_REQUEST_BLOCKED')
 
           // Independent read-only SQLite check & original receipt byte conservation
           expect(await fs.readFile(receiptPath, 'utf8')).toBe(receiptBytes)

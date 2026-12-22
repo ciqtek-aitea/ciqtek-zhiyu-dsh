@@ -554,7 +554,7 @@ describe('Item #558 Owner Subtraction: Headless Bot Chat Local-Pause Recovery (N
       )) as { ok: boolean; code?: string }
       expect(crossBlocked).toMatchObject({ ok: false, code: 'CROSS_ACCOUNT_RECOVERY_FORBIDDEN' })
 
-      // 2b. Unresolved unknown outbound write MUST block chat pause-recovery (strict boundary!)
+      // 2b. Historical unresolved outbound write NEVER blocks chat pause-recovery (only live PID / real risk blocks)!
       await U.rememberUnfinished(sd2, '22002', [
         {
           accountId: '22002',
@@ -565,46 +565,6 @@ describe('Item #558 Owner Subtraction: Headless Bot Chat Local-Pause Recovery (N
           action: 'send-message'
         }
       ])
-      const writeBlocked = (await host.toolRegistry.invokeTool(
-        'recruit_channel_handover_control',
-        {
-          action: 'verify_and_recover',
-          platform: 'zhilian',
-          account: 'slot-2',
-          confirmedByUser: true,
-          userCommandQuote: '智联已经正常了，继续刚才的任务',
-          reason: 'HR 明确指令恢复智联副号'
-        },
-        { callerBotHandle: 'zp', sessionId: 'hr-main', isAutomatedTurn: false }
-      )) as { ok: boolean; code?: string }
-      expect(writeBlocked).toMatchObject({ ok: false, code: 'UNRESOLVED_WRITE_OR_LOCK_BLOCKED' })
-      expect(await fs.stat(stopPath).then(() => true, () => false)).toBe(true)
-
-      // 3a. After legal unanimous settlement of that write, @zp chat recovery clears slot-2 stale session stop cleanly!
-      await fs.mkdir(path.join(sd2, 'requests'), { recursive: true })
-      await fs.writeFile(
-        path.join(sd2, 'requests', 'chat-hold-1.json'),
-        JSON.stringify({
-          accountId: '22002',
-          uid: '195000',
-          jobNumber: 'J2',
-          roleKey: 'B',
-          requestId: 'chat-hold-1',
-          action: 'send-message',
-          status: 'confirmed',
-          finishedAt: '2026-12-22T01:05:00.000Z'
-        }),
-        'utf8'
-      )
-      db.prepare('INSERT INTO action_events VALUES(?,?,?,?,?,?,NULL,?)').run(
-        '22002',
-        'chat-hold-1',
-        'confirmed',
-        '195000',
-        'J2',
-        'send-message',
-        '2026-12-22T01:05:00.000Z'
-      )
       const zpSlot2Ok = (await host.toolRegistry.invokeTool(
         'recruit_channel_handover_control',
         {

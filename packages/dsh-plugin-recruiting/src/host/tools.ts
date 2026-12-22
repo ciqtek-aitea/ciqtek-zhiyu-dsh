@@ -86,9 +86,14 @@ import { CalibrationManageService } from './services/calibration-manage-service.
 import { BeisenMavensPhoneService } from './services/beisen-mavens-phone-service.js'
 import { LocalLedgerAggregator } from './services/local-ledger-aggregator.js'
 import {
+  CANDIDATE_PRIOR_ACTION_SKIP_CODES,
+  auditAndSkipCorruptOrUnattributableHistory,
   autoHealZhilianFreeGreetFalseAlarmStop,
+  extractCandidateIdsFromObject,
   inspectSlotLocksAndIntents,
   inspectSlotRiskHold,
+  isCorruptOrUnattributableHistoricalIntent,
+  matchCandidateHistoricalUnresolved,
   mergeSlotLockInspections
 } from './services/lock-inspector.js'
 import type { SpecialistBlockerWatcher } from './services/specialist-blocker-watcher.js'
@@ -7674,6 +7679,400 @@ export function createRecruitingToolRegistry(
     ]
   }
 
+  /**
+   * Unified candidate-scoped pre-write gate for `recruit_channel_greet`, `recruit_channel_send`,
+   * and `recruit_channel_request_attachment` (`execute === true`).
+   *
+   * Core product principle:
+   * - ONLY real platform ban/risk/captcha/login-expiry (`platform-stop.json`) or an active live
+   *   concurrent process lock (`pidAlive === true`) blocks the account slot.
+   * - Historical unresolved write records are checked strictly at `(same account + same candidate)`
+   *   granularity: matching candidates return a clear non-fatal skip result (`ok: true`, `data.skipped: true`,
+   *   `CANDIDATE_UNRESOLVED_HISTORY_SKIPPED`) instructing the Bot to skip this candidate and continue to
+   *   the next one without resending; ALL other candidates pass with zero interception.
+   * - Corrupt or unattributable historical records (and dead lock files with `pidAlive !== true`)
+   *   are automatically audit-archived to `resolved/` and skipped without freezing the account.
+   */
+  const evaluateCandidatePreWriteGate = async (params: {
+    platform: PlatformId
+    operation: 'greet' | 'send' | 'request-attachment'
+    resolved: ResolvedAccountInfo
+    effectiveInput?: Record<string, unknown>
+    extraCandidateHints?: ReadonlyArray<string | null | undefined>
+  }): Promise<
+    | { action: 'allow' }
+    | { action: 'block' | 'skip_candidate'; result: CliExecutionResult<Record<string, unknown>> }
+  > => {
+    const { platform, operation, resolved, effectiveInput, extraCandidateHints } = params
+    const opLabelZh =
+      operation === 'greet'
+        ? '打招呼'
+        : operation === 'send'
+          ? '发送消息'
+          : '索要附件请求'
+
+    const resolvedDirs = coordinator.resolveEffectiveSlotStateDirs
+      ? await coordinator.resolveEffectiveSlotStateDirs(resolved.slotKey)
+      : {
+          primaryDir: coordinator.getSlotStateDir(resolved.slotKey),
+          allDirs: [coordinator.getSlotStateDir(resolved.slotKey)],
+          bindingError: null
+        }
+    const stateRootOverride = coordinator.getPlatformStateRoot?.() ?? null
+    let diskStop: Awaited<ReturnType<typeof inspectPlatformStopFile>> = null
+    try {
+      for (const dirPath of resolvedDirs.allDirs) {
+        const foundStop = await inspectPlatformStopFile(
+          platform,
+          stateRootOverride,
+          resolved.accountId,
+          dirPath,
+          {
+            boundStateDir: dirPath !== resolved.slot.stateRoot ? dirPath : null,
+            disableAllBindingsScan: true
+          }
+        )
+        if (foundStop) {
+          diskStop = foundStop
+          break
+        }
+      }
+      if (!diskStop) {
+        diskStop = await inspectPlatformStopFile(
+          platform,
+          stateRootOverride,
+          resolved.accountId,
+          resolvedDirs.primaryDir
+        )
+      }
+    } catch (stopErr) {
+      const msg = `只读核查平台停机保护文件失败（${stopErr instanceof Error ? stopErr.message : String(stopErr)}），已保守拦截${opLabelZh}。`
+      return {
+        action: 'block',
+        result: {
+          ok: false,
+          exitCode: 1,
+          category: 'business_error',
+          data: { ok: false, errorCode: 'PLATFORM_STOP_READ_FAILED', operation },
+          errorCode: 'PLATFORM_STOP_READ_FAILED',
+          errorMessage: msg,
+          rawStdout: '',
+          rawStderr: msg,
+          signal: {
+            exitCode: 1,
+            category: 'business_error',
+            kind: 'business_error',
+            isRiskBlocked: false,
+            isAuthLost: false,
+            retryable: false,
+            code: 'PLATFORM_STOP_READ_FAILED',
+            chineseReason: msg
+          },
+          durationMs: 0
+        }
+      }
+    }
+    if (diskStop) {
+      const isAuthExpiry = diskStop.isSessionExpiryOnly === true
+      const stopCode = isAuthExpiry
+        ? platform === 'zhilian'
+          ? 'ZHILIAN_SESSION_INVALID'
+          : platform === 'boss'
+            ? 'BOSS_SESSION_INVALID'
+            : 'SESSION_EXPIRED'
+        : diskStop.code || 'PLATFORM_STOP_PRESENT'
+      const msg = isAuthExpiry
+        ? `磁盘检测到${PLATFORM_DISPLAY_LABELS[platform]}登录态已失效（${diskStop.summary}），严禁在未重新登录核验前下发${opLabelZh}。`
+        : `磁盘检测到${PLATFORM_DISPLAY_LABELS[platform]}平台风控/安全暂停记录（${stopCode}），严禁下发${opLabelZh}。`
+      return {
+        action: 'block',
+        result: {
+          ok: false,
+          exitCode: 2,
+          category: isAuthExpiry ? 'auth_required' : 'risk_blocked',
+          data: { ok: false, errorCode: stopCode, operation },
+          errorCode: stopCode,
+          errorMessage: msg,
+          rawStdout: '',
+          rawStderr: msg,
+          signal: {
+            exitCode: 2,
+            category: isAuthExpiry ? 'auth_required' : 'risk_blocked',
+            kind: 'risk_or_auth',
+            isRiskBlocked: !isAuthExpiry,
+            isAuthLost: isAuthExpiry,
+            retryable: false,
+            code: stopCode,
+            chineseReason: msg
+          },
+          durationMs: 0
+        }
+      }
+    }
+
+    const effectiveIsPidAlive = coordinator.getIsPidAlive?.()
+    let dirInspections: Awaited<ReturnType<typeof inspectSlotLocksAndIntents>>[] = []
+    let lockState: Awaited<ReturnType<typeof inspectSlotLocksAndIntents>> | null = null
+    try {
+      dirInspections = await Promise.all(
+        resolvedDirs.allDirs.map((dirPath) =>
+          inspectSlotLocksAndIntents(dirPath, {
+            platform,
+            workspaceDir: resolved.slot.workspaceDir,
+            isPidAlive: effectiveIsPidAlive
+          })
+        )
+      )
+      lockState =
+        dirInspections.length === 1 ? dirInspections[0]! : mergeSlotLockInspections(dirInspections)
+    } catch {
+      // Non-fatal: do not freeze account on unexpected historical inspection failure
+      return { action: 'allow' }
+    }
+
+    // 1. Live concurrent process lock (`pidAlive === true`) still blocks concurrent writes on this slot
+    const activeLock = lockState.activePidLocks[0] ?? null
+    if (activeLock) {
+      const reqId = activeLock.requestId ?? null
+      const blockMsg = `当前账号槽位有活跃写进程锁（PID=${activeLock.pid ?? '未知'}），严禁并发下发${opLabelZh}，请等待原任务自然结束后继续。`
+      return {
+        action: 'block',
+        result: {
+          ok: false,
+          exitCode: 1,
+          category: 'business_error',
+          data: {
+            ok: false,
+            errorCode: 'ACCOUNT_LOCK_ACTIVE_PID',
+            unresolvedRequestId: reqId,
+            operation: activeLock.operation ?? operation
+          },
+          errorCode: 'ACCOUNT_LOCK_ACTIVE_PID',
+          errorMessage: blockMsg,
+          rawStdout: '',
+          rawStderr: blockMsg,
+          signal: {
+            exitCode: 1,
+            category: 'business_error',
+            kind: 'business_error',
+            isRiskBlocked: false,
+            isAuthLost: false,
+            retryable: false,
+            code: 'ACCOUNT_LOCK_ACTIVE_PID',
+            chineseReason: blockMsg
+          },
+          durationMs: 0
+        }
+      }
+    }
+
+    // 2. Collect ALL candidate identifiers from the incoming write request (plus optional plan JSON)
+    const candidateHints = new Set<string>(extractCandidateIdsFromObject(effectiveInput))
+    for (const h of [...extractWriteCandidateHints(effectiveInput), ...(extraCandidateHints ?? [])]) {
+      if (typeof h === 'string' && h.trim()) candidateHints.add(h.trim())
+    }
+    const planPathRaw =
+      typeof effectiveInput?.plan === 'string' && effectiveInput.plan.trim()
+        ? effectiveInput.plan.trim()
+        : null
+    if (planPathRaw) {
+      try {
+        const planStat = await fs.lstat(planPathRaw)
+        if (!planStat.isSymbolicLink() && planStat.isFile() && planStat.size <= 256 * 1024) {
+          const parsedPlan = JSON.parse(await fs.readFile(planPathRaw, 'utf8')) as unknown
+          for (const cid of extractCandidateIdsFromObject(parsedPlan)) {
+            candidateHints.add(cid)
+          }
+        }
+      } catch {
+        // Non-fatal: plan may be absent or non-JSON in dry tests
+      }
+    }
+
+    // 3. Candidate-scoped historical unresolved check: ONLY skip when `(same account + same candidate)` matches!
+    const matchedUnresolved = matchCandidateHistoricalUnresolved(lockState, [...candidateHints])
+    if (matchedUnresolved) {
+      // Best-effort audit any unattributable corrupt records without disturbing the matched candidate's record
+      await Promise.all(
+        resolvedDirs.allDirs.map((dirPath, idx) =>
+          auditAndSkipCorruptOrUnattributableHistory(dirPath, {
+            platform,
+            workspaceDir: resolved.slot.workspaceDir,
+            isPidAlive: effectiveIsPidAlive,
+            archivedBy: 'dsh-prewrite-corrupt-audit',
+            archiveDeadWriteLocks: false,
+            inspection: dirInspections[idx] ?? null
+          }).catch(() => undefined)
+        )
+      )
+      const reqTag = matchedUnresolved.requestId ? `，requestId=${matchedUnresolved.requestId}` : ''
+      const skipMsg = `候选人（${matchedUnresolved.matchedCandidateId}）在当前${PLATFORM_DISPLAY_LABELS[platform]}账号存在历史结果不明写入记录（操作=${matchedUnresolved.operation ?? operation}${reqTag}），为防重复打扰已自动跳过本次${opLabelZh}（未重发）；账号本身完全正常，请直接跳过该候选人继续处理下一位。`
+      return {
+        action: 'skip_candidate',
+        result: {
+          ok: true,
+          exitCode: 0,
+          category: 'success',
+          data: {
+            ok: true,
+            skipped: true,
+            skippedByGuard: true,
+            nonFatal: true,
+            skipCandidate: true,
+            doNotResend: true,
+            accountBlocked: false,
+            retryPolicy: 'never',
+            scope: 'candidate_item',
+            sent: false,
+            executed: false,
+            retryExecuted: false,
+            shouldContinueNextCandidate: true,
+            accountHealthy: true,
+            code: 'CANDIDATE_PRIOR_ACTION_UNKNOWN_SKIP',
+            reasonCode: 'CANDIDATE_PRIOR_ACTION_UNKNOWN_SKIP',
+            platform,
+            accountId: resolved.accountId,
+            operation,
+            candidateId: matchedUnresolved.matchedCandidateId,
+            requestId: matchedUnresolved.requestId,
+            originalRequestId: matchedUnresolved.requestId,
+            unresolvedRequestId: matchedUnresolved.requestId,
+            unresolvedOperation: matchedUnresolved.operation,
+            unresolvedStatus: matchedUnresolved.status,
+            hasSubmission: matchedUnresolved.hasSubmission,
+            details: {
+              scope: 'candidate_item',
+              skipCandidate: true,
+              doNotResend: true,
+              accountBlocked: false,
+              originalRequestId: matchedUnresolved.requestId,
+              originalOperation: matchedUnresolved.operation ?? operation,
+              originalStatus: matchedUnresolved.status,
+              uid: matchedUnresolved.matchedCandidateId
+            },
+            message: skipMsg,
+            nextStep: '请直接跳过该候选人继续处理下一位候选人，无需暂停当前账号或中断整轮任务，严禁向该候选人重发。'
+          },
+          errorCode: null,
+          errorMessage: null,
+          rawStdout: '',
+          rawStderr: '',
+          signal: {
+            exitCode: 0,
+            category: 'success',
+            kind: 'none',
+            isRiskBlocked: false,
+            isAuthLost: false,
+            retryable: false,
+            code: 'CANDIDATE_PRIOR_ACTION_UNKNOWN_SKIP',
+            chineseReason: skipMsg
+          },
+          durationMs: 0
+        }
+      }
+    }
+
+    // 4. Target candidate did NOT hit any unresolved history -> zero interception!
+    //    Best-effort audit-archive any corrupt unattributable records & dead write lock files on disk
+    //    (while preserving candidate-skip markers for the original candidate) so nothing stalls this write.
+    const needsCorruptOrDeadLockCleanup = Boolean(
+      lockState.sqliteInspectionError ||
+        lockState.staleLocks.length > 0 ||
+        lockState.locks.some((l) => l.pidAlive !== true && !l.suppressedSelfHealing) ||
+        lockState.unresolvedIntents.some((i) => isCorruptOrUnattributableHistoricalIntent(i))
+    )
+    if (needsCorruptOrDeadLockCleanup) {
+      await Promise.all(
+        resolvedDirs.allDirs.map((dirPath, idx) =>
+          auditAndSkipCorruptOrUnattributableHistory(dirPath, {
+            platform,
+            workspaceDir: resolved.slot.workspaceDir,
+            isPidAlive: effectiveIsPidAlive,
+            archivedBy: 'dsh-prewrite-candidate-gate',
+            archiveDeadWriteLocks: true,
+            inspection: dirInspections[idx] ?? null
+          }).catch(() => undefined)
+        )
+      )
+    }
+
+    return { action: 'allow' }
+  }
+
+  /**
+   * Aligns upstream CLI `CANDIDATE_PRIOR_ACTION_UNKNOWN_SKIP` (status=blocked, retryPolicy=never,
+   * details.skipCandidate=true, details.doNotResend=true, details.accountBlocked=false) into the
+   * same unified non-fatal single-candidate skip tool result so the Bot never stalls the round or
+   * triggers post-success bookkeeping (`greeted: true` / `markHandled`).
+   */
+  const normalizeUpstreamCandidateSkipToolResult = (
+    res: CliExecutionResult<Record<string, unknown>>,
+    platform: PlatformId,
+    operation: 'greet' | 'send' | 'request-attachment' | 'accept-attachment',
+    resolved: ResolvedAccountInfo
+  ): { result: CliExecutionResult<Record<string, unknown>>; isCandidateSkip: boolean } => {
+    const upperCode = (res.errorCode ?? res.signal?.code ?? '').trim().toUpperCase()
+    const isSkip =
+      !res.ok &&
+      (CANDIDATE_PRIOR_ACTION_SKIP_CODES.has(upperCode) ||
+        (res.errorMeta?.skipCandidate === true && res.errorMeta?.accountBlocked === false))
+    if (!isSkip) {
+      return { result: res, isCandidateSkip: false }
+    }
+    const origReqId = res.errorMeta?.originalRequestId ?? res.errorMeta?.requestId ?? null
+    const skipCode = upperCode || 'CANDIDATE_PRIOR_ACTION_UNKNOWN_SKIP'
+    const skipMsg =
+      res.errorMessage?.trim() ||
+      res.signal?.chineseReason ||
+      `该候选人在当前${PLATFORM_DISPLAY_LABELS[platform]}账号存在历史结果不明写入记录，已按单候选人粒度跳过（严禁重发，不影响本账号后续任务）。`
+    return {
+      isCandidateSkip: true,
+      result: {
+        ...res,
+        ok: true,
+        exitCode: 0,
+        category: 'success',
+        errorCode: null,
+        errorMessage: null,
+        data: {
+          ...(res.data ?? {}),
+          ok: true,
+          skipped: true,
+          skippedByGuard: true,
+          nonFatal: true,
+          skipCandidate: true,
+          doNotResend: true,
+          accountBlocked: false,
+          retryPolicy: res.errorMeta?.retryPolicy ?? 'never',
+          scope: res.errorMeta?.scope ?? 'candidate_item',
+          sent: false,
+          executed: false,
+          retryExecuted: false,
+          shouldContinueNextCandidate: true,
+          accountHealthy: true,
+          code: skipCode,
+          reasonCode: skipCode,
+          platform,
+          accountId: resolved.accountId,
+          operation,
+          ...(origReqId ? { requestId: origReqId, originalRequestId: origReqId, unresolvedRequestId: origReqId } : {}),
+          message: skipMsg,
+          nextStep: '请直接跳过该候选人继续处理下一位候选人，无需暂停当前账号或中断整轮任务，严禁向该候选人重发。'
+        },
+        signal: {
+          exitCode: 0,
+          category: 'success',
+          kind: 'none',
+          isRiskBlocked: false,
+          isAuthLost: false,
+          retryable: false,
+          code: skipCode,
+          chineseReason: skipMsg
+        }
+      }
+    }
+  }
+
   const channelRequestAttachmentTool: RecruitingToolDefinition<
     z.infer<typeof channelControlledChatWriteInputSchema>
   > = {
@@ -7693,215 +8092,18 @@ export function createRecruitingToolRegistry(
         isWriteAction: true
       })
       const { result } = await (async () => {
-        // Item #558 P1-4, R1 Sec 4 & P0 Followup (Fix ②/④): Unified pre-write gate consistent with Mobile Bridge
-        // Checks disk `platform-stop.json` (including fresh 401 while memory is still `human_gui`!), SQLite `actions` + `action_events`
-        // + `requests/*.json` + `unfinished-contacts`, PID-less write locks, active PID locks, and missing/corrupt DB!
         if (input.execute === true) {
-          const resolvedDirs = coordinator.resolveEffectiveSlotStateDirs
-            ? await coordinator.resolveEffectiveSlotStateDirs(resolved.slotKey)
-            : {
-                primaryDir: coordinator.getSlotStateDir(resolved.slotKey),
-                allDirs: [coordinator.getSlotStateDir(resolved.slotKey)],
-                bindingError: null
-              }
-          const stateRootOverride = coordinator.getPlatformStateRoot?.() ?? null
-          let diskStop: Awaited<ReturnType<typeof inspectPlatformStopFile>> = null
-          try {
-            for (const dirPath of resolvedDirs.allDirs) {
-              const foundStop = await inspectPlatformStopFile(
-                input.platform,
-                stateRootOverride,
-                resolved.accountId,
-                dirPath,
-                {
-                  boundStateDir: dirPath !== resolved.slot.stateRoot ? dirPath : null,
-                  disableAllBindingsScan: true
-                }
-              )
-              if (foundStop) {
-                diskStop = foundStop
-                break
-              }
-            }
-            if (!diskStop) {
-              diskStop = await inspectPlatformStopFile(
-                input.platform,
-                stateRootOverride,
-                resolved.accountId,
-                resolvedDirs.primaryDir
-              )
-            }
-          } catch (stopErr) {
-            const msg = `只读核查平台停机保护文件失败（${stopErr instanceof Error ? stopErr.message : String(stopErr)}），已保守拦截索要附件请求。`
-            return {
-              result: {
-                ok: false,
-                exitCode: 1,
-                category: 'business_error' as const,
-                data: { ok: false, errorCode: 'PLATFORM_STOP_READ_FAILED', operation: 'request-attachment' },
-                errorCode: 'PLATFORM_STOP_READ_FAILED',
-                errorMessage: msg,
-                rawStdout: '',
-                rawStderr: msg,
-                signal: {
-                  exitCode: 1,
-                  category: 'business_error' as const,
-                  kind: 'business_error' as const,
-                  isRiskBlocked: false,
-                  isAuthLost: false,
-                  retryable: false,
-                  code: 'PLATFORM_STOP_READ_FAILED',
-                  chineseReason: msg
-                },
-                durationMs: 0
-              }
-            }
-          }
-          if (diskStop) {
-            const isAuthExpiry = diskStop.isSessionExpiryOnly === true
-            const stopCode = isAuthExpiry
-              ? input.platform === 'zhilian'
-                ? 'ZHILIAN_SESSION_INVALID'
-                : input.platform === 'boss'
-                  ? 'BOSS_SESSION_INVALID'
-                  : 'SESSION_EXPIRED'
-              : diskStop.code || 'PLATFORM_STOP_PRESENT'
-            const msg = isAuthExpiry
-              ? `磁盘检测到${PLATFORM_DISPLAY_LABELS[input.platform]}登录态已失效（${diskStop.summary}），严禁在未重新登录核验前下发索要附件请求。`
-              : `磁盘检测到${PLATFORM_DISPLAY_LABELS[input.platform]}平台风控/安全暂停记录（${stopCode}），严禁下发索要附件请求。`
-            return {
-              result: {
-                ok: false,
-                exitCode: 2,
-                category: isAuthExpiry ? ('auth_required' as const) : ('risk_blocked' as const),
-                data: { ok: false, errorCode: stopCode, operation: 'request-attachment' },
-                errorCode: stopCode,
-                errorMessage: msg,
-                rawStdout: '',
-                rawStderr: msg,
-                signal: {
-                  exitCode: 2,
-                  category: isAuthExpiry ? ('auth_required' as const) : ('risk_blocked' as const),
-                  kind: 'risk_or_auth' as const,
-                  isRiskBlocked: !isAuthExpiry,
-                  isAuthLost: isAuthExpiry,
-                  retryable: false,
-                  code: stopCode,
-                  chineseReason: msg
-                },
-                durationMs: 0
-              }
-            }
-          }
-          let lockState = null
-          try {
-            const results = await Promise.all(
-              resolvedDirs.allDirs.map((dirPath) =>
-                inspectSlotLocksAndIntents(dirPath, {
-                  platform: input.platform,
-                  workspaceDir: resolved.slot.workspaceDir
-                })
-              )
-            )
-            lockState = results.length === 1 ? results[0]! : mergeSlotLockInspections(results)
-          } catch (err) {
-            const msg = `只读核查账号写阻塞状态失败（${err instanceof Error ? err.message : String(err)}），已保守拦截索要附件请求。`
-            return {
-              result: {
-                ok: false,
-                exitCode: 1,
-                category: 'business_error' as const,
-                data: {
-                  ok: false,
-                  errorCode: 'UNRESOLVED_ATTACHMENT_REQUEST_BLOCKED',
-                  operation: 'request-attachment'
-                },
-                errorCode: 'UNRESOLVED_ATTACHMENT_REQUEST_BLOCKED',
-                errorMessage: msg,
-                rawStdout: '',
-                rawStderr: msg,
-                signal: {
-                  exitCode: 1,
-                  category: 'business_error' as const,
-                  kind: 'business_error' as const,
-                  isRiskBlocked: false,
-                  isAuthLost: false,
-                  retryable: false,
-                  code: 'UNRESOLVED_ATTACHMENT_REQUEST_BLOCKED',
-                  chineseReason: msg
-                },
-                durationMs: 0
-              }
-            }
-          }
-          const activeLock = lockState.activePidLocks[0] ?? null
-          const unresolvedRequestAttach =
-            lockState.unresolvedIntents.find((intent) =>
-              /request[-_]?attachment/i.test(intent.operation ?? '')
-            ) ?? lockState.unresolvedIntents[0] ?? null
-          const unresolvedWriteLock =
-            lockState.staleLocks.find((l) => l.requiresManualReview || l.phase === 'write') ??
-            lockState.locks.find(
-              (l) =>
-                (l.requiresManualReview || l.phase === 'write' || l.pid === null || l.unreadable) &&
-                l.pidAlive !== true &&
-                !l.suppressedSelfHealing &&
-                !l.suppressedIdempotentMarkRead
-            ) ??
-            null
-          const sqliteErr = resolvedDirs.bindingError ?? lockState.sqliteInspectionError ?? null
-          if (activeLock || unresolvedRequestAttach || unresolvedWriteLock || sqliteErr) {
-            const errorCode = activeLock
-              ? 'ACCOUNT_LOCK_ACTIVE_PID'
-              : 'UNRESOLVED_ATTACHMENT_REQUEST_BLOCKED'
-            const reqId =
-              activeLock?.requestId ??
-              unresolvedRequestAttach?.requestId ??
-              unresolvedWriteLock?.requestId ??
-              null
-            const blockMsg = activeLock
-              ? `当前账号槽位有活跃写进程锁（PID=${activeLock.pid ?? '未知'}），严禁并发下发索要附件请求。`
-              : sqliteErr && sqliteErr.code !== 'SQLITE_LEDGER_MISSING'
-                ? sqliteErr.message
-                : unresolvedRequestAttach
-                  ? `存在未决外部写入请求（${unresolvedRequestAttach.operation ?? 'request-attachment'}，requestId=${reqId ?? '未知'}，状态=${unresolvedRequestAttach.status ?? 'unknown'}），严禁重复排队或重发索件；请先只读核对原请求结果。`
-                  : unresolvedWriteLock
-                    ? `当前账号槽位存在未决写锁（requestId=${reqId ?? '未知'}），严禁继续下发索要附件请求；请先核对原写入状态。`
-                    : sqliteErr!.message
-            return {
-              result: {
-                ok: false,
-                exitCode: 1,
-                category: 'business_error' as const,
-                data: {
-                  ok: false,
-                  errorCode,
-                  unresolvedRequestId: reqId,
-                  operation:
-                    unresolvedRequestAttach?.operation ??
-                    unresolvedWriteLock?.operation ??
-                    'request-attachment'
-                },
-                errorCode,
-                errorMessage: blockMsg,
-                rawStdout: '',
-                rawStderr: blockMsg,
-                signal: {
-                  exitCode: 1,
-                  category: 'business_error' as const,
-                  kind: 'business_error' as const,
-                  isRiskBlocked: false,
-                  isAuthLost: false,
-                  retryable: false,
-                  code: errorCode,
-                  chineseReason: blockMsg
-                },
-                durationMs: 0
-              }
-            }
+          const gate = await evaluateCandidatePreWriteGate({
+            platform: input.platform,
+            operation: 'request-attachment',
+            resolved,
+            effectiveInput
+          })
+          if (gate.action !== 'allow') {
+            return { result: gate.result }
           }
         }
-        return runForResolvedAccount(
+        const ran = await runForResolvedAccount(
           'recruit_channel_request_attachment',
           { ...(input as unknown as Record<string, unknown>), input: effectiveInput },
           resolved,
@@ -7912,6 +8114,12 @@ export function createRecruitingToolRegistry(
               preflight: input.preflight,
               requestId: input.requestId
             })
+        )
+        return normalizeUpstreamCandidateSkipToolResult(
+          ran.result,
+          input.platform,
+          'request-attachment',
+          resolved
         )
       })()
       return formatAccountCliToolResult(result, resolved)
@@ -7947,7 +8155,7 @@ export function createRecruitingToolRegistry(
         candidateHints: extractWriteCandidateHints(effectiveInput),
         isWriteAction: true
       })
-      const { result } = await runForResolvedAccount(
+      const { result: rawAcceptResult } = await runForResolvedAccount(
         'recruit_channel_accept_attachment',
         { ...(input as unknown as Record<string, unknown>), input: effectiveInput },
         resolved,
@@ -7959,7 +8167,13 @@ export function createRecruitingToolRegistry(
             requestId: input.requestId
           })
       )
-      if (result.ok && input.execute === true) {
+      const { result, isCandidateSkip: acceptSkipped } = normalizeUpstreamCandidateSkipToolResult(
+        rawAcceptResult,
+        'boss',
+        'accept-attachment',
+        resolved
+      )
+      if (result.ok && !acceptSkipped && input.execute === true) {
         const accTarget = extractWriteCandidateHints(effectiveInput)[0]
         if (accTarget) {
           await inboxReconcileStore
@@ -8002,209 +8216,22 @@ export function createRecruitingToolRegistry(
         candidateHints: extractWriteCandidateHints(effectiveInput),
         isWriteAction: true
       })
-      const { result } = await (async () => {
-        // Item #558 R1 Sec 4 & P0 Followup (Fix ②/④): Unified pre-write gate on `recruit_channel_send`
-        // consistent with Mobile Bridge & `request-attachment` (disk stop/401 + actions + action_events + locks)
+      const { result, skippedByPreWriteGate } = await (async () => {
         if (input.execute === true) {
-          const resolvedDirs = coordinator.resolveEffectiveSlotStateDirs
-            ? await coordinator.resolveEffectiveSlotStateDirs(resolved.slotKey)
-            : {
-                primaryDir: coordinator.getSlotStateDir(resolved.slotKey),
-                allDirs: [coordinator.getSlotStateDir(resolved.slotKey)],
-                bindingError: null
-              }
-          const stateRootOverride = coordinator.getPlatformStateRoot?.() ?? null
-          let diskStop: Awaited<ReturnType<typeof inspectPlatformStopFile>> = null
-          try {
-            for (const dirPath of resolvedDirs.allDirs) {
-              const foundStop = await inspectPlatformStopFile(
-                input.platform,
-                stateRootOverride,
-                resolved.accountId,
-                dirPath,
-                {
-                  boundStateDir: dirPath !== resolved.slot.stateRoot ? dirPath : null,
-                  disableAllBindingsScan: true
-                }
-              )
-              if (foundStop) {
-                diskStop = foundStop
-                break
-              }
-            }
-            if (!diskStop) {
-              diskStop = await inspectPlatformStopFile(
-                input.platform,
-                stateRootOverride,
-                resolved.accountId,
-                resolvedDirs.primaryDir
-              )
-            }
-          } catch (stopErr) {
-            const msg = `只读核查平台停机保护文件失败（${stopErr instanceof Error ? stopErr.message : String(stopErr)}），已保守拦截发送消息。`
+          const gate = await evaluateCandidatePreWriteGate({
+            platform: input.platform,
+            operation: 'send',
+            resolved,
+            effectiveInput
+          })
+          if (gate.action !== 'allow') {
             return {
-              result: {
-                ok: false,
-                exitCode: 1,
-                category: 'business_error' as const,
-                data: { ok: false, errorCode: 'PLATFORM_STOP_READ_FAILED', operation: 'send' },
-                errorCode: 'PLATFORM_STOP_READ_FAILED',
-                errorMessage: msg,
-                rawStdout: '',
-                rawStderr: msg,
-                signal: {
-                  exitCode: 1,
-                  category: 'business_error' as const,
-                  kind: 'business_error' as const,
-                  isRiskBlocked: false,
-                  isAuthLost: false,
-                  retryable: false,
-                  code: 'PLATFORM_STOP_READ_FAILED',
-                  chineseReason: msg
-                },
-                durationMs: 0
-              }
-            }
-          }
-          if (diskStop) {
-            const isAuthExpiry = diskStop.isSessionExpiryOnly === true
-            const stopCode = isAuthExpiry
-              ? input.platform === 'zhilian'
-                ? 'ZHILIAN_SESSION_INVALID'
-                : input.platform === 'boss'
-                  ? 'BOSS_SESSION_INVALID'
-                  : 'SESSION_EXPIRED'
-              : diskStop.code || 'PLATFORM_STOP_PRESENT'
-            const msg = isAuthExpiry
-              ? `磁盘检测到${PLATFORM_DISPLAY_LABELS[input.platform]}登录态已失效（${diskStop.summary}），严禁在未重新登录核验前发送消息。`
-              : `磁盘检测到${PLATFORM_DISPLAY_LABELS[input.platform]}平台风控/安全暂停记录（${stopCode}），严禁发送消息。`
-            return {
-              result: {
-                ok: false,
-                exitCode: 2,
-                category: isAuthExpiry ? ('auth_required' as const) : ('risk_blocked' as const),
-                data: { ok: false, errorCode: stopCode, operation: 'send' },
-                errorCode: stopCode,
-                errorMessage: msg,
-                rawStdout: '',
-                rawStderr: msg,
-                signal: {
-                  exitCode: 2,
-                  category: isAuthExpiry ? ('auth_required' as const) : ('risk_blocked' as const),
-                  kind: 'risk_or_auth' as const,
-                  isRiskBlocked: !isAuthExpiry,
-                  isAuthLost: isAuthExpiry,
-                  retryable: false,
-                  code: stopCode,
-                  chineseReason: msg
-                },
-                durationMs: 0
-              }
-            }
-          }
-          let lockState = null
-          try {
-            const results = await Promise.all(
-              resolvedDirs.allDirs.map((dirPath) =>
-                inspectSlotLocksAndIntents(dirPath, {
-                  platform: input.platform,
-                  workspaceDir: resolved.slot.workspaceDir
-                })
-              )
-            )
-            lockState = results.length === 1 ? results[0]! : mergeSlotLockInspections(results)
-          } catch (err) {
-            const msg = `只读核查账号写阻塞状态失败（${err instanceof Error ? err.message : String(err)}），已保守拦截发送消息。`
-            return {
-              result: {
-                ok: false,
-                exitCode: 1,
-                category: 'business_error' as const,
-                data: { ok: false, errorCode: 'WRITE_GUARD_INSPECTION_FAILED', operation: 'send' },
-                errorCode: 'WRITE_GUARD_INSPECTION_FAILED',
-                errorMessage: msg,
-                rawStdout: '',
-                rawStderr: msg,
-                signal: {
-                  exitCode: 1,
-                  category: 'business_error' as const,
-                  kind: 'business_error' as const,
-                  isRiskBlocked: false,
-                  isAuthLost: false,
-                  retryable: false,
-                  code: 'WRITE_GUARD_INSPECTION_FAILED',
-                  chineseReason: msg
-                },
-                durationMs: 0
-              }
-            }
-          }
-          const activeLock = lockState.activePidLocks[0] ?? null
-          const blockingWriteLock =
-            lockState.staleLocks.find((l) => l.requiresManualReview || l.phase === 'write') ??
-            lockState.locks.find(
-              (l) =>
-                (l.requiresManualReview || l.phase === 'write' || l.pid === null || l.unreadable) &&
-                l.pidAlive !== true &&
-                !l.suppressedSelfHealing &&
-                !l.suppressedIdempotentMarkRead
-            ) ??
-            null
-          const unresolvedWrite = lockState.unresolvedIntents[0] ?? null
-          const sqliteErr = resolvedDirs.bindingError ?? lockState.sqliteInspectionError ?? null
-          if (activeLock || blockingWriteLock || unresolvedWrite || sqliteErr) {
-            const errorCode = activeLock
-              ? 'ACCOUNT_LOCK_ACTIVE_PID'
-              : sqliteErr && sqliteErr.code !== 'SQLITE_LEDGER_MISSING'
-                ? sqliteErr.code
-                : unresolvedWrite || blockingWriteLock
-                  ? 'UNRESOLVED_WRITE_REQUEST_BLOCKED'
-                  : sqliteErr!.code
-            const reqId =
-              activeLock?.requestId ??
-              unresolvedWrite?.requestId ??
-              blockingWriteLock?.requestId ??
-              null
-            const blockMsg = activeLock
-              ? `当前账号槽位有活跃写进程锁（PID=${activeLock.pid ?? '未知'}），严禁并发发送消息。`
-              : sqliteErr && sqliteErr.code !== 'SQLITE_LEDGER_MISSING'
-                ? sqliteErr.message
-                : unresolvedWrite
-                  ? `存在未决外部写入（${unresolvedWrite.operation ?? 'send'}，requestId=${reqId ?? '未知'}，状态=${unresolvedWrite.status ?? 'unknown'}），结果未知前严禁继续发送或重发。`
-                  : blockingWriteLock
-                    ? `当前账号槽位存在未决写锁（requestId=${reqId ?? '未知'}），严禁继续发送消息。`
-                    : sqliteErr!.message
-            return {
-              result: {
-                ok: false,
-                exitCode: 1,
-                category: 'business_error' as const,
-                data: {
-                  ok: false,
-                  errorCode,
-                  unresolvedRequestId: reqId,
-                  operation: unresolvedWrite?.operation ?? blockingWriteLock?.operation ?? 'send'
-                },
-                errorCode,
-                errorMessage: blockMsg,
-                rawStdout: '',
-                rawStderr: blockMsg,
-                signal: {
-                  exitCode: 1,
-                  category: 'business_error' as const,
-                  kind: 'business_error' as const,
-                  isRiskBlocked: false,
-                  isAuthLost: false,
-                  retryable: false,
-                  code: errorCode,
-                  chineseReason: blockMsg
-                },
-                durationMs: 0
-              }
+              result: gate.result,
+              skippedByPreWriteGate: gate.action === 'skip_candidate'
             }
           }
         }
-        return runForResolvedAccount(
+        const ran = await runForResolvedAccount(
           'recruit_channel_send',
           { ...(input as unknown as Record<string, unknown>), input: effectiveInput },
           resolved,
@@ -8216,8 +8243,15 @@ export function createRecruitingToolRegistry(
               requestId: input.requestId
             })
         )
+        const normalized = normalizeUpstreamCandidateSkipToolResult(
+          ran.result,
+          input.platform,
+          'send',
+          resolved
+        )
+        return { result: normalized.result, skippedByPreWriteGate: normalized.isCandidateSkip }
       })()
-      if (result.ok && input.execute === true) {
+      if (result.ok && !skippedByPreWriteGate && input.execute === true) {
         recordRoundEvent(input.platform, resolved.accountId, { kind: 'reply_handled' })
         const sendTarget = extractWriteCandidateHints(effectiveInput)[0]
         if (sendTarget) {
@@ -8287,6 +8321,26 @@ export function createRecruitingToolRegistry(
           : { blocked: false }
       if (greetInboxGuard.blocked && greetInboxGuard.blockedResult) {
         return formatAccountCliToolResult(greetInboxGuard.blockedResult, resolved)
+      }
+      if (input.execute === true) {
+        const greetTargetForGate = extractPlatformGreetExecuteTarget('recruit_channel_greet', effectiveArgs)
+        const extraGreetHints = greetTargetForGate.isGreetExecute
+          ? [
+              ...(greetTargetForGate.candidateRefs ?? []),
+              ...(greetTargetForGate.candidateGroups?.flat() ?? []),
+              greetTargetForGate.candidateRef
+            ]
+          : []
+        const greetGate = await evaluateCandidatePreWriteGate({
+          platform: input.platform,
+          operation: 'greet',
+          resolved,
+          effectiveInput,
+          extraCandidateHints: extraGreetHints
+        })
+        if (greetGate.action !== 'allow') {
+          return formatAccountCliToolResult(greetGate.result, resolved)
+        }
       }
       if (input.execute === true) {
         const errorCode = fullResumeRequiredErrorCode(input.platform)
@@ -8364,7 +8418,7 @@ export function createRecruitingToolRegistry(
             })
           : undefined
       try {
-        const { result } = await runForResolvedAccount(
+        const { result: rawGreetResult } = await runForResolvedAccount(
           'recruit_channel_greet',
           effectiveArgs,
           resolved,
@@ -8376,9 +8430,15 @@ export function createRecruitingToolRegistry(
               requestId: input.requestId
             })
         )
+        const { result, isCandidateSkip: greetSkipped } = normalizeUpstreamCandidateSkipToolResult(
+          rawGreetResult,
+          input.platform,
+          'greet',
+          resolved
+        )
         // Pillar 1 North-Star Promotion: on real greet success, persist `greeted: true` + `greetedAt`
         // in TalentPoolStore and promote immediately into the foreground Calibration Workbench batch.
-        if (input.execute === true && result.ok) {
+        if (input.execute === true && result.ok && !greetSkipped) {
           const nowIso = new Date().toISOString()
           const candObj = greetCandObjHint
         const resData = asPlainObject(result.data)
@@ -9708,8 +9768,9 @@ export function createRecruitingToolRegistry(
       const next = await coordinator.releaseHumanTakeover(input.platform, resolved.accountId)
       const lockInfo = await inspectSlotLocksAndIntents(slotDir, {
         platform: input.platform,
-        workspaceDir: slotWs
-      }).catch(() => ({ staleLocks: [], unresolvedIntents: [] }))
+        workspaceDir: slotWs,
+        isPidAlive: coordinator.getIsPidAlive?.()
+      }).catch(() => ({ activePidLocks: [], staleLocks: [], unresolvedIntents: [] }))
       await roundHygieneSupervisor?.recordGovernanceAudit({
         action: 'handover_release_to_ai',
         targetId: slotKey,
@@ -9728,9 +9789,9 @@ export function createRecruitingToolRegistry(
         lockMode: next.lockMode,
         aiCanExecute: true,
         alreadyAiReady,
-        staleLockCount: lockInfo.staleLocks.length,
-        ...(lockInfo.staleLocks.length > 0
-          ? { warning: 'STALE_LOCK_PRESENT' }
+        staleLockCount: lockInfo.activePidLocks.length,
+        ...(lockInfo.activePidLocks.length > 0
+          ? { warning: 'ACCOUNT_LOCK_ACTIVE_PID' }
           : {}),
         message: alreadyAiReady
           ? `${resolved.label} 本来就是 AI 就绪态，可直接派单执行。`
@@ -10048,12 +10109,17 @@ export function createRecruitingToolRegistry(
               inspectSlotRiskHold(slotDir, { platform: plat, workspaceDir: slotWs }).catch(() => ({
                 hasActiveRiskHold: false
               })),
-              inspectSlotLocksAndIntents(slotDir, { platform: plat, workspaceDir: slotWs }).catch(() => ({
+              inspectSlotLocksAndIntents(slotDir, {
+                platform: plat,
+                workspaceDir: slotWs,
+                isPidAlive: coordinator.getIsPidAlive?.()
+              }).catch(() => ({
+                activePidLocks: [],
                 staleLocks: []
               }))
             ])
             const hasHold = Boolean(s.hasHold || riskHold.hasActiveRiskHold)
-            const staleLockCount = lockInfo.staleLocks.length
+            const staleLockCount = lockInfo.activePidLocks.length
             if (hasHold) slotsWithHold += 1
             if (staleLockCount > 0) slotsWithStaleLock += 1
 

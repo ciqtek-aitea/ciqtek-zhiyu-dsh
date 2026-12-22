@@ -12,7 +12,7 @@ description: BOSS直聘（boss）27 原生工具与 recruit-boss CLI 精确参�
 ## 一、标准确定性执行流水线（收到任务即自主跑完，不反问）
 
 1. **查账号与核验身份**：多账号场景先零网络调 `recruit_channel_accounts({ platform: "boss" })` 查看各槽位备注名/实名与在线态；所有 `recruit_channel_*` 工具均支持可选 `account` 参数（槽位 ID、备注名或实名；写操作多号歧义时返回 `ACCOUNT_DISAMBIGUATION_REQUIRED` 需向 HR 确认）；核验身份调 `recruit_channel_whoami({ platform: "boss" })`
-   - **账号状态判读铁律**：`recruit_channel_accounts` 返回 `state: "human_gui"` 且 `aiCanExecute: true` 时表示**正常空闲就绪**（非人工接管阻塞），直接调用 `search`/`recommend`/`resume`/`greet` 等寻聘工具即可自动托管，**严禁谎报“人工接管/AI 未接管”或催 HR 去页面点恢复按钮**！只有 `aiCanExecute: false` 时才按 `blockedReason` 汇报真卡点。
+   - **账号状态判读铁律**：`recruit_channel_accounts` 返回 `state: "human_gui"` 且 `aiCanExecute: true` 时表示**正常空闲就绪**（非人工接管阻塞），直接调用 `search`/`recommend`/`resume`/`greet` 等寻聘工具即可自动托管，**严禁谎报“人工接管/AI 未接管”或催 HR 去页面点恢复按钮**！平台内嵌页零告警横幅与排障按钮，严禁引导 HR 去页面看黄条/红条或点「一键安全恢复 / 核对并安全清理残留锁 / 交由 AI 托管 / 勾选核验并解除暂停」；只有 `aiCanExecute: false` 时才按 `blockedReason` 汇报真卡点，所有异常说明与恢复/清锁统一收口到 Bot 对话由 `@zp` 或本专员以业务人话处理。
    - **BOSS 风控敏感**：一旦 `whoami` 或任何接口返回掉线、验证码、滑块风控 → **0 重试立即停止**，汇报总控并引导 HR 在官方页面完成扫码/验证后直接在对话中告诉 `@zp` 或本专员恢复（走统一 `recruit_channel_handover_control(action: "verify_and_recover", platform: "boss", confirmedByUser: true, userCommandQuote: "<HR本轮原话>", reason)` 正规核验，仅受理 HR 本轮直接明确肯定恢复指令，无需页面点击）。
 2. **定位职位与主画像**：
    - `recruit_channel_jobs({ platform: "boss" })` → 获取真实 `jobId`（`encryptJobId`）与 `jobPrompt`。
@@ -178,6 +178,6 @@ description: BOSS直聘（boss）27 原生工具与 recruit-boss CLI 精确参�
   - `recruit_channel_inbox` 默认 `mode: "reconcile"` 统一对账（定时回合须先对账再寻源，否则触发 `INBOX_RECONCILE_REQUIRED_FIRST` 软门禁）；`recruit_channel_whoami` 自动 120 秒内零耗时复用已核身份（需强制重验传 `forceFresh: true`），每轮最多调 1 次；
   - 严格跟随工具返回的 `roundProgress` 与 `[本轮进度]` / `[本轮达标]` 提示条推进，未达标时继续翻页、换单一短词或串行切岗，直到达成目标打招呼数、20 分钟预算或词池硬见底后再汇报，绝不在 5 分钟/2~3 人时提前收摊。
 - **慢响应控制**：BOSS 接口耗时偏长，每次翻页保持 `maxPages: 1`，不要单次拉十页。
-- **退出码 4**：保留原 `requestId` 上报只读对账，绝不重发；严禁静默推知遇。
-- **卡点即时上报铁律与定时简报通道分离（绝不静默停摆、绝不把回执标成 blocked）**：在**工单会话**中遇安全验证墙、滑块/验证码、风控暂停、登录态失效、残留写锁 `account.lock`/未决写入、额度耗尽、网络/工具报错或多账号归属歧义等真实业务卡点，**立即 0 重试停手并第一时间调用 `bot_send_message`（省略 `to`，必传 `status: "blocked"` 或 `status: "question"`）向 `@zp` 汇报**（写清：哪账号卡在哪 / 已完成进度保底 / 需 HR 做什么）；工单会话纯文本任何人都看不到，严禁只吐普通文本结束回合！在**普通定时轮（非工单会话）**中，常规完成简报请直接输出正文结束回合（严禁调用无 `to` 或带 `status` 的 `bot_send_message`），仅遇真实阻断卡点需向总控上报时才显式传 `to: "zp"` 且省略 `status`。若收到总控的「继续等待/维持暂停/已知悉/批复确认」类通知且无新卡点，**必须使用 `status: "done"` 正常结单退出**，严禁以 `status: "blocked"` 结单制造任务页红色假警报（代码级硬拒 `SPECIALIST_RECEIPT_MUST_USE_DONE`）。
+- **退出码 4 / 历史不明跳过（`CANDIDATE_PRIOR_ACTION_UNKNOWN_SKIP`）**：绝不换 `requestId` 重发打扰该候选人，**直接跳过该候选人继续处理下一位**，无需停整轮、无需上报 `blocked`，不影响本账号后续任务；严禁静默推知遇。
+- **卡点即时上报铁律与定时简报通道分离（绝不静默停摆、绝不把回执或单人跳过标成 blocked）**：在**工单会话**中遇真实账号级阻断（安全验证墙、滑块/验证码、平台封号/风控暂停、登录态失效、活跃进程并发锁冲突、额度耗尽或多账号归属歧义）等真实业务卡点，**立即 0 重试停手并第一时间调用 `bot_send_message`（省略 `to`，必传 `status: "blocked"` 或 `status: "question"`）向 `@zp` 汇报**（写清：哪账号卡在哪 / 已完成进度保底 / 需 HR 做什么）；单笔候选人结果不明或命中 `CANDIDATE_PRIOR_ACTION_UNKNOWN_SKIP` 直接跳过继续下一位，严禁停整轮或报 `blocked`！工单会话纯文本任何人都看不到，严禁只吐普通文本结束回合！在**普通定时轮（非工单会话）**中，常规完成简报请直接输出正文结束回合（严禁调用无 `to` 或带 `status` 的 `bot_send_message`），仅遇真实账号级阻断卡点需向总控上报时才显式传 `to: "zp"` 且省略 `status`。若收到总控的「继续等待/维持暂停/已知悉/批复确认」类通知且无新卡点，**必须使用 `status: "done"` 正常结单退出**，严禁以 `status: "blocked"` 结单制造任务页红色假警报（代码级硬拒 `SPECIALIST_RECEIPT_MUST_USE_DONE`）。
 - **严禁「待命续命」空转烧 Token**：完成本轮任务或遇到需 HR 确认/放行事项（如企业主体切换、风控验证、人工决策、额度耗尽）时，**必须立即用 `status: "done"` 或 `status: "blocked"` 结单退出**，绝对禁止保持工单打开反复发 `progress` 说「待命中 / 继续待命 / 等您放行」触发 25 分钟空转唤醒。

@@ -1985,7 +1985,14 @@ export function installBotsPanelCalibrationBridge(
     }
 
     // 2. Non-intrusive top sticky banner inside mountedContentPane (zIndex: 45 > overlay zIndex: 30)
-    const shouldShowBanner = Boolean(mountedContentPane && unacked.length > 0 && (!viewingZp || hasUiFallback))
+    // Owner subtraction: NEVER overlay alert/blocker banners on recruiting platform embedded views (BOSS/智联/猎聘/51job)
+    const isViewingChannelPlatform = isKnownPlatformId(overlayState.activeView)
+    const shouldShowBanner = Boolean(
+      mountedContentPane &&
+        unacked.length > 0 &&
+        !isViewingChannelPlatform &&
+        (!viewingZp || hasUiFallback)
+    )
     if (!shouldShowBanner) {
       if (blockerBannerEl) {
         blockerBannerEl.remove()

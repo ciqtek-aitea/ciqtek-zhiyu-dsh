@@ -198,22 +198,14 @@ describe('Item #299: Multi-record historical UNRESOLVED_REQUESTS surface & audit
       cookies: [{ name: 'wt2', value: 'synthetic-cookie', domain: '.zhipin.com', path: '/' }]
     })
 
+    // Historical unresolved receipts no longer block the entire account or turn sidebar amber
     expect(synced.state).toBe('human_gui')
-    expect(synced.workspaceWarning).toBeTruthy()
-    expect(synced.workspaceWarning?.code).toBe('UNRESOLVED_REQUESTS')
-    expect(synced.workspaceWarning?.canReconcileStaleLock).toBe(true)
-    expect(synced.workspaceWarning?.hasActiveLockFile).toBe(false)
-    expect(synced.workspaceWarning?.unresolvedCount).toBe(7)
-    expect(synced.workspaceWarning?.oldestUnresolvedAt).toBe('2026-11-10T09:07:54.231Z')
-    expect(synced.workspaceWarning?.newestUnresolvedAt).toBe('2026-11-27T10:54:37.215Z')
-    expect(synced.workspaceWarning?.unresolvedSummary).toHaveLength(7)
-    expect(synced.workspaceWarning?.message).toContain('存在 7 条历史未决写入记录（当前无活跃写锁')
+    expect(synced.workspaceWarning).toBeNull()
 
-    // 3. Left sidebar dot reflects amber paused_risk with historical unresolved tooltip
-    expect(resolvePlatformDotTone(synced)).toBe('paused_risk')
-    expect(formatAggregatedPlatformTooltip([synced])).toContain('存在 7 条历史未决写入记录')
+    // 3. Left sidebar dot stays healthy online (non-blocking)
+    expect(resolvePlatformDotTone(synced)).toBe('online')
 
-    // 4. Diagnostics also reports the exact 7 historical unresolved records without active lock
+    // 4. Diagnostics stays pass when only historical unresolved records exist (no active live PID lock or risk stop)
     const diag = await runRecruitingDiagnostics({
       configStore: plugin.configStore,
       zhiyuClient: plugin.zhiyuClient,
@@ -221,8 +213,7 @@ describe('Item #299: Multi-record historical UNRESOLVED_REQUESTS surface & audit
       cliRunner: plugin.cliRunner
     })
     const bossDiag = diag.items.find((i) => i.id === 'boss')
-    expect(bossDiag?.status).toBe('fail')
-    expect(bossDiag?.summary).toContain('存在 7 条历史未决写入记录（当前无活跃写锁')
+    expect(bossDiag?.status).toBe('pass')
 
     plugin.dispose()
   })
@@ -325,7 +316,8 @@ describe('Item #299: Multi-record historical UNRESOLVED_REQUESTS surface & audit
       url: 'https://www.zhipin.com/web/boss/index',
       cookies: [{ name: 'wt2', value: 'synthetic-cookie', domain: '.zhipin.com', path: '/' }]
     })
-    expect(plugin.coordinator.getStatus('boss').workspaceWarning?.unresolvedCount).toBe(4)
+    // Historical unknown receipts stay non-blocking on channel status (workspaceWarning=null)
+    expect(plugin.coordinator.getStatus('boss').workspaceWarning).toBeNull()
 
     // Case 1: Live PID lock STILL refuses with HTTP 409 even on abandoned_no_retry + batch settle
     const liveLockPath = path.join(bossHexDir, 'account.lock')
@@ -405,9 +397,8 @@ describe('Item #299: Multi-record historical UNRESOLVED_REQUESTS surface & audit
     expect(partialData.reasonCode).toBe('PARTIAL_SETTLED')
     expect(partialData.settledRequestIds).toEqual([legacyIds[0], legacyIds[1]])
     expect(partialData.remainingUnresolvedCount).toBe(2)
-    expect(partialData.status.workspaceWarning?.unresolvedCount).toBe(2)
-    expect(partialData.status.workspaceWarning?.unresolvedSummary).toHaveLength(2)
-    expect(resolvePlatformDotTone(partialData.status)).toBe('paused_risk')
+    expect(partialData.status.workspaceWarning).toBeNull()
+    expect(resolvePlatformDotTone(partialData.status)).toBe('online')
     // Must invoke official `--settle abandoned-no-retry --execute` for each of the 2 records
     expect(cliCalls).toHaveLength(2)
     for (let i = 0; i < 2; i += 1) {

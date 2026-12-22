@@ -46,8 +46,14 @@ import {
   archiveLockFileToResolved,
   autoHealZeroSideEffectSlotLocks,
   autoHealZhilianFreeGreetFalseAlarmStop,
+  CANDIDATE_PRIOR_ACTION_SKIP_CODES,
   defaultIsPidAlive,
+  extractCandidateIdsFromObject,
   inspectSlotLocksAndIntents,
+  inspectSlotRiskHold,
+  isActiveLiveLockError,
+  NON_BLOCKING_DOCTOR_WARNING_CODES,
+  recordCandidateUnresolvedSkipMarker,
   isWriteLockErrorCode,
   settlePreSubmissionIntentOfflineOnDisk
 } from './lock-inspector.js'
@@ -839,6 +845,10 @@ export interface CliErrorMeta {
   accepted?: boolean | null
   attempts?: number | null
   lastState?: string | null
+  skipCandidate?: boolean | null
+  doNotResend?: boolean | null
+  accountBlocked?: boolean | null
+  originalRequestId?: string | null
 }
 
 /**
@@ -1151,14 +1161,14 @@ const WORKSPACE_OR_CONFIG_PATTERNS: ReadonlyArray<{
     code: 'WORKSPACE_UNBOUND',
     regex: /\b(?:WORKSPACE_UNBOUND|ACCOUNT_BINDING_REQUIRED|ACCOUNT_NOT_BOUND)\b|尚未绑定.*(?:猎聘|BOSS|智联|前程无忧)?账号/i,
     fallbackMessage: '工作区尚未绑定已核账号与企业，暂仅支持只读身份与职位核验。',
-    remediation: '请先在下方官网完成登录，然后点击「单向同步登录态」自动完成账号绑定。'
+    remediation: '请先在对应平台页完成登录，然后点击「单向同步登录态」自动完成账号绑定。'
   },
   {
     code: 'ACCOUNT_MISMATCH',
     regex:
       /\b(?:LOGIN_IDENTITY_MISMATCH|ACCOUNT_MISMATCH|ACCOUNT_IDENTITY_MISMATCH|ACCOUNT_BINDING_MISMATCH|LIEPIN_IDENTITY_MISMATCH|LIEPIN_IM_IDENTITY_MISMATCH|FIFTYONEJOB_IM_IDENTITY_MISMATCH)\b|账号.*不匹配/i,
     fallbackMessage: '当前登录账号与工作区已绑定账号不一致。',
-    remediation: '请在下方内置浏览器确认登录的招聘账号，或切换到对应工作区。'
+    remediation: '请在对应平台内置浏览器确认登录的招聘账号，或切换到对应工作区。'
   },
   {
     code: 'ACCOUNT_ON_HOLD',
@@ -1171,16 +1181,16 @@ const WORKSPACE_OR_CONFIG_PATTERNS: ReadonlyArray<{
     code: 'WRITE_LOCK_PRESENT',
     regex:
       /\b(?:WRITE_LOCK_PRESENT|UNRESOLVED_REQUESTS|UNRESOLVED_REQUEST_INTENT|ACCOUNT_LOCK_PRESENT|ACCOUNT_LOCK_UNRESOLVED)\b|账号有进行中或中断的写操作|存在未完成或结果未知的外部写入/i,
-    fallbackMessage: '检测到未释放写锁或未决写入请求，已暂停后续写入以防重复操作。',
+    fallbackMessage: '该候选人存在历史结果不明记录或残留写锁，已跳过防重发（不影响本账号其他候选人）。',
     remediation:
-      '只读浏览不受影响；请前往对应平台页使用「核对并安全清理残留锁」执行只读对账或安全结案，切勿换号重发。'
+      '若为历史结果不明记录请直接跳过该候选人继续下一位，严禁重发打扰；若为活跃进程锁请等待当前操作自然结束。'
   },
   {
     code: 'ACCOUNT_ACTION_UNRESOLVED',
     regex: /\bACCOUNT_ACTION_UNRESOLVED\b|存在未决或结果未知的外部动作/i,
-    fallbackMessage: '存在未决或结果待核对的写入请求，已暂停重复写入以防误发。',
+    fallbackMessage: '该候选人存在历史结果不明写入记录，已跳过防重发（不影响本账号后续任务）。',
     remediation:
-      '只读浏览和推荐不受影响；请前往对应平台页使用「核对并安全清理残留锁」执行只读对账确认平台实际结果，切勿换号重发。'
+      '请直接跳过该候选人继续处理后续候选人，严禁重发打扰，无需暂停整号或中断整轮任务。'
   },
   {
     code: 'CLI_NOT_FOUND',
@@ -1759,6 +1769,9 @@ async function lookupOptionalZhilianRoleKeyFromConfig(
  * high-severity `workspace_or_config` blockers.
  */
 export const CANDIDATE_BUSINESS_LIMIT_CODES: ReadonlySet<string> = new Set([
+  'CANDIDATE_PRIOR_ACTION_UNKNOWN_SKIP',
+  'JOB_PRIOR_ACTION_UNKNOWN_SKIP',
+  'CANDIDATE_UNRESOLVED_HISTORY_SKIPPED',
   'SESSION_HISTORY_UNAVAILABLE',
   'EXISTING_SESSION_REQUIRED',
   'ATTACHMENT_UNAVAILABLE',
@@ -2076,8 +2089,21 @@ export function extractErrorFields(payload: Record<string, unknown> | null): {
           : null
   const details = errorObj?.details !== undefined ? errorObj.details : payload.details
 
+  const skipDetailsObj =
+    (payload.skipDetails &&
+    typeof payload.skipDetails === 'object' &&
+    !Array.isArray(payload.skipDetails)
+      ? (payload.skipDetails as Record<string, unknown>)
+      : null) ??
+    (dataObj?.skipDetails &&
+    typeof dataObj.skipDetails === 'object' &&
+    !Array.isArray(dataObj.skipDetails)
+      ? (dataObj.skipDetails as Record<string, unknown>)
+      : null)
+
   const pickRaw = (key: string): unknown =>
     errorDetails?.[key] ??
+    skipDetailsObj?.[key] ??
     nestedLockObj?.[key] ??
     errorObj?.[key] ??
     topDetails?.[key] ??
@@ -2156,10 +2182,20 @@ export function extractErrorFields(payload: Record<string, unknown> | null): {
   const syscall = sanitizeCliSyscall(pickRaw('syscall') ?? nestedCauseObj?.syscall)
 
   const operation = sanitizeCliShortToken(
-    pickRaw('operation') ?? pickRaw('action') ?? pickRaw('kind'),
+    pickRaw('operation') ?? pickRaw('originalOperation') ?? pickRaw('action') ?? pickRaw('kind'),
     48
   )
-  const requestId = sanitizeCliShortToken(pickRaw('requestId') ?? pickRaw('reqId'), 120)
+  const originalRequestId = sanitizeCliShortToken(pickRaw('originalRequestId'), 120)
+  const requestId = sanitizeCliShortToken(
+    pickRaw('requestId') ?? originalRequestId ?? pickRaw('reqId'),
+    120
+  )
+  const skipCandidate =
+    typeof pickRaw('skipCandidate') === 'boolean' ? (pickRaw('skipCandidate') as boolean) : null
+  const doNotResend =
+    typeof pickRaw('doNotResend') === 'boolean' ? (pickRaw('doNotResend') as boolean) : null
+  const accountBlocked =
+    typeof pickRaw('accountBlocked') === 'boolean' ? (pickRaw('accountBlocked') as boolean) : null
   const rawPid = pickRaw('pid')
   const pid =
     typeof rawPid === 'number' && Number.isInteger(rawPid) && rawPid > 0 ? rawPid : null
@@ -2297,6 +2333,10 @@ export function extractErrorFields(payload: Record<string, unknown> | null): {
   if (syscall !== null) errorMeta.syscall = syscall
   if (operation !== null) errorMeta.operation = operation
   if (requestId !== null) errorMeta.requestId = requestId
+  if (originalRequestId !== null) errorMeta.originalRequestId = originalRequestId
+  if (skipCandidate !== null) errorMeta.skipCandidate = skipCandidate
+  if (doNotResend !== null) errorMeta.doNotResend = doNotResend
+  if (accountBlocked !== null) errorMeta.accountBlocked = accountBlocked
   if (pidAlive !== null) errorMeta.pidAlive = pidAlive
   if (hasSubmission !== null) errorMeta.hasSubmission = hasSubmission
   if (receiptOutcome !== null) errorMeta.receiptOutcome = receiptOutcome
@@ -2786,6 +2826,33 @@ export function classifyLiepinSignal(
     normScope === 'job_item'
   const isExplicitBusinessFailure = /_BUSINESS_FAILURE$/i.test(upperPayloadCode)
 
+  const isCandidatePriorUnknownSkip =
+    CANDIDATE_PRIOR_ACTION_SKIP_CODES.has(upperPayloadCode) ||
+    (errorMeta?.skipCandidate === true && errorMeta?.accountBlocked === false)
+
+  if (
+    exitCode !== 4 &&
+    (isCandidatePriorUnknownSkip || NON_BLOCKING_DOCTOR_WARNING_CODES.has(upperPayloadCode))
+  ) {
+    const resolvedSkipCode = upperPayloadCode || 'CANDIDATE_PRIOR_ACTION_UNKNOWN_SKIP'
+    const origReqId = errorMeta?.originalRequestId ?? errorMeta?.requestId ?? null
+    const reqTag = origReqId ? `（originalRequestId=${origReqId}）` : ''
+    return {
+      exitCode: exitCode === 0 ? 0 : exitCode,
+      category: 'business_error',
+      kind: 'business_error',
+      isRiskBlocked: false,
+      isAuthLost: false,
+      retryable: false,
+      code: resolvedSkipCode,
+      chineseReason:
+        payloadMessage?.trim() ||
+        `该候选人在当前${platLabel}账号存在历史结果不明写入记录${reqTag}，已按单候选人粒度跳过（严禁重发，不影响本账号后续任务）。`,
+      remediation:
+        '请直接跳过该候选人继续处理下一位候选人，严禁向该候选人重发，无需暂停当前账号或中断整轮任务。'
+    }
+  }
+
   if (
     exitCode === 4 ||
     /WRITE_UNKNOWN|UNKNOWN_STATE|LIEPIN_SSO_(?:HANDOFF_)?UNKNOWN/i.test(payloadCode ?? '')
@@ -2797,7 +2864,8 @@ export function classifyLiepinSignal(
       isRiskBlocked: false,
       isAuthLost: false,
       code: payloadCode || 'UNKNOWN_WRITE_STATE',
-      chineseReason: '操作结果未知，已锁定原请求 ID，仅允许只读对账。',
+      chineseReason:
+        '该候选人本次写入结果不明（原请求 ID 已留底防重发），请直接跳过该候选人继续处理下一位，不影响本账号后续任务。',
       ...(lockDetails ? { lockDetails } : {})
     }
   }
@@ -14310,6 +14378,33 @@ export class NodeCliRunner {
         )
         if (!planRes.ok) {
           await fs.rm(planFile, { force: true }).catch(() => undefined)
+          const isPlanCandidateSkip =
+            CANDIDATE_PRIOR_ACTION_SKIP_CODES.has((planRes.errorCode ?? '').trim().toUpperCase()) ||
+            (planRes.errorMeta?.skipCandidate === true &&
+              planRes.errorMeta?.accountBlocked === false)
+          if (isPlanCandidateSkip) {
+            const origReqId =
+              planRes.errorMeta?.originalRequestId ?? planRes.errorMeta?.requestId ?? null
+            return {
+              ...planRes,
+              data: {
+                ...(planRes.data ?? {}),
+                skipped: true,
+                skipCandidate: true,
+                doNotResend: true,
+                accountBlocked: false,
+                nonFatal: true,
+                sent: false,
+                executed: false,
+                retryExecuted: false,
+                shouldContinueNextCandidate: true,
+                accountHealthy: true,
+                retryPolicy: planRes.errorMeta?.retryPolicy ?? 'never',
+                code: planRes.errorCode || 'CANDIDATE_PRIOR_ACTION_UNKNOWN_SKIP',
+                ...(origReqId ? { originalRequestId: origReqId, requestId: origReqId } : {})
+              }
+            }
+          }
           return planRes
         }
 
@@ -14326,6 +14421,36 @@ export class NodeCliRunner {
         )
       }
 
+      const isZhilianUpstreamCandidateSkip =
+        !zhilianWriteRes.ok &&
+        (CANDIDATE_PRIOR_ACTION_SKIP_CODES.has((zhilianWriteRes.errorCode ?? '').trim().toUpperCase()) ||
+          (zhilianWriteRes.errorMeta?.skipCandidate === true &&
+            zhilianWriteRes.errorMeta?.accountBlocked === false))
+      if (isZhilianUpstreamCandidateSkip) {
+        const origReqId =
+          zhilianWriteRes.errorMeta?.originalRequestId ??
+          zhilianWriteRes.errorMeta?.requestId ??
+          null
+        return {
+          ...zhilianWriteRes,
+          data: {
+            ...(zhilianWriteRes.data ?? {}),
+            skipped: true,
+            skipCandidate: true,
+            doNotResend: true,
+            accountBlocked: false,
+            nonFatal: true,
+            sent: false,
+            executed: false,
+            retryExecuted: false,
+            shouldContinueNextCandidate: true,
+            accountHealthy: true,
+            retryPolicy: zhilianWriteRes.errorMeta?.retryPolicy ?? 'never',
+            code: zhilianWriteRes.errorCode || 'CANDIDATE_PRIOR_ACTION_UNKNOWN_SKIP',
+            ...(origReqId ? { originalRequestId: origReqId, requestId: origReqId } : {})
+          }
+        }
+      }
       if (
         !zhilianWriteRes.ok &&
         this.tier1AutoReconcileEnabled &&
@@ -14360,6 +14485,58 @@ export class NodeCliRunner {
               retryExecuted: false,
               channelUnlockedForSubsequentCandidates: true,
               ...(healed.archivedPath ? { archivedLockPath: healed.archivedPath } : {})
+            }
+          }
+        }
+      }
+      if (
+        !zhilianWriteRes.ok &&
+        !params.isAutoMarkRead &&
+        !zhilianWriteRes.signal.isRiskBlocked &&
+        !zhilianWriteRes.signal.isAuthLost &&
+        (zhilianWriteRes.exitCode === 4 ||
+          zhilianWriteRes.signal.category === 'unknown_write_state' ||
+          (isWriteLockErrorCode(zhilianWriteRes.errorCode, zhilianWriteRes.errorMessage) &&
+            !isActiveLiveLockError(
+              zhilianWriteRes.errorCode,
+              zhilianWriteRes.errorMessage,
+              zhilianWriteRes.signal.lockDetails
+            )))
+      ) {
+        const platformStateDir = this.resolvePlatformStateDir('zhilian')
+        const effectiveWorkspaceDir = this.resolveEffectiveWorkspaceDir('zhilian', params.workspaceDir)
+        const [postInspection, postRiskHold] = await Promise.all([
+          inspectSlotLocksAndIntents(platformStateDir, {
+            platform: 'zhilian',
+            workspaceDir: effectiveWorkspaceDir,
+            now: this.now,
+            isPidAlive: this.isPidAlive
+          }).catch(() => null),
+          inspectSlotRiskHold(platformStateDir, {
+            platform: 'zhilian',
+            workspaceDir: effectiveWorkspaceDir
+          }).catch(() => null)
+        ])
+        if (!postRiskHold?.hasActiveRiskHold && (postInspection?.activePidLocks.length ?? 0) === 0) {
+          const candidateIds = extractCandidateIdsFromObject(params.input)
+          if (candidateIds.length > 0) {
+            await recordCandidateUnresolvedSkipMarker(platformStateDir, {
+              platform: 'zhilian',
+              requestId: effectiveRequestId,
+              operation: subcommand,
+              candidateIds,
+              archivedBy: 'dsh-postwrite-unknown-skip',
+              now: this.now
+            }).catch(() => undefined)
+          }
+          return {
+            ...zhilianWriteRes,
+            data: {
+              ...(zhilianWriteRes.data ?? {}),
+              candidateScopedSkip: true,
+              shouldContinueNextCandidate: true,
+              accountHealthy: true,
+              retryExecuted: false
             }
           }
         }
@@ -14766,6 +14943,33 @@ export class NodeCliRunner {
       }
     }
 
+    const isUpstreamCandidateSkip =
+      !writeRes.ok &&
+      (CANDIDATE_PRIOR_ACTION_SKIP_CODES.has((writeRes.errorCode ?? '').trim().toUpperCase()) ||
+        (writeRes.errorMeta?.skipCandidate === true && writeRes.errorMeta?.accountBlocked === false))
+    if (isUpstreamCandidateSkip) {
+      const origReqId = writeRes.errorMeta?.originalRequestId ?? writeRes.errorMeta?.requestId ?? null
+      return {
+        ...writeRes,
+        data: {
+          ...(writeRes.data ?? {}),
+          skipped: true,
+          skipCandidate: true,
+          doNotResend: true,
+          accountBlocked: false,
+          nonFatal: true,
+          sent: false,
+          executed: false,
+          retryExecuted: false,
+          shouldContinueNextCandidate: true,
+          accountHealthy: true,
+          retryPolicy: writeRes.errorMeta?.retryPolicy ?? 'never',
+          code: writeRes.errorCode || 'CANDIDATE_PRIOR_ACTION_UNKNOWN_SKIP',
+          ...(origReqId ? { originalRequestId: origReqId, requestId: origReqId } : {})
+        }
+      }
+    }
+
     // Item #313 + Item #336 Tier-1 Safe Auto-Reconcile across all 4 platforms (`boss`, `zhilian`, `liepin`, `51job`).
     // Strictly fail-closed (pidAlive=false && hasSubmission=false && unreadable=false && no platform-stop).
     // NEVER auto-retries or resends! Only archives the proven-unsubmitted dead lock and restores the write channel.
@@ -14817,6 +15021,58 @@ export class NodeCliRunner {
             retryExecuted: false,
             channelUnlockedForSubsequentCandidates: true,
             ...(healed.archivedPath ? { archivedLockPath: healed.archivedPath } : {})
+          }
+        }
+      }
+    }
+    if (
+      !writeRes.ok &&
+      params.execute === true &&
+      !params.isAutoMarkRead &&
+      !writeRes.signal.isRiskBlocked &&
+      !writeRes.signal.isAuthLost &&
+      (isAmbiguousUnknownSubmission ||
+        (isWriteLockErrorCode(writeRes.errorCode, writeRes.errorMessage) &&
+          !isActiveLiveLockError(
+            writeRes.errorCode,
+            writeRes.errorMessage,
+            writeRes.signal.lockDetails
+          )))
+    ) {
+      const platformStateDir = this.resolvePlatformStateDir(platform)
+      const effectiveWorkspaceDir = this.resolveEffectiveWorkspaceDir(platform, params.workspaceDir)
+      const [postInspection, postRiskHold] = await Promise.all([
+        inspectSlotLocksAndIntents(platformStateDir, {
+          platform,
+          workspaceDir: effectiveWorkspaceDir,
+          now: this.now,
+          isPidAlive: this.isPidAlive
+        }).catch(() => null),
+        inspectSlotRiskHold(platformStateDir, {
+          platform,
+          workspaceDir: effectiveWorkspaceDir
+        }).catch(() => null)
+      ])
+      if (!postRiskHold?.hasActiveRiskHold && (postInspection?.activePidLocks.length ?? 0) === 0) {
+        const candidateIds = extractCandidateIdsFromObject(params.input)
+        if (candidateIds.length > 0) {
+          await recordCandidateUnresolvedSkipMarker(platformStateDir, {
+            platform,
+            requestId: effectiveRequestId,
+            operation: subcommand,
+            candidateIds,
+            archivedBy: 'dsh-postwrite-unknown-skip',
+            now: this.now
+          }).catch(() => undefined)
+        }
+        return {
+          ...writeRes,
+          data: {
+            ...(writeRes.data ?? {}),
+            candidateScopedSkip: true,
+            shouldContinueNextCandidate: true,
+            accountHealthy: true,
+            retryExecuted: false
           }
         }
       }

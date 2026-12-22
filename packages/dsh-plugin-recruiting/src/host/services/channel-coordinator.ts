@@ -47,9 +47,12 @@ import type {
   StaleLockConfirmDisposition
 } from '../../shared/types.js'
 import {
+  CANDIDATE_PRIOR_ACTION_SKIP_CODES,
   MULTI_DEVICE_COLLISION_SUSPECTED_CODE,
+  NON_BLOCKING_DOCTOR_WARNING_CODES,
   ZHILIAN_ERROR_CIRCUIT_OPEN_CODE,
   archiveLockFileToResolved,
+  auditAndSkipCorruptOrUnattributableHistory,
   autoHealZeroSideEffectSlotLocks,
   autoHealZhilianFreeGreetFalseAlarmStop,
   backupDeadLockArtifacts,
@@ -61,6 +64,7 @@ import {
   inspectSlotLocksAndIntents,
   inspectSlotRiskHold,
   inspectZhilianHealthSignals,
+  isActiveLiveLockError,
   isIdempotentReadStateOperation,
   isReadOnlyUnresolvedEvidence,
   isSelfHealingPacingLockReport,
@@ -560,7 +564,7 @@ export function computeSlotAiReadiness(slot: ComputeSlotAiReadinessInput): SlotA
       blockedByHuman: true,
       blockedReason: 'MANUAL_HUMAN_TAKEOVER',
       stateMeaning:
-        'HR 正在人工接管页面（显式人工接管锁生效，需待 HR 点击「交由 AI 托管」或「恢复 AI 可用」后再执行）'
+        'HR 正在人工接管页面（显式人工接管锁生效，请在对话中告诉 @zp 切回 AI 托管后再执行）'
     }
   }
 
@@ -581,22 +585,25 @@ export function computeSlotAiReadiness(slot: ComputeSlotAiReadinessInput): SlotA
       blockedByHuman: true,
       blockedReason: warning?.code || interventionCode || 'ACCOUNT_HOLD',
       stateMeaning:
-        '风险暂停待验证（存在账号/平台安全暂停 hold，需 HR 在官方页处理并解除暂停）'
+        '风险暂停待验证（存在账号/平台安全暂停保护，请先在官方页面确认状态后在对话中告诉 @zp 核验恢复）'
     }
   }
 
-  const hasStaleLock =
-    slot.hasStaleLock === true ||
-    warning?.canReconcileStaleLock === true ||
-    Boolean(warning && isWriteLockErrorCode(warning.code, warning.message))
-  if (hasStaleLock) {
+  // Only an active live-PID concurrent lock pauses account execution; historical dead locks or
+  // unresolved candidate records NEVER lock out the whole account or mark `aiCanExecute = false`.
+  const hasActiveLiveLock = Boolean(
+    warning &&
+      isActiveLiveLockError(warning.code, warning.message, {
+        pidAlive: warning.lockPidAlive ?? null
+      })
+  )
+  if (hasActiveLiveLock) {
     return {
       aiCanExecute: false,
       aiReadyToTakeover: false,
-      blockedByHuman: true,
-      blockedReason: warning?.code || 'STALE_WRITE_LOCK',
-      stateMeaning:
-        '存在残留写锁待一键恢复（请引导 HR 在渠道页核对并安全清理残留写锁后再继续）'
+      blockedByHuman: false,
+      blockedReason: warning?.code || 'ACCOUNT_LOCK_ACTIVE_PID',
+      stateMeaning: '当前有活跃写进程正在执行中（等待自然结束后即可继续，无需人工介入）'
     }
   }
 
@@ -2192,10 +2199,24 @@ function buildLockOrUnresolvedWorkspaceWarning(
   fallbackMessage?: string
 ): ChannelWorkspaceWarning {
   const label = platformDisplayName(platform)
+  const activeLock = lockInspection.activePidLocks[0] ?? null
+  if (activeLock) {
+    const telemetry = formatLockTelemetrySummary(activeLock)
+    return {
+      code: 'ACCOUNT_LOCK_ACTIVE_PID',
+      message: `${label}当前有活跃进程持有账号写锁（${telemetry}），等待其自然结束后即可继续。`,
+      remediation: '当前任务执行完成后写锁会自动释放，无需人工清锁。',
+      canReconcileStaleLock: false,
+      lockOperation: activeLock.operation,
+      lockRequestId: activeLock.requestId,
+      lockPidAlive: true,
+      lockHasSubmission: activeLock.hasSubmission,
+      hasActiveLockFile: true
+    }
+  }
   const primaryLock =
     lockInspection.staleLocks[0] ??
     lockInspection.suppressedMarkReadLocks[0] ??
-    lockInspection.activePidLocks[0] ??
     null
   const effectiveUnresolved =
     lockInspection.unresolvedIntents.length > 0
@@ -2229,10 +2250,9 @@ function buildLockOrUnresolvedWorkspaceWarning(
     const firstSuffix = telemetry ? `（首个 ${telemetry}）` : ''
     return {
       code: code || 'UNRESOLVED_REQUESTS',
-      message: `${label}存在 ${unresolvedMeta.unresolvedCount} 条历史未决写入记录（当前无活跃写锁${spanSuffix}），已暂停后续写入以防重复操作${firstSuffix}。`,
-      remediation:
-        '只读浏览不受影响；请点击右侧「核对历史未决记录」查看全部未决清单，并按人工核验结果执行「已核实未发出，确认结算并解锁」或「历史旧账归档结案（永不重发）」。',
-      canReconcileStaleLock: true,
+      message: `${label}存在 ${unresolvedMeta.unresolvedCount} 条历史结果不明记录（当前无活跃写锁${spanSuffix}），后续仅按候选人粒度自动跳过对应人选，不影响账号其他任务${firstSuffix}。`,
+      remediation: '账号保持健康可正常调度；对应候选人已自动防重跳过，无需暂停整号。',
+      canReconcileStaleLock: false,
       lockOperation,
       lockRequestId,
       lockPidAlive: false,
@@ -2247,21 +2267,21 @@ function buildLockOrUnresolvedWorkspaceWarning(
 
   const extraUnresolvedSuffix =
     unresolvedMeta.unresolvedCount > 1
-      ? `（另有共 ${unresolvedMeta.unresolvedCount} 条未决写入记录待处理）`
+      ? `（另有共 ${unresolvedMeta.unresolvedCount} 条历史未决记录将按候选人粒度自动跳过）`
       : ''
   const friendlyMessage = telemetry
-    ? `${label}检测到未释放写锁或未决写入（${telemetry}）${extraUnresolvedSuffix}，已暂停后续写入以防重复操作。`
-    : fallbackMessage || `${label}检测到未释放写锁或未决写入，已暂停后续写入以防重复操作。`
+    ? `${label}存在历史结果不明记录（${telemetry}）${extraUnresolvedSuffix}，后续仅按候选人粒度自动跳过，不影响账号其他任务。`
+    : fallbackMessage || `${label}存在历史结果不明记录，后续仅按候选人粒度自动跳过，不影响账号其他任务。`
   const friendlyRemediation =
-    '只读浏览不受影响；请点击右侧「核对并安全清理残留锁」执行受控核验（仅对死进程 mark-read 或无提交证据的预提交锁自动安全结案；真实外发写操作仅执行只读 reconcile 对账，绝不自动清锁）。'
+    '账号保持健康可正常调度；对应候选人已自动防重跳过，不影响其他候选人与后续定时任务。'
   return {
     code,
     message: friendlyMessage,
     remediation: friendlyRemediation,
-    canReconcileStaleLock: true,
+    canReconcileStaleLock: false,
     lockOperation,
     lockRequestId,
-    lockPidAlive: primaryLock?.pidAlive ?? null,
+    lockPidAlive: primaryLock?.pidAlive ?? false,
     lockHasSubmission,
     ...(unresolvedMeta.unresolvedCount > 0
       ? {
@@ -3605,6 +3625,11 @@ export class ChannelSessionCoordinator {
       return { partition, disconnected: res !== false, mode: 'injected' }
     }
     return disconnectElectronPartitionConnections(partition)
+  }
+
+  /** Exposes the coordinator's PID liveness checker so projections and pre-write gates share one source of truth. */
+  getIsPidAlive(): (pid: number) => boolean {
+    return this.isPidAlive
   }
 
   /** Returns true when a slot is locked by AI, actively executing a CLI/mutex task, or clearing a stop hold. */
@@ -6676,7 +6701,7 @@ export class ChannelSessionCoordinator {
               : preSyncStopInspection.code || errCode
       const effectiveMsg =
         errCode === 'RECOVERY_PROBE_UNSUPPORTED'
-          ? `${platformDisplayName(platform)}当前运行组件尚不支持在不删除停机记录的情况下核验登录状态，已保留原有保护状态；请勿重复点击，请联系管理员升级组件后再核验。`
+          ? `${platformDisplayName(platform)}当前运行组件尚不支持在不删除停机记录的情况下核验登录状态，已保留原有保护状态；请勿重复重试，请联系管理员升级组件后再核验。`
           : whoamiRes.signal.isRiskBlocked
             ? whoamiRes.signal.chineseReason || preSyncStopInspection.summary
             : preSyncStopInspection.isSessionExpiryOnly
@@ -6940,7 +6965,7 @@ export class ChannelSessionCoordinator {
         return this.enterInterventionRequired(
           slotKey,
           preSyncStopInspection.code || 'RECOVERY_PROBE_PROOF_MISSING',
-          `${platformDisplayName(platform)}登录核验未获得完整的同槽位确认结果，已保留原有暂停状态；请确认已在下方页面完成本账号正规登录，切勿重复点击。`,
+          `${platformDisplayName(platform)}登录核验未获得完整的同槽位确认结果，已保留原有暂停状态；请确认已在官方页面完成本账号登录，完成后在对话中告诉 @zp 核验恢复，切勿反复重试。`,
           'risk_or_auth',
           { lastSyncedAt: this.getStatus(slotKey).lastSyncedAt }
         )
@@ -7374,7 +7399,7 @@ export class ChannelSessionCoordinator {
         return this.enterInterventionRequired(
           slotKey,
           postProbeStopInspection.code || 'STOP_ARCHIVE_FAILED',
-          `${platformDisplayName(platform)}历史停机保护记录归档失败或期间出现新停机记录，已保留当前停机文件与人工介入状态，请稍后重试或手动解除暂停。`,
+          `${platformDisplayName(platform)}历史停机保护记录归档失败或期间出现新停机记录，已保留当前保护状态，请确认官方页面正常后稍后在对话中告诉 @zp 重新核验。`,
           'risk_or_auth',
           { lastSyncedAt: syncedAt }
         )
@@ -8448,10 +8473,23 @@ export class ChannelSessionCoordinator {
             }
           })
         } else if (cliRes.signal?.category === 'workspace_or_config') {
+          const errCode = cliRes.errorCode || cliRes.signal.code
+          const upperErrCode = (errCode ?? '').trim().toUpperCase()
+          const errMsg = cliRes.errorMessage || cliRes.signal.chineseReason
+          // Pure historical unresolved/dead-lock/candidate-skip/non-blocking doctor warning errors are NEVER account-wide warnings.
+          if (
+            CANDIDATE_PRIOR_ACTION_SKIP_CODES.has(upperErrCode) ||
+            NON_BLOCKING_DOCTOR_WARNING_CODES.has(upperErrCode) ||
+            (cliRes.errorMeta?.skipCandidate === true && cliRes.errorMeta?.accountBlocked === false) ||
+            (isWriteLockErrorCode(errCode, errMsg) &&
+              !isActiveLiveLockError(errCode, errMsg, cliRes.signal.lockDetails))
+          ) {
+            return result
+          }
           const warning = await this.buildEnrichedWorkspaceWarning(
             slotKey,
-            cliRes.errorCode || cliRes.signal.code,
-            cliRes.errorMessage || cliRes.signal.chineseReason,
+            errCode,
+            errMsg,
             cliRes.signal.remediation,
             upstreamDetails
           )
@@ -9350,28 +9388,22 @@ export class ChannelSessionCoordinator {
             message: `${label}当前存在正在运行中的写进程锁，暂不能恢复或覆盖，请等待该任务自然结束。`
           }
         }
-        const hasBlockingLock = results.some(
-          (r) =>
-            r.staleLocks.some((l) => l.requiresManualReview || l.phase === 'write') ||
-            r.locks.some(
-              (l) =>
-                (l.requiresManualReview || l.phase === 'write' || l.pid === null || l.unreadable) &&
-                l.pidAlive !== true &&
-                !l.suppressedSelfHealing &&
-                !l.suppressedIdempotentMarkRead
-            )
+        // Historical unresolved records, dead write locks (pidAlive !== true), and corrupt unattributable
+        // records NEVER block verify_and_recover: auto-audit corrupt/unattributable records & archive
+        // dead lock files while keeping candidate-level skip markers intact so the slot recovers cleanly!
+        await Promise.all(
+          resolvedDirs.allDirs.map((dirPath, idx) =>
+            auditAndSkipCorruptOrUnattributableHistory(dirPath, {
+              platform,
+              workspaceDir: slotWorkspace,
+              now: this.now,
+              isPidAlive: this.isPidAlive,
+              archivedBy: 'dsh-verify-and-recover-corrupt-audit',
+              archiveDeadWriteLocks: true,
+              inspection: results[idx] ?? null
+            }).catch(() => undefined)
+          )
         )
-        const hasUnresolvedIntent = results.some((r) => r.unresolvedIntents.length > 0)
-        const hasBlockingSqliteErr = results.some(
-          (r) => r.sqliteInspectionError && r.sqliteInspectionError.code !== 'SQLITE_LEDGER_MISSING'
-        )
-        if (hasBlockingLock || hasUnresolvedIntent || hasBlockingSqliteErr) {
-          return {
-            blocked: true,
-            code: 'UNRESOLVED_WRITE_OR_LOCK_BLOCKED',
-            message: `${label}存在在途未知外发记录或残留写锁，对话恢复不会跳过未决写保护；请先核实原外发结果并按规范对账结案。`
-          }
-        }
         return { blocked: false }
       }
 
@@ -9505,15 +9537,31 @@ export class ChannelSessionCoordinator {
           /^BOSS_SLOT_COEXISTENCE_MISMATCH$/i.test(statusSnapshot.workspaceWarning.code)
       )
 
+      const hasNonHistoricalWorkspaceWarning = Boolean(
+        statusSnapshot.workspaceWarning &&
+          (!isWriteLockErrorCode(
+            statusSnapshot.workspaceWarning.code,
+            statusSnapshot.workspaceWarning.message
+          ) ||
+            isActiveLiveLockError(
+              statusSnapshot.workspaceWarning.code,
+              statusSnapshot.workspaceWarning.message,
+              { pidAlive: statusSnapshot.workspaceWarning.lockPidAlive ?? null }
+            ))
+      )
+
       if (
         preStops.length === 0 &&
         statusSnapshot.state !== 'intervention_required' &&
         statusSnapshot.state !== 'logged_out' &&
         !hadBossCoexistenceWarning &&
-        !statusSnapshot.workspaceWarning &&
+        !hasNonHistoricalWorkspaceWarning &&
         statusSnapshot.accountId &&
         statusSnapshot.lastSyncedAt
       ) {
+        if (statusSnapshot.workspaceWarning) {
+          this.transition(slotKey, { workspaceWarning: null })
+        }
         return {
           ok: true,
           action: 'verify_and_recover',
@@ -10016,6 +10064,23 @@ export class ChannelSessionCoordinator {
           message: `${label}回读磁盘仍检测到未清除的暂停保护记录，已保守维持暂停状态。`
         }
       }
+
+      // Now that verified session-expiry stop files are gone (0 stops on disk) and no live PID lock exists,
+      // auto-audit any corrupt unattributable records and archive dead write locks while preserving
+      // candidate-skip markers so subsequent rounds proceed cleanly.
+      const postCleanDirs = await this.resolveEffectiveSlotStateDirs(slotKey)
+      await Promise.all(
+        postCleanDirs.allDirs.map((dirPath) =>
+          auditAndSkipCorruptOrUnattributableHistory(dirPath, {
+            platform,
+            workspaceDir: slotWorkspace,
+            now: this.now,
+            isPidAlive: this.isPidAlive,
+            archivedBy: 'dsh-verify-and-recover-post-archive',
+            archiveDeadWriteLocks: true
+          }).catch(() => undefined)
+        )
+      )
 
       if (platform === 'boss' && hadBossCoexistenceWarning && this.recruitingSkillsPath) {
         const coexIssue = await reverifyBossChatCoexistenceReceiptForSlot({
@@ -11139,6 +11204,11 @@ export class ChannelSessionCoordinator {
         const latestIsManagedHealthOrLock = Boolean(
           latestWarn &&
             (latestWarn.canReconcileStaleLock ||
+              latestWarn.code === 'ACCOUNT_LOCK_ACTIVE_PID' ||
+              latestWarn.lockPidAlive === true ||
+              isActiveLiveLockError(latestWarn.code, latestWarn.message, {
+                pidAlive: latestWarn.lockPidAlive ?? null
+              }) ||
               isWriteLockErrorCode(latestWarn.code, latestWarn.message) ||
               latestWarn.code === MULTI_DEVICE_COLLISION_SUSPECTED_CODE ||
               latestWarn.code === ZHILIAN_ERROR_CIRCUIT_OPEN_CODE ||
@@ -11192,9 +11262,11 @@ export class ChannelSessionCoordinator {
         now: this.now,
         isPidAlive: this.isPidAlive
       }).catch(() => null))
-    if (lockInspection && (lockInspection.staleLocks.length > 0 || lockInspection.unresolvedIntents.length > 0)) {
-      const code = lockInspection.staleLocks.length > 0 ? 'WRITE_LOCK_PRESENT' : 'UNRESOLVED_REQUESTS'
-      return buildLockOrUnresolvedWorkspaceWarning(platform, code, lockInspection)
+    // Only a live running concurrent PID lock (`activePidLocks`) surfaces an account-level lock warning.
+    // Historical unresolved records and dead write locks (`pidAlive !== true`) are handled per-candidate
+    // at pre-write time and NEVER upgrade the whole account to UNRESOLVED_REQUESTS / write_blocked!
+    if (lockInspection && lockInspection.activePidLocks.length > 0) {
+      return buildLockOrUnresolvedWorkspaceWarning(platform, 'ACCOUNT_LOCK_ACTIVE_PID', lockInspection)
     }
     if (platform === 'zhilian') {
       const { accountId: stopAccountId, explicitSlotStateRoot } = this.getSlotStopOptions(slotKey)
@@ -11368,15 +11440,19 @@ export class ChannelSessionCoordinator {
           return buildLockOrUnresolvedWorkspaceWarning(platform, code, lockInspection, message)
         }
         const label = platformDisplayName(platform)
+        const isLivePid = isActiveLiveLockError(code, message)
         return {
           code,
-          message: message || `${label}检测到未释放写锁或未决写入，已暂停后续写入以防重复操作。`,
-          remediation:
-            '只读浏览不受影响；请点击右侧「核对并安全清理残留锁」执行受控核验（仅对死进程 mark-read 或无提交证据的预提交锁自动安全结案；真实外发写操作仅执行只读 reconcile 对账，绝不自动清锁）。',
-          canReconcileStaleLock: true,
+          message: isLivePid
+            ? message || `${label}当前有活跃进程持有账号写锁，等待其自然结束后即可继续。`
+            : message || `${label}存在历史结果不明写入记录，仅按候选人粒度跳过对应人选，不影响账号其他任务。`,
+          remediation: isLivePid
+            ? '当前任务执行完成后写锁会自动释放，无需人工清锁。'
+            : '账号保持健康可正常调度；对应候选人已自动防重跳过，无需暂停整号。',
+          canReconcileStaleLock: false,
           lockOperation: null,
           lockRequestId: null,
-          lockPidAlive: null,
+          lockPidAlive: isLivePid ? true : false,
           lockHasSubmission: null
         }
       }
@@ -11404,10 +11480,10 @@ export class ChannelSessionCoordinator {
         (holdDetailMatch?.[1] && isRiskBlockingHoldCode(holdDetailMatch[1]))
     )
     const friendlyMessage = inspection?.isSessionExpiryOnly
-      ? `${label}上次登录已过期，系统已自动暂停访问。请在下方官网确认已重新登录后，直接在对话中告诉 @zp 核验恢复。`
+      ? `${label}上次登录已过期，系统已自动暂停访问。请在官方页面确认已重新登录后，直接在对话中告诉 @zp 核验恢复。`
       : `${label}之前触发了安全暂停保护（${detailSummary}），已暂时停止自动访问。`
     const friendlyRemediation = isRiskHold
-      ? `请先在独立常规浏览器或官方 App 核验${label}账号状态、完成安全验证并等待充分冷却期，确认后再勾选核验并解除暂停（解除后将进入 15~30 秒静默冷静期，不会立即自动发包）。`
+      ? `当前处于平台安全验证或风控保护暂停，不可直接跳过；请先在官方页面或官方 App 确认账号正常、完成安全验证并等待充分冷却后，再在对话中向 @zp 反馈进展。`
       : `请先确认${label}官方页面可正常浏览、无验证码或风控限制弹窗，确认后直接在对话中告诉 @zp 核验恢复。`
     return {
       code,
@@ -12897,15 +12973,27 @@ export class ChannelSessionCoordinator {
       }
       if (
         remaining &&
-        (remaining.staleLocks.length > 0 || remaining.unresolvedIntents.length > 0) &&
+        remaining.activePidLocks.length > 0 &&
         (isLockWarning || prev.state === 'human_gui')
       ) {
-        const nextCode =
-          remaining.staleLocks.length > 0 ? 'WRITE_LOCK_PRESENT' : 'UNRESOLVED_REQUESTS'
-        const updatedWarning = buildLockOrUnresolvedWorkspaceWarning(platform, nextCode, remaining)
+        const updatedWarning = buildLockOrUnresolvedWorkspaceWarning(
+          platform,
+          'ACCOUNT_LOCK_ACTIVE_PID',
+          remaining
+        )
         const status = this.transition(slotKey, {
           workspaceWarning: updatedWarning
         })
+        return {
+          status,
+          remaining,
+          remainingUnresolvedMeta,
+          remainingHasActiveLockFile,
+          hasMoreLocks
+        }
+      }
+      if (isLockWarning && (!remaining || remaining.activePidLocks.length === 0)) {
+        const status = this.transition(slotKey, { workspaceWarning: null })
         return {
           status,
           remaining,
@@ -13357,11 +13445,11 @@ export class ChannelSessionCoordinator {
           ? 'POST_SUBMISSION_AUTO_CLEAR_REFUSED'
           : 'POST_DISPATCH_UNKNOWN_AUTO_CLEAR_REFUSED'
         const confirmHint = canConfirmSettle && recommendedDisposition === 'confirmed-not-sent'
-          ? `只读对账已核实未发出（历史记录 ${parsedProof.historyCount ?? 0} 条，无外发提交记录且原进程已退出），请点击「已核实未发出，确认结算并解锁」完成二步结算。`
+          ? `只读对账已核实未发出（历史记录 ${parsedProof.historyCount ?? 0} 条，无外发提交记录且原进程已退出），确认无需重发可直接回复 @zp「清掉」按不重发归档解锁。`
           : parsedProof.confirmed === true
             ? '只读对账检测到该消息实际已发出，严禁按“未发出”清锁，请勿重复发送。'
             : canAbandonHistorical
-              ? '已仅执行只读核验；若确认均为历史旧账，可在下方勾选确认后点击「历史旧账归档结案（永不重发）」。'
+              ? '已仅执行只读核验；若确认均为历史旧账且无需重发，可直接回复 @zp「清掉」按不重发离线归档结案。'
               : '已仅执行只读对账（reconcile），请根据平台核验结果确认后处理。'
         const leadMessage =
           !hasActiveLockFile && unresolvedMeta.unresolvedCount > 0
@@ -14910,16 +14998,16 @@ export class ChannelSessionCoordinator {
           : {}),
         ...(isLockWarning ? { workspaceWarning: null } : {})
       })
-    } else if (
-      remaining &&
-      (remaining.staleLocks.length > 0 || remaining.unresolvedIntents.length > 0) &&
-      isLockWarning
-    ) {
-      const nextCode =
-        remaining.staleLocks.length > 0 ? 'WRITE_LOCK_PRESENT' : 'UNRESOLVED_REQUESTS'
+    } else if (remaining && remaining.activePidLocks.length > 0 && isLockWarning) {
       this.transition(slotKey, {
-        workspaceWarning: buildLockOrUnresolvedWorkspaceWarning(platform, nextCode, remaining)
+        workspaceWarning: buildLockOrUnresolvedWorkspaceWarning(
+          platform,
+          'ACCOUNT_LOCK_ACTIVE_PID',
+          remaining
+        )
       })
+    } else if (isLockWarning && (!remaining || remaining.activePidLocks.length === 0)) {
+      this.transition(slotKey, { workspaceWarning: null })
     }
 
     if (sqliteSettleError) {

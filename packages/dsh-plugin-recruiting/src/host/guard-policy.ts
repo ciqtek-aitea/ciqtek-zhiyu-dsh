@@ -2577,9 +2577,9 @@ export async function evaluatePreExecuteGuard(
       return {
         allowed: false,
         code: 'CHANNEL_HUMAN_TAKEOVER_ACTIVE',
-        reason: `HR 正在人工接管${accountDisplay}浏览器，请待 HR 点击「交由 AI 托管」或「恢复 AI 可用」后再试。`,
+        reason: `HR 正在人工接管${accountDisplay}浏览器，请待 HR 在对话中告诉 @zp 切回 AI 托管后再试。`,
         remediation:
-          '请在「招聘渠道」顶栏点击「交由 AI 托管」或「恢复 AI 可用」释放人工接管态后重试。',
+          '人工操作完成后，请在对话中告诉 @zp 切回 AI 托管（释放人工接管态）后重试。',
         acquiredLock: false,
         platform: targetPlatform,
         accountId: targetAccountId,

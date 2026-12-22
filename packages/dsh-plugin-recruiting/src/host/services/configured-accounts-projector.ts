@@ -28,6 +28,7 @@ import type { ConfigStore } from './config-store.js'
 import {
   formatLockTelemetrySummary,
   inspectSlotLocksAndIntents,
+  isActiveLiveLockError,
   isWriteLockErrorCode,
   mergeSlotLockInspections,
   type SlotLockInspectionResult
@@ -46,6 +47,7 @@ export interface DoctorReadOnlyLockEntry {
 export interface DoctorReadOnlySnapshot {
   readonly ready?: boolean
   readonly locks?: readonly DoctorReadOnlyLockEntry[]
+  readonly warnings?: readonly { code?: string | null; message?: string | null; accountBlocked?: boolean | null }[]
   readonly unresolvedRequests?: readonly { requestId?: string | null; action?: string | null; status?: string | null }[]
 }
 
@@ -93,6 +95,8 @@ export async function buildConfiguredAccountsSnapshot(deps: {
         const slotWorkspace = deps.coordinator?.getSlotWorkspaceDir?.(slotKey) ?? slot.workspaceDir
         const doctor = deps.doctorSnapshots?.[slotKey]
 
+        const effectiveIsPidAlive = deps.isPidAlive ?? deps.coordinator?.getIsPidAlive?.()
+
         const inspectEffectiveDirs = async (): Promise<SlotLockInspectionResult | null> => {
           if (resolvedDirs.allDirs.length === 0) return null
           const results = await Promise.all(
@@ -100,7 +104,7 @@ export async function buildConfiguredAccountsSnapshot(deps: {
               inspectSlotLocksAndIntents(dirPath, {
                 platform,
                 workspaceDir: slotWorkspace,
-                isPidAlive: deps.isPidAlive,
+                isPidAlive: effectiveIsPidAlive,
                 now: deps.now
               })
             )
@@ -205,46 +209,24 @@ export async function buildConfiguredAccountsSnapshot(deps: {
             ? (interventionCode ?? warningCode ?? 'INTERVENTION_REQUIRED')
             : null
 
-        // 3. Write block aggregation (disk locks/intents + PID-less write locks + SQLite/WAL/corrupt errors + doctor + live warning)
-        const staleLock =
-          lockInspection?.staleLocks[0] ??
-          lockInspection?.locks.find(
-            (l) =>
-              (l.requiresManualReview || l.phase === 'write' || l.pid === null || l.unreadable) &&
-              l.pidAlive !== true &&
-              !l.suppressedSelfHealing &&
-              !l.suppressedIdempotentMarkRead
-          ) ??
-          null
-        const unresolvedIntent = lockInspection?.unresolvedIntents[0] ?? null
+        // 3. Write block aggregation (Owner core product principle: ONLY block account scheduling on
+        //    real platform ban/risk/captcha/stop, logged-out/auth loss, BOSS coexistence mismatch, or
+        //    live concurrent process lock (`pidAlive === true`). Pure historical unresolved records,
+        //    dead write locks (`pidAlive !== true`, even with `hasSubmission=true`), doctor.unresolvedRequests,
+        //    and corrupt historical intent/ledger records NEVER mark the account `write_blocked` or
+        //    `schedulable=false` — they are handled per-candidate at pre-write time or auto-audited & skipped!)
         const activeLock = lockInspection?.activePidLocks[0] ?? null
-        const sqliteReadError =
-          lockInspection?.sqliteInspectionError ??
-          (platformStopReadError
-            ? {
-                code: 'SQLITE_READ_ERROR' as const,
-                path: slotDir ?? '',
-                message: `读取平台停机保护文件失败（${platformStopReadError}），保守阻断调度。`
-              }
-            : null)
-        const hardSqliteReadError =
-          sqliteReadError && sqliteReadError.code !== 'SQLITE_LEDGER_MISSING'
-            ? sqliteReadError
-            : null
-        const missingLedgerError =
-          sqliteReadError && sqliteReadError.code === 'SQLITE_LEDGER_MISSING'
-            ? sqliteReadError
-            : null
-
-        const doctorManualLock =
-          doctor?.locks?.find(
-            (l) => l.requiresManualReview === true || (l.phase === 'write' && l.alive !== true)
-          ) ?? null
         const doctorActiveLock =
           doctor?.locks?.find((l) => l.alive === true && l.phase === 'write') ??
           doctor?.locks?.find((l) => l.alive === true) ??
           null
-        const doctorUnresolved = doctor?.unresolvedRequests?.[0] ?? null
+        const isLiveActivePidWarning =
+          isActiveLiveLockError(interventionCode, liveStatus?.interventionReason, {
+            pidAlive: liveStatus?.workspaceWarning?.lockPidAlive ?? null
+          }) ||
+          isActiveLiveLockError(warningCode, liveStatus?.workspaceWarning?.message, {
+            pidAlive: liveStatus?.workspaceWarning?.lockPidAlive ?? null
+          })
 
         let writeBlocked = false
         let writeBlockKind: ConfiguredAccountWriteBlockKind = 'none'
@@ -262,52 +244,24 @@ export async function buildConfiguredAccountsSnapshot(deps: {
             liveStatus?.workspaceWarning?.message ??
             '账号存在平台安全暂停/风控验证，需人工确认解除。'
           requiresManualReview = true
-        } else if (staleLock || doctorManualLock) {
-          writeBlocked = true
-          writeBlockKind = 'stale_lock'
-          const missingReqWriteFence = Boolean(
-            (staleLock && staleLock.phase === 'write' && !staleLock.requestId) ||
-              (doctorManualLock && !doctorManualLock.requestId)
-          )
-          writeBlockCode = 'ACCOUNT_LOCK_UNRESOLVED'
-          writeBlockReason = staleLock
-            ? missingReqWriteFence
-              ? `存在写阶段遗留账号锁（缺少请求号，需人工核对写入结果，严禁自动清锁或重发；${formatLockTelemetrySummary(staleLock)}）`
-              : `存在未释放写锁（${formatLockTelemetrySummary(staleLock)}），需人工核对写入结果后处理。`
-            : missingReqWriteFence
-              ? 'doctor 检测到写阶段残留账号锁且缺少请求号（原进程已退出），须人工核对写入结果，禁止自动清锁或重发。'
-              : `doctor 检测到未释放写锁（requestId=${doctorManualLock?.requestId ?? '未知'}），须人工核对后处理。`
-          requiresManualReview = true
-        } else if (hardSqliteReadError) {
+        } else if (platformStopReadError) {
           writeBlocked = true
           writeBlockKind = 'unknown_read_error'
-          writeBlockCode = hardSqliteReadError.code
-          writeBlockReason = hardSqliteReadError.message
+          writeBlockCode = 'SQLITE_READ_ERROR'
+          writeBlockReason = `读取平台停机保护文件失败（${platformStopReadError}），保守阻断调度。`
           requiresManualReview = true
-        } else if (unresolvedIntent || doctorUnresolved) {
-          writeBlocked = true
-          writeBlockKind = 'unresolved_intent'
-          const reqId = unresolvedIntent?.requestId ?? doctorUnresolved?.requestId ?? null
-          const op = unresolvedIntent?.operation ?? doctorUnresolved?.action ?? '未知写操作'
-          writeBlockCode = 'UNRESOLVED_REQUEST_INTENT'
-          writeBlockReason = reqId
-            ? `存在未决外部写入（${op}，requestId=${reqId}），写入结果未知前禁止新写入或自动重发。`
-            : `存在未决外部写入（${op}，缺少请求号），须人工核对结果后处理。`
-          requiresManualReview = true
-        } else if (activeLock || doctorActiveLock) {
+        } else if (activeLock || doctorActiveLock || isLiveActivePidWarning) {
           writeBlocked = true
           writeBlockKind = 'active_lock'
           writeBlockCode = 'ACCOUNT_LOCKED'
           writeBlockReason = activeLock
             ? `当前有活跃进程持有账号写锁（${formatLockTelemetrySummary(activeLock)}），等待其自然结束。`
-            : 'doctor 检测到活跃进程持有账号锁，暂不可并发调度。'
+            : doctorActiveLock
+              ? 'doctor 检测到活跃进程持有账号锁，暂不可并发调度。'
+              : (liveStatus?.interventionReason ??
+                liveStatus?.workspaceWarning?.message ??
+                '当前有活跃进程持有账号写锁，暂不可并发调度。')
           requiresManualReview = false
-        } else if (missingLedgerError) {
-          writeBlocked = true
-          writeBlockKind = 'unknown_read_error'
-          writeBlockCode = missingLedgerError.code
-          writeBlockReason = missingLedgerError.message
-          requiresManualReview = true
         } else if (warningCode === 'BOSS_SLOT_COEXISTENCE_MISMATCH') {
           writeBlocked = true
           writeBlockKind = 'unresolved_intent'
@@ -315,21 +269,6 @@ export async function buildConfiguredAccountsSnapshot(deps: {
           writeBlockReason =
             liveStatus?.workspaceWarning?.message ??
             'BOSS 共存凭证与当前槽位或账号不匹配，已阻断调度与外发，请完成单槽共存复验。'
-          requiresManualReview = true
-        } else if (isLiveWriteLockCode) {
-          writeBlocked = true
-          writeBlockKind = 'stale_lock'
-          writeBlockCode = interventionCode ?? warningCode ?? 'ACCOUNT_LOCK_UNRESOLVED'
-          writeBlockReason =
-            liveStatus?.interventionReason ??
-            liveStatus?.workspaceWarning?.message ??
-            '账号存在写入阻塞，暂不可调度。'
-          requiresManualReview = true
-        } else if (doctor?.ready === false) {
-          writeBlocked = true
-          writeBlockKind = 'unresolved_intent'
-          writeBlockCode = 'DOCTOR_NOT_READY'
-          writeBlockReason = 'doctor 报告当前账号槽位未就绪，暂不可调度。'
           requiresManualReview = true
         }
 

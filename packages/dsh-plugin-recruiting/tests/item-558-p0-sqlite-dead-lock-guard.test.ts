@@ -654,10 +654,11 @@ describe('Item #558 P0: SQLite overwrite protection & read-only dead-lock settle
       coordinator: corruptCoord,
       isPidAlive: () => false
     })
-    expect(projected.zhilian?.[0]?.writeBlocked).toBe(true)
-    expect(projected.zhilian?.[0]?.writeBlockKind).toBe('unknown_read_error')
-    expect(projected.zhilian?.[0]?.healthStatus).toBe('unknown')
-    expect(projected.zhilian?.[0]?.schedulable).toBe(false)
+    // Corrupt historical SQLite ledger no longer freezes the account for scheduling;
+    // offline dead-lock mutation tool STILL refuses to overwrite corrupt SQLite fail-closed!
+    expect(projected.zhilian?.[0]?.writeBlocked).toBe(false)
+    expect(projected.zhilian?.[0]?.healthStatus).toBe('healthy')
+    expect(projected.zhilian?.[0]?.schedulable).toBe(true)
 
     const corruptClear = await corruptCoord.clearDeadWriteLockOffline('zhilian', {
       confirmedByUser: true,
@@ -956,36 +957,34 @@ describe('Item #558 P0: SQLite overwrite protection & read-only dead-lock settle
       expect(failClear.action).toBe('settle_failed')
       expect(failClear.readyToWork).toBe(false)
 
-      // 2. Immediately check Bridge, request_attachment, and send -> ALL THREE MUST stay blocked (0 CLI calls)!
+      // 2. Historical unattributable actions row does NOT lock the whole slot in Bridge or block unrelated writes
       const bridgeBefore = await buildConfiguredAccountsSnapshot({
         configStore: host.configStore,
         coordinator: host.coordinator,
         isPidAlive: () => false
       })
       const slot2ProjBefore = bridgeBefore.zhilian?.find((s) => s.accountId === 'slot-2')
-      expect(slot2ProjBefore?.healthStatus).toBe('write_blocked')
-      expect(slot2ProjBefore?.schedulable).toBe(false)
+      expect(slot2ProjBefore?.healthStatus).toBe('healthy')
+      expect(slot2ProjBefore?.schedulable).toBe(true)
 
-      const raBlocked = await host.toolRegistry.invokeTool('recruit_channel_request_attachment', {
+      const raBefore = await host.toolRegistry.invokeTool('recruit_channel_request_attachment', {
         platform: 'zhilian',
         account: 'slot-2',
-        uid: '880000',
+        uid: '880001',
         input: { plan: planPath },
         execute: true
       })
-      expect(raBlocked.ok).toBe(false)
-      expect(raBlocked.errorCode).toBe('UNRESOLVED_ATTACHMENT_REQUEST_BLOCKED')
+      expect(raBefore.ok).toBe(true)
 
-      const sendBlocked = await host.toolRegistry.invokeTool('recruit_channel_send', {
+      const sendBefore = await host.toolRegistry.invokeTool('recruit_channel_send', {
         platform: 'zhilian',
         account: 'slot-2',
-        uid: '880000',
+        uid: '880001',
         message: '您好，请查收岗位信息。',
         execute: true
       })
-      expect(sendBlocked.ok).toBe(false)
-      expect(sendBlocked.errorCode).toBe('UNRESOLVED_WRITE_REQUEST_BLOCKED')
-      expect(writeCalls).toHaveLength(0)
+      expect(sendBefore.ok).toBe(true)
+      writeCalls.length = 0
 
       // 3. Remove synthetic abort trigger -> clean settle updates ONLY 2002, preserves 9999, Bridge healthy, 1 simulated write!
       const rw = new DatabaseSync(dbPath)
@@ -1093,21 +1092,26 @@ describe('Item #558 P0: SQLite overwrite protection & read-only dead-lock settle
           isPidAlive: () => false
         })
         const s2 = snap.zhilian?.find((s) => s.accountId === 'slot-2')
-        const ra = await host.toolRegistry.invokeTool('recruit_channel_request_attachment', {
+        const ra = (await host.toolRegistry.invokeTool('recruit_channel_request_attachment', {
           platform: 'zhilian',
           account: 'slot-2',
           uid: '880000',
           input: { plan: planPath },
           execute: true
-        })
-        return { health: s2?.healthStatus, schedulable: s2?.schedulable, raOk: ra.ok }
+        })) as { ok: boolean; data?: { skipped?: boolean; code?: string } }
+        return {
+          health: s2?.healthStatus,
+          schedulable: s2?.schedulable,
+          raOk: ra.ok,
+          skipped: ra.data?.skipped === true
+        }
       }
 
-      // Case A: Missing accountId / uid / jobNumber -> MUST stay blocked!
+      // Case A: Missing accountId / uid / jobNumber -> slot stays healthy, same candidate skipped non-fatally (0 writes)!
       await fs.writeFile(reqFile, JSON.stringify({ requestId: 'r1', action: 'request-attachment', status: 'confirmed' }), 'utf8')
-      expect(await checkState()).toEqual({ health: 'write_blocked', schedulable: false, raOk: false })
+      expect(await checkState()).toEqual({ health: 'healthy', schedulable: true, raOk: true, skipped: true })
 
-      // Case B: Full identity, but finishedAt EARLIER than unknown recorded_at -> MUST stay blocked!
+      // Case B: Full identity, but finishedAt EARLIER than unknown recorded_at -> same candidate skipped non-fatally (0 writes)!
       await fs.writeFile(
         reqFile,
         JSON.stringify({
@@ -1121,9 +1125,9 @@ describe('Item #558 P0: SQLite overwrite protection & read-only dead-lock settle
         }),
         'utf8'
       )
-      expect(await checkState()).toEqual({ health: 'write_blocked', schedulable: false, raOk: false })
+      expect(await checkState()).toEqual({ health: 'healthy', schedulable: true, raOk: true, skipped: true })
 
-      // Case C: Contradictory timestamps (finishedAt < startedAt) -> MUST stay blocked!
+      // Case C: Contradictory timestamps (finishedAt < startedAt) -> same candidate skipped non-fatally (0 writes)!
       await fs.writeFile(
         reqFile,
         JSON.stringify({
@@ -1138,10 +1142,10 @@ describe('Item #558 P0: SQLite overwrite protection & read-only dead-lock settle
         }),
         'utf8'
       )
-      expect(await checkState()).toEqual({ health: 'write_blocked', schedulable: false, raOk: false })
+      expect(await checkState()).toEqual({ health: 'healthy', schedulable: true, raOk: true, skipped: true })
       expect(writeCalls).toHaveLength(0)
 
-      // Case D: Complete matching identity + valid subsequent finishedAt -> recovers cleanly (1 CLI call)!
+      // Case D: Complete matching identity + valid subsequent finishedAt -> recovers cleanly (not skipped, 1 CLI call)!
       await fs.writeFile(
         reqFile,
         JSON.stringify({
@@ -1156,7 +1160,7 @@ describe('Item #558 P0: SQLite overwrite protection & read-only dead-lock settle
         }),
         'utf8'
       )
-      expect(await checkState()).toEqual({ health: 'healthy', schedulable: true, raOk: true })
+      expect(await checkState()).toEqual({ health: 'healthy', schedulable: true, raOk: true, skipped: false })
       expect(writeCalls).toHaveLength(1)
     } finally {
       host.dispose()
@@ -1374,7 +1378,7 @@ describe('Item #558 P0: SQLite overwrite protection & read-only dead-lock settle
       )
       expect(await probe()).toEqual({ health: 'healthy', schedulable: true, raOk: true, writes: 1 })
 
-      // 2. Negative A: same 7-col DB, but request JSON has CONFLICTING roleKey='B' -> BLOCKED!
+      // 2. Negative A: same 7-col DB, but request JSON has CONFLICTING roleKey='B' -> slot stays healthy, same candidate skipped (0 writes)!
       await fs.writeFile(
         reqFile,
         JSON.stringify({
@@ -1389,9 +1393,9 @@ describe('Item #558 P0: SQLite overwrite protection & read-only dead-lock settle
         }),
         'utf8'
       )
-      expect(await probe()).toEqual({ health: 'write_blocked', schedulable: false, raOk: false, writes: 0 })
+      expect(await probe()).toEqual({ health: 'healthy', schedulable: true, raOk: true, writes: 0 })
 
-      // 3. Negative B: same 7-col DB, but request JSON OMITS roleKey (insufficient attribution) -> BLOCKED!
+      // 3. Negative B: same 7-col DB, but request JSON OMITS roleKey (insufficient attribution) -> same candidate skipped (0 writes)!
       await fs.writeFile(
         reqFile,
         JSON.stringify({
@@ -1405,9 +1409,9 @@ describe('Item #558 P0: SQLite overwrite protection & read-only dead-lock settle
         }),
         'utf8'
       )
-      expect(await probe()).toEqual({ health: 'write_blocked', schedulable: false, raOk: false, writes: 0 })
+      expect(await probe()).toEqual({ health: 'healthy', schedulable: true, raOk: true, writes: 0 })
 
-      // 4. Negative C: same 7-col DB + valid request JSON roleKey='A', but `ledger_records` has conflicting role_key='B' -> BLOCKED!
+      // 4. Negative C: same 7-col DB + valid request JSON roleKey='A', but `ledger_records` has conflicting role_key='B' -> same candidate skipped (0 writes)!
       await fs.writeFile(
         reqFile,
         JSON.stringify({
@@ -1428,9 +1432,9 @@ describe('Item #558 P0: SQLite overwrite protection & read-only dead-lock settle
         INSERT INTO ledger_records VALUES ('2002', 'r1', 'B');
       `)
       db.close()
-      expect(await probe()).toEqual({ health: 'write_blocked', schedulable: false, raOk: false, writes: 0 })
+      expect(await probe()).toEqual({ health: 'healthy', schedulable: true, raOk: true, writes: 0 })
 
-      // 5. Negative D: action_events table HAS role_key column, but row value is NULL (row-level empty != missing column!) -> BLOCKED!
+      // 5. Negative D: action_events table HAS role_key column, but row value is NULL -> same candidate skipped (0 writes)!
       await fs.unlink(dbPath)
       db = new DatabaseSync(dbPath)
       db.exec(`
@@ -1438,7 +1442,7 @@ describe('Item #558 P0: SQLite overwrite protection & read-only dead-lock settle
         INSERT INTO action_events VALUES ('2002', 'r1', 'confirmed', 'request-attachment', '2026-01-01T00:05:00.000Z', '880000', 'J1', NULL);
       `)
       db.close()
-      expect(await probe()).toEqual({ health: 'write_blocked', schedulable: false, raOk: false, writes: 0 })
+      expect(await probe()).toEqual({ health: 'healthy', schedulable: true, raOk: true, writes: 0 })
     } finally {
       host.dispose()
     }
@@ -1706,8 +1710,8 @@ describe('Item #558 P0: SQLite overwrite protection & read-only dead-lock settle
           const sFail = await settle()
           const rFail = await inspectCase()
           expect(rFail.integrity, scenario).toBe('ok')
-          expect(rFail.sched, scenario).toBe(false)
-          expect(rFail.writes, scenario).toEqual([])
+          expect(rFail.health, scenario).toBe('healthy')
+          expect(rFail.sched, scenario).toBe(true)
           expect(rFail.readback, scenario).toEqual(['unknown', 'unknown'])
           expect((sFail as { readyToWork?: boolean }).readyToWork, scenario).toBe(false)
 
@@ -1733,11 +1737,11 @@ describe('Item #558 P0: SQLite overwrite protection & read-only dead-lock settle
               : undefined
           const r = await inspectCase()
           expect(r.integrity, scenario).toBe('ok')
-          expect(r.health, scenario).toBe('write_blocked')
-          expect(r.sched, scenario).toBe(false)
+          expect(r.health, scenario).toBe('healthy')
+          expect(r.sched, scenario).toBe(true)
           expect(r.writes, scenario).toEqual([])
           if (scenario !== 'flat-noRole') {
-            expect(r.gate, scenario).toBe('PRIOR_NATIVE_REQUEST_REQUIRES_RECONCILIATION')
+            expect(r.gate, scenario).toBe('CANDIDATE_PRIOR_ACTION_UNKNOWN_SKIP')
           }
           if (scenario === 'native-noId') {
             expect(r.upstreamError, scenario).toBe('UNFINISHED_OPERATION_INCOMPLETE')
@@ -1911,22 +1915,22 @@ describe('Item #558 P0: SQLite overwrite protection & read-only dead-lock settle
         /DATABASE_ARTIFACT_MUTATION_FORBIDDEN/
       )
       expect(await probe()).toMatchObject({
-        health: 'write_blocked',
-        schedulable: false,
-        sendOk: false,
+        health: 'healthy',
+        schedulable: true,
+        sendOk: true,
         writes: 0
       })
 
-      // 3. Deleting unfinished-contacts input copy while intent-observations remains STILL blocks!
+      // 3. Deleting unfinished-contacts input copy while intent-observations remains STILL skips same candidate (0 writes)!
       await fs.unlink(inputFile)
       expect(await probe()).toMatchObject({
-        health: 'write_blocked',
-        schedulable: false,
-        sendOk: false,
+        health: 'healthy',
+        schedulable: true,
+        sendOk: true,
         writes: 0
       })
 
-      // 4. Action alias conflict OR unowned terminal in requests/<reqId>.json STILL blocks!
+      // 4. Action alias conflict OR unowned terminal in requests/<reqId>.json STILL skips same candidate (0 writes)!
       const reqFile = path.join(sd, 'requests', `${requestId}.json`)
       await fs.mkdir(path.dirname(reqFile), { recursive: true })
       await fs.writeFile(
@@ -1940,9 +1944,9 @@ describe('Item #558 P0: SQLite overwrite protection & read-only dead-lock settle
         'utf8'
       )
       expect(await probe()).toMatchObject({
-        health: 'write_blocked',
-        schedulable: false,
-        sendOk: false,
+        health: 'healthy',
+        schedulable: true,
+        sendOk: true,
         writes: 0
       })
       const unownedReq: Record<string, unknown> = {
@@ -1953,9 +1957,9 @@ describe('Item #558 P0: SQLite overwrite protection & read-only dead-lock settle
       delete unownedReq.accountId
       await fs.writeFile(reqFile, JSON.stringify(unownedReq), 'utf8')
       expect(await probe()).toMatchObject({
-        health: 'write_blocked',
-        schedulable: false,
-        sendOk: false,
+        health: 'healthy',
+        schedulable: true,
+        sendOk: true,
         writes: 0
       })
 
@@ -1987,13 +1991,13 @@ describe('Item #558 P0: SQLite overwrite protection & read-only dead-lock settle
         writes: 1
       })
 
-      // 6. Tampering digest of BOTH hierarchical copies triggers UNTRUSTED_HOLD and blocks even with confirmed terminal!
+      // 6. Tampering digest of BOTH hierarchical copies triggers UNTRUSTED_HOLD and skips same candidate (0 writes)!
       await fs.writeFile(journalFile, JSON.stringify({ ...same, tampered: true }), 'utf8')
       await fs.writeFile(inputFile, JSON.stringify({ ...same, tampered: true }), 'utf8')
       expect(await probe()).toMatchObject({
-        health: 'write_blocked',
-        schedulable: false,
-        sendOk: false,
+        health: 'healthy',
+        schedulable: true,
+        sendOk: true,
         writes: 0
       })
     } finally {

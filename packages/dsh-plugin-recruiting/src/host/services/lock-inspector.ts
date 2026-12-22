@@ -93,6 +93,10 @@ export interface InspectedLockRecord {
   lockKind: InspectedLockKind
   requestId: string | null
   operation: string | null
+  /** Candidate primary UID (if attributable from lock/intent/receipt). */
+  uid?: string | null
+  /** All normalized candidate identity tokens attributable to this lock (uid/securityId/resumeNumber/candidateRef). */
+  candidateIds?: string[]
   /** Item #558 P1-4: Upstream doctor write/read lock phase (`phase === 'write'` blocks even when `requestId` is lost). */
   phase: 'write' | 'read' | null
   /** Item #558 P1-4: True when a dead non-idempotent write lock (with or without requestId) requires manual review. */
@@ -125,6 +129,7 @@ export type UnresolvedIntentArtifactKind =
   | 'sqlite_contact_ledger'
   | 'intent_observation_json'
   | 'unfinished_contact_json'
+  | 'candidate_skip_marker'
 
 export interface InspectedUnresolvedIntent {
   sourcePath: string
@@ -149,8 +154,29 @@ export interface InspectedUnresolvedIntent {
   /** Item #558 Round 2: Original unresolved request identity (NEVER mutated or substituted). */
   accountId?: string | null
   uid?: string | null
+  /** All normalized candidate identity tokens attributable to this unresolved record (uid/securityId/resumeNumber/candidateRef). */
+  candidateIds?: string[]
   jobNumber?: string | null
   roleKey?: string | null
+}
+
+export interface CandidateUnresolvedMatch {
+  requestId: string | null
+  operation: string | null
+  status: string | null
+  hasSubmission: boolean
+  matchedCandidateId: string
+  sourcePath: string
+  displayPath: string
+  sourceKind: 'unresolved_intent' | 'dead_write_lock'
+}
+
+export interface AuditCorruptHistoryResult {
+  auditedCount: number
+  auditedPaths: string[]
+  archivedDeadLockPaths: string[]
+  quarantinedCorruptPaths: string[]
+  preservedCandidateSkipMarkers: string[]
 }
 
 export function isReadOnlyUnresolvedEvidence(
@@ -164,7 +190,8 @@ export function isReadOnlyUnresolvedEvidence(
     intent.artifactKind === 'sqlite_actions_unowned' ||
     intent.artifactKind === 'sqlite_contact_ledger' ||
     intent.artifactKind === 'intent_observation_json' ||
-    intent.artifactKind === 'unfinished_contact_json'
+    intent.artifactKind === 'unfinished_contact_json' ||
+    intent.artifactKind === 'candidate_skip_marker'
   ) {
     return true
   }
@@ -179,7 +206,8 @@ export function isReadOnlyUnresolvedEvidence(
     intent.receiptState === 'untrusted-hold' ||
     intent.receiptState === 'hold-evidence-missing-or-changed' ||
     intent.receiptState === 'request-scope-conflict' ||
-    intent.receiptState === 'request-unowned-terminal'
+    intent.receiptState === 'request-unowned-terminal' ||
+    intent.receiptState === 'candidate-skip-marker'
   )
 }
 
@@ -254,7 +282,30 @@ const PROTECTED_NON_INTENT_BASENAMES = new Set([
   'unfinished-contacts.json',
   'unfinished-contacts',
   'intent-observations',
-  '.session-reviews'
+  '.session-reviews',
+  'skipped-candidates.json',
+  'account-state-bindings.json'
+])
+
+/**
+ * Upstream recruiting-skills (`611fc2d2+`) single-candidate / single-job non-blocking skip codes
+ * plus host-side legacy alias. Never escalate to whole-account pause, urgent alert, or P1 incident.
+ */
+export const CANDIDATE_PRIOR_ACTION_SKIP_CODES: ReadonlySet<string> = new Set([
+  'CANDIDATE_PRIOR_ACTION_UNKNOWN_SKIP',
+  'JOB_PRIOR_ACTION_UNKNOWN_SKIP',
+  'CANDIDATE_UNRESOLVED_HISTORY_SKIPPED'
+])
+
+/**
+ * Upstream recruiting-skills (`611fc2d2+`) read-only non-blocking `doctor` warning codes.
+ * Must NEVER mark an account unschedulable, `write_blocked`, or trigger diagnostics/incident failures.
+ */
+export const NON_BLOCKING_DOCTOR_WARNING_CODES: ReadonlySet<string> = new Set([
+  'STALE_PACING_LOCK_AUTO_RECLAIMABLE',
+  'CANDIDATE_UNRESOLVED_SKIPPED',
+  'STALE_LOCK_AUTO_ARCHIVABLE',
+  'CORRUPT_REQUEST_RECORD_AUTO_ARCHIVABLE'
 ])
 
 const PROTECTED_READONLY_DIR_SEGMENTS = new Set([
@@ -653,6 +704,258 @@ export function isWriteLockErrorCode(code?: string | null, message?: string | nu
   return WRITE_LOCK_ERROR_RE.test(combined)
 }
 
+const LIVE_ACTIVE_LOCK_ERROR_CODES = new Set([
+  'ACCOUNT_LOCK_ACTIVE_PID',
+  'ACCOUNT_LOCKED',
+  'ACCOUNT_BUSY',
+  'LOCK_BUSY'
+])
+
+/**
+ * Returns true ONLY when a lock record represents a live running concurrent process (`pidAlive === true`).
+ * Historical dead locks (`pidAlive === false` or missing PID) are NEVER account-wide concurrent locks.
+ */
+export function isLiveConcurrentLock(
+  lock: Pick<InspectedLockRecord, 'pidAlive' | 'lockKind'> | null | undefined
+): boolean {
+  return Boolean(lock && lock.pidAlive === true && lock.lockKind !== 'pacing_mutex')
+}
+
+/**
+ * Distinguishes live concurrent-process lock contention from historical unresolved write records.
+ * Only live PID contention blocks scheduling at the account level.
+ */
+export function isActiveLiveLockError(
+  code?: string | null,
+  message?: string | null,
+  lockDetails?: { pidAlive?: boolean | null } | null
+): boolean {
+  if (lockDetails?.pidAlive === true) return true
+  if (lockDetails?.pidAlive === false) return false
+  const upper = (code ?? '').trim().toUpperCase()
+  if (upper === 'ACCOUNT_LOCK_ACTIVE_PID') return true
+  const combined = `${code ?? ''} ${message ?? ''}`
+  if (/\bpidAlive\s*=\s*true\b|进程存活\s*=\s*是|活跃进程持有账号|活跃写进程锁/i.test(combined)) {
+    return true
+  }
+  if (/\bpidAlive\s*=\s*false\b|进程存活\s*=\s*否|历史未决|历史结果不明/i.test(combined)) {
+    return false
+  }
+  return Boolean(upper && LIVE_ACTIVE_LOCK_ERROR_CODES.has(upper) && /活跃|运行中|并发|alive/i.test(combined))
+}
+
+const CANDIDATE_ID_FIELD_KEYS = [
+  'uid',
+  'userId',
+  'userMasterId',
+  'geekId',
+  'friendId',
+  'rawUid',
+  'encryptGeekId',
+  'candidateId',
+  'candidateRef',
+  'resumeNumber',
+  'resumeId',
+  'securityId',
+  'conversationId',
+  'imUserId',
+  'targetUid',
+  'targetCandidateId',
+  'targetRef'
+] as const
+
+const CANDIDATE_NESTED_CONTAINER_KEYS = [
+  'candidate',
+  'conversation',
+  'target',
+  'input',
+  'payload',
+  'params',
+  'meta'
+] as const
+
+export function sanitizeCandidateIdToken(value: unknown): string | null {
+  if (typeof value === 'number') {
+    if (!Number.isSafeInteger(value) || value <= 0) return null
+    return String(value)
+  }
+  if (typeof value !== 'string') return null
+  const trimmed = value.trim()
+  if (!trimmed || trimmed.length > 1024) return null
+  if (/[\s"'`{}[\]<>\\]/.test(trimmed)) return null
+  return trimmed
+}
+
+/**
+ * Extracts all normalized candidate identity tokens (uid, userId, geekId, securityId, resumeNumber,
+ * candidateRef, etc.) from a lock/intent/tool input object while excluding account-owner IDs.
+ */
+export function extractCandidateIdsFromObject(
+  value: unknown,
+  options?: { excludeIds?: ReadonlySet<string>; maxDepth?: number }
+): string[] {
+  const found = new Set<string>()
+  const excludeIds = options?.excludeIds
+  const maxDepth = options?.maxDepth ?? 2
+
+  const visit = (node: unknown, depth: number, inheritedExclude?: ReadonlySet<string>): void => {
+    if (!node || typeof node !== 'object' || Array.isArray(node)) return
+    const rec = node as Record<string, unknown>
+    let effectiveExclude = inheritedExclude ?? excludeIds
+    const localOwnerIds: string[] = []
+    for (const ownerKey of ['accountId', 'expectedUserId', 'accountUserId', 'ownerUserId'] as const) {
+      const tok = sanitizeCandidateIdToken(rec[ownerKey])
+      if (tok) localOwnerIds.push(tok)
+    }
+    if (rec.account && typeof rec.account === 'object' && !Array.isArray(rec.account)) {
+      const acctObj = rec.account as Record<string, unknown>
+      for (const ownerKey of ['accountId', 'expectedUserId', 'userId', 'id'] as const) {
+        const tok = sanitizeCandidateIdToken(acctObj[ownerKey])
+        if (tok) localOwnerIds.push(tok)
+      }
+    }
+    if (localOwnerIds.length > 0) {
+      const merged = new Set<string>(effectiveExclude ?? [])
+      for (const oid of localOwnerIds) merged.add(oid)
+      effectiveExclude = merged
+    }
+    for (const key of CANDIDATE_ID_FIELD_KEYS) {
+      const token = sanitizeCandidateIdToken(rec[key])
+      if (token && !effectiveExclude?.has(token)) {
+        found.add(token)
+      }
+    }
+    if (Array.isArray(rec.candidateIds)) {
+      for (const item of rec.candidateIds) {
+        const token = sanitizeCandidateIdToken(item)
+        if (token && !effectiveExclude?.has(token)) {
+          found.add(token)
+        }
+      }
+    }
+    if (depth >= maxDepth) return
+    for (const nestedKey of CANDIDATE_NESTED_CONTAINER_KEYS) {
+      const child = rec[nestedKey]
+      if (child && typeof child === 'object' && !Array.isArray(child)) {
+        visit(child, depth + 1, effectiveExclude)
+      }
+    }
+    for (const arrayKey of ['candidates', 'targets', 'items'] as const) {
+      const arr = rec[arrayKey]
+      if (Array.isArray(arr)) {
+        for (const elem of arr.slice(0, 50)) {
+          if (elem && typeof elem === 'object' && !Array.isArray(elem)) {
+            visit(elem, depth + 1, effectiveExclude)
+          }
+        }
+      }
+    }
+  }
+
+  visit(value, 0, excludeIds)
+  return [...found]
+}
+
+export function getRecordCandidateIds(
+  record: Pick<InspectedUnresolvedIntent | InspectedLockRecord, 'uid' | 'candidateIds'> | null | undefined
+): string[] {
+  if (!record) return []
+  const out = new Set<string>()
+  const uidTok = sanitizeCandidateIdToken(record.uid)
+  if (uidTok) out.add(uidTok)
+  if (Array.isArray(record.candidateIds)) {
+    for (const c of record.candidateIds) {
+      const tok = sanitizeCandidateIdToken(c)
+      if (tok) out.add(tok)
+    }
+  }
+  return [...out]
+}
+
+const CORRUPT_OR_UNATTRIBUTABLE_RECEIPT_STATES = new Set([
+  'unreadable-json',
+  'unreadable-receipt',
+  'untrusted-hold',
+  'unfinished-contact-incomplete',
+  'request-scope-conflict',
+  'request-unowned-terminal',
+  'sqlite-actions-unowned'
+])
+
+/**
+ * Returns true when an unresolved record is corrupt or cannot be attributed to any specific candidate.
+ * Such records MUST be audit-archived & skipped rather than locking the entire account.
+ */
+export function isCorruptOrUnattributableHistoricalIntent(
+  intent: InspectedUnresolvedIntent | null | undefined
+): boolean {
+  if (!intent) return false
+  const cids = getRecordCandidateIds(intent)
+  if (cids.length > 0) return false
+  return Boolean(
+    intent.unreadable === true ||
+      (intent.receiptState && CORRUPT_OR_UNATTRIBUTABLE_RECEIPT_STATES.has(intent.receiptState))
+  )
+}
+
+/**
+ * Candidate-level pre-write matcher: returns a match ONLY when the incoming target candidate
+ * (same account slot + matching candidate identifier) hits a historical unresolved write record.
+ * All other candidates return `null` (zero interception).
+ */
+export function matchCandidateHistoricalUnresolved(
+  inspection: SlotLockInspectionResult | null | undefined,
+  candidateHints: ReadonlyArray<string | null | undefined>
+): CandidateUnresolvedMatch | null {
+  if (!inspection) return null
+  const normalizedHints = new Set<string>()
+  for (const h of candidateHints) {
+    const tok = sanitizeCandidateIdToken(h)
+    if (tok) normalizedHints.add(tok)
+  }
+  if (normalizedHints.size === 0) return null
+
+  for (const intent of inspection.unresolvedIntents) {
+    if (intent.idempotentMarkRead) continue
+    const intentIds = getRecordCandidateIds(intent)
+    const hit = intentIds.find((id) => normalizedHints.has(id))
+    if (hit) {
+      return {
+        requestId: intent.requestId || null,
+        operation: intent.operation,
+        status: intent.status,
+        hasSubmission: intent.hasSubmission,
+        matchedCandidateId: hit,
+        sourcePath: intent.sourcePath,
+        displayPath: intent.displayPath,
+        sourceKind: 'unresolved_intent'
+      }
+    }
+  }
+
+  for (const lock of inspection.staleLocks) {
+    if (lock.suppressedIdempotentMarkRead || lock.suppressedSelfHealing || lock.pidAlive === true) {
+      continue
+    }
+    const lockIds = getRecordCandidateIds(lock)
+    const hit = lockIds.find((id) => normalizedHints.has(id))
+    if (hit) {
+      return {
+        requestId: lock.requestId,
+        operation: lock.operation,
+        status: lock.intentStatus ?? lock.receiptState ?? 'unknown',
+        hasSubmission: lock.hasSubmission,
+        matchedCandidateId: hit,
+        sourcePath: lock.lockPath,
+        displayPath: lock.displayPath,
+        sourceKind: 'dead_write_lock'
+      }
+    }
+  }
+
+  return null
+}
+
 export function defaultIsPidAlive(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false
   try {
@@ -847,11 +1150,20 @@ function parseLockContent(raw: string): {
   operation: string | null
   phase: 'write' | 'read' | null
   startedAt: string | null
+  candidateIds: string[]
   unreadable: boolean
 } {
   const trimmed = raw.trim()
   if (!trimmed) {
-    return { pid: null, requestId: null, operation: null, phase: null, startedAt: null, unreadable: false }
+    return {
+      pid: null,
+      requestId: null,
+      operation: null,
+      phase: null,
+      startedAt: null,
+      candidateIds: [],
+      unreadable: false
+    }
   }
   if (/^\d+$/.test(trimmed)) {
     const num = Number(trimmed)
@@ -861,6 +1173,7 @@ function parseLockContent(raw: string): {
       operation: null,
       phase: null,
       startedAt: null,
+      candidateIds: [],
       unreadable: false
     }
   }
@@ -868,7 +1181,15 @@ function parseLockContent(raw: string): {
     try {
       const parsed = JSON.parse(trimmed) as unknown
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-        return { pid: null, requestId: null, operation: null, phase: null, startedAt: null, unreadable: true }
+        return {
+          pid: null,
+          requestId: null,
+          operation: null,
+          phase: null,
+          startedAt: null,
+          candidateIds: [],
+          unreadable: true
+        }
       }
       const rec = parsed as Record<string, unknown>
       const rawPid = rec.pid ?? rec.ownerPid
@@ -887,12 +1208,29 @@ function parseLockContent(raw: string): {
             ? 'write'
             : null
       const startedAt = sanitizeIsoTimestamp(rec.startedAt ?? rec.at ?? rec.createdAt)
-      return { pid, requestId, operation, phase, startedAt, unreadable: false }
+      const candidateIds = extractCandidateIdsFromObject(rec)
+      return { pid, requestId, operation, phase, startedAt, candidateIds, unreadable: false }
     } catch {
-      return { pid: null, requestId: null, operation: null, phase: null, startedAt: null, unreadable: true }
+      return {
+        pid: null,
+        requestId: null,
+        operation: null,
+        phase: null,
+        startedAt: null,
+        candidateIds: [],
+        unreadable: true
+      }
     }
   }
-  return { pid: null, requestId: null, operation: null, phase: null, startedAt: null, unreadable: true }
+  return {
+    pid: null,
+    requestId: null,
+    operation: null,
+    phase: null,
+    startedAt: null,
+    candidateIds: [],
+    unreadable: true
+  }
 }
 
 const UNRESOLVED_INTENT_STATUSES = new Set([
@@ -1138,6 +1476,10 @@ export async function inspectSlotLocksAndIntents(
   const pendingDownloadFailures: InspectedDownloadFailure[] = []
   let sqliteInspectionError: SlotSqliteInspectionError | null = null
 
+  const excludeAccountOwnerIds = resolvedExpectedUserId
+    ? new Set<string>([resolvedExpectedUserId])
+    : undefined
+
   for (const target of discoveredLocks) {
     try {
       const stat = await fs.lstat(target.lockPath)
@@ -1179,6 +1521,9 @@ export async function inspectSlotLocksAndIntents(
       let receiptPresent = false
       let receiptState: string | null = null
       let unreadable = lockReadFailed || parsedLock.unreadable
+      const lockCandidateIdSet = new Set<string>(
+        parsedLock.candidateIds.filter((id) => !excludeAccountOwnerIds?.has(id))
+      )
 
       if (requestId) {
         // 1. Inspect BOSS-style sibling <requestId>.intent.json / .submission.json / .receipt.json
@@ -1196,6 +1541,9 @@ export async function inspectSlotLocksAndIntents(
               sanitizeSafeToken(intentObj.operation ?? intentObj.action ?? intentObj.kind)
             intentStatus = sanitizeSafeToken(intentObj.status)
             if (intentObj.definitiveNoEffect === true) definitiveNoEffect = true
+            for (const cid of extractCandidateIdsFromObject(intentObj, { excludeIds: excludeAccountOwnerIds })) {
+              lockCandidateIdSet.add(cid)
+            }
           }
         }
 
@@ -1226,6 +1574,9 @@ export async function inspectSlotLocksAndIntents(
               hasSubmission = true
             }
             receiptState = classifyBossJournalReceipt(receiptInfo, { operation }).state
+            for (const cid of extractCandidateIdsFromObject(receiptObj, { excludeIds: excludeAccountOwnerIds })) {
+              lockCandidateIdSet.add(cid)
+            }
           }
         } else if (target.sourceArea === 'hex_journal' || options.platform === 'boss') {
           receiptState = 'missing-receipt'
@@ -1249,6 +1600,9 @@ export async function inspectSlotLocksAndIntents(
               )
             intentStatus = intentStatus ?? sanitizeSafeToken(zhilianIntentObj.status)
             if (zhilianIntentObj.definitiveNoEffect === true) definitiveNoEffect = true
+            for (const cid of extractCandidateIdsFromObject(zhilianIntentObj, { excludeIds: excludeAccountOwnerIds })) {
+              lockCandidateIdSet.add(cid)
+            }
             const lowerZhilianStatus = intentStatus?.toLowerCase() ?? ''
             if (
               zhilianIntentObj.hasSubmission === true ||
@@ -1327,6 +1681,7 @@ export async function inspectSlotLocksAndIntents(
             (target.sourceArea === 'hex_journal' && receiptState === 'missing-receipt'))
       )
 
+      const lockCandidateIds = [...lockCandidateIdSet]
       locks.push({
         lockPath: target.lockPath,
         displayPath: target.displayPath,
@@ -1334,6 +1689,9 @@ export async function inspectSlotLocksAndIntents(
         lockKind,
         requestId,
         operation,
+        ...(lockCandidateIds.length > 0
+          ? { uid: lockCandidateIds[0]!, candidateIds: lockCandidateIds }
+          : {}),
         phase: parsedLock.phase,
         requiresManualReview,
         pid,
@@ -1403,6 +1761,9 @@ export async function inspectSlotLocksAndIntents(
           const definitiveNoEffect = intent.definitiveNoEffect === true
           const receiptPresent = lowerStatus !== 'prepared'
           const receiptState = lowerStatus === 'prepared' ? 'missing-receipt' : lowerStatus
+          const stateIntentCandidateIds = extractCandidateIdsFromObject(intent, {
+            excludeIds: excludeAccountOwnerIds
+          })
           allUnresolvedIntents.push({
             sourcePath: statePath,
             displayPath: `account-sessions/${redactSegment(entry.name)}`,
@@ -1421,7 +1782,10 @@ export async function inspectSlotLocksAndIntents(
             provenPreSubmission:
               !hasSubmission && (lowerStatus === 'prepared' || definitiveNoEffect),
             artifactKind: 'account_session_state',
-            readOnlyEvidence: false
+            readOnlyEvidence: false,
+            ...(stateIntentCandidateIds.length > 0
+              ? { uid: stateIntentCandidateIds[0]!, candidateIds: stateIntentCandidateIds }
+              : {})
           })
         }
       }
@@ -1540,6 +1904,9 @@ export async function inspectSlotLocksAndIntents(
           const conflictKey = `request-scope-conflict:${fileReqId}`
           if (!seenIntentIds.has(conflictKey)) {
             seenIntentIds.add(conflictKey)
+            const conflictCids = extractCandidateIdsFromObject(intent, {
+              excludeIds: excludeAccountOwnerIds
+            })
             allUnresolvedIntents.push({
               sourcePath: reqPath,
               displayPath: `requests/${entry.name}`,
@@ -1560,6 +1927,9 @@ export async function inspectSlotLocksAndIntents(
               readOnlyEvidence: true,
               ...(resolvedExpectedUserId || intentAccount
                 ? { accountId: resolvedExpectedUserId ?? intentAccount }
+                : {}),
+              ...(conflictCids.length > 0
+                ? { uid: conflictCids[0]!, candidateIds: conflictCids }
                 : {})
             })
           }
@@ -1603,6 +1973,9 @@ export async function inspectSlotLocksAndIntents(
             const unownedKey = `request-unowned-terminal:${fileReqId}`
             if (!seenIntentIds.has(unownedKey)) {
               seenIntentIds.add(unownedKey)
+              const unownedCids = extractCandidateIdsFromObject(intent, {
+                excludeIds: excludeAccountOwnerIds
+              })
               allUnresolvedIntents.push({
                 sourcePath: reqPath,
                 displayPath: `requests/${entry.name}`,
@@ -1621,7 +1994,10 @@ export async function inspectSlotLocksAndIntents(
                 provenPreSubmission: false,
                 artifactKind: 'zhilian_request_json',
                 readOnlyEvidence: true,
-                ...(resolvedExpectedUserId ? { accountId: resolvedExpectedUserId } : {})
+                ...(resolvedExpectedUserId ? { accountId: resolvedExpectedUserId } : {}),
+                ...(unownedCids.length > 0
+                  ? { uid: unownedCids[0]!, candidateIds: unownedCids }
+                  : {})
               })
             }
             continue
@@ -1672,6 +2048,12 @@ export async function inspectSlotLocksAndIntents(
           (lowerStatus !== 'prepared' && !idempotentMarkRead && !definitiveNoEffect)
         const receiptPresent = lowerStatus !== 'prepared'
         const receiptState = lowerStatus === 'prepared' ? 'missing-receipt' : lowerStatus
+        const reqCandidateIds = extractCandidateIdsFromObject(intent, {
+          excludeIds: excludeAccountOwnerIds
+        })
+        if (intentUid && !reqCandidateIds.includes(intentUid)) {
+          reqCandidateIds.unshift(intentUid)
+        }
         allUnresolvedIntents.push({
           sourcePath: reqPath,
           displayPath: `requests/${entry.name}`,
@@ -1690,7 +2072,12 @@ export async function inspectSlotLocksAndIntents(
           provenPreSubmission:
             !hasSubmission && (lowerStatus === 'prepared' || definitiveNoEffect),
           artifactKind: 'zhilian_request_json',
-          readOnlyEvidence: false
+          readOnlyEvidence: false,
+          ...(intentAccount ? { accountId: intentAccount } : {}),
+          ...(intentUid || reqCandidateIds[0] ? { uid: intentUid ?? reqCandidateIds[0]! } : {}),
+          ...(reqCandidateIds.length > 0 ? { candidateIds: reqCandidateIds } : {}),
+          ...(intentJobNumber ? { jobNumber: intentJobNumber } : {}),
+          ...(intentRoleKey ? { roleKey: intentRoleKey } : {})
         })
       }
     }
@@ -1741,6 +2128,12 @@ export async function inspectSlotLocksAndIntents(
             ? 'unreadable-receipt'
             : (sanitizeSafeToken(receiptOutcome ?? classification.state) ?? 'unknown')
         seenIntentIds.add(requestId)
+        const bossCandidateIds = [
+          ...new Set([
+            ...extractCandidateIdsFromObject(intent, { excludeIds: excludeAccountOwnerIds }),
+            ...extractCandidateIdsFromObject(receipt, { excludeIds: excludeAccountOwnerIds })
+          ])
+        ]
         allUnresolvedIntents.push({
           sourcePath: intentPath,
           displayPath: `${subdir.shortLabel}/${entry.name}`,
@@ -1765,11 +2158,60 @@ export async function inspectSlotLocksAndIntents(
                 definitiveNoEffect)
           ),
           artifactKind: 'boss_journal_intent_json',
-          readOnlyEvidence: false
+          readOnlyEvidence: false,
+          ...(bossCandidateIds.length > 0
+            ? { uid: bossCandidateIds[0]!, candidateIds: bossCandidateIds }
+            : {})
         })
       }
     } catch {
       // Non-fatal
+    }
+  }
+
+  // 3a. BOSS upstream `skipped-candidates.json` skip ledger (`recruiting-skills@611fc2d2+`):
+  //     Read-only ingestion so host pre-write gate skips already-recorded candidates at 0-CLI-spawn.
+  if (options.platform === 'boss') {
+    const skippedLedgerDirs = [...hexSubdirs.map((s) => s.fullPath), dir]
+    for (const ledgerDir of skippedLedgerDirs) {
+      const ledgerPath = path.join(ledgerDir, 'skipped-candidates.json')
+      const ledgerRec = await readJsonSafe(ledgerPath)
+      if (!ledgerRec) continue
+      const records = Array.isArray(ledgerRec.records) ? ledgerRec.records : []
+      for (const rawItem of records) {
+        if (!rawItem || typeof rawItem !== 'object' || Array.isArray(rawItem)) continue
+        const rec = rawItem as Record<string, unknown>
+        const cids = extractCandidateIdsFromObject(rec, { excludeIds: excludeAccountOwnerIds })
+        if (cids.length === 0) continue
+        const reqId =
+          sanitizeSafeToken(rec.requestId ?? rec.originalRequestId) ??
+          `boss-skip:${cids[0]}`
+        const dedupKey = `boss-skipped-candidates:${reqId}:${cids[0]}`
+        if (seenIntentIds.has(dedupKey)) continue
+        seenIntentIds.add(dedupKey)
+        const op = sanitizeSafeToken(rec.operation ?? rec.originalOperation ?? rec.action)
+        allUnresolvedIntents.push({
+          sourcePath: ledgerPath,
+          displayPath: path.relative(dir, ledgerPath) || 'skipped-candidates.json',
+          lockDir: ledgerDir,
+          requestId: reqId,
+          operation: op,
+          status: sanitizeSafeToken(rec.status ?? rec.originalStatus) ?? 'unknown',
+          startedAt: sanitizeIsoTimestamp(rec.startedAt ?? rec.skippedAt ?? rec.recordedAt ?? rec.updatedAt),
+          finishedAt: sanitizeIsoTimestamp(rec.finishedAt),
+          hasSubmission: rec.hasSubmission !== false,
+          definitiveNoEffect: false,
+          idempotentMarkRead: isIdempotentReadStateOperation(op),
+          receiptPresent: false,
+          receiptState: 'boss-skipped-candidate',
+          unreadable: false,
+          provenPreSubmission: false,
+          artifactKind: 'candidate_skip_marker',
+          readOnlyEvidence: true,
+          uid: cids[0]!,
+          candidateIds: cids
+        })
+      }
     }
   }
 
@@ -2733,6 +3175,14 @@ export async function inspectSlotLocksAndIntents(
             const untrustedId = `untrusted-hold:${fname.slice(0, 16)}`
             if (!seenIntentIds.has(untrustedId)) {
               seenIntentIds.add(untrustedId)
+              const rawUntrustedObj =
+                (await readJsonSafe(path.join(journalDir, fname))) ??
+                (await readJsonSafe(path.join(inputDir, fname)))
+              const untrustedCids = rawUntrustedObj
+                ? extractCandidateIdsFromObject(rawUntrustedObj, {
+                    excludeIds: excludeAccountOwnerIds
+                  })
+                : []
               allUnresolvedIntents.push({
                 sourcePath: chosenPath,
                 displayPath: chosenDisplay,
@@ -2751,7 +3201,10 @@ export async function inspectSlotLocksAndIntents(
                 provenPreSubmission: false,
                 artifactKind: 'intent_observation_json',
                 readOnlyEvidence: true,
-                accountId: resolvedExpectedUserId
+                accountId: resolvedExpectedUserId,
+                ...(untrustedCids.length > 0
+                  ? { uid: untrustedCids[0]!, candidateIds: untrustedCids }
+                  : {})
               })
             }
             continue
@@ -3058,6 +3511,62 @@ export async function inspectSlotLocksAndIntents(
     }
   }
 
+  // 6. Read-only candidate-level skip markers archived from dead write locks that lacked sibling intents
+  const markerSearchDirs = [
+    path.join(dir, 'resolved', 'candidate-skip-markers'),
+    ...hexSubdirs.map((s) => path.join(s.fullPath, 'resolved', 'candidate-skip-markers')),
+    path.join(sessionsDir, 'resolved', 'candidate-skip-markers')
+  ]
+  for (const markerDir of markerSearchDirs) {
+    try {
+      const mStat = await fs.lstat(markerDir)
+      if (mStat.isSymbolicLink() || !mStat.isDirectory()) continue
+      const mEntries = await fs.readdir(markerDir, { withFileTypes: true })
+      for (const entry of mEntries) {
+        if (entry.isSymbolicLink() || !entry.isFile() || !entry.name.endsWith('.json')) continue
+        const mp = path.join(markerDir, entry.name)
+        const rec = await readJsonSafe(mp)
+        if (!rec || rec.kind !== 'candidate_unresolved_skip_marker') continue
+        const markerAcc = normalizeExpectedUserId(rec.accountId)
+        if (resolvedExpectedUserId && markerAcc && markerAcc !== resolvedExpectedUserId) {
+          continue
+        }
+        const markerCids = extractCandidateIdsFromObject(rec, { excludeIds: excludeAccountOwnerIds })
+        if (markerCids.length === 0) continue
+        const markerReqId =
+          sanitizeSafeToken(rec.requestId) ?? `skip-marker:${entry.name.replace(/\.json$/i, '')}`
+        const dedupKey = `candidate-skip-marker:${markerReqId}:${markerCids[0]}`
+        if (seenIntentIds.has(dedupKey)) continue
+        seenIntentIds.add(dedupKey)
+        const op = sanitizeSafeToken(rec.operation)
+        allUnresolvedIntents.push({
+          sourcePath: mp,
+          displayPath: `resolved/candidate-skip-markers/${entry.name}`,
+          lockDir: path.dirname(path.dirname(markerDir)),
+          requestId: markerReqId,
+          operation: op,
+          status: 'unknown',
+          startedAt: sanitizeIsoTimestamp(rec.archivedAt ?? rec.startedAt),
+          finishedAt: null,
+          hasSubmission: rec.hasSubmission !== false,
+          definitiveNoEffect: false,
+          idempotentMarkRead: isIdempotentReadStateOperation(op),
+          receiptPresent: false,
+          receiptState: 'candidate-skip-marker',
+          unreadable: false,
+          provenPreSubmission: false,
+          artifactKind: 'candidate_skip_marker',
+          readOnlyEvidence: true,
+          ...(markerAcc ? { accountId: markerAcc } : {}),
+          uid: markerCids[0]!,
+          candidateIds: markerCids
+        })
+      }
+    } catch {
+      // Directory absent is normal
+    }
+  }
+
   allUnresolvedIntents.sort((a, b) => {
     const ta = a.startedAt ?? a.finishedAt ?? ''
     const tb = b.startedAt ?? b.finishedAt ?? ''
@@ -3103,6 +3612,13 @@ export async function inspectSlotLocksAndIntents(
         lock.requestId = primaryIntent.requestId
       }
       lock.operation = lock.operation ?? primaryIntent.operation
+      const mergedCids = [
+        ...new Set([...getRecordCandidateIds(lock), ...getRecordCandidateIds(primaryIntent)])
+      ]
+      if (mergedCids.length > 0) {
+        lock.uid = lock.uid ?? mergedCids[0]!
+        lock.candidateIds = mergedCids
+      }
       lock.intentPresent = true
       lock.intentStatus = lock.intentStatus ?? primaryIntent.status
       lock.hasSubmission = lock.hasSubmission || primaryIntent.hasSubmission
@@ -3350,6 +3866,365 @@ export async function archiveLockFileToResolved(
       await fs.unlink(lockPath)
     }
     return archivePath
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Automatically audit-archives corrupt or unattributable historical records (and optional dead lock files
+ * with `pidAlive !== true`) into `<slotDir>/resolved/` so they NEVER freeze the entire account or block
+ * subsequent manual/scheduled rounds or chat recovery (`verify_and_recover`).
+ *
+ * Ironclad safety boundaries:
+ * - NEVER touches live-PID locks (`pidAlive === true`, re-verified with TOCTOU guard right before unlink).
+ * - NEVER mutates, deletes, or overwrites SQLite databases/sidecars, `platform-stop.json`, `session.json`,
+ *   `intent-observations/`, or `unfinished-contacts/` (for protected/read-only artifacts, ONLY writes a
+ *   PII-safe audit receipt under `resolved/` and skips them).
+ * - Whenever a dead write lock carries candidate attribution without a sibling intent record, preserves a
+ *   read-only candidate-skip marker under `resolved/candidate-skip-markers/` before archiving the lock so the
+ *   original candidate is still skipped on future calls (never resent).
+ */
+export async function auditAndSkipCorruptOrUnattributableHistory(
+  slotDir: string,
+  options: {
+    platform: PlatformId
+    expectedUserId?: string | null
+    workspaceDir?: string | null
+    now?: () => number
+    isPidAlive?: (pid: number) => boolean
+    archivedBy?: string
+    archiveDeadWriteLocks?: boolean
+    inspection?: SlotLockInspectionResult | null
+  }
+): Promise<AuditCorruptHistoryResult> {
+  const checkPidAlive = options.isPidAlive ?? defaultIsPidAlive
+  const archivedBy = options.archivedBy?.trim() || 'dsh-auto-audit-corrupt-history'
+  const nowIso = new Date((options.now ?? Date.now)()).toISOString()
+
+  const inspection =
+    options.inspection ??
+    (await inspectSlotLocksAndIntents(slotDir, {
+      platform: options.platform,
+      expectedUserId: options.expectedUserId,
+      workspaceDir: options.workspaceDir,
+      now: options.now,
+      isPidAlive: checkPidAlive
+    }).catch(() => null))
+
+  const auditedPaths: string[] = []
+  const archivedDeadLockPaths: string[] = []
+  const quarantinedCorruptPaths: string[] = []
+  const preservedCandidateSkipMarkers: string[] = []
+
+  const riskHold = await inspectSlotRiskHold(slotDir, {
+    platform: options.platform,
+    workspaceDir: options.workspaceDir
+  }).catch(() => null)
+  if (!inspection || riskHold?.hasActiveRiskHold || inspection.activePidLocks.length > 0) {
+    return {
+      auditedCount: 0,
+      auditedPaths,
+      archivedDeadLockPaths,
+      quarantinedCorruptPaths,
+      preservedCandidateSkipMarkers
+    }
+  }
+
+  const writeIdempotentAuditReceipt = async (
+    baseDir: string,
+    fingerprintKey: string,
+    payload: Record<string, unknown>
+  ): Promise<string | null> => {
+    try {
+      const resolvedDir = path.join(baseDir, 'resolved')
+      await fs.mkdir(resolvedDir, { recursive: true, mode: 0o700 })
+      const digest = createHash('sha256').update(fingerprintKey).digest('hex').slice(0, 16)
+      const auditPath = path.join(resolvedDir, `corrupt-history-audit-${digest}.json`)
+      const alreadyExists = await fs
+        .lstat(auditPath)
+        .then((s) => s.isFile())
+        .catch(() => false)
+      if (!alreadyExists) {
+        await fs.writeFile(auditPath, `${JSON.stringify(payload, null, 2)}\n`, {
+          encoding: 'utf8',
+          mode: 0o600
+        })
+      }
+      if (!auditedPaths.includes(auditPath)) {
+        auditedPaths.push(auditPath)
+      }
+      return auditPath
+    } catch {
+      return null
+    }
+  }
+
+  const safeQuarantineMutableCorruptFile = async (
+    filePath: string,
+    auditBaseDir: string,
+    meta: { code: string; reason: string; requestId?: string | null; displayPath: string }
+  ): Promise<void> => {
+    const resolvedFile = path.resolve(filePath)
+    const isProtected = isDatabaseOrProtectedArtifactPath(resolvedFile)
+    let rawPreview: string | null = null
+    if (!isProtected) {
+      try {
+        const st = await fs.lstat(resolvedFile)
+        if (!st.isSymbolicLink() && st.isFile()) {
+          const buf = await fs.readFile(resolvedFile)
+          if (!bufferLooksLikeDatabaseOrBinary(buf)) {
+            rawPreview = buf.toString('utf8').slice(0, 2048)
+          }
+        }
+      } catch {
+        rawPreview = null
+      }
+    }
+
+    await writeIdempotentAuditReceipt(auditBaseDir, `${meta.code}|${resolvedFile}|${meta.requestId ?? ''}`, {
+      version: 1,
+      disposition: 'skipped_unattributable_corrupt_record',
+      archivedAt: nowIso,
+      archivedBy,
+      platform: options.platform,
+      code: meta.code,
+      reason: meta.reason,
+      requestId: meta.requestId ?? null,
+      displayPath: meta.displayPath,
+      sourcePath: resolvedFile,
+      protectedReadOnlyArtifact: isProtected,
+      ...(rawPreview !== null ? { rawSnippet: rawPreview } : {})
+    })
+
+    if (isProtected) return
+
+    try {
+      const st = await fs.lstat(resolvedFile)
+      if (st.isSymbolicLink() || !st.isFile()) return
+      await assertNotDatabaseOrSidecarOnDisk(resolvedFile)
+      // Only unlink files safely contained within slotDir
+      const rel = path.relative(path.resolve(slotDir), resolvedFile)
+      if (rel.startsWith('..') || path.isAbsolute(rel)) return
+      await fs.unlink(resolvedFile)
+      quarantinedCorruptPaths.push(resolvedFile)
+    } catch {
+      // Non-fatal: audit receipt is already written
+    }
+  }
+
+  // 1. Audit & skip corrupt SQLite / intent JSON inspection errors without locking the slot
+  if (inspection.sqliteInspectionError) {
+    const err = inspection.sqliteInspectionError
+    const errIsMutableCorruptJson =
+      err.code === 'CORRUPT_INTENT_JSON' &&
+      !isDatabaseOrProtectedArtifactPath(err.path) &&
+      !path.basename(err.path).toLowerCase().endsWith('.state.json')
+    if (errIsMutableCorruptJson) {
+      await safeQuarantineMutableCorruptFile(err.path, slotDir, {
+        code: err.code,
+        reason: err.message,
+        displayPath: path.basename(err.path)
+      })
+    } else {
+      await writeIdempotentAuditReceipt(slotDir, `${err.code}|${err.path}`, {
+        version: 1,
+        disposition: 'skipped_unattributable_corrupt_record',
+        archivedAt: nowIso,
+        archivedBy,
+        platform: options.platform,
+        code: err.code,
+        reason: err.message,
+        sourcePath: err.path,
+        protectedReadOnlyArtifact: true
+      })
+    }
+  }
+
+  // 2. Audit & skip corrupt or unattributable historical unresolved intents (no candidate attribution)
+  for (const intent of inspection.unresolvedIntents) {
+    if (!isCorruptOrUnattributableHistoricalIntent(intent)) continue
+    const canQuarantineMutable =
+      !isReadOnlyUnresolvedEvidence(intent) &&
+      !isDatabaseOrProtectedArtifactPath(intent.sourcePath) &&
+      intent.artifactKind !== 'account_session_state'
+    if (canQuarantineMutable) {
+      await safeQuarantineMutableCorruptFile(intent.sourcePath, intent.lockDir || slotDir, {
+        code: intent.receiptState || 'CORRUPT_UNATTRIBUTABLE_INTENT',
+        reason: `无法归属具体候选人的损坏历史记录（${intent.displayPath}），已自动审计归档留底并跳过。`,
+        requestId: intent.requestId,
+        displayPath: intent.displayPath
+      })
+    } else {
+      await writeIdempotentAuditReceipt(
+        intent.lockDir || slotDir,
+        `intent|${intent.receiptState ?? 'corrupt'}|${intent.sourcePath}|${intent.requestId}`,
+        {
+          version: 1,
+          disposition: 'skipped_unattributable_corrupt_record',
+          archivedAt: nowIso,
+          archivedBy,
+          platform: options.platform,
+          code: intent.receiptState || 'CORRUPT_UNATTRIBUTABLE_INTENT',
+          reason: `无法归属具体候选人的只读历史记录（${intent.displayPath}），已保留原文件并审计留底跳过。`,
+          requestId: intent.requestId,
+          displayPath: intent.displayPath,
+          sourcePath: intent.sourcePath,
+          protectedReadOnlyArtifact: true
+        }
+      )
+    }
+  }
+
+  // 3. Archive dead/corrupt write lock files (`pidAlive !== true`) so they NEVER freeze the slot for other candidates.
+  //    Never touch any live-PID lock (`pidAlive === true`).
+  const hasLivePidLock = inspection.activePidLocks.length > 0
+  if (!hasLivePidLock) {
+    for (const lock of inspection.locks) {
+      if (isLiveConcurrentLock(lock) || lock.pidAlive === true || lock.suppressedSelfHealing) {
+        continue
+      }
+      const lockCids = getRecordCandidateIds(lock)
+      const shouldArchiveLock =
+        lock.unreadable === true ||
+        lockCids.length === 0 ||
+        options.archiveDeadWriteLocks === true
+      if (!shouldArchiveLock) continue
+
+      // TOCTOU re-check right before touching the lock file
+      if (await isLockLiveOnDiskNow(lock.lockPath, checkPidAlive)) continue
+
+      // If this dead lock carried candidate attribution not already present in unresolvedIntents,
+      // persist a candidate-skip marker FIRST so the original candidate is still skipped on retry!
+      if (lockCids.length > 0) {
+        const alreadyCoveredByIntent = inspection.unresolvedIntents.some((intent) => {
+          const icids = getRecordCandidateIds(intent)
+          return lockCids.some((c) => icids.includes(c))
+        })
+        if (!alreadyCoveredByIntent) {
+          try {
+            const markerDir = path.join(lock.lockDir, 'resolved', 'candidate-skip-markers')
+            await fs.mkdir(markerDir, { recursive: true, mode: 0o700 })
+            const markerHash = createHash('sha256')
+              .update(`${options.platform}|${lock.requestId ?? ''}|${lockCids.join(',')}`)
+              .digest('hex')
+              .slice(0, 16)
+            const markerPath = path.join(markerDir, `skip-${markerHash}.json`)
+            await fs.writeFile(
+              markerPath,
+              `${JSON.stringify(
+                {
+                  version: 1,
+                  kind: 'candidate_unresolved_skip_marker',
+                  archivedAt: nowIso,
+                  archivedBy,
+                  platform: options.platform,
+                  accountId: options.expectedUserId ?? null,
+                  requestId: lock.requestId,
+                  operation: lock.operation,
+                  hasSubmission: lock.hasSubmission,
+                  uid: lockCids[0]!,
+                  candidateIds: lockCids,
+                  originalLockPath: lock.lockPath
+                },
+                null,
+                2
+              )}\n`,
+              { encoding: 'utf8', mode: 0o600 }
+            )
+            preservedCandidateSkipMarkers.push(markerPath)
+          } catch {
+            // Non-fatal
+          }
+        }
+      }
+
+      const archivedPath = await archiveLockFileToResolved(lock.lockPath, {
+        requestId: lock.requestId,
+        operation: lock.operation,
+        pid: lock.pid,
+        pidAlive: lock.pidAlive,
+        hasSubmission: lock.hasSubmission,
+        reason: lock.unreadable
+          ? 'Auto-archived corrupt/unreadable dead lock (unattributable; non-blocking)'
+          : 'Auto-archived historical dead write lock (candidate-scoped skip preserved; slot kept healthy for subsequent tasks)',
+        archivedBy
+      })
+      if (archivedPath) {
+        archivedDeadLockPaths.push(archivedPath)
+        auditedPaths.push(archivedPath)
+      }
+    }
+  }
+
+  return {
+    auditedCount: auditedPaths.length,
+    auditedPaths,
+    archivedDeadLockPaths,
+    quarantinedCorruptPaths,
+    preservedCandidateSkipMarkers
+  }
+}
+
+/**
+ * Persists a read-only, non-destructive candidate-level skip marker under
+ * `<slotDir>/resolved/candidate-skip-markers/skip-<hash>.json` so future writes
+ * targeting this exact candidate on this exact account are safely skipped (0 resend)
+ * without locking or blocking the rest of the account.
+ */
+export async function recordCandidateUnresolvedSkipMarker(
+  slotDir: string,
+  options: {
+    platform: PlatformId
+    expectedUserId?: string | null
+    requestId?: string | null
+    operation?: string | null
+    candidateIds: string[]
+    hasSubmission?: boolean
+    archivedBy?: string
+    now?: () => number
+  }
+): Promise<string | null> {
+  const uniqueIds = Array.from(
+    new Set(
+      options.candidateIds
+        .map((id) => sanitizeCandidateIdToken(id))
+        .filter((id): id is string => Boolean(id))
+    )
+  )
+  if (uniqueIds.length === 0) return null
+  const nowIso = new Date((options.now ?? Date.now)()).toISOString()
+  const archivedBy = options.archivedBy?.trim() || 'dsh-candidate-skip-marker'
+  try {
+    const markerDir = path.join(slotDir, 'resolved', 'candidate-skip-markers')
+    await fs.mkdir(markerDir, { recursive: true, mode: 0o700 })
+    const markerHash = createHash('sha256')
+      .update(`${options.platform}|${options.requestId ?? ''}|${uniqueIds.join(',')}`)
+      .digest('hex')
+      .slice(0, 16)
+    const markerPath = path.join(markerDir, `skip-${markerHash}.json`)
+    await fs.writeFile(
+      markerPath,
+      `${JSON.stringify(
+        {
+          version: 1,
+          kind: 'candidate_unresolved_skip_marker',
+          archivedAt: nowIso,
+          archivedBy,
+          platform: options.platform,
+          accountId: options.expectedUserId ?? null,
+          requestId: options.requestId ?? null,
+          operation: options.operation ?? null,
+          hasSubmission: options.hasSubmission !== false,
+          uid: uniqueIds[0]!,
+          candidateIds: uniqueIds
+        },
+        null,
+        2
+      )}\n`,
+      { encoding: 'utf8', mode: 0o600 }
+    )
+    return markerPath
   } catch {
     return null
   }
