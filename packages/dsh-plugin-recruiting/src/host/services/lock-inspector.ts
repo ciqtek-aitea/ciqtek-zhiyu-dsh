@@ -30,8 +30,22 @@ const SETTLED_TERMINAL_REQUEST_STATUSES = new Set([
   'completed',
   'succeeded',
   'rejected',
+  'rejected_no_change',
+  'failed_no_effect',
+  'abandoned_no_retry',
+  'not-sent-user-confirmed-no-retry',
   'superseded',
   'resolved'
+])
+
+const ZHILIAN_CONTACT_ACTIONS = new Set(['send-message', 'request-attachment', 'greet'])
+
+const ZHILIAN_PENDING_ACTION_STATUSES = new Set([
+  'unknown',
+  'submitted_or_unknown',
+  'submitted',
+  'pending',
+  'dispatching'
 ])
 
 function isDownloadOnlyRetryOperation(
@@ -108,6 +122,8 @@ export type UnresolvedIntentArtifactKind =
   | 'sqlite_action_event'
   | 'sqlite_actions_row'
   | 'sqlite_actions_unowned'
+  | 'sqlite_contact_ledger'
+  | 'intent_observation_json'
   | 'unfinished_contact_json'
 
 export interface InspectedUnresolvedIntent {
@@ -146,6 +162,8 @@ export function isReadOnlyUnresolvedEvidence(
     intent.artifactKind === 'sqlite_action_event' ||
     intent.artifactKind === 'sqlite_actions_row' ||
     intent.artifactKind === 'sqlite_actions_unowned' ||
+    intent.artifactKind === 'sqlite_contact_ledger' ||
+    intent.artifactKind === 'intent_observation_json' ||
     intent.artifactKind === 'unfinished_contact_json'
   ) {
     return true
@@ -154,7 +172,14 @@ export function isReadOnlyUnresolvedEvidence(
     intent.receiptState === 'sqlite-action-event-unknown' ||
     intent.receiptState === 'sqlite-actions-unknown' ||
     intent.receiptState === 'sqlite-actions-unowned' ||
-    intent.receiptState === 'unfinished-contact-unresolved'
+    intent.receiptState === 'sqlite-contact-ledger-unknown' ||
+    intent.receiptState === 'intent-observation-unresolved' ||
+    intent.receiptState === 'unfinished-contact-unresolved' ||
+    intent.receiptState === 'unfinished-contact-incomplete' ||
+    intent.receiptState === 'untrusted-hold' ||
+    intent.receiptState === 'hold-evidence-missing-or-changed' ||
+    intent.receiptState === 'request-scope-conflict' ||
+    intent.receiptState === 'request-unowned-terminal'
   )
 }
 
@@ -227,14 +252,25 @@ const PROTECTED_NON_INTENT_BASENAMES = new Set([
   'chat-coexistence-verification.json',
   'account-diagnostics.json',
   'unfinished-contacts.json',
-  'unfinished-contacts'
+  'unfinished-contacts',
+  'intent-observations',
+  '.session-reviews'
+])
+
+const PROTECTED_READONLY_DIR_SEGMENTS = new Set([
+  'intent-observations',
+  'unfinished-contacts',
+  '.session-reviews'
 ])
 
 export function isDatabaseOrProtectedArtifactPath(filePath: string): boolean {
-  const base = path.basename(filePath).trim().toLowerCase()
+  const expanded = path.resolve(expandHomeDirLocal(filePath))
+  const base = path.basename(expanded).trim().toLowerCase()
   if (!base) return true
   if (PROTECTED_NON_INTENT_BASENAMES.has(base)) return true
   if (DATABASE_OR_SIDECAR_FILENAME_RE.test(base)) return true
+  const segments = expanded.split(path.sep).map((s) => s.trim().toLowerCase())
+  if (segments.some((seg) => PROTECTED_READONLY_DIR_SEGMENTS.has(seg))) return true
   return false
 }
 
@@ -1097,6 +1133,7 @@ export async function inspectSlotLocksAndIntents(
     source: string
     fromRequestJson?: boolean
   }> = []
+  const conflictedRequestIds = new Set<string>()
   const reconciledSqliteRequestIds: string[] = []
   const pendingDownloadFailures: InspectedDownloadFailure[] = []
   let sqliteInspectionError: SlotSqliteInspectionError | null = null
@@ -1450,20 +1487,85 @@ export async function inspectSlotLocksAndIntents(
           }
           continue
         }
-        const intentAccount = normalizeExpectedUserId(intent.accountId ?? intent.account)
+        const rawOwners = [intent.accountId, intent.account]
+          .filter((v) => v !== undefined && v !== null && String(v).trim() !== '')
+          .map((v) => normalizeExpectedUserId(v) ?? String(v).trim())
+        const intentAccount = rawOwners.find(Boolean) ?? null
         if (
           options.platform === 'zhilian' &&
           resolvedExpectedUserId &&
           intentAccount &&
-          intentAccount !== resolvedExpectedUserId
+          !rawOwners.includes(resolvedExpectedUserId)
         ) {
           ignoredForeignAccountFiles += 1
           continue
         }
         const status = sanitizeSafeToken(intent.status)
-        const fallbackId = entry.name.replace(/\.json$/i, '')
-        const requestId = sanitizeSafeToken(intent.requestId ?? fallbackId)
-        const operation = sanitizeSafeToken(intent.action ?? intent.operation ?? intent.kind)
+        const fileReqId = entry.name.replace(/\.json$/i, '')
+        const canonicalFileReqId = sanitizeSafeToken(fileReqId) ?? fileReqId
+        const rawAction = sanitizeSafeToken(intent.action)
+        const rawOperation = sanitizeSafeToken(intent.operation)
+        const rawKindToken = sanitizeSafeToken(intent.kind)
+        const actionKind =
+          rawKindToken &&
+          (ZHILIAN_CONTACT_ACTIONS.has(rawKindToken) || isIdempotentReadStateOperation(rawKindToken))
+            ? rawKindToken
+            : null
+        const primaryActionForConflict = rawAction ?? rawOperation ?? actionKind ?? 'write'
+        const operation = rawAction ?? rawOperation ?? actionKind ?? rawKindToken
+        const declaredReqIds = [intent.requestId, intent.originalRequestId]
+          .filter((v) => v !== undefined && v !== null && String(v).trim() !== '')
+          .map((v) => String(v).trim())
+        const hasOwnerConflict = Boolean(
+          intentAccount && rawOwners.some((id) => id !== intentAccount)
+        )
+        const hasRequestIdConflict = declaredReqIds.some((id) => id !== fileReqId)
+        const hasActionConflict = [rawAction, rawOperation, actionKind].some(
+          (a) => a !== null && a !== primaryActionForConflict
+        )
+        if (
+          options.platform === 'zhilian' &&
+          (hasOwnerConflict || hasRequestIdConflict || hasActionConflict)
+        ) {
+          // Item #558 / 1f996939 parity: Contradictory attribution (accountId vs account,
+          // filename vs requestId/originalRequestId, action vs operation/kind) MUST emit a
+          // blocking scope conflict and block ALL referenced request IDs from terminal clearing!
+          conflictedRequestIds.add(fileReqId)
+          conflictedRequestIds.add(canonicalFileReqId)
+          for (const declId of declaredReqIds) {
+            conflictedRequestIds.add(declId)
+            const sanitizedDecl = sanitizeSafeToken(declId)
+            if (sanitizedDecl) conflictedRequestIds.add(sanitizedDecl)
+          }
+          const conflictKey = `request-scope-conflict:${fileReqId}`
+          if (!seenIntentIds.has(conflictKey)) {
+            seenIntentIds.add(conflictKey)
+            allUnresolvedIntents.push({
+              sourcePath: reqPath,
+              displayPath: `requests/${entry.name}`,
+              lockDir: dir,
+              requestId: canonicalFileReqId,
+              operation: 'write',
+              status: 'unknown',
+              startedAt: sanitizeIsoTimestamp(intent.startedAt ?? intent.createdAt ?? intent.at),
+              finishedAt: null,
+              hasSubmission: true,
+              definitiveNoEffect: false,
+              idempotentMarkRead: false,
+              receiptPresent: true,
+              receiptState: 'request-scope-conflict',
+              unreadable: false,
+              provenPreSubmission: false,
+              artifactKind: 'zhilian_request_json',
+              readOnlyEvidence: true,
+              ...(resolvedExpectedUserId || intentAccount
+                ? { accountId: resolvedExpectedUserId ?? intentAccount }
+                : {})
+            })
+          }
+          continue
+        }
+        const requestId = canonicalFileReqId
         const intentUid = sanitizeSafeToken(intent.uid)
         const intentJobNumber = sanitizeSafeToken(intent.jobNumber ?? intent.jobId)
         const intentRoleKey = sanitizeSafeToken(intent.roleKey)
@@ -1493,31 +1595,61 @@ export async function inspectSlotLocksAndIntents(
         )
         const intentRecordedAt = tsReconciled.iso ?? tsFinished.iso ?? tsUpdated.iso ?? tsAt.iso ?? null
         const lowerStatus = (status ?? '').toLowerCase()
-        if (
-          requestId &&
-          lowerStatus &&
-          SETTLED_TERMINAL_REQUEST_STATUSES.has(lowerStatus) &&
-          (intent.reconciled === true ||
-            intent.noRetryConfirmed === true ||
-            Boolean(intentAccount) ||
-            lowerStatus === 'confirmed' ||
-            lowerStatus === 'definitive_no_effect')
-        ) {
-          settledOriginalRequests.push({
-            requestId,
-            numericAccountId: intentAccount,
-            operation,
-            uid: intentUid,
-            jobNumber: intentJobNumber,
-            roleKey: intentRoleKey,
-            recordedAt: intentRecordedAt,
-            completionTimestampsMs,
-            timestampInvalid: anyRawTsInvalid || tsContradiction,
-            fileMtimeMs: reqFileMtimeMs,
-            status: lowerStatus,
-            source: `requests/${entry.name}`,
-            fromRequestJson: true
-          })
+        if (requestId && lowerStatus && SETTLED_TERMINAL_REQUEST_STATUSES.has(lowerStatus)) {
+          if (options.platform === 'zhilian' && !intentAccount && !isIdempotentReadStateOperation(operation)) {
+            // Item #558 / 1f996939 parity: Unowned terminal file cannot settle and MUST preserve a blocking hold!
+            conflictedRequestIds.add(fileReqId)
+            conflictedRequestIds.add(requestId)
+            const unownedKey = `request-unowned-terminal:${fileReqId}`
+            if (!seenIntentIds.has(unownedKey)) {
+              seenIntentIds.add(unownedKey)
+              allUnresolvedIntents.push({
+                sourcePath: reqPath,
+                displayPath: `requests/${entry.name}`,
+                lockDir: dir,
+                requestId,
+                operation: 'write',
+                status: 'unknown',
+                startedAt: sanitizeIsoTimestamp(intent.startedAt ?? intent.createdAt ?? intent.at),
+                finishedAt: null,
+                hasSubmission: true,
+                definitiveNoEffect: false,
+                idempotentMarkRead: false,
+                receiptPresent: true,
+                receiptState: 'request-unowned-terminal',
+                unreadable: true,
+                provenPreSubmission: false,
+                artifactKind: 'zhilian_request_json',
+                readOnlyEvidence: true,
+                ...(resolvedExpectedUserId ? { accountId: resolvedExpectedUserId } : {})
+              })
+            }
+            continue
+          }
+          if (
+            intentAccount &&
+            (intent.reconciled === true ||
+              intent.noRetryConfirmed === true ||
+              Boolean(intentAccount) ||
+              lowerStatus === 'confirmed' ||
+              lowerStatus === 'definitive_no_effect')
+          ) {
+            settledOriginalRequests.push({
+              requestId,
+              numericAccountId: intentAccount,
+              operation,
+              uid: intentUid,
+              jobNumber: intentJobNumber,
+              roleKey: intentRoleKey,
+              recordedAt: intentRecordedAt,
+              completionTimestampsMs,
+              timestampInvalid: anyRawTsInvalid || tsContradiction,
+              fileMtimeMs: reqFileMtimeMs,
+              status: lowerStatus,
+              source: `requests/${entry.name}`,
+              fromRequestJson: true
+            })
+          }
         }
         if (!status || !UNRESOLVED_INTENT_STATUSES.has(lowerStatus)) continue
         if (isDownloadOnlyRetryOperation(operation, sanitizeSafeToken(intent.kind))) {
@@ -1790,10 +1922,88 @@ export async function inspectSlotLocksAndIntents(
     roleKeyColumnAbsent: boolean
     recordedAt: string | null
     status: string
+    fromContactLedger?: boolean
   }> = []
   const sqliteLedgerRoleKeysByRequest = new Map<string, Set<string>>()
-  let zhilianActionEventsDbChecked = false
-  let zhilianActionEventsTablePresent = false
+
+  // Item #558 / 1f996939 parity: Unanimous multi-source terminal settlement check across
+  // `requests/*.json`, `resolved/*.zp-dead-lock-settled-*.json`, SQLite `action_events`, and
+  // SQLite `ledger_documents(contactLedger)`. Rejects ANY scope/role/status conflict!
+  const isSettledByUnanimousTerminals = (
+    probeRec: {
+      accountId?: string | null
+      requestId: string
+      operation?: string | null
+      uid?: string | null
+      jobNumber?: string | null
+      roleKey?: string | null
+      recordedAt?: string | null
+    },
+    opts: { allowSqliteOnlyWhenActionEventsAbsent?: boolean } = {}
+  ): { settled: boolean; viaAuditOrJson: boolean } => {
+    if (!probeRec.requestId || conflictedRequestIds.has(probeRec.requestId) || sqliteInspectionError) {
+      return { settled: false, viaAuditOrJson: false }
+    }
+    const matchingJsonTerminals = settledOriginalRequests.filter(
+      (s) => s.requestId === probeRec.requestId
+    )
+    const matchingSqliteTerminals = sqliteTerminalEvents.filter(
+      (t) => t.requestId === probeRec.requestId
+    )
+    const allTerminals = [...matchingJsonTerminals, ...matchingSqliteTerminals]
+    if (allTerminals.length === 0) {
+      return { settled: false, viaAuditOrJson: false }
+    }
+    const ledgerRolesForReq = sqliteLedgerRoleKeysByRequest.get(probeRec.requestId)
+    if (
+      probeRec.roleKey &&
+      ledgerRolesForReq &&
+      [...ledgerRolesForReq].some((rk) => rk !== probeRec.roleKey)
+    ) {
+      return { settled: false, viaAuditOrJson: false }
+    }
+    if (
+      probeRec.roleKey &&
+      matchingJsonTerminals.some((s) => s.roleKey && s.roleKey !== probeRec.roleKey)
+    ) {
+      return { settled: false, viaAuditOrJson: false }
+    }
+    // Peer roleKey corroboration is ONLY granted when a peer source with explicit roleKey
+    // (requests/*.json, resolved audit, or contactLedger) matches the exact original record!
+    const peerCorroboratedRole = Boolean(
+      !probeRec.roleKey ||
+        matchingJsonTerminals.some(
+          (s) => s.roleKey === probeRec.roleKey && matchesOriginalWriteEvidence(probeRec, s)
+        ) ||
+        matchingSqliteTerminals.some(
+          (t) =>
+            !t.roleKeyColumnAbsent &&
+            t.roleKey === probeRec.roleKey &&
+            matchesOriginalWriteEvidence(probeRec, t)
+        )
+    )
+    if (
+      !allTerminals.every((t) =>
+        matchesOriginalWriteEvidence(probeRec, t, {
+          requireTimestampOrder: true,
+          allowRoleKeyCorroboratedByPeer: peerCorroboratedRole
+        })
+      )
+    ) {
+      return { settled: false, viaAuditOrJson: false }
+    }
+    const distinctStatuses = new Set(allTerminals.map((t) => t.status))
+    if (distinctStatuses.size !== 1) {
+      return { settled: false, viaAuditOrJson: false }
+    }
+    if (opts.allowSqliteOnlyWhenActionEventsAbsent === false && matchingJsonTerminals.length === 0) {
+      return { settled: false, viaAuditOrJson: false }
+    }
+    return {
+      settled: true,
+      viaAuditOrJson: matchingJsonTerminals.length > 0 && matchingSqliteTerminals.length === 0
+    }
+  }
 
   if (options.platform === 'zhilian' && options.workspaceDir?.trim() && resolvedExpectedUserId) {
     const resolvedLedgerPath = await resolvePlatformLedgerSqlitePath('zhilian', options.workspaceDir)
@@ -1814,7 +2024,6 @@ export async function inspectSlotLocksAndIntents(
       }
       if (!dbStat || dbStat.isSymbolicLink() || !dbStat.isFile()) continue
       foundLedgerFile = true
-      zhilianActionEventsDbChecked = true
 
       let hasActiveWal = false
       try {
@@ -1844,34 +2053,27 @@ export async function inspectSlotLocksAndIntents(
           db = new DatabaseSync(immUri, { readOnly: true })
         }
 
-        const hasActionEventsTable = Boolean(
+        const hasLedgerMetaTable = Boolean(
           db
-            .prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'action_events' LIMIT 1`)
+            .prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'ledger_meta' LIMIT 1`)
             .get()
         )
-        if (!hasActionEventsTable) {
-          break
+        if (hasLedgerMetaTable) {
+          const metaRow = db
+            .prepare(`SELECT account_id FROM ledger_meta WHERE id = 1`)
+            .get() as { account_id?: unknown } | undefined
+          const metaAccountId = normalizeExpectedUserId(metaRow?.account_id)
+          if (metaAccountId && metaAccountId !== resolvedExpectedUserId) {
+            sqliteInspectionError = {
+              code: 'INVALID_ACCOUNT_STATE_BINDING',
+              path: dbPath,
+              message: '智联账本 ledger_meta 账号归属与当前槽位绑定不一致，保守阻断外发写操作。'
+            }
+            break
+          }
         }
-        zhilianActionEventsTablePresent = true
 
-        const colRows = db.prepare('PRAGMA table_info(action_events)').all() as Array<{ name?: string }>
-        const colNames = new Set(colRows.map((c) => String(c.name ?? '').toLowerCase()))
-        const hasRoleKeyCol = colNames.has('role_key')
-        const selectFields = [
-          'request_id',
-          'status',
-          'action',
-          'recorded_at',
-          colNames.has('uid') ? 'uid' : 'NULL AS uid',
-          colNames.has('job_number')
-            ? 'job_number'
-            : colNames.has('job_id')
-              ? 'job_id AS job_number'
-              : 'NULL AS job_number',
-          hasRoleKeyCol ? 'role_key' : 'NULL AS role_key'
-        ].join(', ')
-
-        // Also read any `role_key` recorded in `ledger_records` (present in standard 8-col Zhilian ledger)
+        // Read any `role_key` recorded in `ledger_records` (present in standard 8-col Zhilian ledger)
         // so cross-table role conflicts are ALWAYS caught even when `action_events` has no `role_key` column!
         const hasLedgerRecordsTable = Boolean(
           db
@@ -1904,25 +2106,7 @@ export async function inspectSlotLocksAndIntents(
           }
         }
 
-        // Read ALL rows for this account without arbitrary LIMIT 100 truncation!
-        const allAccountRows = db
-          .prepare(
-            `SELECT ${selectFields}
-             FROM action_events
-             WHERE account_id = ?
-             ORDER BY recorded_at DESC`
-          )
-          .all(resolvedExpectedUserId) as Array<{
-          request_id?: unknown
-          status?: unknown
-          action?: unknown
-          recorded_at?: unknown
-          uid?: unknown
-          job_number?: unknown
-          role_key?: unknown
-        }>
-
-        const unknownRows: Array<{
+        const actionEventUnknownRows: Array<{
           requestId: string
           status: string
           operation: string | null
@@ -1932,43 +2116,212 @@ export async function inspectSlotLocksAndIntents(
           roleKey: string | null
         }> = []
 
-        for (const row of allAccountRows) {
-          const reqId = sanitizeSafeToken(row.request_id)
-          const rawStatus = sanitizeSafeToken(row.status)
-          if (!reqId || !rawStatus) continue
-          const lowerSt = rawStatus.toLowerCase()
-          const parsedRow = {
-            requestId: reqId,
-            status: rawStatus,
-            operation: sanitizeSafeToken(row.action),
-            recordedAt: sanitizeIsoTimestamp(row.recorded_at),
-            uid: sanitizeSafeToken(row.uid),
-            jobNumber: sanitizeSafeToken(row.job_number),
-            roleKey: sanitizeSafeToken(row.role_key)
-          }
-          if (lowerSt === 'unknown' || lowerSt === 'submitted_or_unknown') {
-            unknownRows.push(parsedRow)
-          } else if (SETTLED_TERMINAL_REQUEST_STATUSES.has(lowerSt)) {
-            const ledgerRoles = sqliteLedgerRoleKeysByRequest.get(reqId)
-            const singleLedgerRole =
-              !hasRoleKeyCol && ledgerRoles && ledgerRoles.size === 1
-                ? [...ledgerRoles][0]!
-                : null
-            sqliteTerminalEvents.push({
-              accountId: resolvedExpectedUserId,
+        const hasActionEventsTable = Boolean(
+          db
+            .prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'action_events' LIMIT 1`)
+            .get()
+        )
+        if (hasActionEventsTable) {
+          const colRows = db.prepare('PRAGMA table_info(action_events)').all() as Array<{ name?: string }>
+          const colNames = new Set(colRows.map((c) => String(c.name ?? '').toLowerCase()))
+          const hasRoleKeyCol = colNames.has('role_key')
+          const selectFields = [
+            'request_id',
+            'status',
+            'action',
+            'recorded_at',
+            colNames.has('uid') ? 'uid' : 'NULL AS uid',
+            colNames.has('job_number')
+              ? 'job_number'
+              : colNames.has('job_id')
+                ? 'job_id AS job_number'
+                : 'NULL AS job_number',
+            hasRoleKeyCol ? 'role_key' : 'NULL AS role_key'
+          ].join(', ')
+
+          // Read ALL rows for this account without arbitrary LIMIT 100 truncation!
+          const allAccountRows = db
+            .prepare(
+              `SELECT ${selectFields}
+               FROM action_events
+               WHERE account_id = ?
+               ORDER BY recorded_at DESC`
+            )
+            .all(resolvedExpectedUserId) as Array<{
+            request_id?: unknown
+            status?: unknown
+            action?: unknown
+            recorded_at?: unknown
+            uid?: unknown
+            job_number?: unknown
+            role_key?: unknown
+          }>
+
+          for (const row of allAccountRows) {
+            const reqId = sanitizeSafeToken(row.request_id)
+            const rawStatus = sanitizeSafeToken(row.status)
+            if (!reqId || !rawStatus) continue
+            const lowerSt = rawStatus.toLowerCase()
+            const parsedRow = {
               requestId: reqId,
-              operation: parsedRow.operation,
-              uid: parsedRow.uid,
-              jobNumber: parsedRow.jobNumber,
-              roleKey: hasRoleKeyCol ? parsedRow.roleKey : singleLedgerRole,
-              roleKeyColumnAbsent: !hasRoleKeyCol && !singleLedgerRole,
-              recordedAt: parsedRow.recordedAt,
-              status: lowerSt
-            })
+              status: rawStatus,
+              operation: sanitizeSafeToken(row.action),
+              recordedAt: sanitizeIsoTimestamp(row.recorded_at),
+              uid: sanitizeSafeToken(row.uid),
+              jobNumber: sanitizeSafeToken(row.job_number),
+              roleKey: sanitizeSafeToken(row.role_key)
+            }
+            if (ZHILIAN_PENDING_ACTION_STATUSES.has(lowerSt)) {
+              actionEventUnknownRows.push(parsedRow)
+            } else if (SETTLED_TERMINAL_REQUEST_STATUSES.has(lowerSt)) {
+              const ledgerRoles = sqliteLedgerRoleKeysByRequest.get(reqId)
+              const singleLedgerRole =
+                !hasRoleKeyCol && ledgerRoles && ledgerRoles.size === 1
+                  ? [...ledgerRoles][0]!
+                  : null
+              sqliteTerminalEvents.push({
+                accountId: resolvedExpectedUserId,
+                requestId: reqId,
+                operation: parsedRow.operation,
+                uid: parsedRow.uid,
+                jobNumber: parsedRow.jobNumber,
+                roleKey: hasRoleKeyCol ? parsedRow.roleKey : singleLedgerRole,
+                roleKeyColumnAbsent: !hasRoleKeyCol && !singleLedgerRole,
+                recordedAt: parsedRow.recordedAt,
+                status: lowerSt
+              })
+            }
           }
         }
 
-        for (const row of unknownRows) {
+        // Item #558 / 1f996939 parity: Also read `ledger_documents` (`kind = 'contactLedger'`) strictly read-only!
+        const contactLedgerUnknownRows: Array<{
+          requestId: string | null
+          status: string
+          operation: string | null
+          recordedAt: string | null
+          uid: string | null
+          jobNumber: string | null
+          roleKey: string | null
+          scopeConflict: boolean
+        }> = []
+
+        const hasLedgerDocsTable = Boolean(
+          db
+            .prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'ledger_documents' LIMIT 1`)
+            .get()
+        )
+        if (hasLedgerDocsTable) {
+          const docRows = db
+            .prepare(`SELECT payload, updated_at FROM ledger_documents WHERE kind = 'contactLedger'`)
+            .all() as Array<{ payload?: unknown; updated_at?: unknown }>
+          for (const docRow of docRows) {
+            let parsedDoc: unknown
+            try {
+              parsedDoc = JSON.parse(String(docRow.payload ?? ''))
+            } catch {
+              sqliteInspectionError ??= {
+                code: 'CORRUPT_INTENT_JSON',
+                path: dbPath,
+                message: '智联账本 ledger_documents(contactLedger) JSON 损坏或无法解析，已保守阻断外发写操作。'
+              }
+              continue
+            }
+            const records =
+              parsedDoc &&
+              typeof parsedDoc === 'object' &&
+              !Array.isArray(parsedDoc) &&
+              Array.isArray((parsedDoc as Record<string, unknown>).records)
+                ? ((parsedDoc as Record<string, unknown>).records as unknown[])
+                : null
+            if (!records) {
+              sqliteInspectionError ??= {
+                code: 'CORRUPT_INTENT_JSON',
+                path: dbPath,
+                message: '智联账本 ledger_documents(contactLedger) 缺少有效的 records 数组，已保守阻断外发写操作。'
+              }
+              continue
+            }
+            const docUpdatedAt = sanitizeIsoTimestamp(docRow.updated_at)
+            for (const rawItem of records) {
+              if (!rawItem || typeof rawItem !== 'object' || Array.isArray(rawItem)) continue
+              const rec = rawItem as Record<string, unknown>
+              const rawAction = sanitizeSafeToken(rec.action)
+              const rawOp = sanitizeSafeToken(rec.operation)
+              const effectiveAction = rawAction ?? rawOp
+              if (!effectiveAction || !ZHILIAN_CONTACT_ACTIONS.has(effectiveAction)) continue
+              const owners = [rec.accountId, rec.account]
+                .filter((v) => v !== undefined && v !== null && String(v).trim() !== '')
+                .map((v) => normalizeExpectedUserId(v) ?? String(v).trim())
+              const primaryOwner = owners.find(Boolean) ?? null
+              if (primaryOwner && !owners.includes(resolvedExpectedUserId)) {
+                continue
+              }
+              const ownerConflict = Boolean(primaryOwner && owners.some((o) => o !== primaryOwner))
+              const opConflict = Boolean(rawAction && rawOp && rawAction !== rawOp)
+              const declaredIds = [rec.requestId, rec.originalRequestId]
+                .filter((v) => v !== undefined && v !== null && String(v).trim() !== '')
+                .map((v) => String(v).trim())
+              const idConflict =
+                declaredIds.length > 1 && new Set(declaredIds).size > 1
+              const reqId = sanitizeSafeToken(rec.requestId ?? rec.originalRequestId)
+              const rawSt = sanitizeSafeToken(rec.status)
+              if (!rawSt) continue
+              const lowerSt = rawSt.toLowerCase()
+              const recUid = sanitizeSafeToken(rec.uid)
+              const recJob = sanitizeSafeToken(rec.jobNumber ?? rec.jobId)
+              const recRoleKey = sanitizeSafeToken(rec.roleKey)
+              const recAt = sanitizeIsoTimestamp(
+                rec.recordedAt ?? rec.startedAt ?? rec.finishedAt ?? rec.updatedAt ?? rec.at ?? docUpdatedAt
+              )
+              if (ownerConflict || opConflict || idConflict) {
+                for (const dId of declaredIds) {
+                  conflictedRequestIds.add(dId)
+                  const sId = sanitizeSafeToken(dId)
+                  if (sId) conflictedRequestIds.add(sId)
+                }
+                contactLedgerUnknownRows.push({
+                  requestId: reqId,
+                  status: 'unknown',
+                  operation: 'write',
+                  recordedAt: recAt,
+                  uid: recUid,
+                  jobNumber: recJob,
+                  roleKey: recRoleKey,
+                  scopeConflict: true
+                })
+                continue
+              }
+              if (ZHILIAN_PENDING_ACTION_STATUSES.has(lowerSt)) {
+                contactLedgerUnknownRows.push({
+                  requestId: reqId,
+                  status: rawSt,
+                  operation: effectiveAction,
+                  recordedAt: recAt,
+                  uid: recUid,
+                  jobNumber: recJob,
+                  roleKey: recRoleKey,
+                  scopeConflict: false
+                })
+              } else if (SETTLED_TERMINAL_REQUEST_STATUSES.has(lowerSt) && reqId && primaryOwner) {
+                sqliteTerminalEvents.push({
+                  accountId: primaryOwner,
+                  requestId: reqId,
+                  operation: effectiveAction,
+                  uid: recUid,
+                  jobNumber: recJob,
+                  roleKey: recRoleKey,
+                  roleKeyColumnAbsent: false,
+                  recordedAt: recAt,
+                  status: lowerSt,
+                  fromContactLedger: true
+                })
+              }
+            }
+          }
+        }
+
+        for (const row of actionEventUnknownRows) {
           if (isDownloadOnlyRetryOperation(row.operation, null)) {
             pendingDownloadFailures.push({
               sourcePath: dbPath,
@@ -1982,25 +2335,12 @@ export async function inspectSlotLocksAndIntents(
             })
             continue
           }
-          // 1. Check same-table terminal event with strict (accountId, requestId, action, uid, jobNumber, recordedAt >= unknownAt)
-          const matchedSqliteTerminal = sqliteTerminalEvents.some((t) =>
-            matchesOriginalWriteEvidence(
-              { accountId: resolvedExpectedUserId, ...row },
-              t,
-              { requireTimestampOrder: true }
-            )
-          )
-          if (matchedSqliteTerminal) {
-            continue
-          }
-          // 2. Check exact matching settled request JSON / audit record without modifying SQLite
-          const matchedSettlement = settledOriginalRequests.find((s) =>
-            matchesOriginalWriteEvidence({ accountId: resolvedExpectedUserId, ...row }, s, {
-              requireTimestampOrder: true
-            })
-          )
-          if (matchedSettlement) {
-            if (!reconciledSqliteRequestIds.includes(row.requestId)) {
+          const settlement = isSettledByUnanimousTerminals({
+            accountId: resolvedExpectedUserId,
+            ...row
+          })
+          if (settlement.settled) {
+            if (settlement.viaAuditOrJson && !reconciledSqliteRequestIds.includes(row.requestId)) {
               reconciledSqliteRequestIds.push(row.requestId)
             }
             continue
@@ -2025,6 +2365,57 @@ export async function inspectSlotLocksAndIntents(
             unreadable: false,
             provenPreSubmission: false,
             artifactKind: 'sqlite_action_event',
+            readOnlyEvidence: true,
+            accountId: resolvedExpectedUserId,
+            ...(row.uid ? { uid: row.uid } : {}),
+            ...(row.jobNumber ? { jobNumber: row.jobNumber } : {}),
+            ...(row.roleKey ? { roleKey: row.roleKey } : {})
+          })
+        }
+
+        let contactLedgerNoidIdx = 0
+        for (const row of contactLedgerUnknownRows) {
+          if (
+            !row.scopeConflict &&
+            row.requestId &&
+            isSettledByUnanimousTerminals({
+              accountId: resolvedExpectedUserId,
+              requestId: row.requestId,
+              operation: row.operation,
+              uid: row.uid,
+              jobNumber: row.jobNumber,
+              roleKey: row.roleKey,
+              recordedAt: row.recordedAt
+            }).settled
+          ) {
+            continue
+          }
+          const effectiveReqId =
+            row.requestId ?? `contact-ledger-noid:${++contactLedgerNoidIdx}`
+          const dedupKey = row.scopeConflict
+            ? `contact-ledger-conflict:${effectiveReqId}:${++contactLedgerNoidIdx}`
+            : effectiveReqId
+          if (seenIntentIds.has(dedupKey)) continue
+          seenIntentIds.add(dedupKey)
+          allUnresolvedIntents.push({
+            sourcePath: dbPath,
+            displayPath: 'zhilian-ledger.sqlite#ledger_documents(contactLedger)',
+            lockDir: dir,
+            requestId: effectiveReqId,
+            operation: row.operation,
+            status: row.status,
+            startedAt: row.recordedAt,
+            finishedAt: null,
+            hasSubmission: true,
+            definitiveNoEffect: false,
+            idempotentMarkRead: false,
+            receiptPresent: false,
+            receiptState: row.scopeConflict
+              ? 'request-scope-conflict'
+              : 'sqlite-contact-ledger-unknown',
+            unreadable: false,
+            provenPreSubmission: false,
+            artifactKind: 'sqlite_contact_ledger',
             readOnlyEvidence: true,
             accountId: resolvedExpectedUserId,
             ...(row.uid ? { uid: row.uid } : {}),
@@ -2149,10 +2540,329 @@ export async function inspectSlotLocksAndIntents(
     }
   }
 
-  // 5. Item #558 Round 2 & R1 Sec 4: Read-only inspection of per-slot `unfinished-contacts` records
-  // preserving original `accountId/uid/jobNumber/roleKey/requestId/action` with NO `.slice(0, 200)` truncation,
-  // failing closed on corrupt JSON, and jointly honoring exact multi-source terminal confirmation!
+  // 5. Item #558 Round 2, R1 Sec 4 & 1f996939 parity: Read-only inspection of BOTH:
+  // (a) Dual hierarchical content-addressed holds written by upstream `rememberUnfinished`:
+  //     `<stateDir>/intent-observations/<sha256(String(accountId))>/<sha256(JSON.stringify(row))>.json`
+  //     `<stateDir>/unfinished-contacts/<sha256(String(accountId))>/<sha256(JSON.stringify(row))>.json`
+  //     (un-sorted JSON.stringify digest check, filename union, journal-first fallback, UNTRUSTED_HOLD,
+  //     HOLD_EVIDENCE_MISSING_OR_CHANGED, null requestId preserved as blocking read-only evidence!)
+  // (b) Backward-compatible flat `unfinished-contacts/*.json` / `unfinished-contacts.json` records.
   if (options.platform === 'zhilian') {
+    const TERMINAL_UNFINISHED_STATES = new Set([
+      ...SETTLED_TERMINAL_REQUEST_STATUSES
+    ])
+    const BOUND_REQUEST_ID_RE = /^[a-zA-Z0-9._-]{1,120}$/
+
+    // 5a. Dual hierarchical `intent-observations/<accountHash>/` & `unfinished-contacts/<accountHash>/`
+    if (stateDirAccessible) {
+      const inspectHierarchicalDirSafe = async (
+        parentDir: string,
+        subDir: string,
+        folderLabel: 'intent-observations' | 'unfinished-contacts'
+      ): Promise<{ files: string[]; unsafe: boolean }> => {
+        try {
+          const pStat = await fs.lstat(parentDir)
+          if (pStat.isSymbolicLink() || !pStat.isDirectory()) {
+            sqliteInspectionError ??= {
+              code: 'INVALID_ACCOUNT_STATE_BINDING',
+              path: parentDir,
+              message: `智联未决证据目录（${folderLabel}）类型非法或为符号链接，已保守阻断外发写操作。`
+            }
+            return { files: [], unsafe: true }
+          }
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+            return { files: [], unsafe: false }
+          }
+          sqliteInspectionError ??= {
+            code: 'CORRUPT_INTENT_JSON',
+            path: parentDir,
+            message: `智联未决证据目录（${folderLabel}）不可读取，已保守阻断外发写操作。`
+          }
+          return { files: [], unsafe: true }
+        }
+        try {
+          const sStat = await fs.lstat(subDir)
+          if (sStat.isSymbolicLink() || !sStat.isDirectory()) {
+            sqliteInspectionError ??= {
+              code: 'INVALID_ACCOUNT_STATE_BINDING',
+              path: subDir,
+              message: `智联账号未决证据子目录（${folderLabel}）类型非法或为符号链接，已保守阻断外发写操作。`
+            }
+            return { files: [], unsafe: true }
+          }
+          const entriesInSub = await fs.readdir(subDir)
+          return { files: entriesInSub.filter((f) => f.endsWith('.json')), unsafe: false }
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+            return { files: [], unsafe: false }
+          }
+          sqliteInspectionError ??= {
+            code: 'CORRUPT_INTENT_JSON',
+            path: subDir,
+            message: `智联账号未决证据子目录（${folderLabel}）不可读取，已保守阻断外发写操作。`
+          }
+          return { files: [], unsafe: true }
+        }
+      }
+
+      if (resolvedExpectedUserId) {
+        const accountDirHash = createHash('sha256')
+          .update(String(resolvedExpectedUserId))
+          .digest('hex')
+        const journalParent = path.join(dir, 'intent-observations')
+        const inputParent = path.join(dir, 'unfinished-contacts')
+        const journalDir = path.join(journalParent, accountDirHash)
+        const inputDir = path.join(inputParent, accountDirHash)
+        const [journalScan, inputScan] = await Promise.all([
+          inspectHierarchicalDirSafe(journalParent, journalDir, 'intent-observations'),
+          inspectHierarchicalDirSafe(inputParent, inputDir, 'unfinished-contacts')
+        ])
+
+        type ParsedBoundHold =
+          | {
+              isDownloadTask: true
+              requestId: string | null
+              operation: string | null
+              kind: string | null
+              uid: string | null
+              jobNumber: string | null
+              startedAt: string | null
+            }
+          | {
+              isDownloadTask: false
+              requestId: string | null
+              operation: string
+              uid: string | null
+              jobNumber: string | null
+              roleKey: string | null
+              startedAt: string | null
+              incomplete: boolean
+            }
+
+        const readBoundHoldAsync = async (
+          folderDir: string,
+          fname: string,
+          expectedAccountId: string
+        ): Promise<ParsedBoundHold | null> => {
+          const fp = path.join(folderDir, fname)
+          try {
+            const fst = await fs.lstat(fp)
+            if (fst.isSymbolicLink() || !fst.isFile()) return null
+            const raw = JSON.parse(await fs.readFile(fp, 'utf8')) as unknown
+            if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+            const rec = raw as Record<string, unknown>
+            // Exact 1f996939 parity: digest(JSON.stringify(raw)) with NO key sorting + exact accountId string match!
+            const actualDigest = createHash('sha256').update(JSON.stringify(raw)).digest('hex')
+            if (`${actualDigest}.json` !== fname || rec.accountId !== String(expectedAccountId)) {
+              return null
+            }
+            const expectedKey = [
+              expectedAccountId,
+              rec.uid,
+              rec.roleKey,
+              rec.jobNumber
+            ].join(':')
+            if (
+              (rec.originalRequestId &&
+                rec.requestId &&
+                rec.originalRequestId !== rec.requestId) ||
+              (rec.account != null && String(rec.account) !== String(expectedAccountId)) ||
+              (rec.key != null && rec.key !== expectedKey)
+            ) {
+              return null
+            }
+            const rawAction = sanitizeSafeToken(rec.action)
+            const rawKind = sanitizeSafeToken(rec.kind)
+            const isDlTask =
+              rawKind === 'ATTACHMENT_DOWNLOAD_FAILED' &&
+              !(rawAction && ZHILIAN_CONTACT_ACTIONS.has(rawAction))
+            const rawReqId = rec.requestId ?? rec.originalRequestId
+            const validReqId =
+              typeof rawReqId === 'string' && BOUND_REQUEST_ID_RE.test(rawReqId)
+                ? rawReqId
+                : null
+            const recUid = sanitizeSafeToken(rec.uid)
+            const recJob = sanitizeSafeToken(rec.jobNumber ?? rec.jobId)
+            const recRoleKey = sanitizeSafeToken(rec.roleKey)
+            const recStartedAt = sanitizeIsoTimestamp(
+              rec.startedAt ?? rec.recordedAt ?? rec.updatedAt ?? rec.at
+            )
+            if (isDlTask) {
+              return {
+                isDownloadTask: true,
+                requestId: validReqId,
+                operation: rawAction,
+                kind: rawKind,
+                uid: recUid,
+                jobNumber: recJob,
+                startedAt: recStartedAt
+              }
+            }
+            const incomplete = Boolean(
+              !validReqId ||
+                !recUid ||
+                !recJob ||
+                !rawAction ||
+                rec.evidenceError
+            )
+            return {
+              isDownloadTask: false,
+              requestId: validReqId,
+              operation: rawAction ?? rawKind ?? 'write',
+              uid: recUid,
+              jobNumber: recJob,
+              roleKey: recRoleKey,
+              startedAt: recStartedAt,
+              incomplete
+            }
+          } catch {
+            return null
+          }
+        }
+
+        const unionNames = new Set<string>([...journalScan.files, ...inputScan.files])
+        for (const fname of unionNames) {
+          const original = await readBoundHoldAsync(journalDir, fname, resolvedExpectedUserId)
+          const reported = await readBoundHoldAsync(inputDir, fname, resolvedExpectedUserId)
+          const chosen = original ?? reported
+          const chosenPath = original ? path.join(journalDir, fname) : path.join(inputDir, fname)
+          const chosenDisplay = `${original ? 'intent-observations' : 'unfinished-contacts'}/${accountDirHash.slice(0, 12)}/${fname.slice(0, 12)}.json`
+          if (!chosen) {
+            // Item #558 / 1f996939 parity: Both copies invalid/tampered -> UNTRUSTED_HOLD (NEVER clearable!)
+            const untrustedId = `untrusted-hold:${fname.slice(0, 16)}`
+            if (!seenIntentIds.has(untrustedId)) {
+              seenIntentIds.add(untrustedId)
+              allUnresolvedIntents.push({
+                sourcePath: chosenPath,
+                displayPath: chosenDisplay,
+                lockDir: dir,
+                requestId: untrustedId,
+                operation: 'write',
+                status: 'unknown',
+                startedAt: null,
+                finishedAt: null,
+                hasSubmission: true,
+                definitiveNoEffect: false,
+                idempotentMarkRead: false,
+                receiptPresent: false,
+                receiptState: 'untrusted-hold',
+                unreadable: true,
+                provenPreSubmission: false,
+                artifactKind: 'intent_observation_json',
+                readOnlyEvidence: true,
+                accountId: resolvedExpectedUserId
+              })
+            }
+            continue
+          }
+          if (chosen.isDownloadTask) {
+            pendingDownloadFailures.push({
+              sourcePath: chosenPath,
+              requestId: chosen.requestId,
+              operation: chosen.operation,
+              kind: chosen.kind,
+              accountId: resolvedExpectedUserId,
+              ...(chosen.uid ? { uid: chosen.uid } : {}),
+              ...(chosen.jobNumber ? { jobNumber: chosen.jobNumber } : {}),
+              recordedAt: chosen.startedAt
+            })
+            continue
+          }
+          const missingOrChangedInput = Boolean(original && !reported)
+          if (chosen.requestId && !chosen.incomplete) {
+            const alreadyUnresolved = allUnresolvedIntents.find(
+              (i) => i.requestId === chosen.requestId
+            )
+            if (alreadyUnresolved) {
+              if (chosen.uid && !alreadyUnresolved.uid) alreadyUnresolved.uid = chosen.uid
+              if (chosen.jobNumber && !alreadyUnresolved.jobNumber) {
+                alreadyUnresolved.jobNumber = chosen.jobNumber
+              }
+              if (chosen.roleKey && !alreadyUnresolved.roleKey) {
+                alreadyUnresolved.roleKey = chosen.roleKey
+              }
+              continue
+            }
+            const settledCheck = isSettledByUnanimousTerminals({
+              accountId: resolvedExpectedUserId,
+              requestId: chosen.requestId,
+              operation: chosen.operation,
+              uid: chosen.uid,
+              jobNumber: chosen.jobNumber,
+              roleKey: chosen.roleKey,
+              recordedAt: chosen.startedAt
+            })
+            if (settledCheck.settled) {
+              continue
+            }
+          }
+          const effectiveReqId =
+            chosen.requestId ?? `unfinished-noid:${fname.slice(0, 16)}`
+          const dedupKey = chosen.incomplete
+            ? `unfinished-incomplete:${fname.slice(0, 24)}`
+            : effectiveReqId
+          if (seenIntentIds.has(dedupKey)) continue
+          seenIntentIds.add(dedupKey)
+          allUnresolvedIntents.push({
+            sourcePath: chosenPath,
+            displayPath: chosenDisplay,
+            lockDir: dir,
+            requestId: effectiveReqId,
+            operation: chosen.operation,
+            status: 'unknown',
+            startedAt: chosen.startedAt,
+            finishedAt: null,
+            hasSubmission: true,
+            definitiveNoEffect: false,
+            idempotentMarkRead: isIdempotentReadStateOperation(chosen.operation),
+            receiptPresent: false,
+            receiptState: missingOrChangedInput
+              ? 'hold-evidence-missing-or-changed'
+              : chosen.incomplete
+                ? 'unfinished-contact-incomplete'
+                : original
+                  ? 'intent-observation-unresolved'
+                  : 'unfinished-contact-unresolved',
+            unreadable: false,
+            provenPreSubmission: false,
+            artifactKind: original ? 'intent_observation_json' : 'unfinished_contact_json',
+            readOnlyEvidence: true,
+            accountId: resolvedExpectedUserId,
+            ...(chosen.uid ? { uid: chosen.uid } : {}),
+            ...(chosen.jobNumber ? { jobNumber: chosen.jobNumber } : {}),
+            ...(chosen.roleKey ? { roleKey: chosen.roleKey } : {})
+          })
+        }
+      } else {
+        // If account binding is missing (`resolvedExpectedUserId === null`) yet layered hold dirs contain
+        // hashed account buckets with `.json` files, fail closed rather than silently skipping them!
+        for (const folderName of ['intent-observations', 'unfinished-contacts'] as const) {
+          const folderPath = path.join(dir, folderName)
+          try {
+            const fst = await fs.lstat(folderPath)
+            if (fst.isSymbolicLink() || !fst.isDirectory()) continue
+            const subEntries = await fs.readdir(folderPath, { withFileTypes: true })
+            for (const sub of subEntries) {
+              if (!sub.isDirectory() || !HEX64_DIR_RE.test(sub.name)) continue
+              const nestedFiles = await fs.readdir(path.join(folderPath, sub.name))
+              if (nestedFiles.some((f) => f.endsWith('.json'))) {
+                sqliteInspectionError ??= {
+                  code: 'INVALID_ACCOUNT_STATE_BINDING',
+                  path: folderPath,
+                  message: `检测到分层未决证据目录（${folderName}）存在记录但缺少当前账号绑定标识，已保守阻断外发写操作。`
+                }
+                break
+              }
+            }
+          } catch {
+            // Directory absent
+          }
+        }
+      }
+    }
+
+    // 5b. Backward-compatible flat `unfinished-contacts/*.json` & `unfinished-contacts.json`
     const unfinishedCandidates = [
       ...(stateDirAccessible
         ? [path.join(dir, 'unfinished-contacts'), path.join(dir, 'unfinished-contacts.json')]
@@ -2164,27 +2874,20 @@ export async function inspectSlotLocksAndIntents(
           ]
         : [])
     ]
-    const TERMINAL_UNFINISHED_STATES = new Set([
-      'confirmed',
-      'failed',
-      'definitive_no_effect',
-      'cancelled',
-      'aborted',
-      'completed',
-      'succeeded',
-      'rejected',
-      'superseded',
-      'resolved'
-    ])
+    let flatNoidCounter = 0
     const ingestUnfinishedEntry = (sourceFile: string, entry: unknown): void => {
       if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return
       const rec = entry as Record<string, unknown>
-      const entryAccountId = sanitizeSafeToken(rec.accountId ?? rec.account_id)
-      if (resolvedExpectedUserId && entryAccountId && entryAccountId !== resolvedExpectedUserId) {
+      const rawOwners = [rec.accountId, rec.account_id, rec.account]
+        .filter((v) => v !== undefined && v !== null && String(v).trim() !== '')
+        .map((v) => normalizeExpectedUserId(v) ?? String(v).trim())
+      const entryAccountId = rawOwners.find(Boolean) ?? null
+      if (resolvedExpectedUserId && entryAccountId && !rawOwners.includes(resolvedExpectedUserId)) {
         return
       }
+      const ownerConflict = Boolean(entryAccountId && rawOwners.some((o) => o !== entryAccountId))
       const status = sanitizeSafeToken(rec.status ?? rec.state) ?? 'unknown'
-      if (TERMINAL_UNFINISHED_STATES.has(status.toLowerCase())) return
+      if (!ownerConflict && TERMINAL_UNFINISHED_STATES.has(status.toLowerCase())) return
       const op = sanitizeSafeToken(rec.action ?? rec.operation)
       const entryKind = sanitizeSafeToken(rec.kind)
       const reqId = sanitizeSafeToken(rec.requestId ?? rec.originalRequestId ?? rec.request_id)
@@ -2196,7 +2899,7 @@ export async function inspectSlotLocksAndIntents(
       )
       // Item #558 Round 2 Sec 3: Download failure (`ATTACHMENT_DOWNLOAD_FAILED` / `download`)
       // is strictly separated from non-repeatable unknown outbound writes!
-      if (isDownloadOnlyRetryOperation(op, entryKind)) {
+      if (!ownerConflict && isDownloadOnlyRetryOperation(op, entryKind)) {
         pendingDownloadFailures.push({
           sourcePath: sourceFile,
           requestId: reqId,
@@ -2209,73 +2912,79 @@ export async function inspectSlotLocksAndIntents(
         })
         return
       }
-      if (!reqId) return
-      // Joint multi-source terminal check: if BOTH SQLite `action_events` (when present) AND `requests/<reqId>.json`
-      // confirm exact same `(accountId, requestId, action, uid, jobNumber)` with ZERO unresolved conflict, recognize as settled!
-      const alreadyUnresolved = allUnresolvedIntents.find((i) => i.requestId === reqId)
-      if (!alreadyUnresolved) {
-        const probeRec = {
-          accountId: entryAccountId ?? resolvedExpectedUserId,
-          requestId: reqId,
-          operation: op,
-          uid: entryUid,
-          jobNumber: entryJob,
-          roleKey: entryRoleKey,
-          recordedAt: entryStartedAt
+      if (!reqId) {
+        // NEVER silently drop a flat unfinished contact that lacks requestId!
+        const noIdKey = `unfinished-flat-noid:${path.basename(sourceFile)}:${++flatNoidCounter}`
+        if (!seenIntentIds.has(noIdKey)) {
+          seenIntentIds.add(noIdKey)
+          allUnresolvedIntents.push({
+            sourcePath: sourceFile,
+            displayPath: path.basename(sourceFile),
+            lockDir: dir,
+            requestId: noIdKey,
+            operation: op ?? 'write',
+            status: 'unknown',
+            startedAt: entryStartedAt,
+            finishedAt: null,
+            hasSubmission: true,
+            definitiveNoEffect: false,
+            idempotentMarkRead: false,
+            receiptPresent: false,
+            receiptState: 'unfinished-contact-incomplete',
+            unreadable: false,
+            provenPreSubmission: false,
+            artifactKind: 'unfinished_contact_json',
+            readOnlyEvidence: true,
+            ...(entryAccountId ? { accountId: entryAccountId } : {}),
+            ...(entryUid ? { uid: entryUid } : {}),
+            ...(entryJob ? { jobNumber: entryJob } : {}),
+            ...(entryRoleKey ? { roleKey: entryRoleKey } : {})
+          })
         }
-        const matchingJsonSettlements = settledOriginalRequests.filter(
-          (s) => s.fromRequestJson === true && s.requestId === reqId
-        )
-        const hasConflictingJsonRole = Boolean(
-          entryRoleKey &&
-            matchingJsonSettlements.some((s) => s.roleKey && s.roleKey !== entryRoleKey)
-        )
-        const ledgerRolesForReq = sqliteLedgerRoleKeysByRequest.get(reqId)
-        const hasConflictingLedgerRole = Boolean(
-          entryRoleKey &&
-            ledgerRolesForReq &&
-            [...ledgerRolesForReq].some((rk) => rk !== entryRoleKey)
-        )
-        const confirmedInJson =
-          !hasConflictingJsonRole &&
-          !hasConflictingLedgerRole &&
-          matchingJsonSettlements.some((s) => matchesOriginalWriteEvidence(probeRec, s))
-        const confirmedInSqlite =
-          !zhilianActionEventsDbChecked ||
-          !zhilianActionEventsTablePresent ||
-          (!hasConflictingLedgerRole &&
-            sqliteTerminalEvents.some((t) =>
-              matchesOriginalWriteEvidence(probeRec, t, {
-                allowRoleKeyCorroboratedByPeer: confirmedInJson
-              })
-            ))
-        if (confirmedInJson && confirmedInSqlite) {
-          return
-        }
-      } else {
-        // Enrich existing SQLite intent with business dimensions from unfinished-contacts instead of discarding!
-        if (entryUid && !alreadyUnresolved.uid) alreadyUnresolved.uid = entryUid
-        if (entryJob && !alreadyUnresolved.jobNumber) alreadyUnresolved.jobNumber = entryJob
-        if (entryRoleKey && !alreadyUnresolved.roleKey) alreadyUnresolved.roleKey = entryRoleKey
         return
       }
-      if (seenIntentIds.has(reqId)) return
-      const idempotentMarkRead = isIdempotentReadStateOperation(op)
-      seenIntentIds.add(reqId)
+      if (!ownerConflict) {
+        // Joint unanimous multi-source terminal check across requests/*.json, resolved/, SQLite action_events, contactLedger
+        const alreadyUnresolved = allUnresolvedIntents.find((i) => i.requestId === reqId)
+        if (!alreadyUnresolved) {
+          const settledCheck = isSettledByUnanimousTerminals({
+            accountId: entryAccountId ?? resolvedExpectedUserId,
+            requestId: reqId,
+            operation: op,
+            uid: entryUid,
+            jobNumber: entryJob,
+            roleKey: entryRoleKey,
+            recordedAt: entryStartedAt
+          })
+          if (settledCheck.settled) {
+            return
+          }
+        } else {
+          // Enrich existing unresolved intent with business dimensions from unfinished-contacts instead of discarding!
+          if (entryUid && !alreadyUnresolved.uid) alreadyUnresolved.uid = entryUid
+          if (entryJob && !alreadyUnresolved.jobNumber) alreadyUnresolved.jobNumber = entryJob
+          if (entryRoleKey && !alreadyUnresolved.roleKey) alreadyUnresolved.roleKey = entryRoleKey
+          return
+        }
+      }
+      const dedupKey = ownerConflict ? `unfinished-flat-conflict:${reqId}:${++flatNoidCounter}` : reqId
+      if (seenIntentIds.has(dedupKey)) return
+      const idempotentMarkRead = !ownerConflict && isIdempotentReadStateOperation(op)
+      seenIntentIds.add(dedupKey)
       allUnresolvedIntents.push({
         sourcePath: sourceFile,
         displayPath: path.basename(sourceFile),
         lockDir: dir,
         requestId: reqId,
-        operation: op,
-        status,
+        operation: ownerConflict ? 'write' : op,
+        status: ownerConflict ? 'unknown' : status,
         startedAt: entryStartedAt,
         finishedAt: null,
         hasSubmission: true,
         definitiveNoEffect: false,
         idempotentMarkRead,
         receiptPresent: false,
-        receiptState: 'unfinished-contact-unresolved',
+        receiptState: ownerConflict ? 'request-scope-conflict' : 'unfinished-contact-unresolved',
         unreadable: false,
         provenPreSubmission: false,
         artifactKind: 'unfinished_contact_json',

@@ -13236,7 +13236,7 @@ export class ChannelSessionCoordinator {
     ) {
       const primaryReadOnly = readOnlyTargetIntents[0]!
       const dbReadOnlyTarget = readOnlyTargetIntents.find(
-        (i) => i.artifactKind === 'sqlite_action_event'
+        (i) => i.artifactKind === 'sqlite_action_event' || i.artifactKind === 'sqlite_contact_ledger'
       )
       const integrityCheck = dbReadOnlyTarget
         ? await verifySqliteIntegrityReadOnly(dbReadOnlyTarget.sourcePath)
@@ -13813,7 +13813,9 @@ export class ChannelSessionCoordinator {
       sqliteIntegrityOk = false
     }
     if (readOnlyTargetIntents.length > 0 && sqliteIntegrityOk) {
-      const dbReadOnly = readOnlyTargetIntents.find((i) => i.artifactKind === 'sqlite_action_event')
+      const dbReadOnly = readOnlyTargetIntents.find(
+        (i) => i.artifactKind === 'sqlite_action_event' || i.artifactKind === 'sqlite_contact_ledger'
+      )
       if (dbReadOnly) {
         const integrity = await verifySqliteIntegrityReadOnly(dbReadOnly.sourcePath)
         if (!integrity.ok) {

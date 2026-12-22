@@ -3,6 +3,7 @@ import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { pathToFileURL } from 'node:url'
 import { afterEach, describe, expect, it } from 'vitest'
 import { createRecruitingHostPlugin } from '../src/host/index.js'
 import { ChannelSessionCoordinator } from '../src/host/services/channel-coordinator.js'
@@ -17,10 +18,12 @@ import {
   assertNotDatabaseOrSidecarOnDisk,
   inspectPlatformSqliteUnresolvedActions,
   inspectSlotLocksAndIntents,
+  isDatabaseOrProtectedArtifactPath,
   settleDeadWriteLockOfflineOnDisk,
   settlePreSubmissionIntentOfflineOnDisk,
   verifySqliteIntegrityReadOnly
 } from '../src/host/services/lock-inspector.js'
+import { RecruitingMobileBridge } from '../src/host/services/recruiting-mobile-bridge.js'
 import type { ResolvedChannelAccountSlot } from '../src/shared/types.js'
 
 const tempDirs: string[] = []
@@ -1437,6 +1440,564 @@ describe('Item #558 P0: SQLite overwrite protection & read-only dead-lock settle
       db.close()
       expect(await probe()).toEqual({ health: 'write_blocked', schedulable: false, raOk: false, writes: 0 })
     } finally {
+      host.dispose()
+    }
+  })
+
+  it('matches bundled 1f996939 request-intents across all 9 item-563 sqlite/native/conflict scenarios with 0 blocked mock writes', async () => {
+    const vendor = path.resolve(process.cwd(), 'vendor', 'recruiting-skills')
+    const U = (await import(
+      pathToFileURL(path.join(vendor, 'packages', 'zhilian', 'scripts', 'request-intents.mjs')).href
+    )) as {
+      rememberUnfinished: (
+        stateDir: string,
+        accountId: string,
+        ops: Array<Record<string, unknown>>
+      ) => Promise<void>
+      assertNoPendingContact: (
+        plan: Record<string, unknown>,
+        stateDir: string,
+        contacts?: unknown[],
+        root?: string
+      ) => void
+    }
+    const ledgerStoreRaw = await fs.readFile(
+      path.join(vendor, 'packages', 'zhilian', 'scripts', 'ledger-store.mjs'),
+      'utf8'
+    )
+    const ddl = ledgerStoreRaw.split('const schema=`')[1]!.split('`;')[0]!
+
+    const writeJson = async (p: string, v: unknown): Promise<void> => {
+      await fs.mkdir(path.dirname(p), { recursive: true })
+      await fs.writeFile(p, JSON.stringify(v), { mode: 0o600 })
+    }
+
+    const scenarios = [
+      'wal',
+      'flat-positive',
+      'flat-noRole',
+      'native',
+      'native-noId',
+      'contact-document',
+      'account-conflict',
+      'filename-conflict',
+      'rollback'
+    ] as const
+
+    for (const scenario of scenarios) {
+      const dir = await makeTempDir(`db fixture ${scenario} `)
+      const accountId = '22002'
+      const uid = '195000'
+      const jobNumber = 'J2'
+      const action = 'send-message'
+      const requestId = 'fixture-2'
+      const roleKey = 'B'
+      const same = { accountId, uid, jobNumber, roleKey, requestId, action }
+      const writes: string[] = []
+      const host = createRecruitingHostPlugin({
+        hrWorkspace: dir,
+        platformStateRoot: path.join(dir, 'state'),
+        recruitingSkillsPath: vendor,
+        nodeBinaryPath: process.execPath,
+        skipMobileBridge: true,
+        secretStoreOptions: { mode: 'memory' },
+        handoverCooldownRangeMs: [0, 0],
+        isPidAlive: () => false,
+        cliExecutor: async ({ args }) => {
+          if (args.includes('--execute')) writes.push(args[1] ?? '')
+          return { exitCode: 0, stdout: '{"ok":true,"data":{}}', stderr: '' }
+        }
+      })
+      let db: DatabaseSync | null = null
+      try {
+        const slot = await host.configStore.addChannelAccountSlot('zhilian', {
+          accountId: 'slot-2',
+          label: 'fixture'
+        })
+        host.coordinator.registerAccountSlot(slot)
+        const ws = host.coordinator.getSlotWorkspaceDir('zhilian:slot-2')
+        const sd = host.coordinator.getSlotStateDir('zhilian:slot-2')
+        await host.coordinator.syncFromBrowserSnapshot(
+          'zhilian',
+          {
+            url: 'https://rd6.zhaopin.com/app/index',
+            userAgent: 'Mozilla/5.0 Chrome/134.0',
+            cookies: ['at', 'rt'].map((name) => ({
+              name,
+              value: 'fixture',
+              domain: '.zhaopin.com',
+              path: '/'
+            }))
+          },
+          'slot-2'
+        )
+        const dataRel = '招聘档案/zhilian'
+        const meta = { accountId, workspaceId: 'sandbox' }
+        await writeJson(path.join(ws, '招聘配置/zhilian/当前配置.json'), {
+          ...meta,
+          account: { expectedUserId: accountId },
+          paths: { dataRoot: dataRel }
+        })
+        const dbfile = path.join(ws, dataRel, 'zhilian-ledger.sqlite')
+        await writeJson(path.join(ws, dataRel, '.zhilian-ledger.json'), {
+          ...meta,
+          version: 1,
+          platform: 'zhilian',
+          database: 'zhilian-ledger.sqlite'
+        })
+        const plan = path.join(ws, 'input.json')
+        await writeJson(plan, same)
+        db = new DatabaseSync(dbfile)
+        db.exec(`PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;${ddl}`)
+        db.prepare("INSERT INTO ledger_meta VALUES(1,'zhilian',?,?,?)").run(
+          accountId,
+          'sandbox',
+          '2026-01-01T00:00:00Z'
+        )
+        db.exec('PRAGMA wal_checkpoint(TRUNCATE)')
+        const at = '2026-02-01T05:00:00Z'
+        const end = '2026-02-01T05:02:00Z'
+        const insertEvent = (st: string) =>
+          db!
+            .prepare('INSERT INTO action_events VALUES(?,?,?,?,?,?,NULL,?)')
+            .run(accountId, requestId, st, uid, jobNumber, action, st === 'unknown' ? at : end)
+
+        let upstreamError = ''
+        if (scenario.startsWith('native')) {
+          try {
+            await U.rememberUnfinished(sd, accountId, [
+              scenario === 'native-noId' ? { ...same, requestId: undefined } : same
+            ])
+          } catch (e) {
+            upstreamError = (e as { code?: string }).code ?? String(e)
+          }
+        } else if (scenario === 'contact-document') {
+          const payload = JSON.stringify({ records: [{ ...same, status: 'unknown' }] })
+          db.prepare(
+            "INSERT INTO ledger_documents(kind,relative_path,revision,payload,payload_hash,updated_at) VALUES('contactLedger','contact.json',1,?,?,?)"
+          ).run(payload, createHash('sha256').update(payload).digest('hex'), at)
+        } else if (scenario === 'rollback') {
+          db.exec(
+            "CREATE TABLE actions(request_id TEXT,account TEXT,budget TEXT,status TEXT,created_at TEXT,updated_at TEXT); CREATE TRIGGER abort_write BEFORE UPDATE ON actions BEGIN SELECT RAISE(ABORT,'abort'); END;"
+          )
+          for (const who of [accountId, '88008']) {
+            db.prepare("INSERT INTO actions VALUES(?,?,?,'unknown',?,?)").run(
+              requestId,
+              who,
+              action,
+              at,
+              at
+            )
+          }
+        } else {
+          insertEvent('unknown')
+          if (scenario !== 'wal') {
+            await writeJson(path.join(sd, 'unfinished-contacts', `${requestId}.json`), {
+              ...same,
+              status: 'unknown',
+              startedAt: at
+            })
+            insertEvent('confirmed')
+            const finalObj: Record<string, unknown> = {
+              ...same,
+              status: 'confirmed',
+              finishedAt: end
+            }
+            if (scenario === 'flat-noRole') delete finalObj.roleKey
+            if (scenario === 'account-conflict') finalObj.account = '88008'
+            await writeJson(
+              path.join(
+                sd,
+                'requests',
+                scenario === 'filename-conflict' ? 'different.json' : `${requestId}.json`
+              ),
+              finalObj
+            )
+          }
+        }
+
+        const bridge = new RecruitingMobileBridge({
+          configStore: host.configStore,
+          talentPoolStore: host.talentPoolStore,
+          captureBatchStore: host.captureBatchStore,
+          coordinator: host.coordinator,
+          jobPromptStore: host.jobPromptStore,
+          inboxReconcileStore: host.inboxReconcileStore,
+          cliRunner: host.cliRunner
+        })
+        ;(bridge as unknown as { token: string }).token = 'synthetic'
+
+        const settle = () =>
+          host.toolRegistry.invokeTool(
+            'recruit_channel_clear_dead_lock',
+            {
+              platform: 'zhilian',
+              account: 'slot-2',
+              requestId,
+              confirmedByUser: true,
+              reason: 'synthetic'
+            },
+            { callerBotHandle: 'zp', sessionId: 'fixture', isAutomatedTurn: false }
+          )
+
+        const inspectCase = async () => {
+          let snap: { healthStatus?: string; schedulable?: boolean } | undefined
+          await bridge.handleRequest(
+            {
+              method: 'GET',
+              url: '/recruiting-mobile/batches',
+              socket: { remoteAddress: '127.0.0.1' },
+              headers: { 'x-recruiting-internal-token': 'synthetic' }
+            } as unknown as Parameters<RecruitingMobileBridge['handleRequest']>[0],
+            {
+              writeHead: () => {},
+              end: (raw: string) => {
+                const parsed = JSON.parse(raw) as {
+                  data: {
+                    configuredAccounts: {
+                      zhilian: Array<{ accountId: string; healthStatus: string; schedulable: boolean }>
+                    }
+                  }
+                }
+                snap = parsed.data.configuredAccounts.zhilian.find((a) => a.accountId === 'slot-2')
+              }
+            } as unknown as Parameters<RecruitingMobileBridge['handleRequest']>[1]
+          )
+          let gate = 'allow'
+          try {
+            U.assertNoPendingContact(same, sd, [], ws)
+          } catch (e) {
+            gate = (e as { code?: string; message?: string }).code ?? (e as Error).message
+          }
+          writes.length = 0
+          for (const op of ['request_attachment', 'send'] as const) {
+            await host.toolRegistry.invokeTool(`recruit_channel_${op}`, {
+              platform: 'zhilian',
+              account: 'slot-2',
+              uid,
+              input: { plan },
+              message: '请确认合成信息',
+              execute: true
+            })
+          }
+          const ro = new DatabaseSync(dbfile, { readOnly: true })
+          const table = scenario === 'rollback' ? 'actions' : 'action_events'
+          const readback = (
+            ro.prepare(`SELECT status FROM ${table} ORDER BY rowid`).all() as Array<{
+              status: string
+            }>
+          ).map((r) => r.status)
+          const integrity = (
+            ro.prepare('PRAGMA integrity_check').get() as { integrity_check: string }
+          ).integrity_check
+          ro.close()
+          return {
+            health: snap?.healthStatus,
+            sched: snap?.schedulable,
+            writes: [...writes],
+            gate,
+            upstreamError,
+            readback,
+            integrity
+          }
+        }
+
+        if (scenario === 'rollback') {
+          const sFail = await settle()
+          const rFail = await inspectCase()
+          expect(rFail.integrity, scenario).toBe('ok')
+          expect(rFail.sched, scenario).toBe(false)
+          expect(rFail.writes, scenario).toEqual([])
+          expect(rFail.readback, scenario).toEqual(['unknown', 'unknown'])
+          expect((sFail as { readyToWork?: boolean }).readyToWork, scenario).toBe(false)
+
+          db.exec('DROP TRIGGER abort_write')
+          const sOk = await settle()
+          const rOk = await inspectCase()
+          expect(rOk.integrity, `${scenario}:settled`).toBe('ok')
+          expect(rOk.health, `${scenario}:settled`).toBe('healthy')
+          expect(rOk.sched, `${scenario}:settled`).toBe(true)
+          expect(rOk.readback, `${scenario}:settled`).toEqual(['abandoned_no_retry', 'unknown'])
+          expect((sOk as { readyToWork?: boolean }).readyToWork, `${scenario}:settled`).toBe(true)
+        } else if (scenario === 'flat-positive') {
+          const r = await inspectCase()
+          expect(r.integrity, scenario).toBe('ok')
+          expect(r.health, scenario).toBe('healthy')
+          expect(r.sched, scenario).toBe(true)
+          expect(r.gate, scenario).toBe('allow')
+          expect(r.writes, scenario).toEqual(['request-attachment', 'send'])
+        } else {
+          const clearRes =
+            scenario === 'wal' || scenario === 'native' || scenario === 'contact-document'
+              ? await settle()
+              : undefined
+          const r = await inspectCase()
+          expect(r.integrity, scenario).toBe('ok')
+          expect(r.health, scenario).toBe('write_blocked')
+          expect(r.sched, scenario).toBe(false)
+          expect(r.writes, scenario).toEqual([])
+          if (scenario !== 'flat-noRole') {
+            expect(r.gate, scenario).toBe('PRIOR_NATIVE_REQUEST_REQUIRES_RECONCILIATION')
+          }
+          if (scenario === 'native-noId') {
+            expect(r.upstreamError, scenario).toBe('UNFINISHED_OPERATION_INCOMPLETE')
+          }
+          if (clearRes) {
+            expect(clearRes.ok, scenario).toBe(false)
+            expect((clearRes as { readyToWork?: boolean }).readyToWork, scenario).toBe(false)
+            expect((clearRes as { reasonCode?: string }).reasonCode, scenario).toBe(
+              'READONLY_LEDGER_EVIDENCE_NOT_SETTLABLE_OFFLINE'
+            )
+          }
+        }
+      } finally {
+        db?.close()
+        host.dispose()
+      }
+    }
+  })
+
+  it('enforces hierarchical hold tamper/missing/foreign-account/action-alias/unowned-terminal rules and recovers cleanly after legal unanimous settlement', async () => {
+    const vendor = path.resolve(process.cwd(), 'vendor', 'recruiting-skills')
+    const U = (await import(
+      pathToFileURL(path.join(vendor, 'packages', 'zhilian', 'scripts', 'request-intents.mjs')).href
+    )) as {
+      rememberUnfinished: (
+        stateDir: string,
+        accountId: string,
+        ops: Array<Record<string, unknown>>
+      ) => Promise<void>
+      assertNoPendingContact: (
+        plan: Record<string, unknown>,
+        stateDir: string,
+        contacts?: unknown[],
+        root?: string
+      ) => void
+    }
+    const ledgerStoreRaw = await fs.readFile(
+      path.join(vendor, 'packages', 'zhilian', 'scripts', 'ledger-store.mjs'),
+      'utf8'
+    )
+    const ddl = ledgerStoreRaw.split('const schema=`')[1]!.split('`;')[0]!
+
+    const dir = await makeTempDir('db-layered-edge-')
+    const accountId = '22002'
+    const foreignAccountId = '99999'
+    const uid = '195000'
+    const jobNumber = 'J2'
+    const action = 'send-message'
+    const requestId = 'fixture-edge-1'
+    const roleKey = 'B'
+    const same = { accountId, uid, jobNumber, roleKey, requestId, action }
+    const writes: string[] = []
+    const host = createRecruitingHostPlugin({
+      hrWorkspace: dir,
+      platformStateRoot: path.join(dir, 'state'),
+      recruitingSkillsPath: vendor,
+      nodeBinaryPath: process.execPath,
+      skipMobileBridge: true,
+      secretStoreOptions: { mode: 'memory' },
+      handoverCooldownRangeMs: [0, 0],
+      isPidAlive: () => false,
+      cliExecutor: async ({ args }) => {
+        if (args.includes('--execute')) writes.push(args[1] ?? '')
+        return { exitCode: 0, stdout: '{"ok":true,"data":{}}', stderr: '' }
+      }
+    })
+    let db: DatabaseSync | null = null
+    try {
+      const slot = await host.configStore.addChannelAccountSlot('zhilian', {
+        accountId: 'slot-2',
+        label: 'fixture'
+      })
+      host.coordinator.registerAccountSlot(slot)
+      const ws = host.coordinator.getSlotWorkspaceDir('zhilian:slot-2')
+      const sd = host.coordinator.getSlotStateDir('zhilian:slot-2')
+      await host.coordinator.syncFromBrowserSnapshot(
+        'zhilian',
+        {
+          url: 'https://rd6.zhaopin.com/app/index',
+          userAgent: 'Mozilla/5.0 Chrome/134.0',
+          cookies: ['at', 'rt'].map((name) => ({
+            name,
+            value: 'fixture',
+            domain: '.zhaopin.com',
+            path: '/'
+          }))
+        },
+        'slot-2'
+      )
+      const dataRel = '招聘档案/zhilian'
+      await fs.mkdir(path.join(ws, '招聘配置/zhilian'), { recursive: true })
+      await fs.writeFile(
+        path.join(ws, '招聘配置/zhilian/当前配置.json'),
+        JSON.stringify({
+          accountId,
+          workspaceId: 'sandbox',
+          account: { expectedUserId: accountId },
+          paths: { dataRoot: dataRel }
+        }),
+        'utf8'
+      )
+      const dbfile = path.join(ws, dataRel, 'zhilian-ledger.sqlite')
+      await fs.mkdir(path.dirname(dbfile), { recursive: true })
+      await fs.writeFile(
+        path.join(ws, dataRel, '.zhilian-ledger.json'),
+        JSON.stringify({
+          accountId,
+          workspaceId: 'sandbox',
+          version: 1,
+          platform: 'zhilian',
+          database: 'zhilian-ledger.sqlite'
+        }),
+        'utf8'
+      )
+      const plan = path.join(ws, 'input.json')
+      await fs.writeFile(plan, JSON.stringify(same), 'utf8')
+      db = new DatabaseSync(dbfile)
+      db.exec(`PRAGMA journal_mode=WAL;${ddl}`)
+      db.prepare("INSERT INTO ledger_meta VALUES(1,'zhilian',?,?,?)").run(
+        accountId,
+        'sandbox',
+        '2026-01-01T00:00:00Z'
+      )
+
+      const probe = async (targetUid = uid) => {
+        const snapshot = await buildConfiguredAccountsSnapshot({
+          configStore: host.configStore,
+          coordinator: host.coordinator
+        })
+        const s2 = snapshot.zhilian.find((a) => a.accountId === 'slot-2')
+        const before = writes.length
+        const sendRes = await host.toolRegistry.invokeTool('recruit_channel_send', {
+          platform: 'zhilian',
+          account: 'slot-2',
+          uid: targetUid,
+          input: { plan },
+          message: `请确认合成信息-${targetUid}`,
+          execute: true
+        })
+        return {
+          health: s2?.healthStatus,
+          schedulable: s2?.schedulable,
+          sendOk: sendRes.ok,
+          sendErr: sendRes.ok ? null : (sendRes as { errorCode?: string; errorMessage?: string }).errorCode ?? JSON.stringify(sendRes),
+          writes: writes.length - before
+        }
+      }
+
+      // 1. Foreign account rememberUnfinished MUST NOT block current account 22002
+      await U.rememberUnfinished(sd, foreignAccountId, [
+        { ...same, accountId: foreignAccountId, requestId: 'foreign-req-1' }
+      ])
+      expect(await probe()).toMatchObject({ health: 'healthy', schedulable: true, sendOk: true, writes: 1 })
+
+      // 2. Current account rememberUnfinished writes dual hierarchical files -> protected from JSON mutation & blocks!
+      await U.rememberUnfinished(sd, accountId, [same])
+      const accHash = createHash('sha256').update(accountId).digest('hex')
+      const journalDir = path.join(sd, 'intent-observations', accHash)
+      const inputDir = path.join(sd, 'unfinished-contacts', accHash)
+      const journalFiles = (await fs.readdir(journalDir)).filter((f) => f.endsWith('.json'))
+      expect(journalFiles.length).toBe(1)
+      const holdName = journalFiles[0]!
+      const journalFile = path.join(journalDir, holdName)
+      const inputFile = path.join(inputDir, holdName)
+      expect(isDatabaseOrProtectedArtifactPath(journalFile)).toBe(true)
+      expect(isDatabaseOrProtectedArtifactPath(inputFile)).toBe(true)
+      await expect(assertNotDatabaseOrSidecarOnDisk(journalFile)).rejects.toThrow(
+        /DATABASE_ARTIFACT_MUTATION_FORBIDDEN/
+      )
+      await expect(assertNotDatabaseOrSidecarOnDisk(inputFile)).rejects.toThrow(
+        /DATABASE_ARTIFACT_MUTATION_FORBIDDEN/
+      )
+      expect(await probe()).toMatchObject({
+        health: 'write_blocked',
+        schedulable: false,
+        sendOk: false,
+        writes: 0
+      })
+
+      // 3. Deleting unfinished-contacts input copy while intent-observations remains STILL blocks!
+      await fs.unlink(inputFile)
+      expect(await probe()).toMatchObject({
+        health: 'write_blocked',
+        schedulable: false,
+        sendOk: false,
+        writes: 0
+      })
+
+      // 4. Action alias conflict OR unowned terminal in requests/<reqId>.json STILL blocks!
+      const reqFile = path.join(sd, 'requests', `${requestId}.json`)
+      await fs.mkdir(path.dirname(reqFile), { recursive: true })
+      await fs.writeFile(
+        reqFile,
+        JSON.stringify({
+          ...same,
+          operation: 'request-attachment',
+          status: 'confirmed',
+          finishedAt: '2026-02-01T05:05:00Z'
+        }),
+        'utf8'
+      )
+      expect(await probe()).toMatchObject({
+        health: 'write_blocked',
+        schedulable: false,
+        sendOk: false,
+        writes: 0
+      })
+      const unownedReq: Record<string, unknown> = {
+        ...same,
+        status: 'confirmed',
+        finishedAt: '2026-02-01T05:05:00Z'
+      }
+      delete unownedReq.accountId
+      await fs.writeFile(reqFile, JSON.stringify(unownedReq), 'utf8')
+      expect(await probe()).toMatchObject({
+        health: 'write_blocked',
+        schedulable: false,
+        sendOk: false,
+        writes: 0
+      })
+
+      // 5. Legal unanimous terminal settlement (owned requests/<reqId>.json + SQLite confirmed) recovers cleanly!
+      await fs.writeFile(
+        reqFile,
+        JSON.stringify({
+          ...same,
+          status: 'confirmed',
+          finishedAt: '2026-02-01T05:05:00Z'
+        }),
+        'utf8'
+      )
+      db.prepare('INSERT INTO action_events VALUES(?,?,?,?,?,?,NULL,?)').run(
+        accountId,
+        requestId,
+        'confirmed',
+        uid,
+        jobNumber,
+        action,
+        '2026-02-01T05:05:00Z'
+      )
+      expect(() => U.assertNoPendingContact(same, sd, [], ws)).not.toThrow()
+      expect(await probe('195001')).toEqual({
+        health: 'healthy',
+        schedulable: true,
+        sendOk: true,
+        sendErr: null,
+        writes: 1
+      })
+
+      // 6. Tampering digest of BOTH hierarchical copies triggers UNTRUSTED_HOLD and blocks even with confirmed terminal!
+      await fs.writeFile(journalFile, JSON.stringify({ ...same, tampered: true }), 'utf8')
+      await fs.writeFile(inputFile, JSON.stringify({ ...same, tampered: true }), 'utf8')
+      expect(await probe()).toMatchObject({
+        health: 'write_blocked',
+        schedulable: false,
+        sendOk: false,
+        writes: 0
+      })
+    } finally {
+      db?.close()
       host.dispose()
     }
   })
