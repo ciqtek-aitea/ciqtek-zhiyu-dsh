@@ -4,6 +4,7 @@ import type {
   JobPromptGenerateRequest,
   JobPromptGenerateResponse,
   JobPromptPlatform,
+  PlatformId,
   PlatformKeywordsMap
 } from '../../shared/types.js'
 import { normalizePlatformKeywords } from './job-prompt-store.js'
@@ -714,7 +715,41 @@ export class JobPromptGenerator {
     const jobTitle = rawReq.jobTitle.trim()
     const currentPrompt = (rawReq.currentPrompt ?? '').trim()
     const extraHint = (rawReq.extraHint ?? '').trim()
-    const feedbackItems = (rawReq.feedbackItems ?? []).slice(0, 20)
+    const incomingFeedback = rawReq.feedbackItems ?? []
+
+    // Item #573 P0: Hard cross-job & single-platform guard before calling LLM (never contaminate target prompt)
+    const normalizeTitle = (value: string): string =>
+      value.trim().replace(/\s+/g, ' ').toLowerCase()
+    const targetNormTitle = normalizeTitle(jobTitle)
+    const resolveTargetSinglePlatform = (): PlatformId | null => {
+      if (rawReq.platform && rawReq.platform !== 'all') {
+        return rawReq.platform
+      }
+      const rawKey = (rawReq.jobKey ?? '').trim()
+      const match = /^(liepin|boss|zhilian|51job)(?:@[^:]+)?:/.exec(rawKey)
+      return (match?.[1] as PlatformId | undefined) ?? null
+    }
+    const targetSinglePlatform = resolveTargetSinglePlatform()
+
+    for (const item of incomingFeedback) {
+      const itemTitle = typeof item.jobTitle === 'string' ? item.jobTitle.trim() : ''
+      if (itemTitle && normalizeTitle(itemTitle) !== targetNormTitle) {
+        throw new JobPromptGeneratorError(
+          'FEEDBACK_JOB_MISMATCH',
+          400,
+          `检测到跨岗位反哺样本（样本岗位「${itemTitle}」与当前目标岗位「${jobTitle}」不一致），已拦截以防污染主画像。`
+        )
+      }
+      if (targetSinglePlatform && item.platform && item.platform !== targetSinglePlatform) {
+        throw new JobPromptGeneratorError(
+          'FEEDBACK_JOB_MISMATCH',
+          400,
+          `检测到跨平台反哺样本（样本平台「${platformDisplayName(item.platform)}」与目标岗位平台「${platformDisplayName(targetSinglePlatform)}」不一致），已拦截以防污染主画像。`
+        )
+      }
+    }
+
+    const feedbackItems = incomingFeedback.slice(0, 20)
 
     const systemPrompt = [
       '你是资深技术招聘校准专家，正在根据 HR 对本轮试抓候选人的真实纠偏反馈，修订该岗位的「通用核心 JD 画像（主提示词）」。',
@@ -741,6 +776,10 @@ export class JobPromptGenerator {
         .map((s) => sanitizePii(s!).slice(0, 40))
         .join(' · ')
       const note = sanitizePii(item.calibrationNote || '').slice(0, 200)
+      const aiReason =
+        item.aiReason && item.aiReason.trim() !== (item.calibrationNote || '').trim()
+          ? sanitizePii(item.aiReason).slice(0, 160)
+          : ''
       const snippet = item.summarySnippet ? sanitizePii(item.summarySnippet).slice(0, 180) : ''
       const isZhiyuBusinessReject = item.source === 'zhiyu_business_reject'
       const tag = isZhiyuBusinessReject
@@ -751,6 +790,7 @@ export class JobPromptGenerator {
         `${idx + 1}. ${tag}`,
         roleInfo ? `背景：${roleInfo}` : '',
         note ? `${notePrefix}：${note}` : '',
+        aiReason ? `AI初筛备注：${aiReason}` : '',
         snippet ? `简历摘要：${snippet}` : ''
       ]
         .filter(Boolean)

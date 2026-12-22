@@ -1010,7 +1010,7 @@ export function ReviewWorkbench({
       setFullscreenPdfOpen(false)
       setRailDrawerOpen(false)
       setQuickCalPopoverOpen(false)
-      setQuickCalNote(candidate.calibrationNote ?? candidate.draftReason ?? '')
+      setQuickCalNote(candidate.calibrationNote ?? '')
       setLocalActiveBatchId(batchId)
       setBatchExpandOverrides((prev) => (prev[batchId] === true ? prev : { ...prev, [batchId]: true }))
       if (onSelectCandidateEntry) {
@@ -3152,7 +3152,7 @@ export function ReviewWorkbench({
                           const nextNote = (
                             noteOverride !== undefined
                               ? noteOverride
-                              : activeCandidate.calibrationNote ?? activeCandidate.draftReason ?? ''
+                              : activeCandidate.calibrationNote ?? ''
                           ).trim()
                           const nextDecision: CandidateDecision =
                             verdict === 'false_positive'
@@ -3168,8 +3168,7 @@ export function ReviewWorkbench({
                               aiDecision: effectiveAiOrigin,
                               humanVerdict: verdict,
                               decision: nextDecision,
-                              calibrationNote: nextNote,
-                              draftReason: nextNote
+                              calibrationNote: nextNote
                             },
                             activeBatchTarget
                           )
@@ -3204,10 +3203,7 @@ export function ReviewWorkbench({
                                 data-testid="quick-cal-mismatch-btn"
                                 aria-expanded={quickCalPopoverOpen}
                                 onClick={() => {
-                                  const existingNote =
-                                    activeCandidate.calibrationNote ??
-                                    activeCandidate.draftReason ??
-                                    ''
+                                  const existingNote = activeCandidate.calibrationNote ?? ''
                                   setQuickCalNote(existingNote)
                                   applyQuickVerdict(
                                     isAiRejectedEffective ? 'false_negative' : 'false_positive',

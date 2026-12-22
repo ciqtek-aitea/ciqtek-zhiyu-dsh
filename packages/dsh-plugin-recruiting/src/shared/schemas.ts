@@ -741,6 +741,10 @@ export const rollbackJobPromptInputSchema = z.object({
 export const calibrationFeedbackItemSchema = z.object({
   uid: z.string().min(1).max(200),
   name: z.string().max(80).optional(),
+  jobTitle: z.string().trim().max(200).optional(),
+  jobKey: z.string().trim().max(200).nullable().optional(),
+  platform: platformIdSchema.optional(),
+  accountId: z.string().trim().max(40).nullable().optional(),
   currentTitle: z.string().max(120).optional(),
   company: z.string().max(120).optional(),
   experienceYears: z.string().max(40).optional(),
@@ -748,6 +752,7 @@ export const calibrationFeedbackItemSchema = z.object({
   humanVerdict: z.enum(['aligned', 'false_positive', 'false_negative']),
   calibrationNote: z.string().max(600).default(''),
   summarySnippet: z.string().max(400).optional(),
+  aiReason: z.string().max(400).optional(),
   source: z.enum(['hr_calibration', 'zhiyu_business_reject']).optional(),
   reviewerName: z.string().max(80).optional(),
   zhiyuBatchId: z.string().max(160).optional()
@@ -756,6 +761,7 @@ export const calibrationFeedbackItemSchema = z.object({
 export const calibrateJobPromptInputSchema = z.object({
   jobKey: z.string().trim().max(200).nullable().optional(),
   jobTitle: z.string().trim().min(1, '岗位名称不能为空').max(200),
+  platform: jobPromptPlatformSchema.optional(),
   currentPrompt: z.string().max(20_000, '当前提示词长度不能超过 20,000 字').default(''),
   currentPlatformKeywords: platformKeywordsMapSchema,
   feedbackItems: z.array(calibrationFeedbackItemSchema).max(20).default([]),

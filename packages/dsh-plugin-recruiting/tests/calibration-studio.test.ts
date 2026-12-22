@@ -313,7 +313,15 @@ describe('Calibration Studio (C01-C06)', () => {
       agreementRate: 33
     })
 
-    const feedback = collectCalibrationFeedbackItems(reloaded.candidates, '高级硬件工程师')
+    const feedback = collectCalibrationFeedbackItems(
+      reloaded.candidates.map((c) => ({
+        ...c,
+        jobTitle: reloaded.jobContext.title,
+        jobKey: reloaded.jobContext.key,
+        platform: reloaded.platform
+      })),
+      '高级硬件工程师'
+    )
     expect(feedback).toHaveLength(3)
     expect(feedback[0]?.humanVerdict).toBe('false_positive')
     expect(feedback[1]?.humanVerdict).toBe('false_negative')

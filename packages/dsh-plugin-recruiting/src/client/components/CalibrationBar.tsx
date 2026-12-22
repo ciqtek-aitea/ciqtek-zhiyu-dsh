@@ -148,15 +148,15 @@ export function CandidateCalibrationBar({
   onOpenCalibrationDiff,
   onCalibrate
 }: CandidateCalibrationBarProps) {
-  const [note, setNote] = useState(c.calibrationNote ?? c.draftReason ?? '')
+  const [note, setNote] = useState(c.calibrationNote ?? '')
   const [savedPulse, setSavedPulse] = useState(false)
   const [chipsOpen, setChipsOpen] = useState(false)
 
   useEffect(() => {
-    setNote(c.calibrationNote ?? c.draftReason ?? '')
+    setNote(c.calibrationNote ?? '')
     setSavedPulse(false)
     setChipsOpen(false)
-  }, [c.uid, c.calibrationNote, c.draftReason])
+  }, [c.uid, c.calibrationNote])
 
   if (readOnly) return null
 
@@ -179,8 +179,7 @@ export function CandidateCalibrationBar({
       aiDecision: aiOrigin,
       humanVerdict: verdict,
       decision: nextDecision,
-      calibrationNote: nextNote.trim(),
-      draftReason: nextNote.trim()
+      calibrationNote: nextNote.trim()
     })
     setSavedPulse(true)
   }
@@ -189,11 +188,13 @@ export function CandidateCalibrationBar({
     const clean = note.trim()
     const verdict: HumanCalibrationVerdict =
       currentVerdict === 'unreviewed' && clean ? 'false_positive' : currentVerdict
+    if (clean === (c.calibrationNote ?? '').trim() && verdict === currentVerdict) {
+      return
+    }
     onCalibrate({
       aiDecision: aiOrigin,
       humanVerdict: verdict,
-      calibrationNote: clean,
-      draftReason: clean
+      calibrationNote: clean
     })
     setSavedPulse(true)
   }

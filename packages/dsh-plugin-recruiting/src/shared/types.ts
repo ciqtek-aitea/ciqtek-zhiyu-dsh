@@ -1939,6 +1939,10 @@ export interface JobPromptGenerateResponse {
 export interface CalibrationFeedbackItem {
   uid: string
   name?: string
+  jobTitle?: string
+  jobKey?: string | null
+  platform?: PlatformId
+  accountId?: string | null
   currentTitle?: string
   company?: string
   experienceYears?: string
@@ -1946,6 +1950,7 @@ export interface CalibrationFeedbackItem {
   humanVerdict: Exclude<HumanCalibrationVerdict, 'unreviewed'>
   calibrationNote: string
   summarySnippet?: string
+  aiReason?: string
   source?: 'hr_calibration' | 'zhiyu_business_reject'
   reviewerName?: string
   zhiyuBatchId?: string
@@ -1954,6 +1959,7 @@ export interface CalibrationFeedbackItem {
 export interface JobPromptCalibrateRequest {
   jobKey?: string | null
   jobTitle: string
+  platform?: PlatformId | 'all'
   currentPrompt: string
   currentPlatformKeywords?: PlatformKeywordsMap
   feedbackItems: CalibrationFeedbackItem[]

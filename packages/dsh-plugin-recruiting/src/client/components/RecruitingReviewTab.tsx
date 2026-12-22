@@ -30,6 +30,7 @@ import type {
   ZhiyuSyncDegradedError
 } from '../../shared/types.js'
 import {
+  EMPTY_CALIBRATION_METRICS,
   buildBotHandoffCommand,
   collectCalibrationFeedbackItems,
   computeCalibrationMetrics,
@@ -1543,16 +1544,18 @@ export function RecruitingReviewTab({
 
   const activeCalibrationMetrics = useMemo(() => {
     const norm = activeCalibrationJobTitle?.trim().replace(/\s+/g, ' ').toLowerCase() ?? ''
-    const scoped = norm
-      ? displayedCandidates.filter(
-          (c) => (c.jobTitle ?? '').trim().replace(/\s+/g, ' ').toLowerCase() === norm
-        )
-      : displayedCandidates
+    if (!norm) return EMPTY_CALIBRATION_METRICS
+    const scoped = displayedCandidates.filter(
+      (c) => (c.jobTitle ?? '').trim().replace(/\s+/g, ' ').toLowerCase() === norm
+    )
     return computeCalibrationMetrics(scoped)
   }, [displayedCandidates, activeCalibrationJobTitle])
 
   const activeFeedbackItems = useMemo(
-    () => collectCalibrationFeedbackItems(displayedCandidates, activeCalibrationJobTitle),
+    () =>
+      activeCalibrationJobTitle?.trim()
+        ? collectCalibrationFeedbackItems(displayedCandidates, activeCalibrationJobTitle)
+        : [],
     [displayedCandidates, activeCalibrationJobTitle]
   )
 
@@ -1962,6 +1965,8 @@ export function RecruitingReviewTab({
         availableJobs={effectiveAvailablePromptJobs}
         historicalStandards={historicalStandards}
         initialJobTitle={jobPromptsInitialTitle}
+        candidates={displayedCandidates}
+        zhiyuJobSummaries={zhiyuJobSummaries}
         feedbackItems={activeFeedbackItems}
         initialFeedbackOverride={jobPromptsFeedbackOverride}
         metrics={activeCalibrationMetrics}

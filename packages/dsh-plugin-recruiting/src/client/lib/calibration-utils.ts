@@ -52,6 +52,37 @@ export interface CalibrationMetrics {
   agreementRate: number | null
 }
 
+export const EMPTY_CALIBRATION_METRICS: CalibrationMetrics = {
+  total: 0,
+  calibratedCount: 0,
+  alignedCount: 0,
+  falsePositiveCount: 0,
+  falseNegativeCount: 0,
+  mismatchCount: 0,
+  agreementRate: null
+}
+
+export interface CalibrationFeedbackScopeOptions {
+  platform?: PlatformId | 'all' | null
+  accountId?: string | null
+  maxItems?: number
+}
+
+export interface CalibrationFeedbackBreakdown {
+  zhiyuReject: number
+  falsePositive: number
+  falseNegative: number
+  aligned: number
+}
+
+export interface CalibrationFeedbackCollection {
+  items: CalibrationFeedbackItem[]
+  totalCount: number
+  selectedCount: number
+  truncated: boolean
+  breakdown: CalibrationFeedbackBreakdown
+}
+
 export const QUICK_CALIBRATION_REASONS: readonly string[] = [
   '缺核心硬件/仪器背景',
   '偏纯软件/纯应用层',
@@ -828,8 +859,9 @@ export function computeCalibrationMetrics(
 ): CalibrationMetrics {
   const unique = new Map<string, ReviewCandidate>()
   for (const cand of candidates) {
-    if (!unique.has(cand.uid)) {
-      unique.set(cand.uid, cand)
+    const key = `${cand.platform ?? ''}:${normalizeAccountScope(cand.accountId)}:${cand.uid}`
+    if (!unique.has(key)) {
+      unique.set(key, cand)
     }
   }
 
@@ -859,42 +891,189 @@ export function computeCalibrationMetrics(
   }
 }
 
+function resolveScopePlatform(platform?: PlatformId | 'all' | null): PlatformId | null {
+  return platform && isSinglePlatformId(platform) ? platform : null
+}
+
+function resolveScopeAccountId(accountId?: string | null): string | null {
+  const clean = typeof accountId === 'string' ? accountId.trim() : ''
+  if (!clean || clean === 'all') return null
+  return normalizeAccountScope(clean)
+}
+
 /**
- * Extracts up to 20 deduplicated, PII-safe candidate calibration feedback items (mismatches first).
+ * Strictly filters candidates for a single job (and optional platform/account scope).
+ * Never leaks candidates with empty/null `jobTitle`, and never falls back to global pool
+ * when `jobTitle` is empty.
  */
-export function collectCalibrationFeedbackItems(
+export function filterCandidatesForCalibrationScope(
   candidates: readonly ReviewCandidate[],
-  jobTitle?: string | null
-): CalibrationFeedbackItem[] {
+  jobTitle?: string | null,
+  options?: CalibrationFeedbackScopeOptions
+): ReviewCandidate[] {
   const normJob = jobTitle?.trim().replace(/\s+/g, ' ').toLowerCase() ?? ''
+  if (!normJob) return []
+  const scopePlatform = resolveScopePlatform(options?.platform)
+  const scopeAccountId = resolveScopeAccountId(options?.accountId)
+
+  const matched: ReviewCandidate[] = []
+  for (const c of candidates) {
+    const cJob = (c.jobTitle ?? '').trim().replace(/\s+/g, ' ').toLowerCase()
+    if (!cJob || cJob !== normJob) continue
+    if (scopePlatform && c.platform !== scopePlatform) continue
+    if (scopeAccountId && normalizeAccountScope(c.accountId) !== scopeAccountId) continue
+    matched.push(c)
+  }
+  return matched
+}
+
+/**
+ * Checks whether an individual feedback item belongs to the target job/platform/account scope.
+ */
+export function isCalibrationFeedbackItemMatchingScope(
+  item: CalibrationFeedbackItem,
+  jobTitle?: string | null,
+  options?: CalibrationFeedbackScopeOptions
+): boolean {
+  const normJob = jobTitle?.trim().replace(/\s+/g, ' ').toLowerCase() ?? ''
+  if (!normJob) return false
+  const itemJob = (item.jobTitle ?? '').trim().replace(/\s+/g, ' ').toLowerCase()
+  if (itemJob && itemJob !== normJob) return false
+  const scopePlatform = resolveScopePlatform(options?.platform)
+  if (scopePlatform && item.platform && item.platform !== scopePlatform) return false
+  const scopeAccountId = resolveScopeAccountId(options?.accountId)
+  if (
+    scopeAccountId &&
+    item.accountId &&
+    normalizeAccountScope(item.accountId) !== scopeAccountId
+  ) {
+    return false
+  }
+  return true
+}
+
+/**
+ * Honest UI placeholder when HR recorded a verdict without writing a custom calibration note.
+ */
+export function formatEmptyCalibrationNotePlaceholder(
+  verdict: Exclude<HumanCalibrationVerdict, 'unreviewed'>
+): string {
+  switch (verdict) {
+    case 'false_positive':
+      return 'HR 仅标不合适（未填理由）'
+    case 'false_negative':
+      return 'HR 仅标漏报（未填理由）'
+    case 'aligned':
+      return 'HR 已认同'
+  }
+}
+
+export function computeCalibrationFeedbackBreakdown(
+  items: readonly CalibrationFeedbackItem[]
+): CalibrationFeedbackBreakdown {
+  let zhiyuReject = 0
+  let falsePositive = 0
+  let falseNegative = 0
+  let aligned = 0
+  for (const fb of items) {
+    if (fb.source === 'zhiyu_business_reject') {
+      zhiyuReject += 1
+    } else if (fb.humanVerdict === 'false_positive') {
+      falsePositive += 1
+    } else if (fb.humanVerdict === 'false_negative') {
+      falseNegative += 1
+    } else {
+      aligned += 1
+    }
+  }
+  return { zhiyuReject, falsePositive, falseNegative, aligned }
+}
+
+/**
+ * Extracts deduplicated, PII-safe candidate calibration feedback items (mismatches first)
+ * along with pre-truncation total count metadata for honest UI reporting.
+ * Strictly isolates by jobTitle (never leaks empty jobTitle) and optional platform/accountId,
+ * and NEVER copies AI `draftReason` into `calibrationNote`.
+ */
+export function collectCalibrationFeedbackSummary(
+  candidates: readonly ReviewCandidate[],
+  jobTitle?: string | null,
+  options?: CalibrationFeedbackScopeOptions
+): CalibrationFeedbackCollection {
+  const normJob = jobTitle?.trim().replace(/\s+/g, ' ').toLowerCase() ?? ''
+  if (!normJob) {
+    return {
+      items: [],
+      totalCount: 0,
+      selectedCount: 0,
+      truncated: false,
+      breakdown: { zhiyuReject: 0, falsePositive: 0, falseNegative: 0, aligned: 0 }
+    }
+  }
+  const scopePlatform = resolveScopePlatform(options?.platform)
+  const scopeAccountId = resolveScopeAccountId(options?.accountId)
+  const maxItems = Math.max(1, options?.maxItems ?? 20)
+
   const deduped = new Map<string, ReviewCandidate>()
   for (const c of candidates) {
     if (!c.humanVerdict || c.humanVerdict === 'unreviewed') continue
-    if (normJob) {
-      const cJob = (c.jobTitle ?? '').trim().replace(/\s+/g, ' ').toLowerCase()
-      if (cJob && cJob !== normJob) continue
-    }
-    if (!deduped.has(c.uid)) deduped.set(c.uid, c)
+    const cJob = (c.jobTitle ?? '').trim().replace(/\s+/g, ' ').toLowerCase()
+    if (!cJob || cJob !== normJob) continue
+    if (scopePlatform && c.platform !== scopePlatform) continue
+    if (scopeAccountId && normalizeAccountScope(c.accountId) !== scopeAccountId) continue
+    const dedupeKey = `${c.platform ?? ''}:${normalizeAccountScope(c.accountId)}:${c.uid}`
+    if (!deduped.has(dedupeKey)) deduped.set(dedupeKey, c)
   }
 
   const priority = (v: ReviewCandidate['humanVerdict']) =>
     v === 'false_positive' ? 0 : v === 'false_negative' ? 1 : 2
 
-  return [...deduped.values()]
-    .sort((a, b) => priority(a.humanVerdict) - priority(b.humanVerdict))
-    .slice(0, 20)
-    .map((c) => ({
+  const sorted = [...deduped.values()].sort(
+    (a, b) => priority(a.humanVerdict) - priority(b.humanVerdict)
+  )
+  const totalCount = sorted.length
+  const items: CalibrationFeedbackItem[] = sorted.slice(0, maxItems).map((c) => {
+    const cleanCalibrationNote = (c.calibrationNote ?? '').trim()
+    const cleanDraftReason = (c.draftReason ?? '').trim()
+    return {
       uid: c.uid,
       name: c.name,
+      ...(c.jobTitle?.trim() ? { jobTitle: c.jobTitle.trim() } : {}),
+      ...(c.jobKey !== undefined ? { jobKey: c.jobKey } : {}),
+      ...(c.platform ? { platform: c.platform } : {}),
+      ...(c.accountId !== undefined ? { accountId: c.accountId } : {}),
       currentTitle: c.currentTitle,
       company: c.company,
       experienceYears: c.experienceYears,
       aiDecision: c.aiDecision ?? c.decision,
       humanVerdict: c.humanVerdict as Exclude<HumanCalibrationVerdict, 'unreviewed'>,
-      calibrationNote: (c.calibrationNote ?? c.draftReason ?? '').trim(),
+      calibrationNote: cleanCalibrationNote,
       summarySnippet: c.summary ? c.summary.slice(0, 240) : undefined,
+      ...(cleanDraftReason && cleanDraftReason !== cleanCalibrationNote
+        ? { aiReason: cleanDraftReason.slice(0, 240) }
+        : {}),
       source: 'hr_calibration' as const
-    }))
+    }
+  })
+
+  return {
+    items,
+    totalCount,
+    selectedCount: items.length,
+    truncated: totalCount > items.length,
+    breakdown: computeCalibrationFeedbackBreakdown(items)
+  }
+}
+
+/**
+ * Extracts up to 20 deduplicated, PII-safe candidate calibration feedback items (mismatches first).
+ */
+export function collectCalibrationFeedbackItems(
+  candidates: readonly ReviewCandidate[],
+  jobTitle?: string | null,
+  options?: CalibrationFeedbackScopeOptions
+): CalibrationFeedbackItem[] {
+  return collectCalibrationFeedbackSummary(candidates, jobTitle, options).items
 }
 
 /**
@@ -905,20 +1084,29 @@ export function collectCalibrationFeedbackItems(
 export function extractZhiyuRejectFeedbackItems(params: {
   candidates: readonly ReviewCandidate[]
   jobTitle?: string | null
+  platform?: PlatformId | 'all' | null
+  accountId?: string | null
   summarySamples?: readonly ZhiyuRejectFeedbackSample[]
   existingHrFeedback?: readonly CalibrationFeedbackItem[]
 }): CalibrationFeedbackItem[] {
   const normJob = params.jobTitle?.trim().replace(/\s+/g, ' ').toLowerCase() ?? ''
+  if (!normJob) return []
+  const cleanTargetJobTitle = params.jobTitle?.trim() || undefined
+  const scopePlatform = resolveScopePlatform(params.platform)
+  const scopeAccountId = resolveScopeAccountId(params.accountId)
   const businessItems: CalibrationFeedbackItem[] = []
   const seenUids = new Set<string>()
 
   // Priority 1: pre-aggregated server reject samples (most complete reviewer attribution)
   for (const sample of params.summarySamples ?? []) {
     if (!sample.uid || seenUids.has(sample.uid)) continue
+    if (scopePlatform && sample.platform && sample.platform !== scopePlatform) continue
     seenUids.add(sample.uid)
     businessItems.push({
       uid: sample.uid,
       name: sample.name,
+      ...(cleanTargetJobTitle ? { jobTitle: cleanTargetJobTitle } : {}),
+      ...(sample.platform ? { platform: sample.platform } : {}),
       currentTitle: sample.currentTitle,
       company: sample.company,
       experienceYears: sample.experienceYears,
@@ -937,10 +1125,10 @@ export function extractZhiyuRejectFeedbackItems(params: {
     if (seenUids.has(c.uid)) continue
     const snap = c.zhiyuScreening
     if (!snap || snap.aggregatedStatus !== 'reject') continue
-    if (normJob) {
-      const cJob = (c.jobTitle ?? '').trim().replace(/\s+/g, ' ').toLowerCase()
-      if (cJob && cJob !== normJob) continue
-    }
+    const cJob = (c.jobTitle ?? '').trim().replace(/\s+/g, ' ').toLowerCase()
+    if (!cJob || cJob !== normJob) continue
+    if (scopePlatform && c.platform !== scopePlatform) continue
+    if (scopeAccountId && normalizeAccountScope(c.accountId) !== scopeAccountId) continue
     seenUids.add(c.uid)
     const rejectReviewer =
       snap.reviewers.find((r) => r.status === 'reject' && r.note?.trim()) ??
@@ -949,6 +1137,10 @@ export function extractZhiyuRejectFeedbackItems(params: {
     businessItems.push({
       uid: c.uid,
       name: c.name,
+      ...(c.jobTitle?.trim() ? { jobTitle: c.jobTitle.trim() } : {}),
+      ...(c.jobKey !== undefined ? { jobKey: c.jobKey } : {}),
+      ...(c.platform ? { platform: c.platform } : {}),
+      ...(c.accountId !== undefined ? { accountId: c.accountId } : {}),
       currentTitle: c.currentTitle,
       company: c.company,
       experienceYears: c.experienceYears,
@@ -967,6 +1159,14 @@ export function extractZhiyuRejectFeedbackItems(params: {
   const merged: CalibrationFeedbackItem[] = [...businessItems]
   for (const hrItem of params.existingHrFeedback ?? []) {
     if (seenUids.has(hrItem.uid)) continue
+    if (
+      !isCalibrationFeedbackItemMatchingScope(hrItem, params.jobTitle, {
+        platform: params.platform,
+        accountId: params.accountId
+      })
+    ) {
+      continue
+    }
     seenUids.add(hrItem.uid)
     merged.push({
       ...hrItem,
