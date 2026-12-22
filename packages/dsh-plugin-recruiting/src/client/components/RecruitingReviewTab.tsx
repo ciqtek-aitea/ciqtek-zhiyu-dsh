@@ -251,6 +251,17 @@ export function RecruitingReviewTab({
   const refreshSeqRef = useRef<number>(0)
   const hasLoadedCandidatesRef = useRef<boolean>(false)
   hasLoadedCandidatesRef.current = candidates.length > 0
+  const mountedRef = useRef<boolean>(true)
+  const refreshInFlightRef = useRef<Promise<void> | null>(null)
+  const pendingSilentRefreshRef = useRef<boolean>(false)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      pendingSilentRefreshRef.current = false
+    }
+  }, [])
 
   // Full-text backend search match augmentation (hits deep keywords in 100% original-resume.json)
   const [searchQuery, setSearchQuery] = useState('')
@@ -347,81 +358,103 @@ export function RecruitingReviewTab({
 
   const refreshUnifiedCandidates = useCallback(
     async (options?: { silent?: boolean }) => {
-      const silent = options?.silent === true
-      const seq = refreshSeqRef.current + 1
-      refreshSeqRef.current = seq
-      if (!silent) {
-        setLoading(true)
-        setLoadError(null)
-      }
-      lastRefreshAtRef.current = Date.now()
-      try {
-        const batchesPromise = apiClient.listBatches
-          ? apiClient.listBatches().catch(() => null)
-          : Promise.resolve(null)
-        if (apiClient.listTalentPool) {
-          const roundsPromise = apiClient.listRounds().catch(() => [] as RoundSummary[])
-          const [poolRes, roundList, batchRes] = await Promise.all([
-            apiClient.listTalentPool(),
-            roundsPromise,
-            batchesPromise
-          ])
-          if (seq !== refreshSeqRef.current) return
-          const mapped = poolRes.items.map(mapTalentEntryToUnifiedCandidate)
-          setCandidates(mapped)
-          setRounds(roundList)
-          setBatches(batchRes ? batchRes.batches : buildFallbackCaptureBatches(mapped))
-          if (batchRes?.configuredAccounts) {
-            setConfiguredAccounts(batchRes.configuredAccounts)
-          }
-          if (batchRes?.zhiyuLastSyncAt) setZhiyuLastSyncAt(batchRes.zhiyuLastSyncAt)
-          if (batchRes?.zhiyuDegradedError !== undefined) {
-            setZhiyuDegradedError(batchRes.zhiyuDegradedError ?? null)
-          }
-          setLoadError(null)
-          return
+      const executeRefresh = (runOptions?: { silent?: boolean }): Promise<void> => {
+        const silent = runOptions?.silent === true
+        if (silent && refreshInFlightRef.current) {
+          pendingSilentRefreshRef.current = true
+          return refreshInFlightRef.current
         }
-        // Graceful fallback for legacy mock clients without listTalentPool
-        const [roundList, batchRes] = await Promise.all([apiClient.listRounds(), batchesPromise])
-        if (seq !== refreshSeqRef.current) return
-        setRounds(roundList)
-        if (roundList.length === 0) {
-          setCandidates([])
-          setBatches(batchRes ? batchRes.batches : [])
-          setLoadError(null)
-          return
+        if (!silent) {
+          pendingSilentRefreshRef.current = false
         }
-        const loadedRounds = await Promise.all(
-          roundList.map((r) => apiClient.getRound(r.roundId).catch(() => null))
-        )
-        if (seq !== refreshSeqRef.current) return
-        const merged = new Map<string, ReviewCandidate>()
-        for (const r of loadedRounds) {
-          if (!r) continue
-          for (const c of mapRoundToUnifiedCandidates(r)) {
-            if (!merged.has(c.uid)) {
-              merged.set(c.uid, c)
+        const seq = refreshSeqRef.current + 1
+        refreshSeqRef.current = seq
+        if (!silent) {
+          setLoading(true)
+          setLoadError(null)
+        }
+        lastRefreshAtRef.current = Date.now()
+        let runPromise: Promise<void> | null = null
+        runPromise = (async () => {
+          try {
+            const batchesPromise = apiClient.listBatches
+              ? apiClient.listBatches().catch(() => null)
+              : Promise.resolve(null)
+            if (apiClient.listTalentPool) {
+              const roundsPromise = apiClient.listRounds().catch(() => [] as RoundSummary[])
+              const [poolRes, roundList, batchRes] = await Promise.all([
+                apiClient.listTalentPool(),
+                roundsPromise,
+                batchesPromise
+              ])
+              if (!mountedRef.current || seq !== refreshSeqRef.current) return
+              const mapped = poolRes.items.map(mapTalentEntryToUnifiedCandidate)
+              setCandidates(mapped)
+              setRounds(roundList)
+              setBatches(batchRes ? batchRes.batches : buildFallbackCaptureBatches(mapped))
+              if (batchRes?.configuredAccounts) {
+                setConfiguredAccounts(batchRes.configuredAccounts)
+              }
+              if (batchRes?.zhiyuLastSyncAt) setZhiyuLastSyncAt(batchRes.zhiyuLastSyncAt)
+              if (batchRes?.zhiyuDegradedError !== undefined) {
+                setZhiyuDegradedError(batchRes.zhiyuDegradedError ?? null)
+              }
+              setLoadError(null)
+              return
+            }
+            // Graceful fallback for legacy mock clients without listTalentPool
+            const [roundList, batchRes] = await Promise.all([apiClient.listRounds(), batchesPromise])
+            if (!mountedRef.current || seq !== refreshSeqRef.current) return
+            setRounds(roundList)
+            if (roundList.length === 0) {
+              setCandidates([])
+              setBatches(batchRes ? batchRes.batches : [])
+              setLoadError(null)
+              return
+            }
+            const loadedRounds = await Promise.all(
+              roundList.map((r) => apiClient.getRound(r.roundId).catch(() => null))
+            )
+            if (!mountedRef.current || seq !== refreshSeqRef.current) return
+            const merged = new Map<string, ReviewCandidate>()
+            for (const r of loadedRounds) {
+              if (!r) continue
+              for (const c of mapRoundToUnifiedCandidates(r)) {
+                if (!merged.has(c.uid)) {
+                  merged.set(c.uid, c)
+                }
+              }
+            }
+            const mergedList = [...merged.values()]
+            setCandidates(mergedList)
+            setBatches(batchRes ? batchRes.batches : buildFallbackCaptureBatches(mergedList))
+            setLoadError(null)
+          } catch (err) {
+            if (!mountedRef.current || seq !== refreshSeqRef.current) return
+            const message =
+              err instanceof Error && err.message.trim()
+                ? err.message.trim()
+                : '加载招聘审阅台数据失败，请检查本地服务状态后重试。'
+            if (!silent || !hasLoadedCandidatesRef.current) {
+              setLoadError(message)
+            }
+          } finally {
+            if (mountedRef.current && seq === refreshSeqRef.current) {
+              setLoading(false)
+            }
+            if (refreshInFlightRef.current === runPromise) {
+              refreshInFlightRef.current = null
+              if (pendingSilentRefreshRef.current && mountedRef.current) {
+                pendingSilentRefreshRef.current = false
+                void executeRefresh({ silent: true })
+              }
             }
           }
-        }
-        const mergedList = [...merged.values()]
-        setCandidates(mergedList)
-        setBatches(batchRes ? batchRes.batches : buildFallbackCaptureBatches(mergedList))
-        setLoadError(null)
-      } catch (err) {
-        if (seq !== refreshSeqRef.current) return
-        const message =
-          err instanceof Error && err.message.trim()
-            ? err.message.trim()
-            : '加载招聘审阅台数据失败，请检查本地服务状态后重试。'
-        if (!silent || !hasLoadedCandidatesRef.current) {
-          setLoadError(message)
-        }
-      } finally {
-        if (seq === refreshSeqRef.current) {
-          setLoading(false)
-        }
+        })()
+        refreshInFlightRef.current = runPromise
+        return runPromise
       }
+      return executeRefresh(options)
     },
     [apiClient]
   )

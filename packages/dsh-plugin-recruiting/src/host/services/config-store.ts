@@ -139,6 +139,16 @@ export class ConfigStore {
   private cachedBeisenOpenApiMode: BeisenOpenApiMode = 'proxy'
   private cachedBeisenOpenApiModeExplicit = false
   private cachedZhiyuOrigin: string = process.env.ZHIYU_ORIGIN || DEFAULT_ZHIYU_ORIGIN
+  private readonly roundFileCache = new Map<
+    string,
+    {
+      mtimeNs: bigint
+      ctimeNs: bigint
+      size: bigint
+      ino: bigint
+      round: ReviewRoundFile
+    }
+  >()
 
   constructor(options: ConfigStoreOptions = {}) {
     if (
@@ -677,11 +687,63 @@ export class ConfigStore {
     return { removed, remaining }
   }
 
+  private cloneReviewRoundShallow(round: ReviewRoundFile): ReviewRoundFile {
+    return {
+      ...round,
+      jobContext: { ...round.jobContext },
+      candidates: round.candidates.map((c) => ({
+        ...c,
+        evidence: c.evidence.map((e) => ({ ...e })),
+        gaps: [...c.gaps],
+        pushState: { ...c.pushState },
+        attachment: { ...c.attachment }
+      }))
+    }
+  }
+
   async readRound(roundId: string): Promise<ReviewRoundFile> {
     const filePath = this.getRoundFilePath(roundId)
+    let stBefore: fsSync.BigIntStats
+    try {
+      stBefore = await fs.stat(filePath, { bigint: true })
+    } catch (err) {
+      this.roundFileCache.delete(filePath)
+      throw err
+    }
+    const cached = this.roundFileCache.get(filePath)
+    if (
+      cached &&
+      cached.mtimeNs === stBefore.mtimeNs &&
+      cached.ctimeNs === stBefore.ctimeNs &&
+      cached.size === stBefore.size &&
+      cached.ino === stBefore.ino
+    ) {
+      return this.cloneReviewRoundShallow(cached.round)
+    }
     const raw = await fs.readFile(filePath, 'utf8')
     const parsed = JSON.parse(raw) as unknown
-    return reviewRoundFileSchema.parse(parsed)
+    const validated = reviewRoundFileSchema.parse(parsed)
+    const stAfter = await fs.stat(filePath, { bigint: true }).catch(() => null)
+    if (
+      stAfter &&
+      stAfter.mtimeNs === stBefore.mtimeNs &&
+      stAfter.ctimeNs === stBefore.ctimeNs &&
+      stAfter.size === stBefore.size &&
+      stAfter.ino === stBefore.ino
+    ) {
+      if (this.roundFileCache.size >= 2000 && !this.roundFileCache.has(filePath)) {
+        const oldestKey = this.roundFileCache.keys().next().value
+        if (oldestKey !== undefined) this.roundFileCache.delete(oldestKey)
+      }
+      this.roundFileCache.set(filePath, {
+        mtimeNs: stAfter.mtimeNs,
+        ctimeNs: stAfter.ctimeNs,
+        size: stAfter.size,
+        ino: stAfter.ino,
+        round: this.cloneReviewRoundShallow(validated)
+      })
+    }
+    return validated
   }
 
   async readRoundIfExists(roundId: string): Promise<ReviewRoundFile | null> {
@@ -698,7 +760,18 @@ export class ConfigStore {
   async writeRound(round: ReviewRoundFile): Promise<ReviewRoundFile> {
     const validated = reviewRoundFileSchema.parse(round)
     const filePath = this.getRoundFilePath(validated.roundId)
+    this.roundFileCache.delete(filePath)
     await atomicWriteJson0600(filePath, validated)
+    const st = await fs.stat(filePath, { bigint: true }).catch(() => null)
+    if (st) {
+      this.roundFileCache.set(filePath, {
+        mtimeNs: st.mtimeNs,
+        ctimeNs: st.ctimeNs,
+        size: st.size,
+        ino: st.ino,
+        round: this.cloneReviewRoundShallow(validated)
+      })
+    }
     this.emitRoundChange(validated)
     return validated
   }
@@ -766,8 +839,10 @@ export class ConfigStore {
     }
 
     const summaries: RoundSummary[] = []
+    const activeRoundPaths = new Set<string>()
     for (const entry of entries) {
       if (!entry.isDirectory()) continue
+      activeRoundPaths.add(this.getRoundFilePath(entry.name))
       try {
         const round = await this.readRound(entry.name)
         summaries.push({
@@ -786,6 +861,12 @@ export class ConfigStore {
         })
       } catch {
         // Skip invalid/incomplete round directories safely
+      }
+    }
+    const roundsPrefix = `${roundsDir}${path.sep}`
+    for (const cachedPath of this.roundFileCache.keys()) {
+      if (cachedPath.startsWith(roundsPrefix) && !activeRoundPaths.has(cachedPath)) {
+        this.roundFileCache.delete(cachedPath)
       }
     }
 

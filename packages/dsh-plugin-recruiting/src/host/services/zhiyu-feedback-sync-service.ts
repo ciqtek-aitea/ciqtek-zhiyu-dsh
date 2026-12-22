@@ -13,6 +13,7 @@ import type {
   ReviewCandidate,
   ScopedZhiyuConversionBreakdown,
   TalentPoolCandidateDetail,
+  TalentPoolCandidateProfile,
   TalentPoolIndexEntry,
   TalentPoolListResponse,
   ZhiyuCandidateMatchMethod,
@@ -352,6 +353,13 @@ export class ZhiyuFeedbackSyncService {
   private writeQueue: Promise<void> = Promise.resolve()
   private inFlightSync: Promise<ZhiyuSyncResultsResponse> | null = null
   private inFlightWasForce = false
+  private readonly fallbackProfileHistoryCache = new Map<
+    string,
+    {
+      evaluatedJobTitles: string[]
+      pushedJobHistory: NonNullable<TalentPoolIndexEntry['pushedJobHistory']>
+    } | null
+  >()
 
   constructor(options: ZhiyuFeedbackSyncServiceOptions) {
     this.configStore = options.configStore
@@ -488,68 +496,253 @@ export class ZhiyuFeedbackSyncService {
     return null
   }
 
+  private collectPushedPlatformAliases(
+    cache?: ZhiyuScreeningCacheFile,
+    transactions?: readonly PushTransaction[]
+  ): Set<string> {
+    const pushedAliases = new Set<string>()
+    for (const tx of transactions ?? []) {
+      if (tx.status !== 'succeeded') continue
+      for (const rawUid of tx.candidateUids) {
+        const clean = rawUid.trim()
+        if (!clean) continue
+        pushedAliases.add(`${tx.platform}:${clean}`)
+        pushedAliases.add(`${tx.platform}:${stripPlatformPrefix(clean, tx.platform)}`)
+      }
+    }
+    for (const [cacheKey, snap] of Object.entries(cache?.byCandidateKey ?? {})) {
+      if (!snap) continue
+      const parsed = parseZhiyuCacheKey(cacheKey)
+      const platform = snap.platform ?? parsed.platform
+      if (!platform) continue
+      for (const rawUid of [cleanStr(snap.candidateUid), parsed.uid]) {
+        if (!rawUid) continue
+        pushedAliases.add(`${platform}:${rawUid}`)
+        pushedAliases.add(`${platform}:${stripPlatformPrefix(rawUid, platform)}`)
+      }
+    }
+    return pushedAliases
+  }
+
+  private extractJobHistoryFromProfile(
+    profile: Pick<TalentPoolCandidateProfile, 'evaluations' | 'latestPushState'> & {
+      accountId?: string | null
+    }
+  ): {
+    evaluatedJobTitles: string[]
+    pushedJobHistory: NonNullable<TalentPoolIndexEntry['pushedJobHistory']>
+  } {
+    const seenTitles = new Set<string>()
+    const evaluatedJobTitles: string[] = []
+    const pushedJobHistory: NonNullable<TalentPoolIndexEntry['pushedJobHistory']> = []
+    const seenBatches = new Set<string>()
+    for (const ev of profile.evaluations ?? []) {
+      const trusted =
+        ev.jobTitleSource !== 'unattributed' &&
+        ev.jobTitleSource !== 'batch_inferred' &&
+        Boolean(cleanStr(ev.jobTitle))
+      if (trusted) {
+        const t = cleanStr(ev.jobTitle)!
+        const norm = normalizeJobTitleForMatch(t)
+        if (norm && !seenTitles.has(norm)) {
+          seenTitles.add(norm)
+          evaluatedJobTitles.push(t)
+        }
+      }
+      if (ev.pushState?.status === 'succeeded' && cleanStr(ev.pushState.batchId)) {
+        const bid = cleanStr(ev.pushState.batchId)!
+        if (!seenBatches.has(bid)) {
+          seenBatches.add(bid)
+          pushedJobHistory.push({
+            batchId: bid,
+            jobTitle: cleanStr(ev.pushState.pushedJobTitle) ?? (trusted ? cleanStr(ev.jobTitle) : null),
+            jobKey: cleanStr(ev.pushState.pushedJobKey) ?? (trusted ? cleanStr(ev.jobKey) : null),
+            accountId: cleanStr(ev.pushState.pushedAccountId) ?? profile.accountId ?? null,
+            roundId: cleanStr(ev.pushState.pushedRoundId) ?? ev.roundId,
+            pushedAt: ev.pushState.pushedAt ?? ev.pushState.autoPushedAt ?? null
+          })
+        }
+      }
+    }
+    if (
+      profile.latestPushState?.status === 'succeeded' &&
+      cleanStr(profile.latestPushState.batchId)
+    ) {
+      const bid = cleanStr(profile.latestPushState.batchId)!
+      if (!seenBatches.has(bid)) {
+        seenBatches.add(bid)
+        pushedJobHistory.push({
+          batchId: bid,
+          jobTitle: cleanStr(profile.latestPushState.pushedJobTitle),
+          jobKey: cleanStr(profile.latestPushState.pushedJobKey),
+          accountId: cleanStr(profile.latestPushState.pushedAccountId) ?? profile.accountId ?? null,
+          roundId: cleanStr(profile.latestPushState.pushedRoundId),
+          pushedAt:
+            profile.latestPushState.pushedAt ??
+            profile.latestPushState.autoPushedAt ??
+            profile.latestPushState.reconciledAt ??
+            null
+        })
+      }
+    }
+    return { evaluatedJobTitles, pushedJobHistory }
+  }
+
+  private findMatchingCacheEntries(
+    cache: ZhiyuScreeningCacheFile,
+    platform: PlatformId,
+    targetUidSet: ReadonlySet<string>
+  ): Array<[string, CandidateZhiyuScreeningSnapshot]> {
+    const matched: Array<[string, CandidateZhiyuScreeningSnapshot]> = []
+    for (const [cacheKey, snap] of Object.entries(cache.byCandidateKey)) {
+      if (!snap) continue
+      const parsed = parseZhiyuCacheKey(cacheKey)
+      const entryPlatform = snap.platform ?? parsed.platform
+      if (entryPlatform !== platform) continue
+      const candidates = [
+        cleanStr(snap.candidateUid),
+        parsed.uid
+      ].filter((u): u is string => Boolean(u))
+      const hit = candidates.some(
+        (u) => targetUidSet.has(u) || targetUidSet.has(stripPlatformPrefix(u, platform))
+      )
+      if (hit) {
+        matched.push([cacheKey, snap])
+      }
+    }
+    return matched
+  }
+
+  private buildSyntheticPoolEntryFromProfile(
+    profile: TalentPoolCandidateProfile
+  ): TalentPoolIndexEntry {
+    const { evaluatedJobTitles, pushedJobHistory } = this.extractJobHistoryFromProfile(profile)
+    return {
+      uid: profile.uid,
+      dirName: '',
+      platform: profile.platform,
+      ...(profile.accountId !== undefined ? { accountId: profile.accountId } : {}),
+      ...(profile.accountLabel !== undefined ? { accountLabel: profile.accountLabel } : {}),
+      candidateRef: profile.candidateRef,
+      candidateId: profile.candidateId,
+      resumeId: profile.resumeId,
+      aliases: [...(profile.aliases ?? [])],
+      name: profile.name,
+      city: profile.city,
+      education: profile.education,
+      experienceYears: profile.experienceYears,
+      currentTitle: profile.currentTitle,
+      company: profile.company,
+      latestDecision: profile.latestDecision,
+      latestScore: profile.latestScore,
+      latestJobKey: profile.latestJobKey ?? null,
+      latestJobTitle: profile.latestJobTitle,
+      ...(profile.latestJobTitleSource !== undefined
+        ? { latestJobTitleSource: profile.latestJobTitleSource }
+        : {}),
+      latestRoundId: profile.latestRoundId,
+      latestSummary: profile.latestSummary,
+      latestPushState: profile.latestPushState ?? null,
+      ...(evaluatedJobTitles.length > 0 ? { evaluatedJobTitles } : {}),
+      ...(pushedJobHistory.length > 0 ? { pushedJobHistory } : {}),
+      evaluationCount: profile.evaluationCount,
+      hasOriginalResume: profile.hasOriginalResume,
+      originalResumeSha256: profile.originalResumeSha256,
+      originalResumeCharCount: profile.originalResumeCharCount,
+      originalResumeArchivedAt: profile.originalResumeArchivedAt,
+      attachmentVerified:
+        profile.attachment.kind === 'original_attachment' && profile.attachment.verified,
+      attachmentFilename: profile.attachment.filename,
+      attachmentSha256: profile.attachment.sha256,
+      attachmentLocalPath: profile.attachment.localPath,
+      attachmentSizeBytes: profile.attachment.sizeBytes,
+      attachmentReason: profile.attachment.reason ?? null,
+      attachmentArchivedAt: profile.attachment.archivedAt ?? null,
+      latestPushStatus: profile.latestPushState?.status ?? null,
+      firstSeenAt: profile.firstSeenAt,
+      lastEvaluatedAt: profile.lastEvaluatedAt,
+      updatedAt: profile.updatedAt
+    }
+  }
+
   private async hydrateLegacyPoolJobHistoryIfMissing(
-    poolItems: readonly TalentPoolIndexEntry[]
+    poolItems: readonly TalentPoolIndexEntry[],
+    context?: {
+      cache?: ZhiyuScreeningCacheFile
+      transactions?: readonly PushTransaction[]
+    }
   ): Promise<TalentPoolIndexEntry[]> {
-    if (typeof this.talentPoolStore?.getTalentPoolCandidate !== 'function') {
+    const hasDirectProfileHistoryReader =
+      typeof this.talentPoolStore?.readProfileJobHistoryByDir === 'function'
+    const hasLegacyDetailReader =
+      typeof this.talentPoolStore?.getTalentPoolCandidate === 'function'
+    if (!hasDirectProfileHistoryReader && !hasLegacyDetailReader) {
       return [...poolItems]
     }
+    const pushedPlatformAliases = this.collectPushedPlatformAliases(
+      context?.cache,
+      context?.transactions
+    )
     const out: TalentPoolIndexEntry[] = []
     for (const item of poolItems) {
-      if (item.evaluatedJobTitles !== undefined && item.pushedJobHistory !== undefined) {
+      const missingEvalTitles =
+        (item.evaluationCount ?? 0) > 1 && item.evaluatedJobTitles === undefined
+      const hasPushSignal =
+        item.latestPushState?.status === 'succeeded' ||
+        item.latestPushStatus === 'succeeded' ||
+        Boolean(cleanStr(item.latestPushState?.batchId)) ||
+        Boolean(cleanStr(item.latestPushState?.pushedOrderNo)) ||
+        Boolean(cleanStr(item.latestPushState?.requestId)) ||
+        this.collectPoolAliases(item).some((alias) =>
+          pushedPlatformAliases.has(`${item.platform}:${alias}`)
+        )
+      const missingPushedHistory = item.pushedJobHistory === undefined && hasPushSignal
+
+      // Unpushed candidates that already have evaluatedJobTitles skip disk I/O completely (Item #604 P0-1)
+      if (!missingEvalTitles && !missingPushedHistory) {
         out.push(item)
         continue
       }
-      if ((item.evaluationCount ?? 0) <= 1) {
-        out.push(item)
-        continue
-      }
-      const detail = await this.talentPoolStore
-        .getTalentPoolCandidate(item.uid, item.platform, item.accountId ?? undefined)
-        .catch(() => null)
-      if (!detail?.profile?.evaluations?.length) {
-        out.push(item)
-        continue
-      }
-      const seenTitles = new Set<string>()
-      const evaluatedJobTitles: string[] = []
-      const pushedJobHistory: NonNullable<TalentPoolIndexEntry['pushedJobHistory']> = []
-      const seenBatches = new Set<string>()
-      for (const ev of detail.profile.evaluations) {
-        const trusted =
-          ev.jobTitleSource !== 'unattributed' &&
-          ev.jobTitleSource !== 'batch_inferred' &&
-          Boolean(cleanStr(ev.jobTitle))
-        if (trusted) {
-          const t = cleanStr(ev.jobTitle)!
-          const norm = normalizeJobTitleForMatch(t)
-          if (norm && !seenTitles.has(norm)) {
-            seenTitles.add(norm)
-            evaluatedJobTitles.push(t)
+
+      let history: {
+        evaluatedJobTitles: string[]
+        pushedJobHistory: NonNullable<TalentPoolIndexEntry['pushedJobHistory']>
+      } | null = null
+
+      if (hasDirectProfileHistoryReader && cleanStr(item.dirName)) {
+        history = await this.talentPoolStore
+          .readProfileJobHistoryByDir(item.dirName!)
+          .catch(() => null)
+      } else if (hasLegacyDetailReader) {
+        const cacheKey = `${item.platform}@${normalizeAccountScopeId(item.accountId)}:${item.uid}|${item.dirName ?? ''}|${item.updatedAt ?? ''}|${item.evaluationCount ?? 0}`
+        if (this.fallbackProfileHistoryCache.has(cacheKey)) {
+          history = this.fallbackProfileHistoryCache.get(cacheKey) ?? null
+        } else {
+          const detail = await this.talentPoolStore
+            .getTalentPoolCandidate(item.uid, item.platform, item.accountId ?? undefined)
+            .catch(() => null)
+          history = detail?.profile?.evaluations?.length
+            ? this.extractJobHistoryFromProfile(detail.profile)
+            : null
+          if (this.fallbackProfileHistoryCache.size >= 2000) {
+            const oldestKey = this.fallbackProfileHistoryCache.keys().next().value
+            if (oldestKey !== undefined) this.fallbackProfileHistoryCache.delete(oldestKey)
           }
+          this.fallbackProfileHistoryCache.set(cacheKey, history)
         }
-        if (ev.pushState?.status === 'succeeded' && cleanStr(ev.pushState.batchId)) {
-          const bid = cleanStr(ev.pushState.batchId)!
-          if (!seenBatches.has(bid)) {
-            seenBatches.add(bid)
-            pushedJobHistory.push({
-              batchId: bid,
-              jobTitle: cleanStr(ev.pushState.pushedJobTitle) ?? (trusted ? cleanStr(ev.jobTitle) : null),
-              jobKey: cleanStr(ev.pushState.pushedJobKey) ?? (trusted ? cleanStr(ev.jobKey) : null),
-              accountId: cleanStr(ev.pushState.pushedAccountId) ?? item.accountId ?? null,
-              roundId: cleanStr(ev.pushState.pushedRoundId) ?? ev.roundId,
-              pushedAt: ev.pushState.pushedAt ?? ev.pushState.autoPushedAt ?? null
-            })
-          }
-        }
+      }
+
+      if (!history) {
+        out.push(item)
+        continue
       }
       out.push({
         ...item,
-        ...(item.evaluatedJobTitles === undefined && evaluatedJobTitles.length > 0
-          ? { evaluatedJobTitles }
+        ...(item.evaluatedJobTitles === undefined && history.evaluatedJobTitles.length > 0
+          ? { evaluatedJobTitles: history.evaluatedJobTitles }
           : {}),
-        ...(item.pushedJobHistory === undefined && pushedJobHistory.length > 0
-          ? { pushedJobHistory }
+        ...(item.pushedJobHistory === undefined && history.pushedJobHistory.length > 0
+          ? { pushedJobHistory: history.pushedJobHistory }
           : {})
       })
     }
@@ -566,7 +759,10 @@ export class ZhiyuFeedbackSyncService {
       this.safeListPushTransactions(),
       this.safeListTalentPool()
     ])
-    const poolItems = await this.hydrateLegacyPoolJobHistoryIfMissing(rawPoolItems)
+    const poolItems = await this.hydrateLegacyPoolJobHistoryIfMissing(rawPoolItems, {
+      cache,
+      transactions
+    })
 
     // Account-isolated pool indexes so identical UIDs across accounts NEVER overwrite each other
     const poolByAccountUid = new Map<string, TalentPoolIndexEntry>()
@@ -1790,12 +1986,36 @@ export class ZhiyuFeedbackSyncService {
     }
   ): Promise<CandidateZhiyuScreeningSnapshot | null> {
     const cache = await this.ensureCacheLoaded()
+    const targetUidSet = new Set<string>([uid.trim(), stripPlatformPrefix(uid, platform)])
+    for (const a of aliases ?? []) {
+      const clean = a?.trim()
+      if (clean) {
+        targetUidSet.add(clean)
+        targetUidSet.add(stripPlatformPrefix(clean, platform))
+      }
+    }
+    const matchingCacheEntries = this.findMatchingCacheEntries(cache, platform, targetUidSet)
+    if (matchingCacheEntries.length === 0) {
+      return null
+    }
+    const scopedCache: ZhiyuScreeningCacheFile = {
+      ...cache,
+      byCandidateKey: Object.fromEntries(matchingCacheEntries)
+    }
     const [rawPoolItems, transactions] = await Promise.all([
       this.safeListTalentPool(),
       this.safeListPushTransactions()
     ])
-    const poolItems = await this.hydrateLegacyPoolJobHistoryIfMissing(rawPoolItems)
-    const resolved = this.resolveCachedSnapshots(cache, poolItems, transactions)
+    const matchingPoolItems = rawPoolItems.filter(
+      (item) =>
+        item.platform === platform &&
+        this.collectPoolAliases(item).some((alias) => targetUidSet.has(alias))
+    )
+    const poolItems = await this.hydrateLegacyPoolJobHistoryIfMissing(matchingPoolItems, {
+      cache: scopedCache,
+      transactions
+    })
+    const resolved = this.resolveCachedSnapshots(scopedCache, poolItems, transactions)
     return this.findBestSnapshotForTarget(resolved, {
       platform,
       uid,
@@ -1826,11 +2046,21 @@ export class ZhiyuFeedbackSyncService {
    */
   async enrichCaptureBatches(list: CaptureBatchListResponse): Promise<CaptureBatchListResponse> {
     const cache = await this.ensureCacheLoaded()
+    if (Object.keys(cache.byCandidateKey).length === 0) {
+      return {
+        ...list,
+        ...(cache.lastSyncAt ? { zhiyuLastSyncAt: cache.lastSyncAt } : {}),
+        ...(cache.lastError ? { zhiyuDegradedError: cache.lastError } : {})
+      }
+    }
     const [rawPoolItems, transactions] = await Promise.all([
       this.safeListTalentPool(),
       this.safeListPushTransactions()
     ])
-    const poolItems = await this.hydrateLegacyPoolJobHistoryIfMissing(rawPoolItems)
+    const poolItems = await this.hydrateLegacyPoolJobHistoryIfMissing(rawPoolItems, {
+      cache,
+      transactions
+    })
     const resolved = this.resolveCachedSnapshots(cache, poolItems, transactions)
     const enrichedBatches: CaptureBatchView[] = list.batches.map((batch) => ({
       ...batch,
@@ -1872,12 +2102,18 @@ export class ZhiyuFeedbackSyncService {
    */
   async enrichTalentPoolList(list: TalentPoolListResponse): Promise<TalentPoolListResponse> {
     const cache = await this.ensureCacheLoaded()
+    if (Object.keys(cache.byCandidateKey).length === 0) {
+      return list
+    }
     const [rawPoolItems, transactions] = await Promise.all([
       this.safeListTalentPool(),
       this.safeListPushTransactions()
     ])
     const effectiveRawPool = rawPoolItems.length > 0 ? rawPoolItems : list.items
-    const effectivePool = await this.hydrateLegacyPoolJobHistoryIfMissing(effectiveRawPool)
+    const effectivePool = await this.hydrateLegacyPoolJobHistoryIfMissing(effectiveRawPool, {
+      cache,
+      transactions
+    })
     const resolved = this.resolveCachedSnapshots(cache, effectivePool, transactions)
     return {
       ...list,
@@ -1911,14 +2147,45 @@ export class ZhiyuFeedbackSyncService {
 
   /**
    * In-memory read-only enrichment of TalentPoolCandidateDetail (0 disk writes to profile).
+   * Item #604 P0-1: O(1) fast path when the candidate has no cached screening snapshot, and
+   * reuses in-memory `detail.profile.evaluations` without scanning unrelated pool profiles.
    */
   async enrichTalentPoolDetail(detail: TalentPoolCandidateDetail): Promise<TalentPoolCandidateDetail> {
+    const cache = await this.ensureCacheLoaded()
+    const profile = detail.profile
+    const rawAliases = [
+      profile.candidateRef,
+      profile.candidateId,
+      profile.resumeId,
+      ...(profile.aliases ?? [])
+    ]
+    const targetUidSet = new Set<string>([
+      profile.uid.trim(),
+      stripPlatformPrefix(profile.uid, profile.platform)
+    ])
+    for (const a of rawAliases) {
+      const clean = a?.trim()
+      if (clean) {
+        targetUidSet.add(clean)
+        targetUidSet.add(stripPlatformPrefix(clean, profile.platform))
+      }
+    }
+
+    const matchingCacheEntries = this.findMatchingCacheEntries(
+      cache,
+      profile.platform,
+      targetUidSet
+    )
+    if (matchingCacheEntries.length === 0) {
+      return detail
+    }
+
     const untrustedJob =
-      detail.profile.latestJobTitleSource === 'batch_inferred' ||
-      detail.profile.latestJobTitleSource === 'unattributed'
+      profile.latestJobTitleSource === 'batch_inferred' ||
+      profile.latestJobTitleSource === 'unattributed'
     const distinctTitles = [
       ...new Set(
-        detail.profile.evaluations
+        profile.evaluations
           .filter(
             (ev) =>
               ev.jobTitleSource !== 'unattributed' &&
@@ -1928,36 +2195,73 @@ export class ZhiyuFeedbackSyncService {
           .map((ev) => cleanStr(ev.jobTitle)!)
       )
     ]
-    const pushCompatible = isPushStateCompatibleWithJob(detail.profile.latestPushState, {
-      platform: detail.profile.platform,
-      accountId: detail.profile.accountId ?? null,
-      jobTitle: untrustedJob ? null : (detail.profile.latestJobTitle ?? null),
-      jobKey: untrustedJob ? null : (detail.profile.latestJobKey ?? null),
-      roundId: detail.profile.latestRoundId ?? null,
+    const pushCompatible = isPushStateCompatibleWithJob(profile.latestPushState, {
+      platform: profile.platform,
+      accountId: profile.accountId ?? null,
+      jobTitle: untrustedJob ? null : (profile.latestJobTitle ?? null),
+      jobKey: untrustedJob ? null : (profile.latestJobKey ?? null),
+      roundId: profile.latestRoundId ?? null,
       evaluatedJobTitles: distinctTitles
     })
-    const snap = await this.getCandidateScreeningSnapshot(
-      detail.profile.platform,
-      detail.profile.uid,
-      [
-        detail.profile.candidateRef,
-        detail.profile.candidateId,
-        detail.profile.resumeId,
-        ...(detail.profile.aliases ?? [])
-      ],
-      {
-        accountId: detail.profile.accountId ?? null,
-        jobTitle: untrustedJob ? null : (detail.profile.latestJobTitle ?? null),
-        jobKey: untrustedJob ? null : (detail.profile.latestJobKey ?? null),
-        pushBatchId: pushCompatible ? (detail.profile.latestPushState?.batchId ?? null) : null
+
+    const scopedCache: ZhiyuScreeningCacheFile = {
+      ...cache,
+      byCandidateKey: Object.fromEntries(matchingCacheEntries)
+    }
+    const selfPoolEntry = this.buildSyntheticPoolEntryFromProfile(profile)
+    const selfAccountScope = normalizeAccountScopeId(profile.accountId)
+
+    let hasLegacyBareEntry = false
+    let needsTransactions = false
+    for (const [cacheKey, snap] of matchingCacheEntries) {
+      const parsed = parseZhiyuCacheKey(cacheKey)
+      const explicitAcc =
+        normalizeOptionalAccountId(snap.accountId) ?? normalizeOptionalAccountId(parsed.accountId)
+      if (parsed.isLegacyBare && explicitAcc === null) {
+        hasLegacyBareEntry = true
+        needsTransactions = true
+      } else if (!cleanStr(snap.sourceJobTitle)) {
+        needsTransactions = true
       }
-    )
+    }
+
+    const transactions = needsTransactions ? await this.safeListPushTransactions() : []
+    let candidatePoolItems: TalentPoolIndexEntry[] = [selfPoolEntry]
+    if (hasLegacyBareEntry) {
+      const rawPoolItems = await this.safeListTalentPool()
+      const sameUidOtherAccountItems = rawPoolItems.filter(
+        (item) =>
+          item.platform === profile.platform &&
+          normalizeAccountScopeId(item.accountId) !== selfAccountScope &&
+          this.collectPoolAliases(item).some((alias) => targetUidSet.has(alias))
+      )
+      if (sameUidOtherAccountItems.length > 0) {
+        const hydratedPeers = await this.hydrateLegacyPoolJobHistoryIfMissing(
+          sameUidOtherAccountItems,
+          { cache: scopedCache, transactions }
+        )
+        candidatePoolItems = [selfPoolEntry, ...hydratedPeers]
+      }
+    }
+
+    const resolved = this.resolveCachedSnapshots(scopedCache, candidatePoolItems, transactions)
+    const snap = this.findBestSnapshotForTarget(resolved, {
+      platform: profile.platform,
+      uid: profile.uid,
+      aliases: rawAliases,
+      accountId: profile.accountId ?? null,
+      requireAccountMatch: true,
+      jobTitle: untrustedJob ? null : (profile.latestJobTitle ?? null),
+      requireJobMatchWhenNull: (untrustedJob ? null : (profile.latestJobTitle ?? null)) === null,
+      jobKey: untrustedJob ? null : (profile.latestJobKey ?? null),
+      pushBatchId: pushCompatible ? (profile.latestPushState?.batchId ?? null) : null
+    })
     if (!snap) return detail
     return {
       ...detail,
       zhiyuScreening: snap,
       profile: {
-        ...detail.profile,
+        ...profile,
         zhiyuScreening: snap
       }
     }

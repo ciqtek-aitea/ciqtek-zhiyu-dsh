@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
+import type { BigIntStats } from 'node:fs'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -2909,6 +2910,27 @@ export class TalentPoolStore {
   private writeQueue: Promise<void> = Promise.resolve()
   private hydratedOnce = false
   private lastHydratedLedgerSignature: string | null = null
+  private indexCache: {
+    filePath: string
+    mtimeNs: bigint
+    ctimeNs: bigint
+    size: bigint
+    ino: bigint
+    index: TalentPoolIndexFile
+  } | null = null
+  private readonly profileJobHistoryCache = new Map<
+    string,
+    {
+      mtimeNs: bigint
+      ctimeNs: bigint
+      size: bigint
+      ino: bigint
+      history: {
+        evaluatedJobTitles: string[]
+        pushedJobHistory: NonNullable<TalentPoolIndexEntry['pushedJobHistory']>
+      } | null
+    }
+  >()
 
   constructor(options: TalentPoolStoreOptions) {
     this.configStore = options.configStore
@@ -2975,7 +2997,39 @@ export class TalentPoolStore {
   }
 
   private async readIndex(): Promise<TalentPoolIndexFile> {
-    const existing = await readJsonFileIfExists<TalentPoolIndexFile>(this.getIndexFilePath())
+    const filePath = this.getIndexFilePath()
+    let stBefore: BigIntStats | null = null
+    try {
+      stBefore = await fs.stat(filePath, { bigint: true })
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+        this.indexCache = null
+        return {
+          schemaVersion: 1,
+          syncedAt: null,
+          updatedAt: new Date().toISOString(),
+          entries: {}
+        }
+      }
+      stBefore = null
+    }
+
+    if (
+      stBefore &&
+      this.indexCache &&
+      this.indexCache.filePath === filePath &&
+      this.indexCache.mtimeNs === stBefore.mtimeNs &&
+      this.indexCache.ctimeNs === stBefore.ctimeNs &&
+      this.indexCache.size === stBefore.size &&
+      this.indexCache.ino === stBefore.ino
+    ) {
+      return {
+        ...this.indexCache.index,
+        entries: { ...this.indexCache.index.entries }
+      }
+    }
+
+    const existing = await readJsonFileIfExists<TalentPoolIndexFile>(filePath)
     if (existing && existing.schemaVersion === 1 && existing.entries) {
       const normalizedEntries: Record<string, TalentPoolIndexEntry> = {}
       for (const [rawKey, entry] of Object.entries(existing.entries)) {
@@ -2987,11 +3041,37 @@ export class TalentPoolStore {
           platform: plat
         }
       }
-      return {
+      const normalized: TalentPoolIndexFile = {
         ...existing,
         entries: normalizedEntries
       }
+      if (stBefore) {
+        const stAfter = await fs.stat(filePath, { bigint: true }).catch(() => null)
+        if (
+          stAfter &&
+          stAfter.mtimeNs === stBefore.mtimeNs &&
+          stAfter.ctimeNs === stBefore.ctimeNs &&
+          stAfter.size === stBefore.size &&
+          stAfter.ino === stBefore.ino
+        ) {
+          this.indexCache = {
+            filePath,
+            mtimeNs: stAfter.mtimeNs,
+            ctimeNs: stAfter.ctimeNs,
+            size: stAfter.size,
+            ino: stAfter.ino,
+            index: {
+              ...normalized,
+              entries: { ...normalizedEntries }
+            }
+          }
+        } else {
+          this.indexCache = null
+        }
+      }
+      return normalized
     }
+    this.indexCache = null
     return {
       schemaVersion: 1,
       syncedAt: null,
@@ -3001,13 +3081,104 @@ export class TalentPoolStore {
   }
 
   private async writeIndex(index: TalentPoolIndexFile): Promise<void> {
+    const filePath = this.getIndexFilePath()
+    this.indexCache = null
     index.updatedAt = new Date().toISOString()
-    await atomicWriteJson0600(this.getIndexFilePath(), index)
+    await atomicWriteJson0600(filePath, index)
+    const st = await fs.stat(filePath, { bigint: true }).catch(() => null)
+    if (st) {
+      this.indexCache = {
+        filePath,
+        mtimeNs: st.mtimeNs,
+        ctimeNs: st.ctimeNs,
+        size: st.size,
+        ino: st.ino,
+        index: {
+          ...index,
+          entries: { ...index.entries }
+        }
+      }
+    }
   }
 
   private async readProfileByDir(dirName: string): Promise<TalentPoolCandidateProfile | null> {
     const profilePath = path.join(this.getRootDir(), 'candidates', dirName, 'profile.json')
     return readJsonFileIfExists<TalentPoolCandidateProfile>(profilePath)
+  }
+
+  /**
+   * Lightweight read-only helper that reads ONLY `profile.json` for a single candidate directory
+   * (zero `readIndex()`, zero `original-resume.json` read/rehydration) with stat-keyed caching.
+   */
+  async readProfileJobHistoryByDir(dirName: string): Promise<{
+    evaluatedJobTitles: string[]
+    pushedJobHistory: NonNullable<TalentPoolIndexEntry['pushedJobHistory']>
+  } | null> {
+    const cleanDir = dirName.trim()
+    if (!cleanDir) return null
+    const profilePath = path.join(this.getRootDir(), 'candidates', cleanDir, 'profile.json')
+    let stBefore: BigIntStats
+    try {
+      stBefore = await fs.stat(profilePath, { bigint: true })
+    } catch {
+      this.profileJobHistoryCache.delete(profilePath)
+      return null
+    }
+    const cached = this.profileJobHistoryCache.get(profilePath)
+    if (
+      cached &&
+      cached.mtimeNs === stBefore.mtimeNs &&
+      cached.ctimeNs === stBefore.ctimeNs &&
+      cached.size === stBefore.size &&
+      cached.ino === stBefore.ino
+    ) {
+      return cached.history
+        ? {
+            evaluatedJobTitles: [...cached.history.evaluatedJobTitles],
+            pushedJobHistory: cached.history.pushedJobHistory.map((h) => ({ ...h }))
+          }
+        : null
+    }
+    const profile = await readJsonFileIfExists<TalentPoolCandidateProfile>(profilePath)
+    const history = profile
+      ? {
+          evaluatedJobTitles: collectDistinctEvaluatedJobTitles(profile),
+          pushedJobHistory: buildPushedJobHistoryFromProfile(
+            profile,
+            recoverPushStateAttributionFromEvaluations(
+              mergeProfilePushState(profile.evaluations[0]?.pushState, profile.latestPushState),
+              profile.evaluations,
+              profile.accountId
+            )
+          )
+        }
+      : null
+    const stAfter = await fs.stat(profilePath, { bigint: true }).catch(() => null)
+    if (
+      stAfter &&
+      stAfter.mtimeNs === stBefore.mtimeNs &&
+      stAfter.ctimeNs === stBefore.ctimeNs &&
+      stAfter.size === stBefore.size &&
+      stAfter.ino === stBefore.ino
+    ) {
+      if (this.profileJobHistoryCache.size >= 2000 && !this.profileJobHistoryCache.has(profilePath)) {
+        const oldestKey = this.profileJobHistoryCache.keys().next().value
+        if (oldestKey !== undefined) this.profileJobHistoryCache.delete(oldestKey)
+      }
+      this.profileJobHistoryCache.set(profilePath, {
+        mtimeNs: stAfter.mtimeNs,
+        ctimeNs: stAfter.ctimeNs,
+        size: stAfter.size,
+        ino: stAfter.ino,
+        history: history
+          ? {
+              evaluatedJobTitles: [...history.evaluatedJobTitles],
+              pushedJobHistory: history.pushedJobHistory.map((h) => ({ ...h }))
+            }
+          : null
+      })
+    }
+    return history
   }
 
   private async readOriginalResumeByDir(dirName: string): Promise<ArchivedOriginalResume | null> {
