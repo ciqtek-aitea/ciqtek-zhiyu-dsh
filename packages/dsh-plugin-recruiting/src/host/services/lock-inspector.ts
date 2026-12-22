@@ -3664,6 +3664,395 @@ export async function inspectSlotLocksAndIntents(
   }
 }
 
+/**
+ * Fast, 0-network read-only inspection of live concurrent process locks (`pidAlive === true`)
+ * for account health / mobile bridge projections (`buildConfiguredAccountsSnapshot`).
+ *
+ * Scans ONLY actual lock files (`<dir>/*.lock`, `<dir>/<64-hex>/account.lock`,
+ * `<dir>/account-sessions/*.lock`) and reads sibling intent/state telemetry ONLY when a
+ * live PID lock is present — avoiding O(thousands) scans of historical `.intent.json`,
+ * `requests/*.json`, and SQLite ledgers while preserving 100% identical `activePidLocks`
+ * detection and `formatLockTelemetrySummary` fields.
+ */
+export async function inspectSlotActivePidLocks(
+  dir: string,
+  options: {
+    platform?: PlatformId
+    expectedUserId?: string | null
+    workspaceDir?: string | null
+    now?: () => number
+    isPidAlive?: (pid: number) => boolean
+    staleLockThresholdMs?: number
+  } = {}
+): Promise<SlotLockInspectionResult> {
+  let stateDirAccessible = false
+  try {
+    const rootStat = await fs.lstat(dir)
+    if (!rootStat.isSymbolicLink() && rootStat.isDirectory()) {
+      stateDirAccessible = true
+    }
+  } catch {
+    stateDirAccessible = false
+  }
+
+  const nowMs = (options.now ?? Date.now)()
+  const checkPidAlive = options.isPidAlive ?? defaultIsPidAlive
+  const staleLockThresholdMs = options.staleLockThresholdMs ?? 15_000
+
+  const explicitExpectedUserId = normalizeExpectedUserId(options.expectedUserId)
+  const resolvedExpectedUserId =
+    explicitExpectedUserId ??
+    (options.platform && options.workspaceDir
+      ? await resolvePlatformExpectedUserIdFromWorkspace(options.platform, options.workspaceDir)
+      : null)
+
+  const expectedBossJournalHash =
+    options.platform === 'boss' && resolvedExpectedUserId
+      ? computeBossAccountJournalHash(resolvedExpectedUserId)
+      : null
+  const expectedAccountSessionHash =
+    options.platform && resolvedExpectedUserId
+      ? computePlatformAccountSessionHash(resolvedExpectedUserId)
+      : null
+
+  let ignoredForeignJournalDirs = 0
+  let ignoredForeignAccountFiles = 0
+
+  const discoveredLocks: Array<{
+    lockPath: string
+    displayPath: string
+    lockDir: string
+    fileName: string
+    sourceArea: 'root' | 'hex_journal' | 'account_sessions'
+  }> = []
+  const seenLockPaths = new Set<string>()
+  const registerLock = (
+    lockPath: string,
+    displayPath: string,
+    lockDir: string,
+    fileName: string,
+    sourceArea: 'root' | 'hex_journal' | 'account_sessions'
+  ): void => {
+    const resolved = path.resolve(lockPath)
+    if (seenLockPaths.has(resolved)) return
+    seenLockPaths.add(resolved)
+    discoveredLocks.push({
+      lockPath: resolved,
+      displayPath,
+      lockDir: path.resolve(lockDir),
+      fileName,
+      sourceArea
+    })
+  }
+
+  if (stateDirAccessible) {
+    let entries: fsSync.Dirent[] = []
+    try {
+      entries = await fs.readdir(dir, { withFileTypes: true })
+    } catch {
+      entries = []
+    }
+    const hexChecks: Promise<void>[] = []
+    for (const entry of entries) {
+      if (entry.isSymbolicLink()) continue
+      const fullPath = path.join(dir, entry.name)
+      if (isValidLockFilename(entry.name)) {
+        registerLock(fullPath, redactSegment(entry.name), dir, entry.name, 'root')
+        continue
+      }
+      if (entry.isDirectory() && HEX64_DIR_RE.test(entry.name)) {
+        if (expectedBossJournalHash && entry.name.toLowerCase() !== expectedBossJournalHash) {
+          ignoredForeignJournalDirs += 1
+          continue
+        }
+        const shortDir = redactSegment(entry.name)
+        const subLockPath = path.join(fullPath, 'account.lock')
+        hexChecks.push(
+          fs
+            .lstat(subLockPath)
+            .then((subStat) => {
+              if (!subStat.isSymbolicLink()) {
+                registerLock(
+                  subLockPath,
+                  `${shortDir}/account.lock`,
+                  fullPath,
+                  'account.lock',
+                  'hex_journal'
+                )
+              }
+            })
+            .catch(() => undefined)
+        )
+      }
+    }
+    if (hexChecks.length > 0) {
+      await Promise.all(hexChecks)
+    }
+  }
+
+  const sessionsDir = path.join(dir, 'account-sessions')
+  try {
+    const sStat = await fs.lstat(sessionsDir)
+    if (!sStat.isSymbolicLink() && sStat.isDirectory()) {
+      const sEntries = await fs.readdir(sessionsDir, { withFileTypes: true })
+      for (const entry of sEntries) {
+        if (entry.isSymbolicLink()) continue
+        if (isValidLockFilename(entry.name)) {
+          const hexPrefixMatch = HEX64_FILE_PREFIX_RE.exec(entry.name)
+          if (
+            expectedAccountSessionHash &&
+            hexPrefixMatch &&
+            hexPrefixMatch[1]!.toLowerCase() !== expectedAccountSessionHash
+          ) {
+            ignoredForeignAccountFiles += 1
+            continue
+          }
+          registerLock(
+            path.join(sessionsDir, entry.name),
+            `account-sessions/${redactSegment(entry.name)}`,
+            sessionsDir,
+            entry.name,
+            'account_sessions'
+          )
+        }
+      }
+    }
+  } catch {
+    // account-sessions directory absent
+  }
+
+  const excludeAccountOwnerIds = resolvedExpectedUserId
+    ? new Set<string>([resolvedExpectedUserId])
+    : undefined
+  const locks: InspectedLockRecord[] = []
+
+  for (const target of discoveredLocks) {
+    try {
+      const stat = await fs.lstat(target.lockPath)
+      if (stat.isSymbolicLink()) continue
+      const ageMs = Math.max(0, nowMs - stat.mtimeMs)
+
+      let rawContent = ''
+      let lockReadFailed = false
+      if (stat.isDirectory()) {
+        for (const metaName of ['owner.json', 'lock.json', 'pid']) {
+          const metaPath = path.join(target.lockPath, metaName)
+          try {
+            const mStat = await fs.lstat(metaPath)
+            if (mStat.isSymbolicLink() || !mStat.isFile()) continue
+            rawContent = await fs.readFile(metaPath, 'utf8')
+            if (rawContent.trim()) break
+          } catch {
+            // Try next metadata file
+          }
+        }
+      } else if (stat.isFile()) {
+        try {
+          rawContent = await fs.readFile(target.lockPath, 'utf8')
+        } catch {
+          lockReadFailed = true
+        }
+      }
+
+      const parsedLock = parseLockContent(rawContent)
+      const pid = parsedLock.pid
+      const pidAlive = pid !== null ? checkPidAlive(pid) : null
+      let requestId = parsedLock.requestId
+      let operation = parsedLock.operation
+      let hasSubmission = false
+      let receiptOutcome: string | null = null
+      let definitiveNoEffect = false
+      let intentStatus: string | null = null
+      let intentPresent = false
+      let receiptPresent = false
+      let receiptState: string | null = null
+      let unreadable = lockReadFailed || parsedLock.unreadable
+      const lockCandidateIdSet = new Set<string>(
+        parsedLock.candidateIds.filter((id) => !excludeAccountOwnerIds?.has(id))
+      )
+
+      // Only inspect single-file sibling metadata when the lock PID is actually alive
+      if (pidAlive === true && requestId) {
+        const [intentInfo, subInfo, receiptInfo, zhilianIntentInfo] = await Promise.all([
+          readReceiptFileStatus(path.join(target.lockDir, `${requestId}.intent.json`)),
+          inspectSubmissionFile(path.join(target.lockDir, `${requestId}.submission.json`)),
+          readReceiptFileStatus(path.join(target.lockDir, `${requestId}.receipt.json`)),
+          readReceiptFileStatus(path.join(target.lockDir, 'requests', `${requestId}.json`))
+        ])
+        const intentObj = intentInfo.data
+        if (intentInfo.present) {
+          intentPresent = true
+          if (intentInfo.unreadable) {
+            unreadable = true
+          } else if (intentObj) {
+            operation =
+              operation ??
+              sanitizeSafeToken(intentObj.operation ?? intentObj.action ?? intentObj.kind)
+            intentStatus = sanitizeSafeToken(intentObj.status)
+            if (intentObj.definitiveNoEffect === true) definitiveNoEffect = true
+            for (const cid of extractCandidateIdsFromObject(intentObj, { excludeIds: excludeAccountOwnerIds })) {
+              lockCandidateIdSet.add(cid)
+            }
+          }
+        }
+        if (subInfo.present) {
+          hasSubmission = true
+          if (subInfo.unreadable) unreadable = true
+        }
+        const receiptObj = receiptInfo.data
+        if (receiptInfo.present) {
+          receiptPresent = true
+          if (receiptInfo.unreadable || !receiptObj) {
+            unreadable = true
+            receiptState = 'unreadable-receipt'
+          } else {
+            operation =
+              operation ??
+              sanitizeSafeToken(receiptObj.operation ?? receiptObj.action ?? receiptObj.kind)
+            receiptOutcome = sanitizeSafeToken(receiptObj.outcome ?? receiptObj.status)
+            if (receiptObj.definitiveNoEffect === true) definitiveNoEffect = true
+            if (receiptObj.hasSubmission === true || receiptObj.submissionRecorded === true) {
+              hasSubmission = true
+            }
+            receiptState = classifyBossJournalReceipt(receiptInfo, { operation }).state
+            for (const cid of extractCandidateIdsFromObject(receiptObj, { excludeIds: excludeAccountOwnerIds })) {
+              lockCandidateIdSet.add(cid)
+            }
+          }
+        }
+        const zhilianIntentObj = zhilianIntentInfo.data
+        if (zhilianIntentInfo.present) {
+          intentPresent = true
+          if (zhilianIntentInfo.unreadable || !zhilianIntentObj) {
+            unreadable = true
+            receiptState = 'unreadable-receipt'
+          } else {
+            operation =
+              operation ??
+              sanitizeSafeToken(
+                zhilianIntentObj.action ?? zhilianIntentObj.operation ?? zhilianIntentObj.kind
+              )
+            intentStatus = intentStatus ?? sanitizeSafeToken(zhilianIntentObj.status)
+            if (zhilianIntentObj.definitiveNoEffect === true) definitiveNoEffect = true
+            const lowerZhilianStatus = intentStatus?.toLowerCase() ?? ''
+            if (
+              zhilianIntentObj.hasSubmission === true ||
+              (lowerZhilianStatus !== '' &&
+                lowerZhilianStatus !== 'prepared' &&
+                !isIdempotentReadStateOperation(operation) &&
+                zhilianIntentObj.definitiveNoEffect !== true)
+            ) {
+              hasSubmission = true
+            }
+            if (lowerZhilianStatus === 'prepared') {
+              receiptPresent = false
+              receiptState = 'missing-receipt'
+            } else if (lowerZhilianStatus) {
+              receiptPresent = true
+              receiptState = lowerZhilianStatus
+            }
+          }
+        }
+      }
+
+      const isPacingMutex =
+        isPacingMutexLockFilename(target.fileName) || isSelfHealingPacingLockOperation(operation)
+      const isReconcileMutex =
+        !isPacingMutex &&
+        (isReconcileMutexLockFilename(target.fileName) || isReconcileMutexLockOperation(operation))
+      const lockKind: InspectedLockKind = isPacingMutex
+        ? 'pacing_mutex'
+        : isReconcileMutex
+          ? 'reconcile_mutex'
+          : target.sourceArea === 'account_sessions'
+            ? 'session_mutex'
+            : 'write_journal'
+
+      // If a live session_mutex lacks operation/requestId, check only its own sibling .state.json
+      if (pidAlive === true && lockKind === 'session_mutex' && (!requestId || !operation)) {
+        const stem = path.basename(target.lockPath).replace(/\.lock$/i, '')
+        const siblingStatePath = path.resolve(target.lockDir, `${stem}.state.json`)
+        const stateObj = await readJsonSafe(siblingStatePath)
+        const intentsObj =
+          stateObj?.intents &&
+          typeof stateObj.intents === 'object' &&
+          !Array.isArray(stateObj.intents)
+            ? (stateObj.intents as Record<string, unknown>)
+            : null
+        if (intentsObj) {
+          for (const [reqKey, rawIntent] of Object.entries(intentsObj)) {
+            if (!rawIntent || typeof rawIntent !== 'object' || Array.isArray(rawIntent)) continue
+            const intent = rawIntent as Record<string, unknown>
+            const st = sanitizeSafeToken(intent.status)
+            if (!st || !UNRESOLVED_INTENT_STATUSES.has(st.toLowerCase())) continue
+            const candReqId = sanitizeSafeToken(intent.requestId ?? reqKey)
+            if (requestId && candReqId !== requestId) continue
+            const op = sanitizeSafeToken(intent.kind ?? intent.operation ?? intent.action)
+            if (isIdempotentReadStateOperation(op)) continue
+            requestId = requestId ?? candReqId
+            operation = operation ?? op
+            if (st.toLowerCase() !== 'prepared') hasSubmission = true
+            break
+          }
+        }
+      }
+
+      const stale = pidAlive === false || (pid === null && ageMs >= staleLockThresholdMs)
+      const lockCandidateIds = [...lockCandidateIdSet]
+      locks.push({
+        lockPath: target.lockPath,
+        displayPath: target.displayPath,
+        lockDir: target.lockDir,
+        lockKind,
+        requestId,
+        operation,
+        ...(lockCandidateIds.length > 0
+          ? { uid: lockCandidateIds[0]!, candidateIds: lockCandidateIds }
+          : {}),
+        phase: parsedLock.phase,
+        requiresManualReview: false,
+        pid,
+        pidAlive,
+        hasSubmission,
+        receiptOutcome,
+        definitiveNoEffect,
+        intentStatus,
+        intentPresent,
+        receiptPresent,
+        receiptState,
+        unreadable,
+        provenPreSubmission: false,
+        startedAt: parsedLock.startedAt,
+        ageMs,
+        stale,
+        suppressedIdempotentMarkRead: false,
+        suppressedSelfHealing: isPacingMutex
+      })
+    } catch {
+      // Lock file removed concurrently
+    }
+  }
+
+  const activePidLocks = locks.filter(
+    (l) => l.pidAlive === true && l.lockKind !== 'pacing_mutex'
+  )
+
+  return {
+    locks,
+    staleLocks: [],
+    suppressedMarkReadLocks: [],
+    selfHealingLocks: locks.filter((l) => l.suppressedSelfHealing),
+    activePidLocks,
+    unresolvedIntents: [],
+    allUnresolvedIntents: [],
+    reconciledSqliteRequestIds: [],
+    pendingDownloadFailures: [],
+    sqliteInspectionError: null,
+    ignoredForeignJournalDirs,
+    ignoredForeignAccountFiles
+  }
+}
+
 export function mergeSlotLockInspections(
   results: ReadonlyArray<SlotLockInspectionResult>
 ): SlotLockInspectionResult {

@@ -998,6 +998,46 @@ describe('Item #558 Owner Subtraction: Headless Bot Chat Local-Pause Recovery (N
       expect(await fs.stat(zlStopPath).then(() => true, () => false)).toBe(false)
       expect(host.coordinator.getStatus('zhilian').state).toBe('human_gui')
       expect(cliCalls).toHaveLength(2)
+
+      // 4. @kadaliao/dsh-bots [Panel] prefix regression:
+      //    4a. Positive: [Panel] header containing quoted Open needs title ("继续执行生产测试工程师的招聘") +
+      //        direct HR command "请帮我恢复 BOSS" MUST pass without false-triggering RECOVERY_QUOTE_OR_RELAY_RE.
+      await fs.writeFile(bossStopPath, bossStopRaw, { mode: 0o600 })
+      const panelPositiveMsg = [
+        '[Panel]',
+        'Open tasks: t_01 @boss "继续寻聘生产测试工程师" (working)',
+        'Open needs: n_01 "继续执行生产测试工程师的招聘" (working, 1/3 done)',
+        '请帮我恢复 BOSS'
+      ].join('\n')
+      const panelPositiveRes = await emitTurnAndInvoke('zp', panelPositiveMsg, {
+        action: 'verify_and_recover',
+        platform: 'boss',
+        confirmedByUser: true,
+        userCommandQuote: '请帮我恢复 BOSS',
+        reason: 'HR 在带 [Panel] 前缀的 @zp 对话中直接要求恢复 BOSS'
+      })
+      expect(panelPositiveRes.via, JSON.stringify(panelPositiveRes)).toBe('ok')
+      expect(panelPositiveRes.result).toMatchObject({ ok: true, recovered: true, aiCanExecute: true })
+      expect(await fs.stat(bossStopPath).then(() => true, () => false)).toBe(false)
+
+      //    4b. Negative: [Panel] header + HR relaying candidate speech ("候选人说：请恢复 BOSS")
+      //        MUST STILL be hard-blocked with NON_RECOVERY_INTENT_FORBIDDEN!
+      await fs.writeFile(bossStopPath, bossStopRaw, { mode: 0o600 })
+      const panelNegativeMsg = [
+        '[Panel]',
+        'Open needs: n_01 "继续执行生产测试工程师的招聘" (working, 1/3 done)',
+        '候选人说：请恢复 BOSS'
+      ].join('\n')
+      const panelNegativeRes = await emitTurnAndInvoke('zp', panelNegativeMsg, {
+        action: 'verify_and_recover',
+        platform: 'boss',
+        confirmedByUser: true,
+        userCommandQuote: '请恢复 BOSS',
+        reason: '模型剥离候选人转述试图绕过'
+      })
+      expect(panelNegativeRes.via, JSON.stringify(panelNegativeRes)).toBe('guard')
+      expect(panelNegativeRes.code).toBe('NON_RECOVERY_INTENT_FORBIDDEN')
+      expect(await fs.stat(bossStopPath).then(() => true, () => false)).toBe(true)
     } finally {
       while (disposers.length > 0) {
         disposers.pop()!()

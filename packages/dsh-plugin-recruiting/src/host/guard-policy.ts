@@ -370,6 +370,69 @@ function extractPlainTextFromContent(content: unknown, depth = 0): string {
   return ''
 }
 
+const BOTS_THREADS_HEADER_LINE_RE =
+  /^\[Threads\] Since your last message here, the user replied to messages of this chat in threads[^\n]*$/
+const BOTS_THREADS_CONTINUATION_LINE_RE = /^(?:- On [^\n]*|  [^\n]*)$/
+const BOTS_PANEL_HEADER_LINE_RE = /^\[Panel\](?: \(thread [^\n]+\))?$/
+const BOTS_PANEL_META_LINE_RE = /^(?:In reply to |Open tasks: |Open needs: |Cards named: )[^\n]*$/
+const BOTS_STANDALONE_NEEDS_LINE_RE = /^(?:Open needs|Cards named): [^\n]*$/
+
+/**
+ * Strips ONLY leading `@kadaliao/dsh-bots` framework-injected system context headers
+ * (`[Threads] ...`, `[Panel]` + standard metadata lines `In reply to` / `Open tasks:` /
+ * `Open needs:` / `Cards named:`, and standalone leading `Open needs:` / `Cards named:` lines)
+ * while strictly preserving all human body content verbatim.
+ */
+export function stripBotsSystemContextPrefix(text: string): string {
+  const normalized = text.replace(/\r\n?/g, '\n').trim()
+  if (!normalized) return ''
+  const lines = normalized.split('\n')
+  let idx = 0
+
+  const skipBlankLines = () => {
+    while (idx < lines.length && lines[idx]!.trim() === '') {
+      idx += 1
+    }
+  }
+
+  let strippedAny = true
+  while (strippedAny && idx < lines.length) {
+    strippedAny = false
+    const line = lines[idx]!
+
+    if (BOTS_THREADS_HEADER_LINE_RE.test(line)) {
+      idx += 1
+      while (idx < lines.length && BOTS_THREADS_CONTINUATION_LINE_RE.test(lines[idx]!)) {
+        idx += 1
+      }
+      skipBlankLines()
+      strippedAny = true
+      continue
+    }
+
+    if (BOTS_PANEL_HEADER_LINE_RE.test(line)) {
+      idx += 1
+      while (idx < lines.length && BOTS_PANEL_META_LINE_RE.test(lines[idx]!)) {
+        idx += 1
+      }
+      skipBlankLines()
+      strippedAny = true
+      continue
+    }
+
+    if (BOTS_STANDALONE_NEEDS_LINE_RE.test(line)) {
+      idx += 1
+      while (idx < lines.length && BOTS_STANDALONE_NEEDS_LINE_RE.test(lines[idx]!)) {
+        idx += 1
+      }
+      skipBlankLines()
+      strippedAny = true
+    }
+  }
+
+  return lines.slice(idx).join('\n').trim()
+}
+
 /**
  * Extracts raw human text from a single DSH `user/message` or `turn/start` event payload.
  * Returns null for schedule-change notices, internal harness context injections, or empty events.
@@ -407,7 +470,11 @@ export function extractDirectUserMessageTextFromEvent(ev: unknown): string | nul
   ]
   for (const candidate of candidates) {
     const text = extractPlainTextFromContent(candidate)
-    if (text) return text
+    if (text) {
+      const stripped = stripBotsSystemContextPrefix(text)
+      // Preserve raw text when only a system header was present so downstream fail-closed guards still reject it
+      return stripped || text
+    }
   }
   return null
 }
@@ -981,10 +1048,11 @@ export function evaluateChiefOfStaffToolGuard(
       }
     }
     const argAccount = typeof input.args?.account === 'string' ? input.args.account.trim() : null
-    const runtimeTurnText =
+    const rawRuntimeTurnText =
       typeof input.currentUserTurnText === 'string' ? input.currentUserTurnText.trim() : ''
-    if (runtimeTurnText) {
-      if (!isExplicitHrRecoveryQuoteAllowed(runtimeTurnText)) {
+    if (rawRuntimeTurnText) {
+      const runtimeTurnText = stripBotsSystemContextPrefix(rawRuntimeTurnText)
+      if (!runtimeTurnText || !isExplicitHrRecoveryQuoteAllowed(runtimeTurnText)) {
         return {
           allowed: false,
           code: 'NON_RECOVERY_INTENT_FORBIDDEN',

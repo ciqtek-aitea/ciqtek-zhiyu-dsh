@@ -5,6 +5,7 @@ import fs from 'node:fs/promises'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import path from 'node:path'
 import type {
+  AvailableJobOption,
   CandidateDecision,
   PlatformId,
   RecommendedJobOption
@@ -213,6 +214,8 @@ export class RecruitingMobileBridge {
   private token: string | null = null
   private exitHandlerRegistered = false
   private auditWriteQueue: Promise<void> = Promise.resolve()
+  private batchesMutationEpoch = 0
+  private readonly inFlightBatchesByKey = new Map<string, Promise<HttpResponseLike>>()
 
   private readonly handleProcessExit = (): void => {
     this.removeDescriptorIfOwnedSync()
@@ -450,6 +453,10 @@ export class RecruitingMobileBridge {
       const deviceId = readSingleHeader(req, 'x-recruiting-device-id')
       const actorSub = readSingleHeader(req, 'x-ciqtek-oneid-sub')
 
+      if (method === 'PATCH' || method === 'POST') {
+        this.batchesMutationEpoch += 1
+      }
+
       const action = /^\/recruiting-mobile\/(topic\/new|send|schedules\/run)$/.exec(cleanPath)?.[1]
       if (method === 'POST' && action && this.roundHygieneSupervisor) {
         const body = await readJsonBodyWithLimit(req, MAX_JSON_BODY_BYTES)
@@ -494,30 +501,50 @@ export class RecruitingMobileBridge {
 
       // Route 2: GET /recruiting-mobile/batches
       if (method === 'GET' && cleanPath === '/recruiting-mobile/batches') {
-        const [list, configuredAccounts] = await Promise.all([
-          this.captureBatchStore.listCaptureBatches(),
-          buildConfiguredAccountsSnapshot({
-            configStore: this.configStore,
-            coordinator: this.coordinator
-          })
-        ])
-        const zhiyuEnriched = await this.zhiyuFeedbackSyncService.enrichCaptureBatches(list)
-        const enriched = enrichCaptureBatchListWithAccounts(zhiyuEnriched, configuredAccounts)
-        const projected = filterAndProjectCaptureBatches(enriched, query, {
-          stripRawResumeText: true
-        })
-        const recommendedJobOptions = await this.buildRecommendedJobOptions(projected.jobs)
-        writeHttpResponseLike(
-          res,
-          jsonOk({
-            ok: true,
-            data: {
-              ...projected,
-              configuredAccounts,
-              recommendedJobOptions
+        const canonicalQueryKey = Object.entries(query)
+          .filter(([, v]) => v !== undefined)
+          .sort(([a], [b]) => a.localeCompare(b))
+          .map(([k, v]) => `${k}=${v ?? ''}`)
+          .join('&')
+        const inflightKey = `${this.batchesMutationEpoch}::${canonicalQueryKey}`
+        let responsePromise = this.inFlightBatchesByKey.get(inflightKey)
+        if (!responsePromise) {
+          responsePromise = (async (): Promise<HttpResponseLike> => {
+            const [list, configuredAccounts, availableJobs] = await Promise.all([
+              this.captureBatchStore.listCaptureBatches(),
+              buildConfiguredAccountsSnapshot({
+                configStore: this.configStore,
+                coordinator: this.coordinator
+              }),
+              this.jobPromptStore
+                .listAvailableJobs({ talentPoolStore: this.talentPoolStore })
+                .catch(() => [] as AvailableJobOption[])
+            ])
+            const zhiyuEnriched = await this.zhiyuFeedbackSyncService.enrichCaptureBatches(list)
+            const enriched = enrichCaptureBatchListWithAccounts(zhiyuEnriched, configuredAccounts)
+            const projected = filterAndProjectCaptureBatches(enriched, query, {
+              stripRawResumeText: true
+            })
+            const recommendedJobOptions = await this.buildRecommendedJobOptions(
+              projected.jobs,
+              availableJobs
+            )
+            return jsonOk({
+              ok: true,
+              data: {
+                ...projected,
+                configuredAccounts,
+                recommendedJobOptions
+              }
+            })
+          })().finally(() => {
+            if (this.inFlightBatchesByKey.get(inflightKey) === responsePromise) {
+              this.inFlightBatchesByKey.delete(inflightKey)
             }
           })
-        )
+          this.inFlightBatchesByKey.set(inflightKey, responsePromise)
+        }
+        writeHttpResponseLike(res, await responsePromise)
         return
       }
 
@@ -1005,11 +1032,14 @@ export class RecruitingMobileBridge {
   }
 
   private async buildRecommendedJobOptions(
-    batchJobs: readonly string[]
+    batchJobs: readonly string[],
+    preloadedAvailableJobs?: readonly AvailableJobOption[]
   ): Promise<RecommendedJobOption[]> {
-    const available = await this.jobPromptStore
-      .listAvailableJobs({ talentPoolStore: this.talentPoolStore })
-      .catch(() => [])
+    const available =
+      preloadedAvailableJobs ??
+      (await this.jobPromptStore
+        .listAvailableJobs({ talentPoolStore: this.talentPoolStore })
+        .catch(() => []))
     const byNormTitle = new Map<string, RecommendedJobOption>()
     for (const opt of available) {
       const title = opt.jobTitle.trim()

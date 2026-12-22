@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { createHash, randomUUID } from 'node:crypto'
+import type { BigIntStats } from 'node:fs'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import { makeChannelSlotKey } from '../../shared/channels.js'
@@ -11,7 +12,10 @@ import {
   mergeCandidateHandoffProfile,
   mergeCommunicationConfirmations
 } from '../../shared/communication-confirmations.js'
-import { evaluateCrossPlatformPair } from '../../shared/dedup-semantics.js'
+import {
+  evaluateCrossPlatformPair,
+  normalizeCandidateNameForDedup
+} from '../../shared/dedup-semantics.js'
 import {
   extractGenuineTransactionPushTimestamp,
   isPushStateCompatibleWithJob,
@@ -563,6 +567,14 @@ export class CaptureBatchStore {
   private readonly jobTitleCache = new Map<string, string>()
   private readonly candidateContextCache = new Map<string, RememberedCandidateContext>()
   private readonly listeners = new Set<CaptureBatchChangeListener>()
+  private indexCache: {
+    filePath: string
+    mtimeNs: bigint
+    ctimeNs: bigint
+    size: bigint
+    ino: bigint
+    index: CaptureBatchIndexFile
+  } | null = null
 
   constructor(options: CaptureBatchStoreOptions) {
     this.configStore = options.configStore
@@ -1173,7 +1185,37 @@ export class CaptureBatchStore {
   }
 
   private async readIndex(): Promise<CaptureBatchIndexFile> {
-    const existing = await readJsonFileIfExists<CaptureBatchIndexFile>(this.getIndexPath())
+    const filePath = this.getIndexPath()
+    let stBefore: BigIntStats | null = null
+    try {
+      stBefore = await fs.stat(filePath, { bigint: true })
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+        this.indexCache = null
+        return {
+          schemaVersion: 1,
+          updatedAt: null,
+          batches: []
+        }
+      }
+      stBefore = null
+    }
+    if (
+      stBefore &&
+      this.indexCache &&
+      this.indexCache.filePath === filePath &&
+      this.indexCache.mtimeNs === stBefore.mtimeNs &&
+      this.indexCache.ctimeNs === stBefore.ctimeNs &&
+      this.indexCache.size === stBefore.size &&
+      this.indexCache.ino === stBefore.ino
+    ) {
+      return {
+        ...this.indexCache.index,
+        batches: this.indexCache.index.batches.map(cloneBatchRecord)
+      }
+    }
+
+    const existing = await readJsonFileIfExists<CaptureBatchIndexFile>(filePath)
     if (existing && existing.schemaVersion === 1 && Array.isArray(existing.batches)) {
       const { repaired, index } = deduplicateBatchIds(existing)
       if (repaired) {
@@ -1181,11 +1223,51 @@ export class CaptureBatchStore {
           ...index,
           updatedAt: new Date().toISOString()
         }
-        await atomicWriteJson0600(this.getIndexPath(), healed).catch(() => undefined)
+        this.indexCache = null
+        await atomicWriteJson0600(filePath, healed).catch(() => undefined)
+        const stHealed = await fs.stat(filePath, { bigint: true }).catch(() => null)
+        if (stHealed) {
+          this.indexCache = {
+            filePath,
+            mtimeNs: stHealed.mtimeNs,
+            ctimeNs: stHealed.ctimeNs,
+            size: stHealed.size,
+            ino: stHealed.ino,
+            index: {
+              ...healed,
+              batches: healed.batches.map(cloneBatchRecord)
+            }
+          }
+        }
         return healed
+      }
+      if (stBefore) {
+        const stAfter = await fs.stat(filePath, { bigint: true }).catch(() => null)
+        if (
+          stAfter &&
+          stAfter.mtimeNs === stBefore.mtimeNs &&
+          stAfter.ctimeNs === stBefore.ctimeNs &&
+          stAfter.size === stBefore.size &&
+          stAfter.ino === stBefore.ino
+        ) {
+          this.indexCache = {
+            filePath,
+            mtimeNs: stAfter.mtimeNs,
+            ctimeNs: stAfter.ctimeNs,
+            size: stAfter.size,
+            ino: stAfter.ino,
+            index: {
+              ...index,
+              batches: index.batches.map(cloneBatchRecord)
+            }
+          }
+        } else {
+          this.indexCache = null
+        }
       }
       return index
     }
+    this.indexCache = null
     return {
       schemaVersion: 1,
       updatedAt: null,
@@ -1194,11 +1276,27 @@ export class CaptureBatchStore {
   }
 
   private async writeIndex(index: CaptureBatchIndexFile): Promise<void> {
+    const filePath = this.getIndexPath()
+    this.indexCache = null
     const { index: deduped } = deduplicateBatchIds(index)
     deduped.updatedAt = new Date().toISOString()
     index.batches = deduped.batches
     index.updatedAt = deduped.updatedAt
-    await atomicWriteJson0600(this.getIndexPath(), deduped)
+    await atomicWriteJson0600(filePath, deduped)
+    const st = await fs.stat(filePath, { bigint: true }).catch(() => null)
+    if (st) {
+      this.indexCache = {
+        filePath,
+        mtimeNs: st.mtimeNs,
+        ctimeNs: st.ctimeNs,
+        size: st.size,
+        ino: st.ino,
+        index: {
+          ...deduped,
+          batches: deduped.batches.map(cloneBatchRecord)
+        }
+      }
+    }
   }
 
   private resolveEffectiveTurn(
@@ -1872,18 +1970,22 @@ export class CaptureBatchStore {
     // Drain any in-flight serialized batch writes before taking a consistent snapshot
     await this.writeQueue.catch(() => undefined)
 
-    const [persistedIndex, poolResponse, roundSummaries, pushTransactions] = await Promise.all([
+    const loadRounds = async (): Promise<ReviewRoundFile[]> => {
+      const roundSummaries = await this.configStore.listRounds().catch(() => [])
+      const loaded: ReviewRoundFile[] = []
+      for (const summary of roundSummaries) {
+        const round = await this.configStore.readRoundIfExists(summary.roundId).catch(() => null)
+        if (round) loaded.push(round)
+      }
+      return loaded
+    }
+
+    const [persistedIndex, poolResponse, rounds, pushTransactions] = await Promise.all([
       this.readIndex(),
       this.talentPoolStore.listTalentPool({ foregroundOnly: false }),
-      this.configStore.listRounds().catch(() => []),
+      loadRounds(),
       this.configStore.listPushTransactions().catch(() => [] as PushTransaction[])
     ])
-
-    const rounds: ReviewRoundFile[] = []
-    for (const summary of roundSummaries) {
-      const round = await this.configStore.readRoundIfExists(summary.roundId).catch(() => null)
-      if (round) rounds.push(round)
-    }
 
     // 1. Build canonical candidate lookup map keyed by `${platform}:${uid}` plus alias resolution
     //    (e.g. Liepin `lp_*` `candidateRef` / `candidateId` / `resumeId` -> canonical `user:*` key)
@@ -3102,9 +3204,44 @@ export class CaptureBatchStore {
       if (list) list.push(match)
       else crossMatchesByKey.set(targetKey, [match])
     }
+    // Index visible rows by the exact 4 keys that `evaluateCrossPlatformPair` can ever match
+    // (phoneHash, emailHash, attachmentSha256, normalized unmasked full name) -> O(N) instead of O(N²).
+    const byPhone = new Map<string, number[]>()
+    const byEmail = new Map<string, number[]>()
+    const byAttachment = new Map<string, number[]>()
+    const byNormName = new Map<string, number[]>()
+    const pushBucket = (map: Map<string, number[]>, bucketKey: string | null | undefined, idx: number) => {
+      if (!bucketKey) return
+      const arr = map.get(bucketKey)
+      if (arr) arr.push(idx)
+      else map.set(bucketKey, [idx])
+    }
+    const rowKeys = visibleList.map((row, idx) => {
+      const p = row.phoneHash?.trim().toLowerCase() || null
+      const e = row.emailHash?.trim().toLowerCase() || null
+      const att = row.attachmentSha256?.trim().toLowerCase() || null
+      const nm = normalizeCandidateNameForDedup(row.name)
+      pushBucket(byPhone, p, idx)
+      pushBucket(byEmail, e, idx)
+      pushBucket(byAttachment, att, idx)
+      pushBucket(byNormName, nm, idx)
+      return { p, e, att, nm }
+    })
     for (let i = 0; i < visibleList.length; i += 1) {
       const a = visibleList[i]!
-      for (let j = i + 1; j < visibleList.length; j += 1) {
+      const keys = rowKeys[i]!
+      const peerIndices = new Set<number>()
+      const collectPeers = (bucket?: number[]) => {
+        if (!bucket || bucket.length < 2) return
+        for (const j of bucket) {
+          if (j > i) peerIndices.add(j)
+        }
+      }
+      if (keys.p) collectPeers(byPhone.get(keys.p))
+      if (keys.e) collectPeers(byEmail.get(keys.e))
+      if (keys.att) collectPeers(byAttachment.get(keys.att))
+      if (keys.nm) collectPeers(byNormName.get(keys.nm))
+      for (const j of peerIndices) {
         const b = visibleList[j]!
         if (a.platform === b.platform) continue
         const evalRes = evaluateCrossPlatformPair(a, b)

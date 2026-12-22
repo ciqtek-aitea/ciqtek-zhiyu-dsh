@@ -2910,6 +2910,9 @@ export class TalentPoolStore {
   private writeQueue: Promise<void> = Promise.resolve()
   private hydratedOnce = false
   private lastHydratedLedgerSignature: string | null = null
+  private inFlightHydration: Promise<void> | null = null
+  private readonly hydratedRoundStatSignatures = new Map<string, string>()
+  private readonly contactHashCheckedSignatures = new Map<string, string>()
   private indexCache: {
     filePath: string
     mtimeNs: bigint
@@ -3237,14 +3240,20 @@ export class TalentPoolStore {
       hints.accountId !== undefined
         ? (typeof hints.accountId === 'string' && hints.accountId.trim() ? hints.accountId.trim() : 'default')
         : null
-    const pairs = Object.entries(index.entries).filter(([, entry]) => {
-      if (plat && entry.platform !== plat) return false
-      if (requestedAccScope !== null) {
-        const entryAcc = entry.accountId?.trim() || 'default'
-        if (entryAcc !== requestedAccScope) return false
+    let cachedPairs: Array<[string, TalentPoolIndexEntry]> | null = null
+    const getPairs = (): Array<[string, TalentPoolIndexEntry]> => {
+      if (cachedPairs === null) {
+        cachedPairs = Object.entries(index.entries).filter(([, entry]) => {
+          if (plat && entry.platform !== plat) return false
+          if (requestedAccScope !== null) {
+            const entryAcc = entry.accountId?.trim() || 'default'
+            if (entryAcc !== requestedAccScope) return false
+          }
+          return true
+        })
       }
-      return true
-    })
+      return cachedPairs
+    }
 
     const rankMatchedEntries = (matches: Array<[string, TalentPoolIndexEntry]>): string | null => {
       if (matches.length === 0) return null
@@ -3262,7 +3271,7 @@ export class TalentPoolStore {
     ): string | null => {
       const trimmed = alias?.trim()
       if (!trimmed || trimmed === '0') return null
-      const matches = pairs.filter(([, e]) => {
+      const matches = getPairs().filter(([, e]) => {
         if (!allowCanonicalTargets && isCanonicalUserUid(e.uid)) return false
         return (
           e.uid === trimmed ||
@@ -3283,7 +3292,7 @@ export class TalentPoolStore {
       }
       const attSha = hints.attachmentSha256?.trim().toLowerCase()
       if (attSha && /^[a-f0-9]{64}$/i.test(attSha)) {
-        const attMatches = pairs.filter(
+        const attMatches = getPairs().filter(
           ([, e]) =>
             e.attachmentVerified &&
             e.attachmentSha256?.trim().toLowerCase() === attSha &&
@@ -3294,7 +3303,7 @@ export class TalentPoolStore {
       }
       const origSha = hints.originalResumeSha256?.trim().toLowerCase()
       if (origSha && /^[a-f0-9]{64}$/i.test(origSha)) {
-        const origMatches = pairs.filter(
+        const origMatches = getPairs().filter(
           ([, e]) =>
             e.originalResumeSha256?.trim().toLowerCase() === origSha &&
             contentCompatible(e)
@@ -3304,7 +3313,7 @@ export class TalentPoolStore {
       }
       const phoneHash = hints.phoneHash?.trim().toLowerCase()
       if (phoneHash && /^[a-f0-9]{64}$/i.test(phoneHash)) {
-        const phoneMatches = pairs.filter(
+        const phoneMatches = getPairs().filter(
           ([, e]) => e.phoneHash?.trim().toLowerCase() === phoneHash
         )
         const best = rankMatchedEntries(phoneMatches)
@@ -3312,7 +3321,7 @@ export class TalentPoolStore {
       }
       const emailHash = hints.emailHash?.trim().toLowerCase()
       if (emailHash && /^[a-f0-9]{64}$/i.test(emailHash)) {
-        const emailMatches = pairs.filter(
+        const emailMatches = getPairs().filter(
           ([, e]) => e.emailHash?.trim().toLowerCase() === emailHash
         )
         const best = rankMatchedEntries(emailMatches)
@@ -3403,7 +3412,7 @@ export class TalentPoolStore {
       !isResumeTitlePlaceholder(hints.name)
     ) {
       const hasExplicitIdentity = Boolean(hints.uid || hints.candidateRef)
-      const matched = pairs.filter(([, e]) => {
+      const matched = getPairs().filter(([, e]) => {
         if (e.name !== hints.name) return false
         if (!hasExplicitIdentity) return true
         const targetHasConflictingUid = Boolean(e.uid && (!hints.uid || e.uid !== hints.uid))
@@ -4670,8 +4679,12 @@ export class TalentPoolStore {
         entry.platform === 'zhilian' &&
         entry.hasOriginalResume &&
         (!entry.candidateId || !entry.resumeId)
+      const contactHashSig = `${entry.originalResumeSha256 ?? ''}|${entry.originalResumeArchivedAt ?? ''}|${entry.hasUnlockedPhone ? 1 : 0}|${entry.hasUnlockedEmail ? 1 : 0}|${entry.updatedAt ?? ''}`
       const needsContactHashBackfill =
-        entry.hasOriginalResume && !entry.phoneHash && !entry.emailHash
+        entry.hasOriginalResume &&
+        !entry.phoneHash &&
+        !entry.emailHash &&
+        this.contactHashCheckedSignatures.get(key) !== contactHashSig
       const needsUnlockedHashBackfill =
         (entry.hasUnlockedPhone && !entry.phoneHash) ||
         (entry.hasUnlockedEmail && !entry.emailHash)
@@ -4738,7 +4751,18 @@ export class TalentPoolStore {
         nextEmailHash !== (profile.emailHash ?? null) ||
         aliasListChanged
 
-      if (!profileChanged) continue
+      if (!profileChanged) {
+        if (entry.hasOriginalResume && !nextPhoneHash && !nextEmailHash) {
+          if (
+            this.contactHashCheckedSignatures.size >= 20_000 &&
+            !this.contactHashCheckedSignatures.has(key)
+          ) {
+            this.contactHashCheckedSignatures.clear()
+          }
+          this.contactHashCheckedSignatures.set(key, contactHashSig)
+        }
+        continue
+      }
 
       await ensureBackupBeforeMutation()
 
@@ -5843,7 +5867,27 @@ export class TalentPoolStore {
     if (this.hydratedOnce && this.lastHydratedLedgerSignature === currentSig) {
       return
     }
-    await this.hydrateFromLiepinLedgerAndRounds().catch(() => undefined)
+    if (this.inFlightHydration) {
+      await this.inFlightHydration
+      const postSig = await this.getLiepinLedgerSignature()
+      if (this.hydratedOnce && this.lastHydratedLedgerSignature === postSig) {
+        return
+      }
+    }
+    const incrementalRounds = this.hydratedOnce
+    const run = this.hydrateFromLiepinLedgerAndRounds({
+      skipIfSignatureMatches: currentSig,
+      incrementalRounds
+    })
+      .then(() => undefined)
+      .catch(() => undefined)
+      .finally(() => {
+        if (this.inFlightHydration === run) {
+          this.inFlightHydration = null
+        }
+      })
+    this.inFlightHydration = run
+    await run
   }
 
   /**
@@ -5851,9 +5895,29 @@ export class TalentPoolStore {
    * (`actions` confirmed resumes + `people` + `candidate_sources`) and all
    * `<hrWorkspace>/.workbench/rounds/<roundId>/review-candidates.json` files.
    */
-  async hydrateFromLiepinLedgerAndRounds(): Promise<TalentPoolSyncResult> {
+  async hydrateFromLiepinLedgerAndRounds(
+    options: {
+      skipIfSignatureMatches?: string
+      incrementalRounds?: boolean
+    } = {}
+  ): Promise<TalentPoolSyncResult> {
     return this.runSerialized(async () => {
       const preLedgerSig = await this.getLiepinLedgerSignature()
+      if (
+        options.skipIfSignatureMatches !== undefined &&
+        this.hydratedOnce &&
+        this.lastHydratedLedgerSignature === preLedgerSig
+      ) {
+        const cachedIndex = await this.readIndex()
+        return {
+          syncedAt: cachedIndex.syncedAt ?? new Date().toISOString(),
+          ledgerFound: preLedgerSig !== 'missing',
+          ledgerResumesArchived: 0,
+          roundsScanned: 0,
+          candidatesUpdated: 0,
+          totalInPool: Object.keys(cachedIndex.entries).length
+        }
+      }
       const index = await this.readIndex()
       const syncedAt = new Date().toISOString()
       let ledgerFound = false
@@ -6165,9 +6229,31 @@ export class TalentPoolStore {
       // 1b. Merge any previously split alias stubs (e.g. `liepin:lp_*`) into canonical `user:*` entries
       await this.consolidateAliasEntriesUnlocked(index)
 
-      // 2. Scan all local review rounds (recommend / review / reject ALL recorded!)
+      // 2. Scan local review rounds (recommend / review / reject ALL recorded!)
+      //    When re-hydrating automatically after a Liepin ledger update (`incrementalRounds: true`),
+      //    skip round files whose `(mtimeNs, ctimeNs, size, ino)` have not changed since last hydration.
       const roundSummaries = await this.configStore.listRounds().catch(() => [])
+      const seenRoundIds = new Set<string>()
       for (const summary of roundSummaries) {
+        seenRoundIds.add(summary.roundId)
+        let roundStatSig: string | null = null
+        if (typeof this.configStore.getRoundFilePath === 'function') {
+          try {
+            const rst = await fs.stat(this.configStore.getRoundFilePath(summary.roundId), {
+              bigint: true
+            })
+            roundStatSig = `${rst.mtimeNs}:${rst.ctimeNs}:${rst.size}:${rst.ino}`
+          } catch {
+            roundStatSig = null
+          }
+        }
+        if (
+          options.incrementalRounds === true &&
+          roundStatSig !== null &&
+          this.hydratedRoundStatSignatures.get(summary.roundId) === roundStatSig
+        ) {
+          continue
+        }
         const round = await this.configStore.readRoundIfExists(summary.roundId)
         if (!round) continue
         roundsScanned += 1
@@ -6175,10 +6261,20 @@ export class TalentPoolStore {
           preserveTimestampsDuringHydration: true
         })
         candidatesUpdated += recorded.length
+        if (roundStatSig !== null) {
+          this.hydratedRoundStatSignatures.set(summary.roundId, roundStatSig)
+        }
+      }
+      for (const cachedRoundId of this.hydratedRoundStatSignatures.keys()) {
+        if (!seenRoundIds.has(cachedRoundId)) {
+          this.hydratedRoundStatSignatures.delete(cachedRoundId)
+        }
       }
 
-      // 2b. Re-consolidate after round scan in case any round introduced an alias stub
-      await this.consolidateAliasEntriesUnlocked(index)
+      // 2b. Re-consolidate after round scan ONLY if any round was actually scanned
+      if (roundsScanned > 0) {
+        await this.consolidateAliasEntriesUnlocked(index)
+      }
 
       // 3. Zero-network backfill of sourcingChannel for ALL platforms (e.g. Zhilian enterScene,
       //    roundId identifiers, and attachment-only IM downloads) so historical candidates immediately show source pills
