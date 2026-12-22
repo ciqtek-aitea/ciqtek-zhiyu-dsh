@@ -63,6 +63,7 @@ function parseArgs(argv) {
     homeDir: os.homedir(),
     nodeBin: process.execPath,
     disabledPlatforms: null,
+    workdirMode: 'default',
     force: false
   }
   for (let i = 0; i < argv.length; i += 1) {
@@ -72,11 +73,17 @@ function parseArgs(argv) {
     else if (a === '--profile' && argv[i + 1]) opts.profile = argv[++i]
     else if (a === '--home' && argv[i + 1]) opts.homeDir = argv[++i]
     else if (a === '--node' && argv[i + 1]) opts.nodeBin = argv[++i]
-    else if (a === '--disabled-platforms' && argv[i + 1] !== undefined) {
+    else if (a === '--workdir-mode' && argv[i + 1]) opts.workdirMode = String(argv[++i]).trim().toLowerCase()
+    else if (a.startsWith('--workdir-mode=')) {
+      opts.workdirMode = a.slice('--workdir-mode='.length).trim().toLowerCase()
+    } else if (a === '--disabled-platforms' && argv[i + 1] !== undefined) {
       opts.disabledPlatforms = normalizeDisabledPlatforms(argv[++i])
     } else if (a.startsWith('--disabled-platforms=')) {
       opts.disabledPlatforms = normalizeDisabledPlatforms(a.slice('--disabled-platforms='.length))
     } else if (a === '--force') opts.force = true
+  }
+  if (opts.workdirMode === 'default' && process.env.ZHIYU_TCC_SAFE_WORKDIR === '1') {
+    opts.workdirMode = 'tcc-safe'
   }
   if (opts.disabledPlatforms === null && typeof process.env.ZHIYU_DISABLED_PLATFORMS === 'string') {
     opts.disabledPlatforms = normalizeDisabledPlatforms(process.env.ZHIYU_DISABLED_PLATFORMS)
@@ -906,8 +913,16 @@ async function main() {
     }
   }
 
-  const recruitingWorkdir = path.join(opts.homeDir, 'Documents', 'deepseek-harness', 'zhiyu-recruiting')
-  const commissionWorkdir = path.join(opts.homeDir, 'Documents', 'deepseek-harness', 'sales-commission')
+  // Item #558 P0-1: Support `--workdir-mode tcc-safe` (or `ZHIYU_TCC_SAFE_WORKDIR=1`) on fresh
+  // unattended macOS devices so bots never block on `~/Documents` TCC prompt dialogs.
+  // Existing `cordis.patch.yml` entries are strictly preserved untouched (zero config migration).
+  const useTccSafeWorkdir = opts.workdirMode === 'tcc-safe'
+  const recruitingWorkdir = useTccSafeWorkdir
+    ? path.join(opts.homeDir, '.local', 'share', 'zhiyu-workbench', 'agent-workdir')
+    : path.join(opts.homeDir, 'Documents', 'deepseek-harness', 'zhiyu-recruiting')
+  const commissionWorkdir = useTccSafeWorkdir
+    ? path.join(opts.homeDir, '.local', 'share', 'zhiyu-commission', 'agent-workdir')
+    : path.join(opts.homeDir, 'Documents', 'deepseek-harness', 'sales-commission')
   const bundledBotsVersion = fsSync.existsSync(srcBotsDir) ? readPackageVersion(srcBotsDir) : null
   await seedProfileManifest(profileDir, recruitingWorkdir, commissionWorkdir, bundledBotsVersion)
 

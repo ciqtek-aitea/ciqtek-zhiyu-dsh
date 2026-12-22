@@ -19,6 +19,7 @@ import {
   type HttpResponseLike
 } from '../http-api.js'
 import type { CaptureBatchStore } from './capture-batch-store.js'
+import type { ColdStartTurnWatchdog } from './cold-start-turn-guard.js'
 import type { ChannelSessionCoordinator } from './channel-coordinator.js'
 import {
   buildConfiguredAccountsSnapshot,
@@ -83,6 +84,7 @@ export interface RecruitingMobileBridgeOptions {
   jobPromptStore?: JobPromptStore
   beisenMavensPhoneService?: BeisenMavensPhoneService
   beisenPhonePoller?: BeisenPhoneAutoPoller
+  coldStartTurnWatchdog?: ColdStartTurnWatchdog
   workbenchDir?: string
   logger?: {
     info?: (...args: unknown[]) => void
@@ -193,6 +195,7 @@ export class RecruitingMobileBridge {
   private readonly jobPromptStore: JobPromptStore
   private readonly beisenMavensPhoneService?: BeisenMavensPhoneService
   private readonly beisenPhonePoller?: BeisenPhoneAutoPoller
+  private readonly coldStartTurnWatchdog?: ColdStartTurnWatchdog
   private readonly explicitWorkbenchDir?: string
   private readonly logger?: RecruitingMobileBridgeOptions['logger']
 
@@ -231,6 +234,7 @@ export class RecruitingMobileBridge {
     this.jobPromptStore = options.jobPromptStore ?? new JobPromptStore({ configStore: options.configStore })
     this.beisenMavensPhoneService = options.beisenMavensPhoneService
     this.beisenPhonePoller = options.beisenPhonePoller
+    this.coldStartTurnWatchdog = options.coldStartTurnWatchdog
     this.explicitWorkbenchDir = options.workbenchDir
     this.logger = options.logger
   }
@@ -444,7 +448,10 @@ export class RecruitingMobileBridge {
             bridgeVersion: BRIDGE_VERSION,
             features: [...BRIDGE_FEATURES],
             disabledPlatforms: this.configStore.getDisabledPlatformsSync(),
-            enabledPlatforms: this.configStore.getEnabledPlatformsSync()
+            enabledPlatforms: this.configStore.getEnabledPlatformsSync(),
+            ...(this.coldStartTurnWatchdog
+              ? { coldStartTurnGuard: this.coldStartTurnWatchdog.getDiagnosticsSummary() }
+              : {})
           })
         )
         return

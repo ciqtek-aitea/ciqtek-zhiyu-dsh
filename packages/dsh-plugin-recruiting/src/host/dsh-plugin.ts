@@ -82,6 +82,9 @@ import {
   resolveActiveRecruitingSkillsPathSync
 } from './services/cli-runtime-manager.js'
 import {
+  RETRY_DUPLICATE_OUTBOUND_BLOCKED_CODE
+} from './services/cold-start-turn-guard.js'
+import {
   buildCommissionIsolationSystemPrompt,
   evaluateCrossDomainBotMessageGuard
 } from './services/commission-isolation.js'
@@ -11946,6 +11949,40 @@ export async function apply(
         const execSessionId = extractSessionIdFromExec(exec)
         const callerDomain = domainResolver.resolveSessionDomain(execSessionId)
 
+        // Item #558 P0-1: Any tool invocation proves the turn passed pre-step initialization.
+        if (execSessionId) {
+          host.coldStartTurnWatchdog.markStepStarted(execSessionId)
+        }
+        // Item #558 P0-1: Prevent duplicate outbound writes if a retried turn repeats an already-executed requestId/retryKey.
+        const OUTBOUND_DEDUP_TOOLS = new Set([
+          'recruit_channel_greet',
+          'recruit_channel_send',
+          'recruit_channel_request_attachment',
+          'recruit_channel_accept_attachment'
+        ])
+        const cleanExecName = exec.name.trim()
+        if (OUTBOUND_DEDUP_TOOLS.has(cleanExecName) && argObj?.execute === true) {
+          const explicitReqKey =
+            (typeof argObj.requestId === 'string' && argObj.requestId.trim()) ||
+            (typeof argObj.retryKey === 'string' && argObj.retryKey.trim()) ||
+            ''
+          if (explicitReqKey) {
+            const dedupScope = `${typeof argObj.platform === 'string' ? argObj.platform.trim() : 'unknown'}:${typeof argObj.account === 'string' && argObj.account.trim() ? argObj.account.trim() : 'default'}:${cleanExecName}`
+            if (host.coldStartTurnWatchdog.shouldSuppressRetryOutboundWrite(dedupScope, explicitReqKey)) {
+              const reason =
+                '安全防重红线：检测到该外发请求编号（requestId/retryKey）已在此前轮次执行过，已阻止重试重复外发。如需发送新消息请使用新的 requestId 并先核实聊天记录。'
+              return {
+                reason,
+                info: {
+                  name: 'RecruitingPolicyError',
+                  code: RETRY_DUPLICATE_OUTBOUND_BLOCKED_CODE,
+                  reason
+                }
+              }
+            }
+          }
+        }
+
         // Hard code-level boundary: external DingTalk HM sessions (`[DINGTALK_HM_SESSION]`)
         // are strictly forbidden from Zhiyu push/reviewer tools and Beisen personal/write tools.
         const hmGuardDecision = evaluateDingTalkHmToolGuard(
@@ -12183,7 +12220,19 @@ export async function apply(
           }
         }
         const blocked = evaluateSyncHardGuard(exec.name, exec.arguments)
-        if (!blocked) return undefined
+        if (!blocked) {
+          if (OUTBOUND_DEDUP_TOOLS.has(cleanExecName) && argObj?.execute === true) {
+            const explicitReqKey =
+              (typeof argObj.requestId === 'string' && argObj.requestId.trim()) ||
+              (typeof argObj.retryKey === 'string' && argObj.retryKey.trim()) ||
+              ''
+            if (explicitReqKey) {
+              const dedupScope = `${typeof argObj.platform === 'string' ? argObj.platform.trim() : 'unknown'}:${typeof argObj.account === 'string' && argObj.account.trim() ? argObj.account.trim() : 'default'}:${cleanExecName}`
+              host.coldStartTurnWatchdog.recordOutboundWriteExecuted(dedupScope, explicitReqKey)
+            }
+          }
+          return undefined
+        }
         return {
           reason: blocked.reason,
           info: {
@@ -13332,9 +13381,18 @@ export async function apply(
           return
         }
         host.blockerWatcher.observeSessionEvent(sessionId, rawSessionEvent)
+        if (eventType === 'step/start') {
+          host.coldStartTurnWatchdog.markStepStarted(sessionId || hmKey, turnId)
+          return
+        }
         if (eventType === 'turn/start') {
           const turnKey = hmKey
           activeSessionTurns.add(turnKey)
+          const coldStartBot = sessionId ? domainResolver.resolveBotForSession(sessionId) : null
+          const rawEventCwd =
+            (typeof rawEventData?.cwd === 'string' && rawEventData.cwd.trim()) ||
+            (typeof rawSessionEvent?.cwd === 'string' && rawSessionEvent.cwd.trim()) ||
+            null
           if (sessionId) {
             activeTurnSessionId = sessionId
             // Item #510: refresh pre-search Calibration Studio truth section on turn/start (no-op if unchanged)
@@ -13344,6 +13402,31 @@ export async function apply(
           bumpSessionContextEpoch(turnKey)
           // P2-02: Generate opaque random deliveryId (NEVER embed full session key!)
           const deliveryId = turnId?.trim() || generateOpaqueDeliveryId()
+          // Item #558 P0-1: Arm bounded pre-step initialization watchdog (handles initial empty sessionId,
+          // dual simultaneous bots, concurrent init, and macOS Documents TCC deadlocks cleanly).
+          host.coldStartTurnWatchdog.beginTurn({
+            sessionId: sessionId || null,
+            turnId: deliveryId,
+            botId: coldStartBot?.id ?? null,
+            botHandle: coldStartBot?.handle ?? null,
+            workspaceDir: rawEventCwd,
+            isInitialEmptySession: !sessionId,
+            onTimeout: () => {
+              activeSessionTurns.delete(turnKey)
+              if (activeTurnDeliveryBySession.get(turnKey) === deliveryId) {
+                activeTurnDeliveryBySession.delete(turnKey)
+              }
+              if (sessionId) {
+                host.coordinator.releaseAllPlatformTasksForSession(sessionId)
+                releaseSessionLockedSlotsForTurn(sessionId)
+                host.captureBatchStore.endTurn(sessionId)
+              }
+              void host.roundProgressTracker.endTurnDelivery(turnKey, deliveryId).catch(() => undefined)
+              if (activeSessionTurns.size === 0) {
+                releaseAllSessionTurnLocks()
+              }
+            }
+          })
           // B08: Lock original topicId at turn/start bound strictly to `(turnKey, deliveryId)` as SOLE truth!
           let capturedTopicId: string | null = topicId ?? null
           if (!capturedTopicId && sessionId) {
@@ -13386,6 +13469,15 @@ export async function apply(
             return
           }
           const targetDeliveryId = incomingTurnId || activeDeliveryId || null
+          host.coldStartTurnWatchdog.markTurnSettled(
+            sessionId || turnKey,
+            eventType === 'turn/abort'
+              ? 'aborted'
+              : eventType === 'turn/error'
+                ? 'errored'
+                : 'completed',
+            targetDeliveryId
+          )
           if (targetDeliveryId && activeDeliveryId === targetDeliveryId) {
             activeTurnDeliveryBySession.delete(turnKey)
           }
@@ -13492,6 +13584,7 @@ export async function apply(
       return
     }
     const targetDeliveryId = incomingTurnId || activeDeliveryId || null
+    host.coldStartTurnWatchdog.markTurnSettled(sessionId || turnKey, 'disposed', targetDeliveryId)
     if (sessionId) {
       activeDingTalkHmSessions.delete(turnKey)
       activeAutomatedTurnsBySession.delete(turnKey)
@@ -13581,6 +13674,17 @@ export async function apply(
           return
         }
         const targetDeliveryId = incomingTurnId || activeDeliveryId || null
+        host.coldStartTurnWatchdog.markTurnSettled(
+          sessionId,
+          statusKind === 'aborted' || statusKind === 'stopped'
+            ? 'aborted'
+            : statusKind === 'error'
+              ? 'errored'
+              : statusKind === 'disposed'
+                ? 'disposed'
+                : 'completed',
+          targetDeliveryId
+        )
         activeSessionTurns.delete(turnKey)
         if (targetDeliveryId) {
           activeTurnTopicByDelivery.delete(`${turnKey}::${targetDeliveryId}`)

@@ -100,6 +100,7 @@ import {
 } from './services/job-prompt-store.js'
 import { IncidentReporter } from './services/incident-reporter.js'
 import type { RoundHygieneSupervisor } from './services/round-hygiene-supervisor.js'
+import type { ColdStartTurnWatchdog } from './services/cold-start-turn-guard.js'
 import type { RoundProgressTracker } from './services/round-progress-tracker.js'
 import type { SpecialistBlockerWatcher } from './services/specialist-blocker-watcher.js'
 import { MobileRelayError, MobileRelayService } from './services/mobile-relay-service.js'
@@ -161,6 +162,7 @@ export interface RecruitingHttpRouterDependencies {
   accountBotService?: AccountBotService
   roundProgressTracker?: RoundProgressTracker
   roundHygieneSupervisor?: RoundHygieneSupervisor
+  coldStartTurnWatchdog?: ColdStartTurnWatchdog
   diagnosticsExecutor?: CommandExecutor
   /** Optional local-only override for Sales Commission visibility in HR User Guide. */
   isCommissionVisible?: () => boolean
@@ -1083,6 +1085,7 @@ export function createRecruitingHttpRouter(
             cliRunner,
             roundProgressTracker: deps.roundProgressTracker,
             blockerWatcher: deps.blockerWatcher,
+            coldStartTurnWatchdog: deps.coldStartTurnWatchdog,
             executor: diagnosticsExecutor
           })
           return jsonOk({ ok: true, data: report })

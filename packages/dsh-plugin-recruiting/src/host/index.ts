@@ -42,6 +42,10 @@ import {
   CommissionRuntimeManager,
   type CommissionRuntimeManagerOptions
 } from './services/commission-runtime.js'
+import {
+  ColdStartTurnWatchdog,
+  type ColdStartTurnWatchdogOptions
+} from './services/cold-start-turn-guard.js'
 import { ConfigStore } from './services/config-store.js'
 import { runRecruitingDiagnostics } from './services/diagnostics.js'
 import {
@@ -155,6 +159,7 @@ export * from './services/local-ledger-aggregator.js'
 export * from './services/calibration-manage-service.js'
 export * from './services/zhiyu-query-service.js'
 export * from './services/boss-coexistence-receipt.js'
+export * from './services/cold-start-turn-guard.js'
 export * from './services/role-tool-profile.js'
 
 export interface CreateRecruitingHostPluginOptions {
@@ -224,6 +229,8 @@ export interface CreateRecruitingHostPluginOptions {
   beisenPhonePreflightOptions?: Partial<Omit<BeisenPhonePreflightServiceOptions, 'beisenService' | 'phoneService'>>
   /** Optional overrides for BeisenPhoneAutoPoller (e.g. short poll interval / mock deliverToBeisen in tests). */
   beisenPhonePollerOptions?: Partial<Omit<BeisenPhoneAutoPollerOptions, 'phoneService'>>
+  /** Optional overrides for ColdStartTurnWatchdog (Item #558 P0-1). */
+  coldStartTurnWatchdogOptions?: ColdStartTurnWatchdogOptions
 }
 
 export interface RecruitingHostPlugin {
@@ -250,6 +257,7 @@ export interface RecruitingHostPlugin {
   readonly roundProgressTracker: RoundProgressTracker
   readonly inboxReconcileStore: InboxReconcileStore
   readonly roundHygieneSupervisor: RoundHygieneSupervisor
+  readonly coldStartTurnWatchdog: ColdStartTurnWatchdog
   readonly mobileBridge: RecruitingMobileBridge
   readonly coordinator: ChannelSessionCoordinator
   readonly zhiyuClient: ZhiyuClient
@@ -609,6 +617,10 @@ export function createRecruitingHostPlugin(
     ...(options.roundHygieneOptions ?? {})
   })
 
+  const coldStartTurnWatchdog = new ColdStartTurnWatchdog({
+    now: options.now,
+    ...(options.coldStartTurnWatchdogOptions ?? {})
+  })
   const localLedgerAggregator = new LocalLedgerAggregator({
     configStore,
     coordinator,
@@ -680,6 +692,7 @@ export function createRecruitingHostPlugin(
     accountBotService,
     roundProgressTracker,
     roundHygieneSupervisor,
+    coldStartTurnWatchdog,
     diagnosticsExecutor: options.cliExecutor
   })
 
@@ -696,6 +709,7 @@ export function createRecruitingHostPlugin(
     jobPromptStore,
     beisenMavensPhoneService,
     beisenPhonePoller,
+    coldStartTurnWatchdog,
     workbenchDir: options.mobileBridgeWorkbenchDir
   })
 
@@ -723,6 +737,7 @@ export function createRecruitingHostPlugin(
     roundProgressTracker,
     inboxReconcileStore,
     roundHygieneSupervisor,
+    coldStartTurnWatchdog,
     mobileBridge,
     coordinator,
     zhiyuClient,
@@ -744,9 +759,11 @@ export function createRecruitingHostPlugin(
         cliRunner,
         executor: options.cliExecutor,
         roundProgressTracker,
-        blockerWatcher
+        blockerWatcher,
+        coldStartTurnWatchdog
       }),
     dispose: () => {
+      coldStartTurnWatchdog.dispose()
       accountBotService.dispose()
       beisenPhonePoller.dispose()
       roundHygieneSupervisor.dispose()

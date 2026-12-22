@@ -21,6 +21,7 @@ import {
   type CommandExecutor,
   type NodeCliRunner
 } from './node-cli-runner.js'
+import type { ColdStartTurnWatchdog } from './cold-start-turn-guard.js'
 import type { RoundProgressTracker } from './round-progress-tracker.js'
 import type { SpecialistBlockerWatcher } from './specialist-blocker-watcher.js'
 import type { ZhiyuClient } from './zhiyu-client.js'
@@ -42,6 +43,7 @@ export interface DiagnosticsDependencies {
   executor?: CommandExecutor
   roundProgressTracker?: RoundProgressTracker
   blockerWatcher?: SpecialistBlockerWatcher
+  coldStartTurnWatchdog?: ColdStartTurnWatchdog
 }
 
 async function detectRecruitingCli(
@@ -424,6 +426,20 @@ export async function runRecruitingDiagnostics(
         // P2-02: Separate active alert status from pass! Active alerts MUST surface as `warn`!
         status: watcherDiag.activeAlertsCount > 0 ? 'warn' : 'pass',
         summary: `活跃卡点 ${watcherDiag.activeAlertsCount} 条 · 待触发宽限计时器 ${watcherDiag.pendingGraceTimersCount} 个 · 已抑制过期恢复幽灵告警 ${watcherDiag.suppressedStaleGraceCount} 次${epochSummary ? ` · ${epochSummary}` : ''}`
+      })
+    }
+  }
+
+  if (deps.coldStartTurnWatchdog) {
+    const csDiag = deps.coldStartTurnWatchdog.getDiagnosticsSummary()
+    if (csDiag.timedOutCount > 0 || csDiag.tccBlockedCount > 0 || csDiag.activePreStepTurns > 0) {
+      const latest = csDiag.recentIncidents[csDiag.recentIncidents.length - 1]
+      items.push({
+        id: 'cold_start_turn_guard',
+        label: '冷启动会话初始化与 TCC 守卫',
+        status: csDiag.tccBlockedCount > 0 || csDiag.timedOutCount > 0 ? 'warn' : 'pass',
+        summary: `当前等待首步 ${csDiag.activePreStepTurns} · 超时有界退出 ${csDiag.timedOutCount} 次（TCC 阻塞 ${csDiag.tccBlockedCount} 次）· 并发初始化去重 ${csDiag.concurrentInitDeduplicatedCount} 次 · 阻止重试重复外发 ${csDiag.suppressedDuplicateRetries} 次${latest ? ` · 最近事件=${latest.code}` : ''}`,
+        remediation: latest?.remediation
       })
     }
   }
