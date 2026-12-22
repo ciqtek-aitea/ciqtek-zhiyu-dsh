@@ -6350,4 +6350,326 @@ describe('Item #573: CalibrationDiffDrawer Cross-Job Isolation, Backend Guard & 
     expect(rOkUnified.status).toBe(200)
     expect(llmCalls).toBe(2)
   })
+
+  it('T28 (Item #611): single-account BOSS 客户经理 (1 active + 6 offline + unified all:title v5 + 16 feedbacks) converges into unique card with hydrated v5 prompt, 16 feedbacks, and zero ghost row on interactive RecruitingReviewTab -> CalibrationDiffDrawer -> HTTP calibrate/PUT', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'item611-e2e-'))
+    tmpDirs.push(dir)
+    const configStore = new ConfigStore({ hrWorkspace: dir })
+    const jobPromptStore = new JobPromptStore({ configStore })
+    const coordinator = new ChannelSessionCoordinator({
+      sleep: async () => undefined,
+      liepinSessionPath: path.join(dir, 'sessions', 'liepin.json'),
+      hrWorkspace: dir
+    })
+
+    const activeBossId = '1c8e31248215b4910n1939W6ElRW'
+    const activeBossKey = `boss:${activeBossId}`
+    const unifiedKey = 'all:title:客户经理-2b27e8ac'
+    const v5Prompt = '目标岗位：客户经理（科学仪器销售方向）\n1、华东高校/科研院所客户资源。\n2、年龄不超过35岁，排除非科研仪器背景。'
+
+    await jobPromptStore.upsert({
+      jobKey: unifiedKey,
+      platform: 'all',
+      jobId: null,
+      jobTitle: '客户经理',
+      prompt: v5Prompt,
+      platformKeywords: { boss: ['科学仪器', '高校资源', '药企', '磁共振', '核磁', '质谱', '流式'] }
+    })
+
+    const otherBossTitles = [
+      'pmo经理',
+      '系统工程师-离子阱',
+      '结构工程师-真空',
+      '应用工程师',
+      '电磁设计工程师',
+      '低温系统工程师',
+      '结构工程师(J10012)',
+      '系统工程师',
+      '方案经理',
+      '系统工程师-互感器'
+    ]
+    const activeBossOpts: AvailableJobOption[] = [
+      {
+        jobKey: activeBossKey,
+        platform: 'boss',
+        jobId: activeBossId,
+        jobTitle: '客户经理',
+        hasPrompt: false,
+        source: 'archived',
+        updatedAt: null,
+        jobStatus: 'active',
+        accountId: 'default',
+        accountName: 'HR甲'
+      },
+      ...otherBossTitles.map((title, idx) => ({
+        jobKey: `boss:boss-act-${idx + 1}`,
+        platform: 'boss' as const,
+        jobId: `boss-act-${idx + 1}`,
+        jobTitle: title,
+        hasPrompt: false,
+        source: 'archived' as const,
+        updatedAt: null,
+        jobStatus: 'active' as const,
+        accountId: 'default',
+        accountName: 'HR甲'
+      }))
+    ]
+    const offlineBossOpts: AvailableJobOption[] = Array.from({ length: 6 }, (_, idx) => ({
+      jobKey: `boss:boss-off-km-${idx + 1}`,
+      platform: 'boss',
+      jobId: `boss-off-km-${idx + 1}`,
+      jobTitle: '客户经理',
+      hasPrompt: false,
+      source: 'archived',
+      updatedAt: null,
+      jobStatus: 'offline',
+      accountId: 'default',
+      accountName: 'HR甲'
+    }))
+
+    const singleAccountConfig: ConfiguredAccountsByPlatform = {
+      boss: [
+        {
+          platform: 'boss',
+          accountId: 'default',
+          accountName: 'HR甲',
+          displayName: 'HR甲',
+          isDefault: true,
+          state: 'human_gui'
+        }
+      ]
+    }
+
+    const candidates: ReviewCandidate[] = [
+      makeCandidate({
+        uid: 'km-aligned-1',
+        name: '合成甲1',
+        platform: 'boss',
+        accountId: 'default',
+        jobTitle: '客户经理',
+        jobKey: activeBossId,
+        decision: 'recommend',
+        aiDecision: 'recommend',
+        humanVerdict: 'aligned',
+        calibrationNote: ''
+      }),
+      ...Array.from({ length: 15 }, (_, idx) =>
+        makeCandidate({
+          uid: `km-fp-${idx + 1}`,
+          name: `合成误报${idx + 1}`,
+          platform: 'boss',
+          accountId: 'default',
+          jobTitle: '客户经理',
+          jobKey: activeBossId,
+          decision: 'reject',
+          aiDecision: 'recommend',
+          humanVerdict: 'false_positive',
+          calibrationNote: `误报理由${idx + 1}：非科研仪器背景`,
+          calibrationNoteSource: 'hr_manual'
+        })
+      ),
+      makeCandidate({
+        uid: 'hgq-cross-1',
+        name: '合成互感器1',
+        platform: 'boss',
+        accountId: 'default',
+        jobTitle: '系统工程师-互感器',
+        jobKey: '6715715226f62f4c0n1939S-ElRS',
+        humanVerdict: 'false_positive',
+        calibrationNote: '互感器专属理由_绝不串岗',
+        calibrationNoteSource: 'hr_manual'
+      })
+    ]
+
+    const recordedPost: Array<{ jobKey?: string | null; count: number; currentPrompt: string }> = []
+    const recordedPut: Array<{ jobKey: string; platform?: string }> = []
+    const router = createRecruitingHttpRouter({
+      configStore,
+      jobPromptStore,
+      jobPromptGenerator: new JobPromptGenerator({
+        customCalibrator: async () => ({
+          provider: 'mock',
+          model: 'offline',
+          rawText: JSON.stringify({
+            revisedPrompt: `${v5Prompt}\n3、优先科学仪器直销闭环经验。`,
+            changeSummary: ['基于 16 条 BOSS 样本收紧科研仪器门槛']
+          })
+        })
+      }),
+      coordinator,
+      zhiyuClient: new ZhiyuClient({
+        configStore,
+        secretStore: new SecretStore({ filePath: path.join(dir, 'secrets.json') }),
+        origin: 'https://zhiyu.example.com'
+      })
+    })
+
+    let listJobPromptsCalls = 0
+    let resolvePendingPrompts: (() => void) | null = null
+    let pendingPromptsGate: Promise<void> | null = null
+    const apiClient = {
+      listBatches: async () => ({
+        batches: [
+          {
+            batchId: 'b-611',
+            batchNumber: 1,
+            platform: 'boss' as const,
+            accountId: 'default',
+            jobKey: activeBossId,
+            jobTitle: '客户经理',
+            roundId: 'r-611',
+            source: 'ai_turn' as const,
+            createdAt: '2026-12-22T10:00:00Z',
+            updatedAt: '2026-12-22T11:11:59Z',
+            candidateCount: candidates.length,
+            isLatest: true,
+            candidates
+          }
+        ],
+        totalUniqueCandidates: candidates.length,
+        totalBatchEntries: candidates.length,
+        configuredAccounts: singleAccountConfig
+      }),
+      listJobPrompts: async () => {
+        listJobPromptsCalls += 1
+        if (pendingPromptsGate) {
+          await pendingPromptsGate
+        }
+        return {
+          items: await jobPromptStore.list(),
+          availableJobs: [...activeBossOpts, ...offlineBossOpts],
+          historicalStandards: [],
+          archivedJobs: [],
+          activeJobCount: 11,
+          historicalStandardCount: 0,
+          configuredAccounts: singleAccountConfig,
+          matched: null,
+          hasPrompt: true
+        }
+      },
+      listRounds: async () => [],
+      getRound: async () => createDemoRound(),
+      listTalentPool: async () => ({ items: [] }),
+      getHealth: async () => createDemoDiagnostics(),
+      listChannelAccounts: async () => ({ accounts: [], configuredAccounts: singleAccountConfig }),
+      calibrateJobPrompt: async (payload: JobPromptCalibrateRequest) => {
+        recordedPost.push({
+          jobKey: payload.jobKey,
+          count: payload.feedbackItems.length,
+          currentPrompt: payload.currentPrompt ?? ''
+        })
+        const resp = await router.handleRequest({
+          method: 'POST',
+          path: '/api/recruiting/job-prompts/calibrate',
+          body: payload
+        })
+        expect(resp.status).toBe(200)
+        return (resp.body as { data: JobPromptCalibrateResponse }).data
+      },
+      saveJobPrompt: async (
+        jobKey: string,
+        payload: Parameters<NonNullable<RecruitingApiClient['saveJobPrompt']>>[1]
+      ) => {
+        recordedPut.push({ jobKey, platform: payload.platform })
+        const resp = await router.handleRequest({
+          method: 'PUT',
+          path: `/api/recruiting/job-prompts/${encodeURIComponent(jobKey)}`,
+          body: payload
+        })
+        expect(resp.status).toBe(200)
+        return { item: (resp.body as { item: JobPromptRecord }).item }
+      },
+      deleteJobPrompt: async () => undefined,
+      getZhiyuResultsSummary: async () => ({
+        lastSyncAt: null,
+        degradedError: null,
+        totals: { pushed: 0, interview: 0, reject: 0, hold: 0, pending: 0, interviewRate: null },
+        jobs: []
+      }),
+      getZhiyuAuth: async () => ({ authenticated: false })
+    } as unknown as RecruitingApiClient
+
+    // First test the async pre-load race: user clicks "优化画像" BEFORE listJobPrompts finishes!
+    pendingPromptsGate = new Promise<void>((resolve) => {
+      resolvePendingPrompts = resolve
+    })
+    await act(async () => {
+      root = createRoot(mountContainer as unknown as Element)
+      root.render(createElement(RecruitingReviewTab, { apiClient, isActive: false }))
+      await new Promise((r) => setTimeout(r, 20))
+    })
+
+    // Click topbar "优化画像" while listJobPrompts is still in-flight -> then resolve listJobPrompts
+    const openBtn = mountContainer.querySelector('[data-testid="strip-open-diff-btn"]')!
+    expect(openBtn).not.toBeNull()
+    await act(async () => {
+      openBtn.click()
+      await Promise.resolve()
+    })
+    await act(async () => {
+      pendingPromptsGate = null
+      resolvePendingPrompts?.()
+      await new Promise((r) => setTimeout(r, 50))
+    })
+    expect(listJobPromptsCalls).toBeGreaterThanOrEqual(1)
+
+    // Verify ONLY ONE 客户经理 card (unified), ZERO ghost boss@default::客户经理 card!
+    const jobCardTestIds = mountContainer
+      .querySelectorAll('button')
+      .map((b) => b.getAttribute('data-testid') ?? '')
+      .filter((id) => id.startsWith('calibration-job-card-'))
+    expect(jobCardTestIds.filter((id) => id.includes('客户经理'))).toEqual([
+      'calibration-job-card-客户经理'
+    ])
+    // Switch to master tab and verify hydrated <textarea> contains full v5 prompt!
+    const masterTab = mountContainer.querySelector('[data-testid="calibration-tab-master"]')!
+    await act(async () => {
+      masterTab.click()
+      await Promise.resolve()
+    })
+    const promptTextarea = mountContainer
+      .querySelectorAll('textarea')
+      .find((el) => (el.getAttribute('placeholder') ?? '').includes('通用核心画像'))
+    expect(promptTextarea?.value).toContain('目标岗位：客户经理（科学仪器销售方向）')
+    expect(promptTextarea?.value).toContain('年龄不超过35岁')
+
+    // Switch back to diff tab -> verify all 16 客户经理 samples & ZERO 互感器 leakage
+    const diffTab = mountContainer.querySelector('[data-testid="calibration-tab-diff"]')!
+    await act(async () => {
+      diffTab.click()
+      await Promise.resolve()
+    })
+    expect(mountContainer.textContent).toContain('纠偏反哺 Diff (16)')
+    expect(mountContainer.textContent).toContain('一致率 6%')
+    expect(mountContainer.textContent).not.toContain('互感器专属理由_绝不串岗')
+
+    // Generate Diff & Apply -> MUST hit unified key & bump version without creating boss:* duplicate!
+    const runBtn =
+      mountContainer.querySelector('[data-testid="run-calibration-diff-btn"]') ??
+      mountContainer
+        .querySelectorAll('button')
+        .find((b) => b.textContent.includes('立即生成修订建议与 Diff'))!
+    await act(async () => {
+      runBtn.click()
+      await new Promise((r) => setTimeout(r, 40))
+    })
+    await act(async () => {
+      mountContainer.querySelector('[data-testid="confirm-apply-diff-btn"]')!.click()
+      await new Promise((r) => setTimeout(r, 40))
+    })
+
+    expect(recordedPost).toHaveLength(1)
+    expect(recordedPost[0]!.jobKey).toBe(unifiedKey)
+    expect(recordedPost[0]!.count).toBe(16)
+    expect(recordedPost[0]!.currentPrompt).toContain('年龄不超过35岁')
+
+    expect(recordedPut).toHaveLength(1)
+    expect(recordedPut[0]!.jobKey).toBe(unifiedKey)
+    expect(recordedPut[0]!.platform).toBe('all')
+
+    const finalItems = await jobPromptStore.list()
+    expect(finalItems.filter((i) => i.jobTitle === '客户经理')).toHaveLength(1)
+    expect(finalItems[0]!.jobKey).toBe(unifiedKey)
+    expect(finalItems[0]!.version).toBe(2)
+  })
 })

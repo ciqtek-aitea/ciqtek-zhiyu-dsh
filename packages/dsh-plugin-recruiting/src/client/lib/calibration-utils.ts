@@ -166,6 +166,8 @@ export interface UnifiedJobEntry {
   syncedActivePlatforms: PlatformId[]
   /** Per-platform provenance state for synced/archived/linked badges */
   platformStatus: Partial<Record<PlatformId, UnifiedJobPlatformState>>
+  /** Active real platform job IDs converged into a single-account unified row (Item #611). */
+  linkedPlatformJobIds?: Partial<Record<PlatformId, string[]>>
   /** When non-null, this row represents an independent account-scoped JD (Plan A). */
   scopedPlatform?: PlatformId | null
   accountId?: string | null
@@ -325,10 +327,12 @@ export function aggregateUnifiedJobs(
     }
   }
 
-  // Item #573 R4 P0-2: Detect same-(platform, accountId, normTitle) groups that have >= 2 distinct real job IDs
-  // (e.g. saved BK3 + live BK2 on boss_acc_2) so they ALWAYS remain independent rows and NEVER merge or hijack each other!
+  // Item #573 R4 P0-2 & Item #611: Detect same-(platform, accountId, normTitle) groups that have >= 2 distinct
+  // NON-OFFLINE real job IDs (e.g. saved BK3 + live BK2 on boss_acc_2, or 2 simultaneously active postings) so they
+  // ALWAYS remain independent rows, while historical `offline` jobs NEVER split a single active job away from its unified master!
   const savedRealIdsByScopeTitle = new Map<string, Set<string>>()
   const allRealIdsByScopeTitle = new Map<string, Set<string>>()
+  const activeRealIdsByScopeTitle = new Map<string, Set<string>>()
   const unpromptedLiveRealIdsByScopeTitle = new Map<string, Set<string>>()
   const addRealId = (
     targetMap: Map<string, Set<string>>,
@@ -344,20 +348,32 @@ export function aggregateUnifiedJobs(
   }
   for (const item of items) {
     if (!isSinglePlatformId(item.platform)) continue
+    if (item.jobStatus === 'offline') continue
     const norm = normalizeCalibrationTitleKey(item.jobTitle)
     const realId = extractComparableRealJobId(item.jobKey, item.jobId)
     if (!norm || !realId) continue
     const scopeKey = `${item.platform}@${normalizeAccountScope(item.accountId)}::${norm}`
     addRealId(savedRealIdsByScopeTitle, scopeKey, realId)
     addRealId(allRealIdsByScopeTitle, scopeKey, realId)
+    if (item.jobStatus === 'active') {
+      addRealId(activeRealIdsByScopeTitle, scopeKey, realId)
+    }
   }
   for (const opt of availableJobs) {
     if (!isSinglePlatformId(opt.platform)) continue
+    if (opt.jobStatus === 'offline') continue
     const norm = normalizeCalibrationTitleKey(opt.jobTitle)
     const realId = extractComparableRealJobId(opt.jobKey, opt.jobId)
     if (!norm || !realId) continue
     const scopeKey = `${opt.platform}@${normalizeAccountScope(opt.accountId)}::${norm}`
     addRealId(allRealIdsByScopeTitle, scopeKey, realId)
+    if (
+      opt.jobStatus === 'active' ||
+      opt.source === 'live_liepin' ||
+      opt.source === 'live_platform'
+    ) {
+      addRealId(activeRealIdsByScopeTitle, scopeKey, realId)
+    }
     if (!opt.hasPrompt) {
       addRealId(unpromptedLiveRealIdsByScopeTitle, scopeKey, realId)
     }
@@ -369,7 +385,8 @@ export function aggregateUnifiedJobs(
     const savedIds = savedRealIdsByScopeTitle.get(scopeKey)
     const unpromptedIds = unpromptedLiveRealIdsByScopeTitle.get(scopeKey)
     // On multi-account platforms ALWAYS split distinct real IDs;
-    // on legacy single-account platforms split whenever >=2 saved prompts have distinct real IDs OR an unprompted live job (hasPrompt=false) has a distinct real ID.
+    // on legacy single-account platforms split whenever >=2 non-offline saved prompts have distinct real IDs
+    // OR an unprompted non-offline live job (hasPrompt=false) has a distinct real ID alongside another non-offline job.
     if (
       multiAccountPlatforms.has(plat) ||
       (savedIds && savedIds.size > 1) ||
@@ -381,6 +398,26 @@ export function aggregateUnifiedJobs(
 
   const map = new Map<string, UnifiedJobEntry>()
   const platformSets = new Map<string, Set<PlatformId>>()
+  const linkedRealIdSets = new Map<string, Partial<Record<PlatformId, Set<string>>>>()
+
+  const recordLinkedPlatformRealId = (
+    entryKey: string,
+    platform: PlatformId,
+    realJobId: string | null
+  ) => {
+    if (!realJobId) return
+    let byPlat = linkedRealIdSets.get(entryKey)
+    if (!byPlat) {
+      byPlat = {}
+      linkedRealIdSets.set(entryKey, byPlat)
+    }
+    let set = byPlat[platform]
+    if (!set) {
+      set = new Set<string>()
+      byPlat[platform] = set
+    }
+    set.add(realJobId)
+  }
 
   const ensure = (
     jobTitle: string,
@@ -391,6 +428,7 @@ export function aggregateUnifiedJobs(
       accountName?: string | null
       jobId?: string | null
       realJobId?: string | null
+      forceSplitByRealId?: boolean
     }
   ): UnifiedJobEntry | null => {
     const clean = jobTitle.trim()
@@ -398,7 +436,9 @@ export function aggregateUnifiedJobs(
     const norm = normalizeCalibrationTitleKey(clean)
     const baseScopedKey = scope ? `${scope.platform}@${scope.accountId}::${norm}` : norm
     const splitByRealId = Boolean(
-      scope && scope.realJobId && splitRealIdScopes.has(baseScopedKey)
+      scope &&
+        scope.realJobId &&
+        (scope.forceSplitByRealId || splitRealIdScopes.has(baseScopedKey))
     )
     const entryKey = splitByRealId ? `${baseScopedKey}#${scope!.realJobId}` : baseScopedKey
     let entry = map.get(entryKey)
@@ -445,12 +485,25 @@ export function aggregateUnifiedJobs(
     const itemScopeTitleKey = isSinglePlatformId(item.platform)
       ? `${item.platform}@${itemAcc}::${itemNorm}`
       : ''
-    const isScoped =
-      isSinglePlatformId(item.platform) &&
-      (multiAccountPlatforms.has(item.platform) || splitRealIdScopes.has(itemScopeTitleKey))
     const itemRealJobId = isSinglePlatformId(item.platform)
       ? extractComparableRealJobId(item.jobKey, item.jobId)
       : null
+    const activePeers = itemScopeTitleKey ? activeRealIdsByScopeTitle.get(itemScopeTitleKey) : undefined
+    // Keep an offline platform-specific saved prompt isolated (so it stays in Historical Standard Library)
+    // whenever a live active job on the same (platform, account, title) has a DIFFERENT real ID.
+    const isOfflineSupersededByDifferentActiveId = Boolean(
+      isSinglePlatformId(item.platform) &&
+        item.jobStatus === 'offline' &&
+        itemRealJobId &&
+        activePeers &&
+        activePeers.size > 0 &&
+        !activePeers.has(itemRealJobId)
+    )
+    const isScoped =
+      isSinglePlatformId(item.platform) &&
+      (multiAccountPlatforms.has(item.platform) ||
+        splitRealIdScopes.has(itemScopeTitleKey) ||
+        isOfflineSupersededByDifferentActiveId)
     const entry = ensure(
       item.jobTitle,
       isScoped && isSinglePlatformId(item.platform)
@@ -460,7 +513,8 @@ export function aggregateUnifiedJobs(
             accountLabel: item.accountLabel ?? null,
             accountName: item.accountName ?? null,
             jobId: item.jobId ?? null,
-            realJobId: itemRealJobId
+            realJobId: itemRealJobId,
+            forceSplitByRealId: isOfflineSupersededByDifferentActiveId
           }
         : undefined
     )
@@ -480,11 +534,16 @@ export function aggregateUnifiedJobs(
         ) {
           entry.masterRecord = item
         }
-      } else if (
-        !entry.legacyRecord ||
-        Date.parse(item.updatedAt) > Date.parse(entry.legacyRecord.updatedAt)
-      ) {
-        entry.legacyRecord = item
+      } else {
+        if (
+          !entry.legacyRecord ||
+          Date.parse(item.updatedAt) > Date.parse(entry.legacyRecord.updatedAt)
+        ) {
+          entry.legacyRecord = item
+        }
+        if (item.jobStatus !== 'offline') {
+          recordLinkedPlatformRealId(entry.entryKey, item.platform, itemRealJobId)
+        }
       }
       platformSets.get(entry.entryKey)!.add(item.platform)
       const state: UnifiedJobPlatformState =
@@ -506,12 +565,23 @@ export function aggregateUnifiedJobs(
     const optScopeTitleKey = isSinglePlatformId(opt.platform)
       ? `${opt.platform}@${optAcc}::${optNorm}`
       : ''
-    const isScoped =
-      isSinglePlatformId(opt.platform) &&
-      (multiAccountPlatforms.has(opt.platform) || splitRealIdScopes.has(optScopeTitleKey))
     const optRealJobId = isSinglePlatformId(opt.platform)
       ? extractComparableRealJobId(opt.jobKey, opt.jobId)
       : null
+    const activePeers = optScopeTitleKey ? activeRealIdsByScopeTitle.get(optScopeTitleKey) : undefined
+    const isOfflineSupersededByDifferentActiveId = Boolean(
+      isSinglePlatformId(opt.platform) &&
+        opt.jobStatus === 'offline' &&
+        optRealJobId &&
+        activePeers &&
+        activePeers.size > 0 &&
+        !activePeers.has(optRealJobId)
+    )
+    const isScoped =
+      isSinglePlatformId(opt.platform) &&
+      (multiAccountPlatforms.has(opt.platform) ||
+        splitRealIdScopes.has(optScopeTitleKey) ||
+        isOfflineSupersededByDifferentActiveId)
     const entry = ensure(
       opt.jobTitle,
       isScoped && isSinglePlatformId(opt.platform)
@@ -521,7 +591,8 @@ export function aggregateUnifiedJobs(
             accountLabel: opt.accountLabel ?? null,
             accountName: opt.accountName ?? null,
             jobId: opt.jobId ?? null,
-            realJobId: optRealJobId
+            realJobId: optRealJobId,
+            forceSplitByRealId: isOfflineSupersededByDifferentActiveId
           }
         : undefined
     )
@@ -540,6 +611,9 @@ export function aggregateUnifiedJobs(
         entry.platformStatus[opt.platform],
         state
       )
+      if (!isScoped && state !== 'offline') {
+        recordLinkedPlatformRealId(entry.entryKey, opt.platform, optRealJobId)
+      }
     }
   }
 
@@ -549,6 +623,19 @@ export function aggregateUnifiedJobs(
     entry.syncedActivePlatforms = entry.platforms.filter(
       (id) => entry.platformStatus[id] === 'active'
     )
+    const linkedByPlat = linkedRealIdSets.get(entry.entryKey)
+    if (linkedByPlat) {
+      const serialized: Partial<Record<PlatformId, string[]>> = {}
+      for (const pid of CALIBRATION_PLATFORMS.map((p) => p.id)) {
+        const set = linkedByPlat[pid]
+        if (set && set.size > 0) {
+          serialized[pid] = [...set]
+        }
+      }
+      if (Object.keys(serialized).length > 0) {
+        entry.linkedPlatformJobIds = serialized
+      }
+    }
     entry.isManualOnly = entry.platforms.length === 0
 
     const primary = entry.masterRecord ?? entry.legacyRecord
@@ -990,7 +1077,10 @@ export function summarizeDiffStats(lines: readonly DiffLine[]): DiffStats {
  */
 export function resolveUnifiedJobEntryTarget(
   unifiedJobs: readonly UnifiedJobEntry[],
-  target: CalibrationTargetRef | null | undefined
+  target: CalibrationTargetRef | null | undefined,
+  options?: {
+    configuredAccounts?: ConfiguredAccountsByPlatform | null
+  }
 ): UnifiedJobTargetResolution {
   if (!target || unifiedJobs.length === 0) {
     return { entry: null, ambiguous: [] }
@@ -1002,12 +1092,23 @@ export function resolveUnifiedJobEntryTarget(
   const cleanAccountId = normalizeOptionalAccountId(target.accountId)
   const cleanJobKey = target.jobKey?.trim() || ''
   const targetRealJobId = extractComparableRealJobId(cleanJobKey, null)
+  const normTitleHint = normalizeCalibrationTitle(target.jobTitle)
 
   const getEntryRealJobId = (j: UnifiedJobEntry): string | null =>
     extractComparableRealJobId(
       j.masterRecord?.jobKey ?? j.legacyRecord?.jobKey ?? null,
       j.jobId ?? j.masterRecord?.jobId ?? j.legacyRecord?.jobId ?? null
     )
+
+  const isTargetPlatformMultiAccount = Boolean(
+    singlePlatform &&
+      (isMultiAccountPlatform(singlePlatform, options?.configuredAccounts) ||
+        unifiedJobs.some(
+          (j) =>
+            j.scopedPlatform === singlePlatform &&
+            normalizeAccountId(j.accountId) !== DEFAULT_ACCOUNT_SLOT_ID
+        ))
+  )
 
   // Item #573 R4 P0-2: When target carries a real platform job ID (e.g. BK2), NEVER match a different real ID (e.g. BK3)!
   const isEntryRealIdCompatible = (j: UnifiedJobEntry): boolean => {
@@ -1074,10 +1175,29 @@ export function resolveUnifiedJobEntryTarget(
       if (realIdMatches.length > 1) {
         return { entry: null, ambiguous: realIdMatches }
       }
+
+      // Item #611: Single-account unified entries track their converged active real job IDs in `linkedPlatformJobIds`.
+      // Resolve `boss:<realJobId>` (account `default` or omitted) directly to its unified row so it NEVER spawns a blank ghost draft!
+      if (
+        singlePlatform &&
+        !isTargetPlatformMultiAccount &&
+        (!cleanAccountId || normalizeAccountId(cleanAccountId) === DEFAULT_ACCOUNT_SLOT_ID)
+      ) {
+        const linkedMatches = unifiedJobs.filter(
+          (j) =>
+            !j.scopedPlatform &&
+            (!normTitleHint || j.normTitle === normTitleHint) &&
+            Boolean(j.linkedPlatformJobIds?.[singlePlatform]?.includes(targetRealJobId)) &&
+            isEntryRealIdCompatible(j)
+        )
+        if (linkedMatches.length === 1) {
+          return { entry: linkedMatches[0]!, ambiguous: [] }
+        }
+      }
     }
   }
 
-  const normTitle = normalizeCalibrationTitle(target.jobTitle)
+  const normTitle = normTitleHint
   if (!normTitle) {
     return { entry: null, ambiguous: [] }
   }
@@ -1100,13 +1220,37 @@ export function resolveUnifiedJobEntryTarget(
       const strictRealMatch = exactAccountMatches.find(
         (j) => getEntryRealJobId(j) === targetRealJobId
       )
-      return { entry: strictRealMatch ?? null, ambiguous: [] }
-    }
-    if (exactAccountMatches.length === 1) {
+      if (strictRealMatch) {
+        return { entry: strictRealMatch, ambiguous: [] }
+      }
+    } else if (exactAccountMatches.length === 1) {
       return { entry: exactAccountMatches[0]!, ambiguous: [] }
-    }
-    if (exactAccountMatches.length > 1) {
+    } else if (exactAccountMatches.length > 1) {
       return { entry: null, ambiguous: exactAccountMatches }
+    }
+
+    // Item #611: On a single-account platform (`default` slot, NOT multi-account, NO scoped/split row for this title),
+    // converge cleanly onto the unified `all:title:*` master row instead of materializing a duplicate blank draft entry.
+    if (
+      exactAccountMatches.length === 0 &&
+      normAcc === DEFAULT_ACCOUNT_SLOT_ID &&
+      !isTargetPlatformMultiAccount
+    ) {
+      const hasAnyScopedForTitlePlatform = unifiedJobs.some(
+        (j) => j.normTitle === normTitle && j.scopedPlatform === singlePlatform
+      )
+      if (!hasAnyScopedForTitlePlatform) {
+        const unifiedFallback = unifiedJobs.filter(
+          (j) =>
+            j.normTitle === normTitle &&
+            !j.scopedPlatform &&
+            j.masterRecord?.platform === 'all' &&
+            isEntryRealIdCompatible(j)
+        )
+        if (unifiedFallback.length === 1) {
+          return { entry: unifiedFallback[0]!, ambiguous: [] }
+        }
+      }
     }
     return { entry: null, ambiguous: [] }
   }

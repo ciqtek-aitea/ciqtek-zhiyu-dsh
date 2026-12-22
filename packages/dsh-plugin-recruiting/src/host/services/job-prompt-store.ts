@@ -2,7 +2,10 @@ import { randomUUID } from 'node:crypto'
 import fsSync from 'node:fs'
 import fs from 'node:fs/promises'
 import path from 'node:path'
-import { buildJobPromptKeyShared } from '../../shared/calibration-scope.js'
+import {
+  buildJobPromptKeyShared,
+  parseCalibrationJobKey
+} from '../../shared/calibration-scope.js'
 import { DEFAULT_ACCOUNT_SLOT_ID, normalizeDisabledPlatforms } from '../../shared/channels.js'
 import { expandZhilianKeywordsForRead } from '../../shared/zhilian-keywords.js'
 import {
@@ -1791,6 +1794,31 @@ export class JobPromptStore {
 
     const platform = query.platform
     const targetAccScope = normalizeJobAccountScope(query.accountId)
+    const parsedCleanId = cleanId ? parseCalibrationJobKey(cleanId) : null
+    // Fail-closed if a prefixed jobKey passed as `jobId` explicitly conflicts with requested platform/account
+    const prefixedKeyConflictsPlatform = Boolean(
+      parsedCleanId?.platform && platform && platform !== 'all' && parsedCleanId.platform !== platform
+    )
+    const prefixedKeyConflictsAccount = Boolean(
+      parsedCleanId?.accountId &&
+        query.accountId &&
+        normalizeJobAccountScope(parsedCleanId.accountId) !== targetAccScope
+    )
+    if (prefixedKeyConflictsPlatform || prefixedKeyConflictsAccount) {
+      return { hasPrompt: false, matched: null }
+    }
+    const comparableCleanId =
+      parsedCleanId && !parsedCleanId.isUnifiedAll && !parsedCleanId.isSyntheticTitleKey
+        ? (parsedCleanId.comparableRealJobId ?? cleanId)
+        : cleanId
+    const matchesQueryJobId = (candidateJobId: string | null | undefined, candidateJobKey: string): boolean => {
+      if (!cleanId) return false
+      if (candidateJobKey === cleanId) return true
+      if (candidateJobId && (candidateJobId === cleanId || candidateJobId === comparableCleanId)) {
+        return true
+      }
+      return false
+    }
     const file = await this.readFile()
     const items = [...file.items].sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))
 
@@ -1850,20 +1878,24 @@ export class JobPromptStore {
     // Priority 1: jobId exact match (platform + accountId first, then shared 'all')
     if (cleanId) {
       if (platform && platform !== 'all') {
-        const exactPlatformId = items.find((i) => matchesPlatformAccount(i) && i.jobId === cleanId)
+        const exactPlatformId = items.find(
+          (i) => matchesPlatformAccount(i) && matchesQueryJobId(i.jobId, i.jobKey)
+        )
         if (exactPlatformId) {
           const effective = await preferNewerSingleAccountMaster(exactPlatformId)
           const picked = pickValid(effective)
           if (picked) return picked
         }
 
-        const allPlatformId = items.find((i) => i.platform === 'all' && i.jobId === cleanId)
+        const allPlatformId = items.find(
+          (i) => i.platform === 'all' && matchesQueryJobId(i.jobId, i.jobKey)
+        )
         const pickedAll = pickValid(allPlatformId)
         if (pickedAll) return pickedAll
       } else {
         const anyId = items.find(
           (i) =>
-            i.jobId === cleanId &&
+            matchesQueryJobId(i.jobId, i.jobKey) &&
             (query.accountId ? normalizeJobAccountScope(i.accountId) === targetAccScope || i.platform === 'all' : true)
         )
         const picked = pickValid(anyId)
@@ -1872,18 +1904,21 @@ export class JobPromptStore {
     }
 
     // Bridge `jobId -> jobTitle` from archivedJobs when caller omitted `jobTitle`
-    // (critical after retiring legacy single-account `platform:jobId` into `all:title:*`).
+    // (critical after retiring legacy single-account `platform:jobId` into `all:title:*`,
+    // and supports both raw `jobId` and prefixed `platform[:@acc]:jobId` jobKeys).
     let normTitle = explicitNormTitle
     if (!normTitle && cleanId) {
-      const archivedHit = file.archivedJobs.find(
+      const archivedMatches = file.archivedJobs.filter(
         (a) =>
-          a.jobId === cleanId &&
+          matchesQueryJobId(a.jobId, a.jobKey) &&
           (platform && platform !== 'all'
             ? a.platform === platform && normalizeJobAccountScope(a.accountId) === targetAccScope
             : query.accountId
               ? normalizeJobAccountScope(a.accountId) === targetAccScope
               : true)
       )
+      const archivedHit =
+        archivedMatches.find((a) => a.jobStatus === 'active') ?? archivedMatches[0]
       if (archivedHit) {
         normTitle = normalizeJobTitleForMatch(archivedHit.jobTitle)
       }
@@ -2155,7 +2190,24 @@ export class JobPromptStore {
     const statusRank = (status: JobCalibrationStatus): number =>
       status === 'calibrated' ? 0 : status === 'calibrating' ? 1 : 2
 
+    const hasCompleteSlotSync = Boolean(
+      queryPlatform &&
+        queryPlatform !== 'all' &&
+        file.slotSyncMeta?.[`${queryPlatform}:${targetAccScope}`]?.complete
+    )
+    const isConfirmedActiveOnQueryPlatform = (entry: CalibrationTruthJobEntry): boolean => {
+      if (!queryPlatform || queryPlatform === 'all') return false
+      const norm = normalizeJobTitleForMatch(entry.jobTitle)
+      if (!norm) return false
+      return Boolean(lifecycleByScopeTitle.get(`${queryPlatform}@${targetAccScope}::${norm}`)?.hasActive)
+    }
+
     return [...dedupMap.values()].sort((a, b) => {
+      if (hasCompleteSlotSync) {
+        const aAct = isConfirmedActiveOnQueryPlatform(a) ? 0 : 1
+        const bAct = isConfirmedActiveOnQueryPlatform(b) ? 0 : 1
+        if (aAct !== bAct) return aAct - bAct
+      }
       const rankDiff = statusRank(a.calibrationStatus) - statusRank(b.calibrationStatus)
       if (rankDiff !== 0) return rankDiff
       return Date.parse(b.updatedAt) - Date.parse(a.updatedAt)

@@ -315,13 +315,17 @@ export function CalibrationDiffDrawer({
     ) {
       return baseUnifiedJobs
     }
-    const baseRes = resolveUnifiedJobEntryTarget(baseUnifiedJobs, {
-      entryKey: initialEntryKey,
-      jobKey: initialJobKey,
-      jobTitle: cleanTitle,
-      platform: initialPlatformFilter,
-      accountId: cleanAcc
-    })
+    const baseRes = resolveUnifiedJobEntryTarget(
+      baseUnifiedJobs,
+      {
+        entryKey: initialEntryKey,
+        jobKey: initialJobKey,
+        jobTitle: cleanTitle,
+        platform: initialPlatformFilter,
+        accountId: cleanAcc
+      },
+      { configuredAccounts }
+    )
     if (baseRes.entry || baseRes.ambiguous.length > 0) {
       return baseUnifiedJobs
     }
@@ -371,7 +375,8 @@ export function CalibrationDiffDrawer({
     initialJobKey,
     initialJobTitle,
     initialPlatformFilter,
-    initialAccountId
+    initialAccountId,
+    configuredAccounts
   ])
 
   // Historical Standard Library: configured offline prompts only, strictly respecting disabledPlatforms
@@ -502,20 +507,25 @@ export function CalibrationDiffDrawer({
   // Item #573 P0-4: Strict multi-stage initial target resolution
   const initialTargetResolution = useMemo(
     () =>
-      resolveUnifiedJobEntryTarget(unifiedJobs, {
-        entryKey: initialEntryKey,
-        jobKey: initialJobKey,
-        jobTitle: initialJobTitle,
-        platform: isSinglePlatformId(initialPlatformFilter) ? initialPlatformFilter : null,
-        accountId: initialAccountId
-      }),
+      resolveUnifiedJobEntryTarget(
+        unifiedJobs,
+        {
+          entryKey: initialEntryKey,
+          jobKey: initialJobKey,
+          jobTitle: initialJobTitle,
+          platform: isSinglePlatformId(initialPlatformFilter) ? initialPlatformFilter : null,
+          accountId: initialAccountId
+        },
+        { configuredAccounts }
+      ),
     [
       unifiedJobs,
       initialEntryKey,
       initialJobKey,
       initialJobTitle,
       initialPlatformFilter,
-      initialAccountId
+      initialAccountId,
+      configuredAccounts
     ]
   )
 
@@ -529,12 +539,16 @@ export function CalibrationDiffDrawer({
     if (selectedNormTitle !== null) {
       const exactEntry = unifiedJobs.find((j) => j.entryKey === selectedNormTitle)
       if (exactEntry) return exactEntry
-      // When async refreshJobPrompts loads a peer job with a different real ID on the same account and splits
-      // `platform@acc::title` into `platform@acc::title#<realId>`, re-anchor cleanly to the exact initialTargetResolution entry.
+      // When async refreshJobPrompts loads real prompts/availableJobs:
+      // 1) A peer job with a different real ID on the same account may split `platform@acc::title` <-> `platform@acc::title#<realId>`;
+      // 2) Or a temporary pre-load single-account draft `platform@default::title[#realId]` may converge onto the loaded unified entry `title` (Item #611).
       if (
         initialTargetResolution.entry &&
         (initialTargetResolution.entry.entryKey.startsWith(`${selectedNormTitle}#`) ||
-          selectedNormTitle.startsWith(`${initialTargetResolution.entry.entryKey}#`))
+          selectedNormTitle.startsWith(`${initialTargetResolution.entry.entryKey}#`) ||
+          (!initialTargetResolution.entry.scopedPlatform &&
+            (selectedNormTitle.endsWith(`::${initialTargetResolution.entry.normTitle}`) ||
+              selectedNormTitle.includes(`::${initialTargetResolution.entry.normTitle}#`))))
       ) {
         return initialTargetResolution.entry
       }
@@ -920,13 +934,17 @@ export function CalibrationDiffDrawer({
     setEditingDiffFinal(false)
     setBoundRecordOverride(null)
 
-    const resolution = resolveUnifiedJobEntryTarget(unifiedJobs, {
-      entryKey: initialEntryKey,
-      jobKey: initialJobKey,
-      jobTitle: initialJobTitle,
-      platform: isSinglePlatformId(initialPlatformFilter) ? initialPlatformFilter : null,
-      accountId: initialAccountId
-    })
+    const resolution = resolveUnifiedJobEntryTarget(
+      unifiedJobs,
+      {
+        entryKey: initialEntryKey,
+        jobKey: initialJobKey,
+        jobTitle: initialJobTitle,
+        platform: isSinglePlatformId(initialPlatformFilter) ? initialPlatformFilter : null,
+        accountId: initialAccountId
+      },
+      { configuredAccounts }
+    )
 
     let resolvedEntry: UnifiedJobEntry | null = null
     let nextAddingManual = false
@@ -1076,7 +1094,8 @@ export function CalibrationDiffDrawer({
     initialEntryKey,
     initialJobTitle,
     unifiedJobs,
-    accountFilterOptions
+    accountFilterOptions,
+    configuredAccounts
   ])
 
   // Invalidate stale Diff preview & initial override whenever active job, manual title, version, or platform/account scope changes AFTER open settles
