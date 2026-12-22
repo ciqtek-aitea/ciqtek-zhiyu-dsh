@@ -1202,6 +1202,81 @@ export async function inspectSlotLocksAndIntents(
     }
   }
 
+  // 4. Item #558 P1-4: Merge per-account unresolved writes from Zhilian SQLite `action_events`
+  // strictly read-only (`?mode=ro&immutable=1`), filtered by `account_id = resolvedExpectedUserId`
+  // so Mobile Bridge `configuredAccounts` and `recruit_channel_request_attachment` NEVER miss an
+  // unresolved write (`send-message:unknown` / `request-attachment:unknown`) even when `account.lock`
+  // and `requests/*.json` are absent! Unbound terminal request files without `accountId` NEVER hide it.
+  if (options.platform === 'zhilian' && options.workspaceDir?.trim() && resolvedExpectedUserId) {
+    const dbCandidates = [
+      path.resolve(expandHomeDirLocal(options.workspaceDir.trim()), '招聘档案', 'zhilian', 'zhilian-ledger.sqlite'),
+      path.resolve(expandHomeDirLocal(options.workspaceDir.trim()), 'zhilian-ledger.sqlite')
+    ]
+    for (const dbPath of dbCandidates) {
+      let db: DatabaseSync | null = null
+      try {
+        const dbStat = await fs.lstat(dbPath)
+        if (dbStat.isSymbolicLink() || !dbStat.isFile()) continue
+        const uri = `file:${dbPath.split(path.sep).map(encodeURIComponent).join('/')}?mode=ro&immutable=1`
+        db = new DatabaseSync(uri, { readOnly: true })
+        const rows = db
+          .prepare(
+            `SELECT a.request_id, a.status, a.action, a.recorded_at
+             FROM action_events a
+             WHERE a.account_id = ?
+               AND a.status IN ('submitted_or_unknown', 'unknown')
+               AND NOT EXISTS (
+                 SELECT 1 FROM action_events t
+                 WHERE t.account_id = a.account_id
+                   AND t.request_id = a.request_id
+                   AND t.status IN ('confirmed', 'failed', 'definitive_no_effect', 'cancelled', 'aborted', 'completed', 'succeeded', 'rejected', 'superseded')
+               )
+             ORDER BY a.recorded_at DESC
+             LIMIT 100`
+          )
+          .all(resolvedExpectedUserId) as Array<{
+          request_id?: unknown
+          status?: unknown
+          action?: unknown
+          recorded_at?: unknown
+        }>
+        for (const row of rows) {
+          const reqId = sanitizeSafeToken(row.request_id)
+          if (!reqId || seenIntentIds.has(reqId)) continue
+          const op = sanitizeSafeToken(row.action)
+          const idempotentMarkRead = isIdempotentReadStateOperation(op)
+          seenIntentIds.add(reqId)
+          allUnresolvedIntents.push({
+            sourcePath: dbPath,
+            displayPath: 'zhilian-ledger.sqlite#action_events',
+            lockDir: dir,
+            requestId: reqId,
+            operation: op,
+            status: sanitizeSafeToken(row.status) ?? 'unknown',
+            startedAt: sanitizeIsoTimestamp(row.recorded_at),
+            finishedAt: null,
+            hasSubmission: true,
+            definitiveNoEffect: false,
+            idempotentMarkRead,
+            receiptPresent: false,
+            receiptState: 'sqlite-action-event-unknown',
+            unreadable: false,
+            provenPreSubmission: false
+          })
+        }
+        break
+      } catch {
+        // Absent db or table without action_events -> non-fatal
+      } finally {
+        try {
+          db?.close()
+        } catch {
+          // ignore close failure
+        }
+      }
+    }
+  }
+
   allUnresolvedIntents.sort((a, b) => {
     const ta = a.startedAt ?? a.finishedAt ?? ''
     const tb = b.startedAt ?? b.finishedAt ?? ''

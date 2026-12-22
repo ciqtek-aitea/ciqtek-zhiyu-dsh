@@ -21,7 +21,8 @@ import type {
   InboxReconcileStore,
   InboxThreadReconcileRecord,
   ObservedInboxThreadInput,
-  OfflineJobArchiveRecord
+  OfflineJobArchiveRecord,
+  PositiveNonAttachmentMessageEvidence
 } from './inbox-reconcile-store.js'
 import type { JobPromptStore, SlotOnlineJobsSnapshot } from './job-prompt-store.js'
 import type { CliExecutionResult, NodeCliRunner } from './node-cli-runner.js'
@@ -319,6 +320,9 @@ export function analyzeHistoryMessagesForReconcile(
 
   const aliases = new Set<string>()
   const inspectedMsgIds: string[] = []
+  const validAttachmentIds = new Set<string>()
+  const positiveNonAttachmentEvidence: PositiveNonAttachmentMessageEvidence[] = []
+  let attachmentVerificationRequired = data.attachmentVerificationRequired === true
   let latestMsgTimeMs: number | null = parseTimeMs(data.latestMessageTs)
   let latestMsgId: string | null = readStr(data, ['latestMessageId'])
   let lastMessageSenderType: 'CANDIDATE' | 'STAFF' | 'SYSTEM' | null = null
@@ -397,6 +401,9 @@ export function analyzeHistoryMessagesForReconcile(
       ''
 
     let isNonAttachmentCustomCard = false
+    let parsedMsgTypeNum: number | null = null
+    let isOnlineExportCard = false
+    let isMessageReal177 = false
     // Zhilian JSON content (distinguish system/request/job/online cards from real type 177 attachments)
     if (typeof rec.content === 'string' && rec.content.trim().startsWith('{')) {
       try {
@@ -407,6 +414,13 @@ export function analyzeHistoryMessagesForReconcile(
 
         const zlCard =
           platform === 'zhilian' ? classifyZhilianCardPayload(rec) : null
+        if (zlCard) {
+          parsedMsgTypeNum = zlCard.messageType
+          isOnlineExportCard = zlCard.isOnlineResumeExport
+          if (zlCard.attachmentVerificationRequired && !isStaff && !isSystem) {
+            attachmentVerificationRequired = true
+          }
+        }
         if (zlCard?.isSystemCard) {
           isSystem = true
           isNonAttachmentCustomCard = true
@@ -424,9 +438,13 @@ export function analyzeHistoryMessagesForReconcile(
           !isStaff &&
           !isSystem &&
           !isNonAttachmentCustomCard &&
-          (platform !== 'zhilian' || !Number.isFinite(parsedTypeNum) || parsedTypeNum === 177)
+          !isOnlineExportCard &&
+          (platform !== 'zhilian' ||
+            (zlCard ? zlCard.isExplicitType177Attachment : !Number.isFinite(parsedTypeNum) || parsedTypeNum === 177))
         if (isRealAttachmentCard) {
+          isMessageReal177 = true
           hasPendingAttachment = true
+          if (attId) validAttachmentIds.add(attId)
         }
         if (!msgText && !isSystem) {
           msgText = readStr(inner, ['text', 'title', 'fileName', 'filename']) ?? ''
@@ -456,7 +474,12 @@ export function analyzeHistoryMessagesForReconcile(
     if (!isStaff && !isSystem) {
       if (
         !isNonAttachmentCustomCard &&
-        (msgTypeNum === 177 || fileObj || isHyperLinkAttachment || rec.hasAttachment === true)
+        !isOnlineExportCard &&
+        ((platform !== 'zhilian' && msgTypeNum === 177) ||
+          (platform === 'zhilian' && isMessageReal177) ||
+          fileObj ||
+          isHyperLinkAttachment ||
+          rec.hasAttachment === true)
       ) {
         hasPendingAttachment = true
       }
@@ -473,6 +496,33 @@ export function analyzeHistoryMessagesForReconcile(
       }
     } else if (isStaff && msgTs !== null) {
       lastStaffTimeMs = Math.max(lastStaffTimeMs, msgTs)
+    }
+
+    // Item #558 P1-3: Record positive per-message non-attachment evidence for Zhilian weak-clue clearing
+    // (excludes real 177 attachments, failed/incomplete 177 cards, and explicit candidate attachment claims).
+    if (platform === 'zhilian' && !isMessageReal177 && !fileObj && rec.hasAttachment !== true) {
+      const explicitTextClaim =
+        msgSenderType === 'CANDIDATE' &&
+        !isNonAttachmentCustomCard &&
+        /(?:已发(?:送)?了?.{0,8}附件简历|附件简历.{0,6}(?:已发送|请查收)|这是我的附件简历)/.test(msgText)
+      const isIncomplete177 =
+        parsedMsgTypeNum === 177 || (Number.isFinite(msgTypeNum) && msgTypeNum === 177)
+      if (!explicitTextClaim && !isIncomplete177 && !data.failure) {
+        const msgSessionId = readStr(rec, ['sessionId', 'conversationId']) ?? readStr(data, ['sessionId', 'conversationId'])
+        const msgFingerprint = readStr(rec, ['lastMessageFingerprint', 'messageFingerprint'])
+        positiveNonAttachmentEvidence.push({
+          ...(msgId ? { msgId } : {}),
+          ...(msgTs !== null ? { msgTimeMs: msgTs } : {}),
+          ...(msgSessionId ? { sessionId: msgSessionId } : {}),
+          ...(parsedMsgTypeNum !== null
+            ? { messageType: parsedMsgTypeNum }
+            : Number.isFinite(msgTypeNum)
+              ? { messageType: msgTypeNum }
+              : {}),
+          senderType: msgSenderType,
+          ...(msgFingerprint ? { fingerprint: msgFingerprint } : {})
+        })
+      }
     }
   }
 
@@ -517,10 +567,14 @@ export function analyzeHistoryMessagesForReconcile(
     ...(candidateRef ? { candidateRef } : {}),
     ...(resumeNumber ? { resumeNumber } : {}),
     ...(sessionId ? { sessionId } : {}),
+    ...(effectiveOwnUid ? { ownAccountId: effectiveOwnUid } : {}),
     latestMsgTimeMs,
     latestMsgId,
     ...(inspectedMsgIds.length > 0 ? { inspectedMsgIds } : {}),
     hasPendingAttachment,
+    ...(attachmentVerificationRequired ? { attachmentVerificationRequired: true } : {}),
+    ...(validAttachmentIds.size > 0 ? { validAttachmentIds: [...validAttachmentIds] } : {}),
+    ...(positiveNonAttachmentEvidence.length > 0 ? { positiveNonAttachmentEvidence } : {}),
     pendingResumeAccept,
     ...(pendingResumeAcceptState ? { pendingResumeAcceptState } : {}),
     historyComplete,
@@ -1126,9 +1180,16 @@ export async function runUnifiedInboxReconcile(
     jobTitle: item.jobTitle,
     origin: item.origin,
     lastMsgTimeMs: parseTimeMs(item.lastMsgTime),
+    lastMsgId: item.latestMessageId ?? null,
     unreadCount: item.unreadCount,
     hasAttachmentHint: item.hasAttachmentHint,
     hasExplicitAttachmentCard: item.hasExplicitAttachmentCard,
+    hasAttachmentTextHint: item.hasAttachmentTextHint,
+    attachmentVerificationRequired: item.attachmentVerificationRequired,
+    isConfirmedNonAttachmentMessage: item.isConfirmedNonAttachmentMessage,
+    lastMessageType: item.lastMessageType ?? null,
+    lastMessageFingerprint: item.lastMessageFingerprint ?? null,
+    attachmentIdText: item.attachmentIdText ?? null,
     pendingResumeAccept: item.pendingResumeAccept,
     lastSenderType: item.lastSenderType
   }))

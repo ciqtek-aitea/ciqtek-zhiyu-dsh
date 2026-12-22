@@ -198,6 +198,12 @@ export interface CompactInboxItem {
   unreadCount: number | null
   hasAttachmentHint: boolean
   hasExplicitAttachmentCard?: boolean
+  hasAttachmentTextHint?: boolean
+  attachmentVerificationRequired?: boolean
+  isConfirmedNonAttachmentMessage?: boolean
+  lastMessageType?: number | null
+  lastMessageFingerprint?: string | null
+  attachmentIdText?: string | null
   pendingResumeAccept?: boolean
   lastMessage?: string
   lastSenderType?: 'CANDIDATE' | 'STAFF' | 'SYSTEM' | null
@@ -1435,9 +1441,18 @@ const STAFF_OR_SYSTEM_ATTACHMENT_REQUEST_RE =
   /(?:已向对方|向对方|已向候选人|向候选人).{0,8}(?:索要|要|请求|申请).{0,6}(?:附件|简历)|(?:能否|可以|方便|麻烦|可否).{0,6}(?:发|发份|发一份|发一下|投|传|提供).{0,8}(?:附件|简历)|请(?:发|发份|发一份|发一下|传|提供)(?:您的?|一份)?(?:附件|简历)|求简历|索要(?:附件)?简历|等待对方(?:同意|回复|发送)(?:附件)?简历|对方尚未同意|已发送(?:索要|请求)(?:附件)?简历/i
 
 const CANDIDATE_ATTACHMENT_TEXT_HINT_RE = /附件|简历|pdf|docx|resume/i
+/**
+ * Item #558 P1-3: Strict candidate claim regex for Zhilian plain text (aligned 1:1 with upstream
+ * `im-messages.mjs`). Ordinary self-introductions or online-resume mentions ("在线简历", "投递简历前",
+ * "看看简历") MUST NOT trigger `pending_download`.
+ */
+const ZHILIAN_EXPLICIT_TEXT_ATTACHMENT_CLAIM_RE =
+  /(?:已发(?:送)?了?.{0,8}附件简历|附件简历.{0,6}(?:已发送|请查收)|这是我的附件简历)/
+const ZHILIAN_ONLINE_RESUME_NON_ATTACHMENT_RE =
+  /(?:在线简历|投递简历前|向您投递了在线简历|查看在线简历|打了个招呼)/
 
 const ZHILIAN_SYSTEM_CARD_TYPES = new Set([100, 169, 343])
-const ZHILIAN_NON_ATTACHMENT_CARD_TYPES = new Set([11, 104, 313])
+const ZHILIAN_NON_ATTACHMENT_CARD_TYPES = new Set([11, 99, 104, 131, 313])
 const ZHILIAN_CURRENT_JOB_PREFIX_RE = /^当前沟通职位[：:]/
 const ZHILIAN_UNSUPPORTED_FALLBACK_TEXT = '当前版本不支持显示该内容'
 
@@ -1478,7 +1493,11 @@ export function classifyZhilianCardPayload(rawObj: Record<string, unknown> | nul
   isSystemCard: boolean
   isStaffRequestCard: boolean
   isNonAttachmentCard: boolean
+  isOnlineResumeExport: boolean
   isExplicitType177Attachment: boolean
+  attachmentVerificationRequired: boolean
+  attachmentIdText: string | null
+  messageType: number | null
   visibleText: string
 } {
   if (!rawObj) {
@@ -1486,7 +1505,11 @@ export function classifyZhilianCardPayload(rawObj: Record<string, unknown> | nul
       isSystemCard: false,
       isStaffRequestCard: false,
       isNonAttachmentCard: false,
+      isOnlineResumeExport: false,
       isExplicitType177Attachment: false,
+      attachmentVerificationRequired: false,
+      attachmentIdText: null,
+      messageType: null,
       visibleText: ''
     }
   }
@@ -1499,7 +1522,12 @@ export function classifyZhilianCardPayload(rawObj: Record<string, unknown> | nul
   const fallbackObj =
     tryParseJsonRecord(effectiveObj.fallbackText) ?? tryParseJsonRecord(rawObj.fallbackText)
 
-  const numericType = Number(effectiveObj.type ?? rawObj.type)
+  // Text messages carrying copied JSON MUST NOT turn into type 177 attachment cards!
+  const rawOuterType = rawObj.type
+  const numericType =
+    rawOuterType === 'text'
+      ? Number.NaN
+      : Number(effectiveObj.type ?? rawObj.type)
   const hasNumericType = Number.isFinite(numericType)
   const title = pickStr(innerContent, ['title']) ?? pickStr(effectiveObj, ['title']) ?? ''
   const receiverText = pickStr(fallbackObj, ['receiverText', 'senderText']) ?? ''
@@ -1509,6 +1537,11 @@ export function classifyZhilianCardPayload(rawObj: Record<string, unknown> | nul
     pickStr(innerContent, ['text', 'tips']) ??
     ''
   const visibleText = (plainText || receiverText || title).trim()
+
+  const isOnlineResumeExport =
+    rawObj.materialType === 'platform-online-resume-export' ||
+    effectiveObj.materialType === 'platform-online-resume-export' ||
+    innerContent?.materialType === 'platform-online-resume-export'
 
   const isCurrentJobSeparator =
     title === '当前沟通' ||
@@ -1525,14 +1558,31 @@ export function classifyZhilianCardPayload(rawObj: Record<string, unknown> | nul
   const isNonAttachmentCard =
     isSystemCard ||
     isStaffRequestCard ||
+    isOnlineResumeExport ||
     (hasNumericType && ZHILIAN_NON_ATTACHMENT_CARD_TYPES.has(numericType))
-  const isExplicitType177Attachment = !isNonAttachmentCard && hasNumericType && numericType === 177
+
+  const rawAttId = pickStr(innerContent, ['attachmentIdText', 'attachmentId', 'resumeAttachmentId'])
+  const validAttId =
+    rawAttId &&
+    /^[a-zA-Z0-9][a-zA-Z0-9_-]*$/.test(rawAttId) &&
+    !/^(?:null|undefined|0+)$/i.test(rawAttId)
+      ? rawAttId
+      : null
+  const rawResumeNum = pickStr(innerContent, ['resumeNumber'])
+  const isType177 = !isNonAttachmentCard && hasNumericType && numericType === 177
+  const hasFailedStatus = String(rawObj.status ?? effectiveObj.status ?? '').toLowerCase() === 'failed'
+  const isExplicitType177Attachment = isType177 && !hasFailedStatus && Boolean(validAttId && rawResumeNum)
+  const attachmentVerificationRequired = isType177 && (!isExplicitType177Attachment || hasFailedStatus)
 
   return {
     isSystemCard,
     isStaffRequestCard,
     isNonAttachmentCard,
+    isOnlineResumeExport,
     isExplicitType177Attachment,
+    attachmentVerificationRequired,
+    attachmentIdText: validAttId,
+    messageType: hasNumericType ? numericType : null,
     visibleText
   }
 }
@@ -1556,7 +1606,12 @@ function parseZhilianLastSentencePreview(
   senderType: 'CANDIDATE' | 'STAFF' | 'SYSTEM' | null
   hasAttachmentCard: boolean
   hasExplicitAttachmentCard: boolean
+  hasAttachmentTextHint: boolean
+  attachmentVerificationRequired: boolean
+  attachmentIdText: string | null
+  messageType: number | null
   isNonAttachmentCard: boolean
+  isOnlineResumeExport: boolean
 } {
   const obj = tryParseJsonRecord(raw)
   if (!obj) {
@@ -1568,7 +1623,12 @@ function parseZhilianLastSentencePreview(
         senderType: null,
         hasAttachmentCard: false,
         hasExplicitAttachmentCard: false,
-        isNonAttachmentCard: false
+        hasAttachmentTextHint: false,
+        attachmentVerificationRequired: false,
+        attachmentIdText: null,
+        messageType: null,
+        isNonAttachmentCard: false,
+        isOnlineResumeExport: false
       }
     }
     if (
@@ -1581,17 +1641,29 @@ function parseZhilianLastSentencePreview(
         senderType: 'SYSTEM',
         hasAttachmentCard: false,
         hasExplicitAttachmentCard: false,
-        isNonAttachmentCard: true
+        hasAttachmentTextHint: false,
+        attachmentVerificationRequired: false,
+        attachmentIdText: null,
+        messageType: null,
+        isNonAttachmentCard: true,
+        isOnlineResumeExport: false
       }
     }
     const isStaffOrSysRequest = STAFF_OR_SYSTEM_ATTACHMENT_REQUEST_RE.test(plain)
+    const hasExplicitClaim =
+      !isStaffOrSysRequest && ZHILIAN_EXPLICIT_TEXT_ATTACHMENT_CLAIM_RE.test(plain)
     return {
       text: plain,
       sendTime: null,
       senderType: null,
-      hasAttachmentCard: !isStaffOrSysRequest && /附件简历/.test(plain),
+      hasAttachmentCard: false,
       hasExplicitAttachmentCard: false,
-      isNonAttachmentCard: false
+      hasAttachmentTextHint: hasExplicitClaim,
+      attachmentVerificationRequired: false,
+      attachmentIdText: null,
+      messageType: null,
+      isNonAttachmentCard: false,
+      isOnlineResumeExport: false
     }
   }
 
@@ -1624,20 +1696,25 @@ function parseZhilianLastSentencePreview(
   const isStaffOrSystem = senderType === 'STAFF' || senderType === 'SYSTEM'
   const isStaffOrSysRequest = STAFF_OR_SYSTEM_ATTACHMENT_REQUEST_RE.test(text)
   const hasExplicitAttachmentCard = !isStaffOrSystem && card.isExplicitType177Attachment
-  const hasAttachmentCard =
-    hasExplicitAttachmentCard ||
-    (!isStaffOrSystem &&
-      !card.isNonAttachmentCard &&
-      !isStaffOrSysRequest &&
-      !text.trim().startsWith('{') &&
-      /附件简历/.test(text))
+  const hasAttachmentTextHint =
+    !isStaffOrSystem &&
+    !card.isNonAttachmentCard &&
+    !hasExplicitAttachmentCard &&
+    !isStaffOrSysRequest &&
+    !text.trim().startsWith('{') &&
+    ZHILIAN_EXPLICIT_TEXT_ATTACHMENT_CLAIM_RE.test(text)
   return {
     text: text || null,
     sendTime,
     senderType,
-    hasAttachmentCard,
+    hasAttachmentCard: hasExplicitAttachmentCard,
     hasExplicitAttachmentCard,
-    isNonAttachmentCard: card.isNonAttachmentCard
+    hasAttachmentTextHint,
+    attachmentVerificationRequired: !isStaffOrSystem && card.attachmentVerificationRequired,
+    attachmentIdText: hasExplicitAttachmentCard ? card.attachmentIdText : null,
+    messageType: card.messageType,
+    isNonAttachmentCard: card.isNonAttachmentCard,
+    isOnlineResumeExport: card.isOnlineResumeExport
   }
 }
 
@@ -1789,6 +1866,23 @@ export async function projectCompactInboxOutputDetailed(
     const conversationId = pickStr(rec, ['conversationId', 'sessionId', 'chatId'])
     const candidateState = pickStr(rec, ['candidateState'])
     const latestMessageId = pickStr(rec, ['latestMessageId', 'latestMsgId']) ?? pickStr(convSummary, ['latestMsgId'])
+    const lastMessageFingerprint =
+      pickStr(rec, ['lastMessageFingerprint']) ?? pickStr(convSummary, ['lastMessageFingerprint']) ?? null
+    const rawLastMsgType = rec.lastMessageType ?? convSummary?.lastMessageType
+    const lastMessageType =
+      typeof rawLastMsgType === 'number' && Number.isFinite(rawLastMsgType)
+        ? rawLastMsgType
+        : directCard?.messageType ?? parsedSentence?.messageType ?? null
+    const isUpstreamZhilianNonAttachmentType =
+      platform === 'zhilian' &&
+      lastMessageType !== null &&
+      (ZHILIAN_SYSTEM_CARD_TYPES.has(lastMessageType) ||
+        ZHILIAN_NON_ATTACHMENT_CARD_TYPES.has(lastMessageType))
+    const isZhilianOnlineResumeExport =
+      platform === 'zhilian' &&
+      (rec.materialType === 'platform-online-resume-export' ||
+        directCard?.isOnlineResumeExport === true ||
+        parsedSentence?.isOnlineResumeExport === true)
     const lastTextRaw =
       pickStr(rec, ['lastMessage', 'latestMsgText', 'lastText', 'lastMsg']) ??
       pickStr(convSummary, ['latestMsgText', 'lastMessage']) ??
@@ -1806,6 +1900,8 @@ export async function projectCompactInboxOutputDetailed(
     const isZhilianNonAttachmentCard =
       platform === 'zhilian' &&
       (isZhilianSystemText ||
+        isUpstreamZhilianNonAttachmentType ||
+        isZhilianOnlineResumeExport ||
         directCard?.isNonAttachmentCard === true ||
         parsedSentence?.isNonAttachmentCard === true)
 
@@ -1847,30 +1943,64 @@ export async function projectCompactInboxOutputDetailed(
             !isStaffOrSystem &&
             /发送了.*附件简历|请求发送.*简历|附件简历.*接收|向您发送了简历/.test(lastTextRaw)))
     )
+    const attachmentVerificationRequired = Boolean(
+      !isStaffOrSystem &&
+        (rec.attachmentVerificationRequired === true ||
+          convSummary?.attachmentVerificationRequired === true ||
+          directCard?.attachmentVerificationRequired === true ||
+          parsedSentence?.attachmentVerificationRequired === true)
+    )
+    const attachmentIdText =
+      pickStr(rec, ['attachmentIdText']) ??
+      directCard?.attachmentIdText ??
+      parsedSentence?.attachmentIdText ??
+      null
     const hasExplicitAttachmentCard = Boolean(
       pendingResumeAccept ||
         (!isStaffOrSystem &&
           !isZhilianNonAttachmentCard &&
+          !isZhilianOnlineResumeExport &&
           (rec.hasExplicitAttachmentCard === true ||
             rec.hasAttachment === true ||
             (rec.hasAttachmentCard === true &&
-              !STAFF_OR_SYSTEM_ATTACHMENT_REQUEST_RE.test(lastTextRaw)) ||
+              !STAFF_OR_SYSTEM_ATTACHMENT_REQUEST_RE.test(lastTextRaw) &&
+              !(platform === 'zhilian' && ZHILIAN_ONLINE_RESUME_NON_ATTACHMENT_RE.test(lastTextRaw))) ||
             convSummary?.hasAttachmentCard === true ||
             parsedSentence?.hasExplicitAttachmentCard === true ||
             directCard?.isExplicitType177Attachment === true))
     )
-    const hasCandidateTextAttachmentHint = Boolean(
+    const hasAttachmentTextHint = Boolean(
       !isStaffOrSystem &&
         !isZhilianNonAttachmentCard &&
+        !isZhilianOnlineResumeExport &&
+        !hasExplicitAttachmentCard &&
         !lastTextRaw.trim().startsWith('{') &&
         !STAFF_OR_SYSTEM_ATTACHMENT_REQUEST_RE.test(lastTextRaw) &&
-        (parsedSentence?.hasAttachmentCard === true ||
-          CANDIDATE_ATTACHMENT_TEXT_HINT_RE.test(lastTextRaw))
+        (platform === 'zhilian'
+          ? rec.hasAttachmentTextHint === true ||
+            parsedSentence?.hasAttachmentTextHint === true ||
+            ZHILIAN_EXPLICIT_TEXT_ATTACHMENT_CLAIM_RE.test(lastTextRaw)
+          : parsedSentence?.hasAttachmentCard === true ||
+            CANDIDATE_ATTACHMENT_TEXT_HINT_RE.test(lastTextRaw))
     )
     const hasAttachmentHint = Boolean(
       hasExplicitAttachmentCard ||
+        attachmentVerificationRequired ||
         (!isStaffOrSystem && !isZhilianNonAttachmentCard && rec.hasAttachmentHint === true) ||
-        hasCandidateTextAttachmentHint
+        hasAttachmentTextHint
+    )
+    const isConfirmedNonAttachmentMessage = Boolean(
+      platform === 'zhilian' &&
+        !hasExplicitAttachmentCard &&
+        !hasAttachmentTextHint &&
+        !attachmentVerificationRequired &&
+        !pendingResumeAccept &&
+        lastSenderType !== null &&
+        (isZhilianNonAttachmentCard ||
+          isZhilianOnlineResumeExport ||
+          isStaffOrSystem ||
+          Boolean(lastMessageFingerprint) ||
+          (lastTextRaw.trim().length > 0 && !lastTextRaw.trim().startsWith('{')))
     )
 
     const canonicalUid = ledgerIndex.resolveCanonicalUid(uid, candidateRef)
@@ -1886,27 +2016,49 @@ export async function projectCompactInboxOutputDetailed(
         : []),
       ...(threadState?.historyVerifiedNoAttachmentMsgIds ?? [])
     ])
-    // P0-03: Never suppress a new item that lacks a timestamp OR carries a new latestMessageId at the same timestamp!
+    const fingerprintMismatch = Boolean(
+      lastMessageFingerprint &&
+        threadState?.verifiedNoAttachmentFingerprint &&
+        lastMessageFingerprint !== threadState.verifiedNoAttachmentFingerprint
+    )
+    // P0-03 & Item #558 P1-3: Never suppress a new item that lacks a timestamp, carries a new latestMessageId
+    // at the same timestamp, OR carries a DIFFERENT lastMessageFingerprint (same-ID updated content)!
     const isHistoryVerifiedNoAttachment = Boolean(
-      threadState?.historyVerifiedNoAttachmentMsgTimeMs != null &&
+      !fingerprintMismatch &&
+        threadState?.historyVerifiedNoAttachmentMsgTimeMs != null &&
         msgTimeMs !== null &&
         (msgTimeMs < threadState.historyVerifiedNoAttachmentMsgTimeMs ||
           (msgTimeMs === threadState.historyVerifiedNoAttachmentMsgTimeMs &&
             (!latestMessageId || verifiedNoAttIds.size === 0 || verifiedNoAttIds.has(latestMessageId))))
     )
 
+    const hasNewUnverifiedAttachmentAfterDownload = Boolean(
+      threadState?.attachmentState === 'downloaded_verified' &&
+        hasExplicitAttachmentCard &&
+        ((attachmentIdText &&
+          Array.isArray(threadState.downloadedAttachmentIds) &&
+          threadState.downloadedAttachmentIds.length > 0 &&
+          !threadState.downloadedAttachmentIds.includes(attachmentIdText)) ||
+          (lastMessageFingerprint &&
+            Array.isArray(threadState.downloadedAttachmentFingerprints) &&
+            threadState.downloadedAttachmentFingerprints.length > 0 &&
+            !threadState.downloadedAttachmentFingerprints.includes(lastMessageFingerprint)))
+    )
+
     const isVerifiedInLedger = Boolean(
-      (canonicalUid && ledgerIndex.verifiedAttachmentUids.has(canonicalUid)) ||
-        (uid && ledgerIndex.verifiedAttachmentUids.has(uid)) ||
-        threadState?.attachmentState === 'downloaded_verified'
+      !hasNewUnverifiedAttachmentAfterDownload &&
+        ((canonicalUid && ledgerIndex.verifiedAttachmentUids.has(canonicalUid)) ||
+          (uid && ledgerIndex.verifiedAttachmentUids.has(uid)) ||
+          threadState?.attachmentState === 'downloaded_verified')
     )
     const shouldHealLegacyFalsePending = Boolean(
       (threadState?.attachmentState === 'pending_download' &&
         (isHistoryVerifiedNoAttachment ||
-          ((lastSenderType === 'STAFF' || lastSenderType === 'SYSTEM') &&
+          ((lastSenderType === 'STAFF' || lastSenderType === 'SYSTEM' || isConfirmedNonAttachmentMessage) &&
             !hasAttachmentHint &&
             !pendingResumeAccept &&
             !hasExplicitAttachmentCard &&
+            !attachmentVerificationRequired &&
             threadState.attachmentEvidence !== 'card' &&
             threadState.attachmentEvidence !== 'history' &&
             threadState.attachmentEvidence !== 'accept'))) ||
@@ -1982,6 +2134,12 @@ export async function projectCompactInboxOutputDetailed(
     if (sessionType) item.sessionType = sessionType
     if (hasChatSession !== undefined) item.hasChatSession = hasChatSession
     if (effectiveHasExplicitAttachmentCard) item.hasExplicitAttachmentCard = true
+    if (hasAttachmentTextHint && !isHistoryVerifiedNoAttachment) item.hasAttachmentTextHint = true
+    if (attachmentVerificationRequired) item.attachmentVerificationRequired = true
+    if (isConfirmedNonAttachmentMessage) item.isConfirmedNonAttachmentMessage = true
+    if (lastMessageType !== null) item.lastMessageType = lastMessageType
+    if (lastMessageFingerprint) item.lastMessageFingerprint = lastMessageFingerprint
+    if (attachmentIdText) item.attachmentIdText = attachmentIdText
     if (effectivePendingResumeAccept) item.pendingResumeAccept = true
     if (lastMessage) item.lastMessage = lastMessage
     if (lastSenderType) item.lastSenderType = lastSenderType

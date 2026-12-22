@@ -140,6 +140,9 @@ import {
   loadOptionalZhilianJobRoleKeyMap,
   normalizeZhilianSearchSort,
   sanitizeZhilianSearchKeyword,
+  normalizeZhilianChannelInput,
+  resolveAndValidateZhilianSearchControls,
+  validateNormalizedZhilianSearchFilters,
   type CliExecutionResult,
   type NodeCliRunner
 } from './services/node-cli-runner.js'
@@ -5374,32 +5377,163 @@ export function createRecruitingToolRegistry(
   const channelSearchTool: RecruitingToolDefinition<z.infer<typeof channelSearchInputSchema>> = {
     name: 'recruit_channel_search',
     description:
-      '跨平台只读条件搜索候选人（支持 liepin / boss / zhilian / 51job 与可选 account 参数；自动附带岗位提示词并显式返回标准化 candidateRef/uid/platform 字段）。全岗位通用策略：每次只传 1 个独立特殊经验/核心技术短词（如「低温」「超导」「核磁」「STM32」），严禁多词拼接或混入硕士/校招/27届/工程师等泛词；智联默认全国、不限活跃、每页 50 条、匹配优先（硬见底后补跑综合排序去重，超 1000 切片，绝不因相关性低提前停翻）。传 schemaOnly: true 离线查白名单；传 resume: true 续翻下一页。',
+      '跨平台只读条件搜索候选人（支持 liepin / boss / zhilian / 51job 与可选 account 参数；自动附带岗位提示词并显式返回标准化 candidateRef/uid/platform 字段）。参数边界：jobId、keyword、resume、localOffset、batchToken、limit、pageNo 均为顶层宿主控制参数，禁止放入 input.filters（智联仅在 input 内无歧义时兼容归位，顶层与 input 冲突或未知筛选字段将 0 网络报错）。全岗位通用策略：每次只传 1 个独立特殊经验/核心技术短词（如「低温」「超导」「核磁」「STM32」），严禁多词拼接或混入硕士/校招/27届/工程师等泛词；智联默认全国、不限活跃、每页 50 条、匹配优先（硬见底后补跑综合排序去重，超 1000 切片，绝不因相关性低提前停翻）。传 schemaOnly: true 离线查白名单；传 resume: true 续翻下一页。',
     readOnly: true,
     inputSchema: channelSearchInputSchema,
     execute: async (input) => {
+      let effectiveJobIdParam = input.jobId
+      let effectiveResumeParam = input.resume
+      let effectiveLocalOffsetParam = input.localOffset
+      let effectiveBatchTokenParam = input.batchToken
+      let effectiveRawInput = input.input
+
+      if (input.platform === 'zhilian' && input.schemaOnly !== true) {
+        const ctrl = resolveAndValidateZhilianSearchControls({
+          jobId: input.jobId,
+          resume: input.resume,
+          localOffset: input.localOffset,
+          batchToken: input.batchToken,
+          input: input.input
+        })
+        if (!ctrl.ok) {
+          return formatCliToolResult({
+            ok: false,
+            exitCode: 1,
+            category: 'business_error',
+            data: { ok: false, errorCode: ctrl.code, details: ctrl.details },
+            errorCode: ctrl.code,
+            errorMessage: ctrl.message,
+            rawStdout: '',
+            rawStderr: ctrl.message,
+            signal: {
+              exitCode: 1,
+              category: 'business_error',
+              kind: 'business_error',
+              isRiskBlocked: false,
+              isAuthLost: false,
+              retryable: false,
+              code: ctrl.code,
+              chineseReason: ctrl.message
+            },
+            durationMs: 0
+          })
+        }
+        effectiveJobIdParam = ctrl.jobId ?? input.jobId
+        effectiveResumeParam = ctrl.resume ?? input.resume
+        effectiveLocalOffsetParam = ctrl.localOffset ?? input.localOffset
+        effectiveBatchTokenParam = ctrl.batchToken ?? input.batchToken
+        effectiveRawInput = ctrl.cleanedInput
+      }
+
       const effectiveInputJobId =
-        input.jobId?.trim() ||
-        readFirstNonEmptyString(input.input, ['jobId', 'jobNumber', 'encryptJobId', 'positionId']) ||
+        effectiveJobIdParam?.trim() ||
+        readFirstNonEmptyString(effectiveRawInput, ['jobId', 'jobNumber', 'encryptJobId', 'positionId']) ||
         undefined
       const resolved = await resolveToolAccount({
         platform: input.platform,
         account: input.account,
         jobId: effectiveInputJobId,
-        jobTitle: extractJobTitleHint(input.input),
+        jobTitle: extractJobTitleHint(effectiveRawInput),
         isWriteAction: false
       })
-      const preInputFiltersObj = asPlainObject(input.input?.filters)
+
+      // Item #558 P1-2: Reject explicit account/job mismatch before localOffset continuation or CLI search
+      if (input.platform === 'zhilian' && input.schemaOnly !== true && effectiveInputJobId && jobPromptStore) {
+        const allPlatformSlots = coordinator.getPlatformAccountSlots('zhilian')
+        if (allPlatformSlots.length > 1) {
+          const owningAccounts: string[] = []
+          for (const slot of allPlatformSlots) {
+            const snap = await jobPromptStore
+              .getSlotOnlineJobsSnapshot('zhilian', slot.accountId)
+              .catch(() => null)
+            if (snap?.activeJobIds?.has(effectiveInputJobId)) {
+              owningAccounts.push(slot.accountId)
+            }
+          }
+          if (owningAccounts.length > 0 && !owningAccounts.includes(resolved.accountId)) {
+            const mismatchMsg = `账号与岗位归属冲突：职位 ${effectiveInputJobId} 仅归属于智联账号槽位 [${owningAccounts.join(', ')}]，与当前目标账号槽位 ${resolved.accountId} 不匹配，已拒绝搜索与批次续翻。`
+            return formatAccountCliToolResult(
+              {
+                ok: false,
+                exitCode: 1,
+                category: 'business_error',
+                data: {
+                  ok: false,
+                  errorCode: 'ACCOUNT_JOB_MISMATCH',
+                  jobId: effectiveInputJobId,
+                  targetAccountId: resolved.accountId,
+                  owningAccountIds: owningAccounts
+                },
+                errorCode: 'ACCOUNT_JOB_MISMATCH',
+                errorMessage: mismatchMsg,
+                rawStdout: '',
+                rawStderr: mismatchMsg,
+                signal: {
+                  exitCode: 1,
+                  category: 'business_error',
+                  kind: 'business_error',
+                  isRiskBlocked: false,
+                  isAuthLost: false,
+                  retryable: false,
+                  code: 'ACCOUNT_JOB_MISMATCH',
+                  chineseReason: mismatchMsg
+                },
+                durationMs: 0
+              },
+              resolved
+            )
+          }
+        }
+      }
+
+      if (input.platform === 'zhilian' && input.schemaOnly !== true && effectiveRawInput) {
+        const previewNormalized = normalizeZhilianChannelInput('search', effectiveRawInput, {
+          jobNumber: effectiveInputJobId ?? '',
+          pageNo: input.pageNo ?? 1,
+          pageSize: 50,
+          keyword: input.keyword,
+          explicitTopLevelLimit: input.limit
+        })
+        const filterCheck = validateNormalizedZhilianSearchFilters(previewNormalized)
+        if (!filterCheck.ok) {
+          return formatAccountCliToolResult(
+            {
+              ok: false,
+              exitCode: 1,
+              category: 'business_error',
+              data: { ok: false, errorCode: filterCheck.code, details: filterCheck.details },
+              errorCode: filterCheck.code,
+              errorMessage: filterCheck.message,
+              rawStdout: '',
+              rawStderr: filterCheck.message,
+              signal: {
+                exitCode: 1,
+                category: 'business_error',
+                kind: 'business_error',
+                isRiskBlocked: false,
+                isAuthLost: false,
+                retryable: false,
+                code: filterCheck.code,
+                chineseReason: filterCheck.message
+              },
+              durationMs: 0
+            },
+            resolved
+          )
+        }
+      }
+
+      const preInputFiltersObj = asPlainObject(effectiveRawInput?.filters)
       const preRawSortVal =
-        input.input?.sort ??
+        effectiveRawInput?.sort ??
         preInputFiltersObj?.sort ??
-        input.input?.['排序'] ??
+        effectiveRawInput?.['排序'] ??
         preInputFiltersObj?.['排序'] ??
         ''
       const preSearchSort = normalizeSearchSortMode(preRawSortVal, input.platform)
       const preSearchKeyword =
         input.keyword?.trim() ||
-        readFirstNonEmptyString(input.input, ['keyword', 'keywords', 'query', 'q']) ||
+        readFirstNonEmptyString(effectiveRawInput, ['keyword', 'keywords', 'query', 'q']) ||
         ''
       const activeSessionKey = getAmbientSessionKey()
       const preSearchQueryHash = computeBatchQueryHash({
@@ -5410,15 +5544,15 @@ export function createRecruitingToolRegistry(
       const preSearchBatchScopeKey = `${input.platform}::${resolved.accountId}::${activeSessionKey}::search::${effectiveInputJobId ?? ''}::${preSearchQueryHash}`
       // A06: Local continuation MUST execute FIRST right after account+session resolution —
       // BEFORE inbox guard AND BEFORE BOSS paid-search policy / quota checks (0 quota & 0 platform calls)!
-      if (typeof input.localOffset === 'number' && input.localOffset > 0 && !input.schemaOnly) {
+      if (typeof effectiveLocalOffsetParam === 'number' && effectiveLocalOffsetParam > 0 && !input.schemaOnly) {
         return executeLocalBatchContinuation({
           platform: input.platform,
           mode: 'search',
           resolved,
           jobId: effectiveInputJobId,
           scopeKey: preSearchBatchScopeKey,
-          localOffset: input.localOffset,
-          batchToken: input.batchToken
+          localOffset: effectiveLocalOffsetParam,
+          batchToken: effectiveBatchTokenParam
         })
       }
       const inboxGuard =
@@ -5596,12 +5730,12 @@ export function createRecruitingToolRegistry(
             cliRunner.channelSearch(input.platform, {
               jobId: effectiveInputJobId,
               keyword: input.keyword,
-              input: input.input,
+              input: effectiveRawInput,
               limit: input.limit,
               maxPages: input.maxPages,
               startPage: input.startPage,
               pageNo: input.pageNo,
-              resume: input.resume,
+              resume: effectiveResumeParam,
               schemaOnly: input.schemaOnly
             })
         )
@@ -6921,12 +7055,20 @@ export function createRecruitingToolRegistry(
                 verified: archivedRes.attachment.verified
               }
               if (archivedRes.attachment.verified) {
+                const downloadedAttachmentId =
+                  readFirstNonEmptyString(input.input, [
+                    'attachmentIdText',
+                    'attachmentId',
+                    'attachmentMessageId'
+                  ]) ?? null
                 await inboxReconcileStore
                   .markAttachmentVerified(
                     input.platform,
                     resolved.accountId,
                     archivedRes.uid,
-                    archivedRes.attachment.sha256
+                    archivedRes.attachment.sha256,
+                    undefined,
+                    { attachmentId: downloadedAttachmentId }
                   )
                   .catch(() => undefined)
                 recordRoundEvent(input.platform, resolved.accountId, {
@@ -7471,18 +7613,69 @@ export function createRecruitingToolRegistry(
         candidateHints: extractWriteCandidateHints(effectiveInput),
         isWriteAction: true
       })
-      const { result } = await runForResolvedAccount(
-        'recruit_channel_request_attachment',
-        { ...(input as unknown as Record<string, unknown>), input: effectiveInput },
-        resolved,
-        () =>
-          cliRunner.channelRequestAttachment(input.platform, {
-            input: effectiveInput,
-            execute: input.execute,
-            preflight: input.preflight,
-            requestId: input.requestId
-          })
-      )
+      const { result } = await (async () => {
+        // Item #558 P1-4: Unresolved attachment requests (`request-attachment:unknown` / `submitted_or_unknown`
+        // or unresolved write locks) MUST NOT be re-queued or re-dispatched before verifying the original request!
+        if (input.execute === true) {
+          const slotStateDir = coordinator.getSlotStateDir(resolved.slotKey)
+          const lockState = await inspectSlotLocksAndIntents(slotStateDir, {
+            platform: input.platform,
+            workspaceDir: resolved.slot.workspaceDir
+          }).catch(() => null)
+          const unresolvedRequestAttach = lockState?.unresolvedIntents.find((intent) =>
+            /request[-_]?attachment/i.test(intent.operation ?? '')
+          )
+          const unresolvedWriteLock = lockState?.staleLocks.find(
+            (l) => l.requiresManualReview || l.phase === 'write'
+          )
+          if (unresolvedRequestAttach || unresolvedWriteLock) {
+            const reqId = unresolvedRequestAttach?.requestId ?? unresolvedWriteLock?.requestId ?? null
+            const blockMsg = unresolvedRequestAttach
+              ? `存在未决索要附件请求（requestId=${reqId ?? '未知'}，状态=${unresolvedRequestAttach.status ?? 'unknown'}），严禁重复排队或重发索件；请先只读核对原请求结果。`
+              : `当前账号槽位存在未决写锁（requestId=${reqId ?? '未知'}），严禁继续下发索要附件请求；请先核对原写入状态。`
+            return {
+              result: {
+                ok: false,
+                exitCode: 1,
+                category: 'business_error' as const,
+                data: {
+                  ok: false,
+                  errorCode: 'UNRESOLVED_ATTACHMENT_REQUEST_BLOCKED',
+                  unresolvedRequestId: reqId,
+                  operation: unresolvedRequestAttach?.operation ?? unresolvedWriteLock?.operation ?? 'request-attachment'
+                },
+                errorCode: 'UNRESOLVED_ATTACHMENT_REQUEST_BLOCKED',
+                errorMessage: blockMsg,
+                rawStdout: '',
+                rawStderr: blockMsg,
+                signal: {
+                  exitCode: 1,
+                  category: 'business_error' as const,
+                  kind: 'business_error' as const,
+                  isRiskBlocked: false,
+                  isAuthLost: false,
+                  retryable: false,
+                  code: 'UNRESOLVED_ATTACHMENT_REQUEST_BLOCKED',
+                  chineseReason: blockMsg
+                },
+                durationMs: 0
+              }
+            }
+          }
+        }
+        return runForResolvedAccount(
+          'recruit_channel_request_attachment',
+          { ...(input as unknown as Record<string, unknown>), input: effectiveInput },
+          resolved,
+          () =>
+            cliRunner.channelRequestAttachment(input.platform, {
+              input: effectiveInput,
+              execute: input.execute,
+              preflight: input.preflight,
+              requestId: input.requestId
+            })
+        )
+      })()
       return formatAccountCliToolResult(result, resolved)
     }
   }

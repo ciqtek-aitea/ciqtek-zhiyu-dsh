@@ -3411,6 +3411,10 @@ const ZHILIAN_RECOMMEND_TOP_LEVEL_KEYS = new Set([
 const ZHILIAN_SEARCH_SCOPE_STRIP_KEYS = new Set([
   'jobNumber',
   'jobNumbers',
+  'jobId',
+  'resume',
+  'localOffset',
+  'batchToken',
   'pageNo',
   'pageSize',
   'limit',
@@ -3420,6 +3424,275 @@ const ZHILIAN_SEARCH_SCOPE_STRIP_KEYS = new Set([
   'query',
   'keywords'
 ])
+
+/** Exact upstream Zhilian `search` filter whitelist aligned 1:1 with `packages/zhilian/scripts/api.mjs:83`. */
+export const ZHILIAN_SEARCH_ALLOWED_FILTER_KEYS: ReadonlySet<string> = new Set([
+  'expectedCityIds',
+  'desiredCityIds',
+  'educations',
+  'education',
+  'workYears',
+  'graduationYears',
+  'activeTime',
+  'careerStates',
+  'careerStatuses',
+  'schoolTypes',
+  'isUnified',
+  'schoolNatures',
+  'newMajors',
+  'newExpectedJobTypes',
+  'newCurrentJobTypes',
+  'filteringChatted',
+  'filteringRead',
+  'filteringDownloaded',
+  'filteringOtherChattedType',
+  'sort',
+  'matchLatestWorkExperience',
+  'desiredSalary',
+  'currentIndustries',
+  'expectedIndustries',
+  'companyKeywords',
+  'schoolKeywords',
+  'majorKeywords',
+  'workIndustryKeywords',
+  'projectType',
+  'resumeLevels'
+])
+
+export const ZHILIAN_SEARCH_PERSONAL_FILTER_KEYS: ReadonlySet<string> = new Set([
+  'gender',
+  'age',
+  'minAge',
+  'maxAge',
+  'ageRange',
+  'huKouCityIds'
+])
+
+export const ZHILIAN_SEARCH_HOST_CONTROL_KEYS = [
+  'localOffset',
+  'resume',
+  'batchToken',
+  'jobId'
+] as const
+
+export interface ResolvedZhilianSearchControlsOk {
+  ok: true
+  jobId?: string
+  resume?: boolean
+  localOffset?: number
+  batchToken?: string
+  cleanedInput?: Record<string, unknown>
+  hoistedFields: string[]
+}
+
+export interface ResolvedZhilianSearchControlsError {
+  ok: false
+  code: 'SEARCH_PARAM_CONFLICT' | 'INVALID_ARGUMENT' | 'UNSUPPORTED_FILTER_FIELD' | 'UNRELATED_PERSONAL_FILTER'
+  message: string
+  details: Record<string, unknown>
+}
+
+export type ResolvedZhilianSearchControlsResult =
+  | ResolvedZhilianSearchControlsOk
+  | ResolvedZhilianSearchControlsError
+
+/**
+ * Item #558 P1-2: Unifies schema, hoisting, and validation for Zhilian `recruit_channel_search`.
+ * - Safely hoists `localOffset`, `resume`, `batchToken`, `jobId` from `input` / `input.filters` ONLY when unambiguous.
+ * - Rejects top-level vs `input` / `input.filters` conflicts (and `jobId` vs `input.jobNumber` conflicts) with `SEARCH_PARAM_CONFLICT`.
+ * - Strips all 4 host-managed control keys so they NEVER leak into CLI `filters` or alter search semantics / pagination identity.
+ */
+export function resolveAndValidateZhilianSearchControls(params: {
+  jobId?: string
+  resume?: boolean
+  localOffset?: number
+  batchToken?: string
+  input?: Record<string, unknown>
+}): ResolvedZhilianSearchControlsResult {
+  const rawInput =
+    params.input && typeof params.input === 'object' && !Array.isArray(params.input)
+      ? params.input
+      : undefined
+  const rawFilters =
+    rawInput?.filters && typeof rawInput.filters === 'object' && !Array.isArray(rawInput.filters)
+      ? (rawInput.filters as Record<string, unknown>)
+      : undefined
+
+  const cleanedInput: Record<string, unknown> | undefined = rawInput ? { ...rawInput } : undefined
+  const cleanedFilters: Record<string, unknown> | undefined = rawFilters ? { ...rawFilters } : undefined
+
+  const conflicts: Array<{ field: string; sources: string[] }> = []
+  const hoistedFields: string[] = []
+
+  const normalizeControlValue = (
+    field: (typeof ZHILIAN_SEARCH_HOST_CONTROL_KEYS)[number] | 'jobNumber',
+    raw: unknown
+  ): { ok: true; value: string | number | boolean } | { ok: false; reason: string } => {
+    if (field === 'localOffset') {
+      if (typeof raw === 'number' && Number.isSafeInteger(raw) && raw >= 0 && raw <= 5000) {
+        return { ok: true, value: raw }
+      }
+      return { ok: false, reason: 'localOffset 必须为 0–5000 的整数' }
+    }
+    if (field === 'resume') {
+      if (typeof raw === 'boolean') return { ok: true, value: raw }
+      return { ok: false, reason: 'resume 必须为布尔值（true/false）' }
+    }
+    if (field === 'batchToken') {
+      if (typeof raw === 'string' && raw.trim().length > 0 && raw.trim().length <= 64) {
+        return { ok: true, value: raw.trim() }
+      }
+      return { ok: false, reason: 'batchToken 必须为 1–64 字符的非空字符串' }
+    }
+    if (typeof raw === 'string' && raw.trim().length > 0) {
+      return { ok: true, value: raw.trim() }
+    }
+    return { ok: false, reason: `${field} 必须为非空字符串` }
+  }
+
+  const resolveField = <T extends string | number | boolean>(
+    field: (typeof ZHILIAN_SEARCH_HOST_CONTROL_KEYS)[number],
+    topVal: T | undefined,
+    extraAliases: readonly { source: string; value: unknown }[] = []
+  ): { ok: true; value?: T } | ResolvedZhilianSearchControlsError => {
+    const candidates: Array<{ source: string; value: T }> = []
+    const pushCandidate = (source: string, raw: unknown, aliasField: (typeof ZHILIAN_SEARCH_HOST_CONTROL_KEYS)[number] | 'jobNumber' = field) => {
+      if (raw === undefined) return null
+      const norm = normalizeControlValue(aliasField, raw)
+      if (!norm.ok) {
+        return {
+          ok: false as const,
+          code: 'INVALID_ARGUMENT' as const,
+          message: `参数 ${source} 无效：${norm.reason}。resume、localOffset、batchToken、jobId 属于顶层宿主控制参数，请直接放在工具顶层入参而非 input.filters 中。`,
+          details: { field, source, reason: norm.reason }
+        }
+      }
+      candidates.push({ source, value: norm.value as T })
+      return null
+    }
+
+    const e1 = pushCandidate(field, topVal)
+    if (e1) return e1
+    const e2 = pushCandidate(`input.${field}`, rawInput?.[field])
+    if (e2) return e2
+    const e3 = pushCandidate(`input.filters.${field}`, rawFilters?.[field])
+    if (e3) return e3
+    for (const extra of extraAliases) {
+      const ee = pushCandidate(extra.source, extra.value, 'jobNumber')
+      if (ee) return ee
+    }
+
+    if (cleanedInput && field in cleanedInput) {
+      delete cleanedInput[field]
+    }
+    if (cleanedFilters && field in cleanedFilters) {
+      delete cleanedFilters[field]
+    }
+
+    if (candidates.length === 0) return { ok: true, value: undefined }
+    const distinct = new Set(candidates.map((c) => String(c.value)))
+    if (distinct.size > 1) {
+      conflicts.push({ field, sources: candidates.map((c) => c.source) })
+      return { ok: true, value: candidates[0]!.value }
+    }
+    if (topVal === undefined && candidates.some((c) => c.source.startsWith('input.'))) {
+      hoistedFields.push(field)
+    }
+    return { ok: true, value: candidates[0]!.value }
+  }
+
+  const jobAliases: Array<{ source: string; value: unknown }> = []
+  if (rawInput?.jobNumber !== undefined) {
+    jobAliases.push({ source: 'input.jobNumber', value: rawInput.jobNumber })
+  }
+  if (rawFilters?.jobNumber !== undefined) {
+    jobAliases.push({ source: 'input.filters.jobNumber', value: rawFilters.jobNumber })
+  }
+
+  const resolvedJobId = resolveField('jobId', params.jobId, jobAliases)
+  if (!resolvedJobId.ok) return resolvedJobId
+  const resolvedResume = resolveField('resume', params.resume)
+  if (!resolvedResume.ok) return resolvedResume
+  const resolvedLocalOffset = resolveField('localOffset', params.localOffset)
+  if (!resolvedLocalOffset.ok) return resolvedLocalOffset
+  const resolvedBatchToken = resolveField('batchToken', params.batchToken)
+  if (!resolvedBatchToken.ok) return resolvedBatchToken
+
+  if (conflicts.length > 0) {
+    const names = conflicts.map((c) => `${c.field} (${c.sources.join(' vs ')})`).join('；')
+    return {
+      ok: false,
+      code: 'SEARCH_PARAM_CONFLICT',
+      message: `智联搜索控制参数存在内外冲突：${names}。请统一放在工具顶层参数（jobId / resume / localOffset / batchToken），不要在 input 或 input.filters 中重复传入不同值。`,
+      details: { conflicts }
+    }
+  }
+
+  if (cleanedInput && cleanedFilters) {
+    if (Object.keys(cleanedFilters).length > 0) {
+      cleanedInput.filters = cleanedFilters
+    } else {
+      delete cleanedInput.filters
+    }
+  }
+
+  return {
+    ok: true,
+    ...(resolvedJobId.value !== undefined ? { jobId: resolvedJobId.value } : {}),
+    ...(resolvedResume.value !== undefined ? { resume: resolvedResume.value } : {}),
+    ...(resolvedLocalOffset.value !== undefined ? { localOffset: resolvedLocalOffset.value } : {}),
+    ...(resolvedBatchToken.value !== undefined ? { batchToken: resolvedBatchToken.value } : {}),
+    ...(cleanedInput !== undefined ? { cleanedInput } : {}),
+    hoistedFields
+  }
+}
+
+/**
+ * Validates normalized Zhilian `search` filter keys against upstream's exact whitelist
+ * so unknown or unsupported filter keys fail explicitly at 0-HTTP instead of silently drifting.
+ */
+export function validateNormalizedZhilianSearchFilters(
+  normalized: Record<string, unknown>
+):
+  | { ok: true }
+  | {
+      ok: false
+      code: 'UNSUPPORTED_FILTER_FIELD' | 'UNRELATED_PERSONAL_FILTER'
+      message: string
+      details: { unsupportedFields: string[]; allowedFields: string[] }
+    } {
+  const filters =
+    normalized.filters && typeof normalized.filters === 'object' && !Array.isArray(normalized.filters)
+      ? (normalized.filters as Record<string, unknown>)
+      : null
+  if (!filters) return { ok: true }
+  const keys = Object.keys(filters)
+  const personalBad = keys.filter((k) => ZHILIAN_SEARCH_PERSONAL_FILTER_KEYS.has(k))
+  if (personalBad.length > 0) {
+    return {
+      ok: false,
+      code: 'UNRELATED_PERSONAL_FILTER',
+      message: `智联搜索禁止传入与岗位能力无关的个人属性筛选字段：${personalBad.join(', ')}。`,
+      details: {
+        unsupportedFields: personalBad,
+        allowedFields: [...ZHILIAN_SEARCH_ALLOWED_FILTER_KEYS]
+      }
+    }
+  }
+  const unknownBad = keys.filter((k) => !ZHILIAN_SEARCH_ALLOWED_FILTER_KEYS.has(k))
+  if (unknownBad.length > 0) {
+    return {
+      ok: false,
+      code: 'UNSUPPORTED_FILTER_FIELD',
+      message: `智联搜索存在未知/不支持的筛选字段：${unknownBad.join(', ')}。合法筛选字段见 recruit_channel_search({ platform: "zhilian", schemaOnly: true })；resume/localOffset/batchToken/jobId 须放在顶层入参而非 input.filters。`,
+      details: {
+        unsupportedFields: unknownBad,
+        allowedFields: [...ZHILIAN_SEARCH_ALLOWED_FILTER_KEYS]
+      }
+    }
+  }
+  return { ok: true }
+}
 
 const ZHILIAN_RECOMMEND_SCOPE_STRIP_KEYS = new Set([
   'jobNumber',
@@ -10539,23 +10812,104 @@ export class NodeCliRunner {
     }
 
     if (platform === 'zhilian') {
+      const hostControlCheck = resolveAndValidateZhilianSearchControls({
+        jobId: params.jobId,
+        resume: params.resume,
+        input: params.input
+      })
+      if (!hostControlCheck.ok) {
+        const signal = classifyPlatformSignal(
+          'zhilian',
+          `${hostControlCheck.code}: ${hostControlCheck.message}`,
+          1,
+          {
+            ok: false,
+            error: {
+              code: hostControlCheck.code,
+              message: hostControlCheck.message,
+              details: hostControlCheck.details
+            }
+          },
+          'search'
+        )
+        return {
+          ok: false,
+          exitCode: 1,
+          category: 'business_error',
+          data: {
+            ok: false,
+            error: {
+              code: hostControlCheck.code,
+              message: hostControlCheck.message,
+              details: hostControlCheck.details
+            }
+          },
+          errorCode: hostControlCheck.code,
+          errorMessage: hostControlCheck.message,
+          rawStdout: '',
+          rawStderr: hostControlCheck.message,
+          signal,
+          durationMs: 0,
+          subcommand: 'search'
+        }
+      }
+      const effectiveZhilianJobId = hostControlCheck.jobId ?? jobId
+      const effectiveZhilianResume = hostControlCheck.resume ?? params.resume
+      const sanitizedZhilianInput = hostControlCheck.cleanedInput
       const rawKeyword =
         params.keyword ??
-        (typeof params.input?.keyword === 'string'
-          ? params.input.keyword
-          : typeof params.input?.query === 'string'
-            ? params.input.query
-            : typeof (params.input?.filters as Record<string, unknown> | undefined)?.keyword === 'string'
-              ? String((params.input?.filters as Record<string, unknown>).keyword)
+        (typeof sanitizedZhilianInput?.keyword === 'string'
+          ? sanitizedZhilianInput.keyword
+          : typeof sanitizedZhilianInput?.query === 'string'
+            ? sanitizedZhilianInput.query
+            : typeof (sanitizedZhilianInput?.filters as Record<string, unknown> | undefined)?.keyword === 'string'
+              ? String((sanitizedZhilianInput?.filters as Record<string, unknown>).keyword)
               : '')
       const kwSanitization = sanitizeZhilianSearchKeyword(rawKeyword)
-      const baseNormalized = normalizeZhilianChannelInput('search', params.input, {
-        jobNumber: jobId,
+      const baseNormalized = normalizeZhilianChannelInput('search', sanitizedZhilianInput, {
+        jobNumber: effectiveZhilianJobId,
         pageNo: params.pageNo ?? 1,
         pageSize: 50,
         keyword: params.keyword,
         explicitTopLevelLimit: params.limit
       })
+      const filterValidation = validateNormalizedZhilianSearchFilters(baseNormalized)
+      if (!filterValidation.ok) {
+        const signal = classifyPlatformSignal(
+          'zhilian',
+          `${filterValidation.code}: ${filterValidation.message}`,
+          1,
+          {
+            ok: false,
+            error: {
+              code: filterValidation.code,
+              message: filterValidation.message,
+              details: filterValidation.details
+            }
+          },
+          'search'
+        )
+        return {
+          ok: false,
+          exitCode: 1,
+          category: 'business_error',
+          data: {
+            ok: false,
+            error: {
+              code: filterValidation.code,
+              message: filterValidation.message,
+              details: filterValidation.details
+            }
+          },
+          errorCode: filterValidation.code,
+          errorMessage: filterValidation.message,
+          rawStdout: '',
+          rawStderr: filterValidation.message,
+          signal,
+          durationMs: 0,
+          subcommand: 'search'
+        }
+      }
       // P0-07: Compute ONE authoritative effectivePageSize used identically for CLI request,
       // cursor persistence, response metadata, and exhaustion calculation!
       const effectivePageSize =
@@ -10574,7 +10928,7 @@ export class NodeCliRunner {
       const streamKey = this.scopedCacheKey(
         'zhilian',
         JSON.stringify([
-          jobId,
+          effectiveZhilianJobId,
           String(baseNormalized.keyword ?? ''),
           Object.keys(filtersObj)
             .sort()
@@ -10583,7 +10937,7 @@ export class NodeCliRunner {
       )
       const prevCursor = this.zhilianSearchCursors.get(streamKey)
       let effectivePageNo = params.pageNo ?? 1
-      if (params.resume === true && params.pageNo === undefined && prevCursor) {
+      if (effectiveZhilianResume === true && params.pageNo === undefined && prevCursor) {
         const prevFetchedOffset = prevCursor.fetchedOffset ?? prevCursor.lastPage * prevCursor.pageSize
         const prevPageBoundEnd = prevCursor.lastPage * prevCursor.pageSize
         const stillHasUnfetchedTotal =
