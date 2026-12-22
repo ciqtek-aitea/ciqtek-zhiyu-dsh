@@ -374,7 +374,13 @@ export const reviewCandidateSchema = z.object({
   hasArchivedOriginalResume: z.boolean().optional(),
   originalResumeSha256: z.string().nullable().optional(),
   originalResumeCharCount: z.number().int().nonnegative().nullable().optional(),
-  originalResumeArchivedAt: z.string().nullable().optional()
+  originalResumeArchivedAt: z.string().nullable().optional(),
+  roundId: z.string().max(120).nullable().optional(),
+  jobKey: z.string().max(200).nullable().optional(),
+  jobTitle: z.string().max(200).nullable().optional(),
+  jobTitleSource: z.enum(['candidate', 'batch_inferred', 'unattributed']).nullable().optional(),
+  batchDisplayJobTitle: z.string().max(200).nullable().optional(),
+  platform: platformIdSchema.optional()
 })
 
 export const jobContextSchema = z.object({

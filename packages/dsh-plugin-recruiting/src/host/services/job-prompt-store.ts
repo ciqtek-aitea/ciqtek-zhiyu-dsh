@@ -1,7 +1,8 @@
-import { createHash, randomUUID } from 'node:crypto'
+import { randomUUID } from 'node:crypto'
 import fsSync from 'node:fs'
 import fs from 'node:fs/promises'
 import path from 'node:path'
+import { buildJobPromptKeyShared } from '../../shared/calibration-scope.js'
 import { DEFAULT_ACCOUNT_SLOT_ID, normalizeDisabledPlatforms } from '../../shared/channels.js'
 import { expandZhilianKeywordsForRead } from '../../shared/zhilian-keywords.js'
 import {
@@ -719,22 +720,7 @@ export function buildJobPromptKey(
   jobTitle: string,
   accountId?: string | null
 ): string {
-  const cleanId = (jobId ?? '').trim()
-  const accScope = normalizeJobAccountScope(accountId)
-  const scopedPrefix =
-    platform !== 'all' && accScope !== DEFAULT_ACCOUNT_SLOT_ID
-      ? `${platform}@${accScope}`
-      : platform
-  if (cleanId) {
-    return `${scopedPrefix}:${cleanId}`
-  }
-  const normalized = normalizeJobTitleForMatch(jobTitle)
-  const slug = normalized
-    .replace(/[^a-z0-9\u4e00-\u9fa5._-]+/gi, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, 64)
-  const hash = createHash('sha256').update(normalized || jobTitle).digest('hex').slice(0, 8)
-  return `${scopedPrefix}:title:${slug || 'job'}-${hash}`
+  return buildJobPromptKeyShared(platform, jobId, jobTitle, accountId)
 }
 
 function sanitizeExplicitJobKey(rawKey: string): string {

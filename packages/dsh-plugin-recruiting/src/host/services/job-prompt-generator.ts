@@ -1,12 +1,8 @@
 import {
-  formatCalibrationPlatformLabel,
-  isComparableRealJobIdConflict,
-  normalizeAccountScopeId,
-  normalizeCalibrationTitle,
-  normalizeOptionalAccountId,
-  parseCalibrationJobKey,
+  checkAccountlessSinglePlatformAmbiguity,
   resolveCalibrationNoteOrigin,
-  resolveTargetCalibrationScope
+  resolveTargetCalibrationScope,
+  validateCalibrationSampleAgainstScope
 } from '../../shared/calibration-scope.js'
 import type {
   JobPromptCalibrateRequest,
@@ -737,113 +733,17 @@ export class JobPromptGenerator {
       throw new JobPromptGeneratorError(targetScopeRes.code, 400, targetScopeRes.message)
     }
     const targetScope = targetScopeRes.scope
-    const seenAccountsOnAccountlessSinglePlatform = new Set<string>()
 
     for (const item of incomingFeedback) {
-      const itemTitle = typeof item.jobTitle === 'string' ? item.jobTitle.trim() : ''
-      const parsedItemKey = parseCalibrationJobKey(item.jobKey)
-      const explicitItemAccount = normalizeOptionalAccountId(item.accountId)
-
-      if (!itemTitle) {
-        const missingAllAttribution = !parsedItemKey && !item.platform && !explicitItemAccount
-        throw new JobPromptGeneratorError(
-          'FEEDBACK_JOB_MISMATCH',
-          400,
-          missingAllAttribution
-            ? '检测到缺少岗位归属信息的旧版校准样本，为防止跨岗污染已拦截，请刷新页面或升级客户端后重新打开校准台。'
-            : '检测到缺少岗位名称的反哺样本，为防止跨岗污染已拦截，请刷新页面或重新选择岗位后重试。'
-        )
+      const sampleRes = validateCalibrationSampleAgainstScope(item, targetScope, rawReq.jobKey)
+      if (!sampleRes.ok) {
+        throw new JobPromptGeneratorError(sampleRes.code, 400, sampleRes.message)
       }
+    }
 
-      if (normalizeCalibrationTitle(itemTitle) !== targetScope.normJobTitle) {
-        throw new JobPromptGeneratorError(
-          'FEEDBACK_JOB_MISMATCH',
-          400,
-          `检测到跨岗位反哺样本（样本岗位「${itemTitle}」与当前目标岗位「${targetScope.jobTitle}」不一致），已拦截以防污染主画像。`
-        )
-      }
-
-      if (item.platform && parsedItemKey?.platform && item.platform !== parsedItemKey.platform) {
-        throw new JobPromptGeneratorError(
-          'FEEDBACK_JOB_MISMATCH',
-          400,
-          `检测到反哺样本平台与职位键冲突（平台「${formatCalibrationPlatformLabel(item.platform)}」与职位键「${item.jobKey}」不一致），已拦截以防污染主画像。`
-        )
-      }
-
-      if (
-        explicitItemAccount &&
-        parsedItemKey?.accountId &&
-        normalizeAccountScopeId(explicitItemAccount) !== normalizeAccountScopeId(parsedItemKey.accountId)
-      ) {
-        throw new JobPromptGeneratorError(
-          'FEEDBACK_JOB_MISMATCH',
-          400,
-          `检测到反哺样本账号与职位键冲突（账号「${explicitItemAccount}」与职位键「${item.jobKey}」不一致），已拦截以防污染主画像。`
-        )
-      }
-
-      if (targetScope.platform) {
-        const effectiveItemPlatform = item.platform ?? parsedItemKey?.platform ?? null
-        if (!effectiveItemPlatform) {
-          throw new JobPromptGeneratorError(
-            'FEEDBACK_JOB_MISMATCH',
-            400,
-            `检测到缺少平台归属的反哺样本，无法确认是否属于「${formatCalibrationPlatformLabel(targetScope.platform)}」，已拦截以防跨平台污染。`
-          )
-        }
-        if (effectiveItemPlatform !== targetScope.platform) {
-          throw new JobPromptGeneratorError(
-            'FEEDBACK_JOB_MISMATCH',
-            400,
-            `检测到跨平台反哺样本（样本平台「${formatCalibrationPlatformLabel(effectiveItemPlatform)}」与目标岗位平台「${formatCalibrationPlatformLabel(targetScope.platform)}」不一致），已拦截以防污染主画像。`
-          )
-        }
-      }
-
-      if (targetScope.accountId) {
-        if (!explicitItemAccount) {
-          throw new JobPromptGeneratorError(
-            'FEEDBACK_JOB_MISMATCH',
-            400,
-            `检测到缺少账号归属的反哺样本（目标账号「${targetScope.accountId}」），已拦截以防跨账号污染。`
-          )
-        }
-        if (normalizeAccountScopeId(explicitItemAccount) !== targetScope.accountId) {
-          throw new JobPromptGeneratorError(
-            'FEEDBACK_JOB_MISMATCH',
-            400,
-            `检测到跨账号反哺样本（样本账号「${explicitItemAccount}」与目标账号「${targetScope.accountId}」不一致），已拦截以防污染主画像。`
-          )
-        }
-      } else if (targetScope.platform) {
-        const sampleAccount = explicitItemAccount ?? parsedItemKey?.accountId ?? null
-        if (sampleAccount) {
-          seenAccountsOnAccountlessSinglePlatform.add(normalizeAccountScopeId(sampleAccount))
-          if (seenAccountsOnAccountlessSinglePlatform.size > 1) {
-            throw new JobPromptGeneratorError(
-              'FEEDBACK_JOB_MISMATCH',
-              400,
-              '检测到单平台旧画像同时混入多个账号的反哺样本，请先在左侧筛选单一账号后重新生成 Diff。'
-            )
-          }
-        }
-      }
-
-      if (
-        isComparableRealJobIdConflict({
-          targetRealJobId: targetScope.comparableRealJobId,
-          targetPlatform: targetScope.platform,
-          sampleJobKey: item.jobKey,
-          samplePlatform: item.platform ?? parsedItemKey?.platform ?? null
-        })
-      ) {
-        throw new JobPromptGeneratorError(
-          'FEEDBACK_JOB_MISMATCH',
-          400,
-          `检测到跨职位ID反哺样本（样本职位键「${item.jobKey}」与目标职位键「${rawReq.jobKey}」不一致），已拦截以防污染主画像。`
-        )
-      }
+    const ambiguityRes = checkAccountlessSinglePlatformAmbiguity(incomingFeedback, targetScope)
+    if (ambiguityRes.ambiguous) {
+      throw new JobPromptGeneratorError('FEEDBACK_JOB_MISMATCH', 400, ambiguityRes.message)
     }
 
     const feedbackItems = incomingFeedback.slice(0, 20)

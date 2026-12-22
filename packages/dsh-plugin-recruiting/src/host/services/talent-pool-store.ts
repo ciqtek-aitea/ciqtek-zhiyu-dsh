@@ -1817,8 +1817,21 @@ function buildIndexEntryFromProfile(
     salary: profile.salary,
     latestDecision: profile.latestDecision,
     latestScore: profile.latestScore,
-    latestJobKey: latestEval?.jobKey ?? profile.latestJobKey ?? profile.contactMeta?.jobId ?? null,
-    latestJobTitle: profile.latestJobTitle,
+    latestJobKey: latestEval
+      ? latestEval.jobTitleSource === 'unattributed' || latestEval.jobTitleSource === 'batch_inferred'
+        ? null
+        : (latestEval.jobKey ?? null)
+      : (profile.latestJobKey ?? profile.contactMeta?.jobId ?? null),
+    latestJobTitle: latestEval
+      ? latestEval.jobTitleSource === 'unattributed' || latestEval.jobTitleSource === 'batch_inferred'
+        ? null
+        : (latestEval.jobTitle ?? null)
+      : profile.latestJobTitle,
+    ...(latestEval?.jobTitleSource !== undefined
+      ? { latestJobTitleSource: latestEval.jobTitleSource }
+      : profile.latestJobTitleSource !== undefined
+        ? { latestJobTitleSource: profile.latestJobTitleSource }
+        : {}),
     latestRoundId: profile.latestRoundId,
     latestSummary: profile.latestSummary,
     latestEvidence,
@@ -1826,9 +1839,19 @@ function buildIndexEntryFromProfile(
     latestDraftReason: latestEval?.draftReason ?? profile.latestDraftReason ?? null,
     latestAiDecision,
     latestHumanVerdict,
-    latestCalibrationNote: latestEval?.calibrationNote ?? profile.latestCalibrationNote ?? null,
+    // Item #573 P1-5: Strictly pair (calibrationNote, calibrationNoteSource) from the SAME evaluation record
+    latestCalibrationNote:
+      latestEval && latestEval.calibrationNote !== undefined
+        ? latestEval.calibrationNote
+        : latestEval
+          ? null
+          : (profile.latestCalibrationNote ?? null),
     latestCalibrationNoteSource:
-      latestEval?.calibrationNoteSource ?? profile.latestCalibrationNoteSource ?? null,
+      latestEval && latestEval.calibrationNote !== undefined
+        ? (latestEval.calibrationNoteSource ?? null)
+        : latestEval
+          ? null
+          : (profile.latestCalibrationNoteSource ?? null),
     ...(safeConfirmations.length > 0
       ? {
           communicationConfirmationCount: safeConfirmations.length,
@@ -4131,8 +4154,23 @@ export class TalentPoolStore {
       salary: canonical.salary ?? stub.salary,
       latestDecision: latestEval?.decision ?? canonical.latestDecision ?? stub.latestDecision,
       latestScore: latestEval?.score ?? canonical.latestScore ?? stub.latestScore,
-      latestJobKey: latestEval?.jobKey ?? canonical.latestJobKey ?? stub.latestJobKey ?? null,
-      latestJobTitle: latestEval?.jobTitle ?? canonical.latestJobTitle ?? stub.latestJobTitle,
+      latestJobKey: latestEval
+        ? latestEval.jobTitleSource === 'unattributed' || latestEval.jobTitleSource === 'batch_inferred'
+          ? null
+          : (latestEval.jobKey ?? null)
+        : (canonical.latestJobKey ?? stub.latestJobKey ?? null),
+      latestJobTitle: latestEval
+        ? latestEval.jobTitleSource === 'unattributed' || latestEval.jobTitleSource === 'batch_inferred'
+          ? null
+          : (latestEval.jobTitle ?? null)
+        : (canonical.latestJobTitle ?? stub.latestJobTitle),
+      ...(latestEval?.jobTitleSource !== undefined
+        ? { latestJobTitleSource: latestEval.jobTitleSource }
+        : canonical.latestJobTitleSource !== undefined
+          ? { latestJobTitleSource: canonical.latestJobTitleSource }
+          : stub.latestJobTitleSource !== undefined
+            ? { latestJobTitleSource: stub.latestJobTitleSource }
+            : {}),
       latestRoundId: latestEval?.roundId ?? canonical.latestRoundId ?? stub.latestRoundId,
       latestSummary: latestEval?.summary ?? canonical.latestSummary ?? stub.latestSummary,
       latestDraftReason:
@@ -4142,15 +4180,17 @@ export class TalentPoolStore {
       latestHumanVerdict:
         latestEval?.humanVerdict ?? canonical.latestHumanVerdict ?? stub.latestHumanVerdict ?? null,
       latestCalibrationNote:
-        latestEval?.calibrationNote ??
-        canonical.latestCalibrationNote ??
-        stub.latestCalibrationNote ??
-        null,
+        latestEval
+          ? (latestEval.calibrationNote ?? null)
+          : canonical.latestCalibrationNote !== undefined
+            ? canonical.latestCalibrationNote
+            : (stub.latestCalibrationNote ?? null),
       latestCalibrationNoteSource:
-        latestEval?.calibrationNoteSource ??
-        canonical.latestCalibrationNoteSource ??
-        stub.latestCalibrationNoteSource ??
-        null,
+        latestEval
+          ? (latestEval.calibrationNote !== undefined ? (latestEval.calibrationNoteSource ?? null) : null)
+          : canonical.latestCalibrationNote !== undefined
+            ? (canonical.latestCalibrationNoteSource ?? null)
+            : (stub.latestCalibrationNoteSource ?? null),
       ...(mergedConfirmations.length > 0
         ? { communicationConfirmations: mergedConfirmations }
         : {}),
@@ -4637,6 +4677,13 @@ export class TalentPoolStore {
     const evaluatedAt = round.updatedAt || nowIso
     const enrichedCandidates: ReviewCandidate[] = []
 
+    const roundHasExplicitCandidateJobAttribution = round.candidates.some(
+      (c) =>
+        Object.prototype.hasOwnProperty.call(c, 'jobTitle') ||
+        Object.prototype.hasOwnProperty.call(c, 'jobKey') ||
+        Object.prototype.hasOwnProperty.call(c, 'jobTitleSource')
+    )
+
     for (const candidate of round.candidates) {
       const candidatePlatform: PlatformId = candidate.platform ?? round.platform
       const incomingRoundAccountId = asNonEmptyString(candidate.accountId) ?? undefined
@@ -4708,11 +4755,46 @@ export class TalentPoolStore {
         candidate.handoffProfile
       )
 
+      const hasOwnJobTitle = Object.prototype.hasOwnProperty.call(candidate, 'jobTitle')
+      const hasOwnJobKey = Object.prototype.hasOwnProperty.call(candidate, 'jobKey')
+      const isExplicitUntrustedJob =
+        candidate.jobTitleSource === 'batch_inferred' ||
+        candidate.jobTitleSource === 'unattributed'
+      const cleanCandJobTitle = isExplicitUntrustedJob ? null : asNonEmptyString(candidate.jobTitle)
+      const cleanCandJobKey =
+        isExplicitUntrustedJob || !cleanCandJobTitle ? null : asNonEmptyString(candidate.jobKey)
+      let evalJobTitle: string | null
+      let evalJobKey: string | null
+      let evalJobTitleSource: 'candidate' | 'unattributed'
+      if (cleanCandJobTitle) {
+        evalJobTitle = cleanCandJobTitle
+        evalJobKey =
+          cleanCandJobKey ??
+          (hasOwnJobKey && candidate.jobKey === null ? null : asNonEmptyString(round.jobContext.key))
+        evalJobTitleSource = 'candidate'
+      } else if (
+        isExplicitUntrustedJob ||
+        hasOwnJobTitle ||
+        (hasOwnJobKey && candidate.jobKey === null) ||
+        roundHasExplicitCandidateJobAttribution
+      ) {
+        // Item #573 P1-6: NEVER blindly backfill round.jobContext.title onto null/empty/omitted-jobTitle candidates!
+        evalJobTitle = null
+        evalJobKey = null
+        evalJobTitleSource = 'unattributed'
+      } else {
+        // Legacy single-job round where no candidate carried per-candidate job fields
+        evalJobTitle = asNonEmptyString(round.jobContext.title)
+        evalJobKey = evalJobTitle ? asNonEmptyString(round.jobContext.key) : null
+        evalJobTitleSource = evalJobTitle ? 'candidate' : 'unattributed'
+      }
+
       const evaluation: TalentPoolEvaluationRecord = {
         roundId: round.roundId,
         platform: round.platform,
-        jobKey: round.jobContext.key,
-        jobTitle: round.jobContext.title,
+        jobKey: evalJobKey,
+        jobTitle: evalJobTitle,
+        jobTitleSource: evalJobTitleSource,
         ...(round.jobContext.requirements ? { jobRequirements: round.jobContext.requirements } : {}),
         ...(round.jobContext.jobPromptKey ? { jobPromptKey: round.jobContext.jobPromptKey } : {}),
         ...(typeof round.jobContext.jobPromptVersion === 'number'
@@ -4767,6 +4849,14 @@ export class TalentPoolStore {
       const originalResumeArchivedAt =
         archivedResume?.archivedAt ?? existingProfile?.originalResumeArchivedAt ?? null
 
+      const sameRoundAsExisting = Boolean(
+        existingProfile && existingProfile.latestRoundId === latestEval.roundId
+      )
+      const latestEvalHasCalibrationNote = latestEval.calibrationNote !== undefined
+      const latestEvalUntrustedJob =
+        latestEval.jobTitleSource === 'unattributed' ||
+        latestEval.jobTitleSource === 'batch_inferred'
+
       const profile: TalentPoolCandidateProfile = {
         schemaVersion: 1,
         uid,
@@ -4811,21 +4901,31 @@ export class TalentPoolStore {
           null,
         latestDecision: latestEval.decision,
         latestScore: latestEval.score,
-        latestJobKey: latestEval.jobKey ?? existingProfile?.latestJobKey ?? null,
-        latestJobTitle: latestEval.jobTitle,
+        latestJobKey: latestEvalUntrustedJob ? null : (latestEval.jobKey ?? null),
+        latestJobTitle: latestEvalUntrustedJob ? null : (latestEval.jobTitle ?? null),
+        latestJobTitleSource:
+          latestEval.jobTitleSource ?? (latestEval.jobTitle ? 'candidate' : 'unattributed'),
         latestRoundId: latestEval.roundId,
         latestSummary: latestEval.summary,
         latestDraftReason: latestEval.draftReason,
-        latestAiDecision: latestEval.aiDecision ?? existingProfile?.latestAiDecision ?? null,
-        latestHumanVerdict: latestEval.humanVerdict ?? existingProfile?.latestHumanVerdict ?? null,
-        latestCalibrationNote:
-          latestEval.calibrationNote !== undefined
-            ? latestEval.calibrationNote
-            : existingProfile?.latestCalibrationNote ?? null,
-        latestCalibrationNoteSource:
-          latestEval.calibrationNoteSource !== undefined
-            ? latestEval.calibrationNoteSource
-            : existingProfile?.latestCalibrationNoteSource ?? null,
+        latestAiDecision:
+          latestEval.aiDecision ??
+          (sameRoundAsExisting ? (existingProfile?.latestAiDecision ?? null) : null),
+        latestHumanVerdict:
+          latestEval.humanVerdict ??
+          (sameRoundAsExisting ? (existingProfile?.latestHumanVerdict ?? null) : null),
+        // Item #573 P1-5: Strictly pair (calibrationNote, calibrationNoteSource) from the SAME evaluation record;
+        // NEVER inherit previous round's `hr_manual` marker onto a new round's note!
+        latestCalibrationNote: latestEvalHasCalibrationNote
+          ? latestEval.calibrationNote!
+          : sameRoundAsExisting
+            ? (existingProfile?.latestCalibrationNote ?? null)
+            : null,
+        latestCalibrationNoteSource: latestEvalHasCalibrationNote
+          ? (latestEval.calibrationNoteSource ?? null)
+          : sameRoundAsExisting
+            ? (existingProfile?.latestCalibrationNoteSource ?? null)
+            : null,
         ...(mergedProfileConfirmations.length > 0
           ? { communicationConfirmations: mergedProfileConfirmations }
           : {}),
@@ -5011,7 +5111,7 @@ export class TalentPoolStore {
           ...(patch.calibrationNote !== undefined ? { calibrationNote: patch.calibrationNote } : {}),
           ...(patch.calibrationNoteSource !== undefined
             ? { calibrationNoteSource: patch.calibrationNoteSource }
-            : patch.calibrationNote !== undefined && !patch.calibrationNote.trim()
+            : patch.calibrationNote !== undefined
               ? { calibrationNoteSource: null }
               : {}),
           ...(mergedEvConfirmations && mergedEvConfirmations.length > 0
@@ -5052,7 +5152,7 @@ export class TalentPoolStore {
         latestCalibrationNoteSource:
           patch.calibrationNoteSource !== undefined
             ? patch.calibrationNoteSource
-            : patch.calibrationNote !== undefined && !patch.calibrationNote.trim()
+            : patch.calibrationNote !== undefined
               ? null
               : existingProfile.latestCalibrationNoteSource ?? null,
         ...(mergedConfirmations.length > 0

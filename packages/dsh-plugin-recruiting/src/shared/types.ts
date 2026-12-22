@@ -738,7 +738,7 @@ export interface ReviewCandidate {
   roundId?: string | null
   jobKey?: string | null
   jobTitle?: string | null
-  jobTitleSource?: 'candidate' | 'batch_inferred'
+  jobTitleSource?: 'candidate' | 'batch_inferred' | 'unattributed' | null
   batchDisplayJobTitle?: string | null
   platform?: PlatformId
   accountId?: string | null
@@ -1180,8 +1180,9 @@ export interface PreExecuteGuardDecision {
 export interface TalentPoolEvaluationRecord {
   roundId: string
   platform: PlatformId
-  jobKey: string
-  jobTitle: string
+  jobKey: string | null
+  jobTitle: string | null
+  jobTitleSource?: 'candidate' | 'batch_inferred' | 'unattributed'
   jobRequirements?: string
   jobPromptKey?: string
   jobPromptVersion?: number
@@ -1402,6 +1403,7 @@ export interface TalentPoolCandidateProfile {
   latestScore: number | null
   latestJobKey?: string | null
   latestJobTitle: string | null
+  latestJobTitleSource?: 'candidate' | 'batch_inferred' | 'unattributed' | null
   latestRoundId: string | null
   latestSummary: string | null
   latestDraftReason: string | null
@@ -1459,6 +1461,7 @@ export interface TalentPoolIndexEntry {
   latestScore: number | null
   latestJobKey?: string | null
   latestJobTitle: string | null
+  latestJobTitleSource?: 'candidate' | 'batch_inferred' | 'unattributed' | null
   latestRoundId: string | null
   latestSummary: string | null
   latestEvidence?: CandidateEvidence[]
@@ -1743,6 +1746,14 @@ export interface CandidateZhiyuScreeningSnapshot {
   batchId: string
   batchTitle?: string | null
   batchUrl: string | null
+  /** Attribution metadata recorded at push/sync time so same-UID cross-account or job-switched candidates never collide. */
+  platform?: PlatformId | null
+  accountId?: string | null
+  sourceJobKey?: string | null
+  sourceJobTitle?: string | null
+  recommendedJobTitle?: string | null
+  candidateUid?: string | null
+  candidateName?: string | null
   aggregatedStatus: ZhiyuScreeningStatus
   reviewerCount: number
   primaryReviewerName: string | null
@@ -1785,6 +1796,18 @@ export interface ZhiyuRejectFeedbackSample {
   summarySnippet?: string
 }
 
+export interface ScopedZhiyuConversionBreakdown {
+  platform: PlatformId
+  accountId: string
+  pushedCount: number
+  interviewCount: number
+  rejectCount: number
+  holdCount: number
+  pendingCount: number
+  interviewRate: number | null
+  topRejectReasons: Array<{ reason: string; count: number }>
+}
+
 export interface JobZhiyuConversionSummary {
   jobTitle: string
   normJobTitle: string
@@ -1797,6 +1820,8 @@ export interface JobZhiyuConversionSummary {
   interviewRate: number | null
   topRejectReasons: Array<{ reason: string; count: number }>
   rejectFeedbackSamples: ZhiyuRejectFeedbackSample[]
+  /** Per-(platform, accountId) conversion breakdown so account-filtered workbench views never leak other accounts' counts or reasons. */
+  scopedBreakdowns?: ScopedZhiyuConversionBreakdown[]
 }
 
 export interface ZhiyuSyncResultsRequest {

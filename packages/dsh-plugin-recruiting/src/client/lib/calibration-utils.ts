@@ -24,19 +24,24 @@ import {
   resolveEffectiveAccountDisplayName
 } from '../../shared/account-display.js'
 import {
-  isComparableRealJobIdConflict,
+  buildJobPromptKeyShared,
+  checkAccountlessSinglePlatformAmbiguity,
   normalizeAccountScopeId,
   normalizeCalibrationTitle,
   normalizeOptionalAccountId,
-  parseCalibrationJobKey,
   resolveCalibrationNoteOrigin,
-  resolveTargetCalibrationScope
+  resolveTargetCalibrationScope,
+  validateCalibrationSampleAgainstScope
 } from '../../shared/calibration-scope.js'
 export {
+  buildJobPromptKeyShared,
+  checkAccountlessSinglePlatformAmbiguity,
+  doesSyntheticTitleKeyMatchTitle,
   isComparableRealJobIdConflict,
   parseCalibrationJobKey,
   resolveCalibrationNoteOrigin,
-  resolveTargetCalibrationScope
+  resolveTargetCalibrationScope,
+  validateCalibrationSampleAgainstScope
 } from '../../shared/calibration-scope.js'
 export {
   computeRoleSimilarity,
@@ -225,22 +230,7 @@ export function buildAccountScopedJobKey(
   jobId: string | null | undefined,
   jobTitle: string
 ): string {
-  const scope = normalizeAccountScope(accountId)
-  const cleanId = (jobId ?? '').trim()
-  const prefix = scope === DEFAULT_ACCOUNT_SLOT_ID ? platform : `${platform}@${scope}`
-  if (cleanId) {
-    return `${prefix}:${cleanId}`
-  }
-  const norm = normalizeCalibrationTitleKey(jobTitle)
-  const slug = norm
-    .replace(/[^a-z0-9\u4e00-\u9fa5._-]+/gi, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, 48)
-  let hash = 0
-  for (let i = 0; i < norm.length; i += 1) {
-    hash = (hash * 31 + norm.charCodeAt(i)) >>> 0
-  }
-  return `${prefix}:title:${slug || 'job'}-${hash.toString(16).padStart(8, '0')}`
+  return buildJobPromptKeyShared(platform, jobId, jobTitle, accountId)
 }
 
 export function formatJobAccountDisplayName(
@@ -901,6 +891,11 @@ export function resolveUnifiedJobEntryTarget(
     return { entry: null, ambiguous: [] }
   }
 
+  const singlePlatform: PlatformId | null = isSinglePlatformId(target.platform)
+    ? target.platform
+    : null
+  const cleanAccountId = normalizeOptionalAccountId(target.accountId)
+
   const cleanEntryKey = target.entryKey?.trim() || ''
   if (cleanEntryKey) {
     const exactEntry = unifiedJobs.find((j) => j.entryKey === cleanEntryKey)
@@ -910,7 +905,17 @@ export function resolveUnifiedJobEntryTarget(
   const cleanJobKey = target.jobKey?.trim() || ''
   if (cleanJobKey) {
     const exactKey = unifiedJobs.find(
-      (j) => j.masterRecord?.jobKey === cleanJobKey || j.legacyRecord?.jobKey === cleanJobKey
+      (j) =>
+        (j.masterRecord?.jobKey === cleanJobKey ||
+          j.legacyRecord?.jobKey === cleanJobKey ||
+          (j.scopedPlatform &&
+            j.jobId &&
+            buildAccountScopedJobKey(j.scopedPlatform, j.accountId, j.jobId, j.jobTitle) ===
+              cleanJobKey)) &&
+        (!cleanAccountId ||
+          !j.scopedPlatform ||
+          normalizeAccountId(j.accountId) === normalizeAccountId(cleanAccountId)) &&
+        (!singlePlatform || !j.scopedPlatform || j.scopedPlatform === singlePlatform)
     )
     if (exactKey) return { entry: exactKey, ambiguous: [] }
   }
@@ -920,22 +925,20 @@ export function resolveUnifiedJobEntryTarget(
     return { entry: null, ambiguous: [] }
   }
 
-  const singlePlatform: PlatformId | null = isSinglePlatformId(target.platform)
-    ? target.platform
-    : null
-  const cleanAccountId = normalizeOptionalAccountId(target.accountId)
-
   // Stage 3: explicit (normTitle + singlePlatform + accountId)
+  // Item #573 P0-2: NEVER fall through to hijack another account's saved prompt or unified prompt!
   if (singlePlatform && cleanAccountId) {
     const normAcc = normalizeAccountId(cleanAccountId)
     const exactAccount = unifiedJobs.find(
       (j) =>
         j.normTitle === normTitle &&
-        (j.scopedPlatform === singlePlatform ||
-          (!j.scopedPlatform && j.platforms.includes(singlePlatform))) &&
-        normalizeAccountId(j.accountId) === normAcc
+        ((j.scopedPlatform === singlePlatform && normalizeAccountId(j.accountId) === normAcc) ||
+          (!j.scopedPlatform &&
+            j.masterRecord?.platform !== 'all' &&
+            j.platforms.includes(singlePlatform) &&
+            normalizeAccountId(j.accountId) === normAcc))
     )
-    if (exactAccount) return { entry: exactAccount, ambiguous: [] }
+    return { entry: exactAccount ?? null, ambiguous: [] }
   }
 
   // Stage 4: explicit unified target (`platform === 'all'` or `all:` jobKey) -> unified row only, NEVER hijack by account row
@@ -947,7 +950,7 @@ export function resolveUnifiedJobEntryTarget(
         j.normTitle === normTitle &&
         (!j.scopedPlatform || j.masterRecord?.platform === 'all')
     )
-    if (unifiedRow) return { entry: unifiedRow, ambiguous: [] }
+    return { entry: unifiedRow ?? null, ambiguous: [] }
   }
 
   // Stage 5: (normTitle + singlePlatform) without explicit accountId
@@ -964,6 +967,13 @@ export function resolveUnifiedJobEntryTarget(
     if (platMatches.length > 1) {
       return { entry: null, ambiguous: platMatches }
     }
+    const unifiedOnly = unifiedJobs.filter(
+      (j) => j.normTitle === normTitle && !j.scopedPlatform && j.masterRecord?.platform === 'all'
+    )
+    if (unifiedOnly.length === 1) {
+      return { entry: unifiedOnly[0]!, ambiguous: [] }
+    }
+    return { entry: null, ambiguous: [] }
   }
 
   // Stage 6: normTitle-only fallback MUST be globally unique
@@ -1048,28 +1058,24 @@ export function computeCalibrationMetrics(
 }
 
 export function isCandidateJobTitleTrusted(c: Pick<ReviewCandidate, 'jobTitle' | 'jobTitleSource'>): boolean {
-  if (c.jobTitleSource === 'batch_inferred') return false
+  if (c.jobTitleSource === 'batch_inferred' || c.jobTitleSource === 'unattributed') return false
   return normalizeCalibrationTitle(c.jobTitle).length > 0
 }
 
 function detectMultiAccountAmbiguityOnLegacyPlatform(
-  candidates: readonly ReviewCandidate[],
+  candidates: readonly { accountId?: string | null; jobKey?: string | null }[],
   scope: { platform: PlatformId | null; accountId: string | null },
   disallowMultiAccountMerge?: boolean
 ): boolean {
-  if (!disallowMultiAccountMerge || !scope.platform || scope.accountId) return false
-  const accounts = new Set<string>()
-  for (const c of candidates) {
-    accounts.add(normalizeAccountScopeId(c.accountId))
-    if (accounts.size > 1) return true
-  }
-  return false
+  if (!disallowMultiAccountMerge) return false
+  return checkAccountlessSinglePlatformAmbiguity(candidates, scope).ambiguous
 }
 
 /**
- * Strictly filters candidates for a single job (and platform/account/real-jobId scope).
- * Never leaks candidates with empty/null/batch-inferred `jobTitle`, and never falls back to global pool
- * when `jobTitle` is empty. Uses the shared dedup snapshot.
+ * Strictly filters candidates for a single job (and platform/account/real-jobId scope) using the shared
+ * `validateCalibrationSampleAgainstScope` contract so frontend & backend agree 100%.
+ * Never leaks candidates with empty/null/batch-inferred/unattributed `jobTitle`, and evaluates legacy
+ * multi-account ambiguity strictly on the calibrated subset so metrics and feedback never diverge.
  */
 export function filterCandidatesForCalibrationScope(
   candidates: readonly ReviewCandidate[],
@@ -1089,16 +1095,17 @@ export function filterCandidatesForCalibrationScope(
   const matched: ReviewCandidate[] = []
   for (const c of candidates) {
     if (!isCandidateJobTitleTrusted(c)) continue
-    if (normalizeCalibrationTitle(c.jobTitle) !== scope.normJobTitle) continue
-    if (scope.platform && c.platform !== scope.platform) continue
-    if (scope.accountId && normalizeAccountScopeId(c.accountId) !== scope.accountId) continue
     if (
-      isComparableRealJobIdConflict({
-        targetRealJobId: scope.comparableRealJobId,
-        targetPlatform: scope.platform,
-        sampleJobKey: c.jobKey,
-        samplePlatform: c.platform
-      })
+      !validateCalibrationSampleAgainstScope(
+        {
+          jobTitle: c.jobTitle,
+          jobKey: c.jobKey,
+          platform: c.platform,
+          accountId: c.accountId
+        },
+        scope,
+        options?.jobKey
+      ).ok
     ) {
       continue
     }
@@ -1106,9 +1113,10 @@ export function filterCandidatesForCalibrationScope(
   }
 
   const deduped = dedupeCandidatesForCalibration(matched)
+  const calibratedSubset = deduped.filter((c) => Boolean(c.humanVerdict && c.humanVerdict !== 'unreviewed'))
   if (
     detectMultiAccountAmbiguityOnLegacyPlatform(
-      deduped,
+      calibratedSubset,
       scope,
       options?.disallowMultiAccountMerge
     )
@@ -1120,7 +1128,7 @@ export function filterCandidatesForCalibrationScope(
 
 /**
  * Checks whether an individual feedback item belongs to the target job/platform/account/jobId scope.
- * Fail-closed: rejects empty/null/missing `jobTitle` and rejects missing `platform`/`accountId` when scoped.
+ * Delegates directly to shared `validateCalibrationSampleAgainstScope` for 100% frontend-backend parity.
  */
 export function isCalibrationFeedbackItemMatchingScope(
   item: CalibrationFeedbackItem,
@@ -1135,47 +1143,16 @@ export function isCalibrationFeedbackItemMatchingScope(
     jobId: options?.jobId
   })
   if (!scopeRes.ok) return false
-  const scope = scopeRes.scope
-
-  const itemJob = normalizeCalibrationTitle(item.jobTitle)
-  if (!itemJob || itemJob !== scope.normJobTitle) return false
-
-  const parsedItemKey = parseCalibrationJobKey(item.jobKey)
-  const explicitItemAccount = normalizeOptionalAccountId(item.accountId)
-
-  if (item.platform && parsedItemKey?.platform && item.platform !== parsedItemKey.platform) {
-    return false
-  }
-  if (
-    explicitItemAccount &&
-    parsedItemKey?.accountId &&
-    normalizeAccountScopeId(explicitItemAccount) !== normalizeAccountScopeId(parsedItemKey.accountId)
-  ) {
-    return false
-  }
-
-  if (scope.platform) {
-    const effectivePlatform = item.platform ?? parsedItemKey?.platform ?? null
-    if (!effectivePlatform || effectivePlatform !== scope.platform) return false
-  }
-
-  if (scope.accountId) {
-    if (!explicitItemAccount) return false
-    if (normalizeAccountScopeId(explicitItemAccount) !== scope.accountId) return false
-  }
-
-  if (
-    isComparableRealJobIdConflict({
-      targetRealJobId: scope.comparableRealJobId,
-      targetPlatform: scope.platform,
-      sampleJobKey: item.jobKey,
-      samplePlatform: item.platform ?? parsedItemKey?.platform ?? null
-    })
-  ) {
-    return false
-  }
-
-  return true
+  return validateCalibrationSampleAgainstScope(
+    {
+      jobTitle: item.jobTitle,
+      jobKey: item.jobKey,
+      platform: item.platform,
+      accountId: item.accountId
+    },
+    scopeRes.scope,
+    options?.jobKey
+  ).ok
 }
 
 /**
@@ -1425,12 +1402,16 @@ export function extractZhiyuRejectFeedbackSummary(params: {
       }
     }
     if (
-      isComparableRealJobIdConflict({
-        targetRealJobId: scope.comparableRealJobId,
-        targetPlatform: scope.platform,
-        sampleJobKey: resolvedJobKey,
-        samplePlatform: resolvedPlatform ?? null
-      })
+      !validateCalibrationSampleAgainstScope(
+        {
+          jobTitle: resolvedJobTitle,
+          jobKey: resolvedJobKey,
+          platform: resolvedPlatform,
+          accountId: resolvedAccountId
+        },
+        scope,
+        params.jobKey
+      ).ok
     ) {
       continue
     }
@@ -1568,11 +1549,13 @@ export function computeJobZhiyuMetrics(
   const unique = new Map<string, ReviewCandidate>()
   for (const c of candidates) {
     if (normJob) {
+      if (!isCandidateJobTitleTrusted(c)) continue
       const cJob = (c.jobTitle ?? '').trim().replace(/\s+/g, ' ').toLowerCase()
       if (cJob !== normJob) continue
     }
     if (c.pushState.status !== 'succeeded' && !c.zhiyuScreening) continue
-    if (!unique.has(c.uid)) unique.set(c.uid, c)
+    const compositeKey = `${c.platform ?? ''}:${normalizeAccountScopeId(c.accountId)}:${c.uid}`
+    if (!unique.has(compositeKey)) unique.set(compositeKey, c)
   }
   if (unique.size === 0) return null
 
@@ -1599,9 +1582,13 @@ export function computeJobZhiyuMetrics(
         snap.reviewers.find((r) => r.status === 'reject') ??
         snap.reviewers[0]
       const note = (rejectReviewer?.note ?? snap.primaryNote ?? '').trim()
+      const cleanJobTitle = isCandidateJobTitleTrusted(c) ? c.jobTitle?.trim() : undefined
       rejectFeedbackSamples.push({
         uid: c.uid,
         platform: c.platform ?? 'boss',
+        ...(c.accountId ? { accountId: c.accountId } : {}),
+        ...(c.jobKey !== undefined ? { jobKey: c.jobKey } : {}),
+        ...(cleanJobTitle ? { jobTitle: cleanJobTitle } : {}),
         name: c.name,
         currentTitle: c.currentTitle,
         company: c.company,
@@ -1646,6 +1633,177 @@ export function computeJobZhiyuMetrics(
     interviewRate: pushedCount > 0 ? Math.round((interviewCount / pushedCount) * 100) : null,
     topRejectReasons,
     rejectFeedbackSamples
+  }
+}
+
+function extractScopedTopRejectReasons(
+  notes: readonly string[],
+  limit = 3
+): Array<{ reason: string; count: number }> {
+  const NOISE_REASONS = new Set(['不合适', '淘汰', 'pass', 'reject', 'no', '暂不合适', '不符合'])
+  const reasonMap = new Map<string, { label: string; count: number }>()
+  for (const rawNote of notes) {
+    const cleanNote = rawNote.trim()
+    if (!cleanNote || cleanNote === '知遇业务筛选标记不合适') continue
+    const seenInNote = new Set<string>()
+    for (const rawPart of cleanNote.split(/[。；;，,\n！!]+/)) {
+      const clean = rawPart.trim()
+      if (clean.length < 3 || NOISE_REASONS.has(clean.toLowerCase())) continue
+      const key = clean.toLowerCase().slice(0, 42)
+      if (seenInNote.has(key)) continue
+      seenInNote.add(key)
+      const prev = reasonMap.get(key)
+      if (prev) prev.count += 1
+      else reasonMap.set(key, { label: clean.slice(0, 42), count: 1 })
+    }
+  }
+  return [...reasonMap.values()]
+    .sort((a, b) => b.count - a.count || a.label.localeCompare(b.label, 'zh-CN'))
+    .slice(0, limit)
+    .map((r) => ({ reason: r.label, count: r.count }))
+}
+
+/**
+ * Item #573 P1-7: Strictly scopes a job's Zhiyu conversion overview (counts, topRejectReasons, and samples)
+ * to the active `(platform, accountId)` view so filtering Account 1 NEVER leaks Account 2's counts or notes.
+ */
+export function scopeJobZhiyuConversionSummary(
+  rawServerSummary: JobZhiyuConversionSummary | null,
+  options: {
+    jobTitle?: string | null
+    platform?: PlatformId | 'all' | null
+    accountId?: string | null
+    jobKey?: string | null
+    candidates: readonly ReviewCandidate[]
+  }
+): JobZhiyuConversionSummary | null {
+  const singlePlatform: PlatformId | null = isSinglePlatformId(options.platform)
+    ? options.platform
+    : null
+  const scopedAccount = normalizeOptionalAccountId(options.accountId)
+  const scopedAccountNorm = scopedAccount ? normalizeAccountScopeId(scopedAccount) : null
+  const isScoped = Boolean(singlePlatform || scopedAccountNorm)
+
+  const localCandidates = isScoped
+    ? options.candidates.filter((c) => {
+        if (singlePlatform && c.platform !== singlePlatform) return false
+        if (scopedAccountNorm && (!c.accountId?.trim() || normalizeAccountScopeId(c.accountId) !== scopedAccountNorm)) {
+          return false
+        }
+        return true
+      })
+    : options.candidates
+  const localFallback = computeJobZhiyuMetrics(
+    localCandidates,
+    options.jobTitle?.trim() || null
+  )
+
+  if (!rawServerSummary) return localFallback
+  if (!isScoped) return rawServerSummary
+
+  const scopedRejects = extractZhiyuRejectFeedbackSummary({
+    candidates: localCandidates,
+    jobTitle: options.jobTitle ?? rawServerSummary.jobTitle,
+    platform: singlePlatform,
+    accountId: scopedAccountNorm,
+    jobKey: options.jobKey,
+    summarySamples: rawServerSummary.rejectFeedbackSamples,
+    maxItems: Number.MAX_SAFE_INTEGER
+  })
+  const allowedKeys = new Set(
+    scopedRejects.items.map(
+      (i) => `${i.platform ?? ''}:${normalizeAccountScopeId(i.accountId)}:${i.uid}`
+    )
+  )
+  const filteredSamples = rawServerSummary.rejectFeedbackSamples.filter((s) => {
+    const sAcc = normalizeOptionalAccountId(s.accountId)
+    if (singlePlatform && s.platform !== singlePlatform) return false
+    if (scopedAccountNorm && (!sAcc || normalizeAccountScopeId(sAcc) !== scopedAccountNorm)) {
+      return false
+    }
+    const key = `${s.platform}:${normalizeAccountScopeId(sAcc)}:${s.uid}`
+    return allowedKeys.has(key)
+  })
+
+  if (rawServerSummary.scopedBreakdowns && rawServerSummary.scopedBreakdowns.length > 0) {
+    const matchedBreakdowns = rawServerSummary.scopedBreakdowns.filter((b) => {
+      if (singlePlatform && b.platform !== singlePlatform) return false
+      if (scopedAccountNorm && normalizeAccountScopeId(b.accountId) !== scopedAccountNorm) {
+        return false
+      }
+      return true
+    })
+    if (matchedBreakdowns.length === 0) {
+      return localFallback
+    }
+    let pushedCount = 0
+    let interviewCount = 0
+    let rejectCount = 0
+    let holdCount = 0
+    let pendingCount = 0
+    const mergedReasons = new Map<string, { reason: string; count: number }>()
+    for (const b of matchedBreakdowns) {
+      pushedCount += b.pushedCount
+      interviewCount += b.interviewCount
+      rejectCount += b.rejectCount
+      holdCount += b.holdCount
+      pendingCount += b.pendingCount
+      for (const r of b.topRejectReasons) {
+        const key = r.reason.toLowerCase().replace(/\s+/g, '')
+        const prev = mergedReasons.get(key)
+        if (prev) prev.count += r.count
+        else mergedReasons.set(key, { reason: r.reason, count: r.count })
+      }
+    }
+    if (pushedCount <= 0) return localFallback
+    const topRejectReasons = [...mergedReasons.values()]
+      .sort((a, b) => b.count - a.count || a.reason.localeCompare(b.reason, 'zh-CN'))
+      .slice(0, 3)
+    return {
+      jobTitle: rawServerSummary.jobTitle,
+      normJobTitle: rawServerSummary.normJobTitle,
+      pushedCount,
+      interviewCount,
+      rejectCount,
+      holdCount,
+      pendingCount,
+      interviewRate: Math.round((interviewCount / pushedCount) * 100),
+      topRejectReasons,
+      rejectFeedbackSamples: filteredSamples
+    }
+  }
+
+  // Legacy/mock server summary without `scopedBreakdowns`: NEVER leak global counts or another account's reasons!
+  if (filteredSamples.length === 0) {
+    return localFallback
+  }
+  const mergedSampleKeys = new Set<string>()
+  const mergedSamples: ZhiyuRejectFeedbackSample[] = []
+  for (const s of [...filteredSamples, ...(localFallback?.rejectFeedbackSamples ?? [])]) {
+    const k = `${s.platform}:${normalizeAccountScopeId(s.accountId)}:${s.uid}`
+    if (mergedSampleKeys.has(k)) continue
+    mergedSampleKeys.add(k)
+    mergedSamples.push(s)
+  }
+  const interviewCount = localFallback?.interviewCount ?? 0
+  const holdCount = localFallback?.holdCount ?? 0
+  const pendingCount = localFallback?.pendingCount ?? 0
+  const rejectCount = Math.max(localFallback?.rejectCount ?? 0, mergedSamples.length)
+  const pushedCount = Math.max(
+    localFallback?.pushedCount ?? 0,
+    interviewCount + rejectCount + holdCount + pendingCount
+  )
+  return {
+    jobTitle: rawServerSummary.jobTitle,
+    normJobTitle: rawServerSummary.normJobTitle,
+    pushedCount,
+    interviewCount,
+    rejectCount,
+    holdCount,
+    pendingCount,
+    interviewRate: pushedCount > 0 ? Math.round((interviewCount / pushedCount) * 100) : null,
+    topRejectReasons: extractScopedTopRejectReasons(mergedSamples.map((s) => s.note), 3),
+    rejectFeedbackSamples: mergedSamples
   }
 }
 

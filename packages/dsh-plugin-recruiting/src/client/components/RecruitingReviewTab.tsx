@@ -195,13 +195,13 @@ function mapRoundToUnifiedCandidates(round: ReviewRoundFile): ReviewCandidate[] 
         evaluationCount: c.evaluationCount ?? 1
       }
     }
-    // Item #573 P0-7: NEVER fabricate round-level jobTitle onto empty/null/missing-jobTitle records for calibration
+    // Item #573 P0-3 & P0-7: NEVER fabricate round-level jobTitle onto empty/null/missing-jobTitle records for calibration
     return {
       ...c,
       roundId: c.roundId ?? round.roundId,
-      jobKey: ownKey || null,
+      jobKey: null,
       jobTitle: null,
-      jobTitleSource: 'batch_inferred' as const,
+      jobTitleSource: 'unattributed' as const,
       batchDisplayJobTitle: round.jobContext.title,
       platform: c.platform ?? round.platform,
       evaluationCount: c.evaluationCount ?? 1
@@ -1653,7 +1653,7 @@ export function RecruitingReviewTab({
         platform: scopePlatform,
         accountId: scopeAccountId,
         jobKey: scopeJobKey,
-        maxItems: 500
+        maxItems: Number.MAX_SAFE_INTEGER
       })
       const mergedSummary = extractZhiyuRejectFeedbackSummary({
         candidates: displayedCandidates,
@@ -1663,7 +1663,7 @@ export function RecruitingReviewTab({
         jobKey: scopeJobKey,
         summarySamples: jobSummary?.rejectFeedbackSamples,
         existingHrFeedback: hrFeedback,
-        maxItems: 500
+        maxItems: Number.MAX_SAFE_INTEGER
       })
       handleOpenJobPromptsModal(
         effectiveTitle,
@@ -1907,6 +1907,7 @@ export function RecruitingReviewTab({
             handleOpenJobPromptsModal(jobTitle, platform, 'master', accountId, null, target)
           }
           jobPromptItems={effectivePromptItems}
+          availableJobs={effectiveAvailablePromptJobs}
           activeJobTitles={activeOnlineJobTitles}
           offlineJobTitles={offlineOnlyJobTitles}
           zhiyuJobSummaries={zhiyuJobSummaries}

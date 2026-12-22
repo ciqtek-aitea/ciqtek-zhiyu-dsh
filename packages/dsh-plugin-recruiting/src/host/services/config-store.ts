@@ -689,7 +689,7 @@ export class ConfigStore {
       ...(patch.calibrationNote !== undefined ? { calibrationNote: patch.calibrationNote } : {}),
       ...(patch.calibrationNoteSource !== undefined
         ? { calibrationNoteSource: patch.calibrationNoteSource }
-        : patch.calibrationNote !== undefined && !patch.calibrationNote.trim()
+        : patch.calibrationNote !== undefined
           ? { calibrationNoteSource: null }
           : {}),
       ...(patch.pushState !== undefined ? { pushState: patch.pushState } : {})

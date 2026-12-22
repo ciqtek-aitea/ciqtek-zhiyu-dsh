@@ -2,6 +2,7 @@ import {
   classifyHumanJudgment,
   type HumanFilterValue
 } from '../../shared/calibration-semantics.js'
+import { resolveCalibrationNoteOrigin } from '../../shared/calibration-scope.js'
 import {
   findConfiguredAccountSlot,
   formatPlatformAccountCompact,
@@ -1313,13 +1314,33 @@ export function formatBatchOptionLabel(
 export function dedupeCandidatesByUid(
   candidates: readonly ReviewCandidate[]
 ): ReviewCandidate[] {
-  const seen = new Set<string>()
+  const indexByKey = new Map<string, number>()
   const unique: ReviewCandidate[] = []
+  const isCalibrated = (c: ReviewCandidate): boolean =>
+    Boolean(c.humanVerdict && c.humanVerdict !== 'unreviewed')
+  const shouldReplace = (existing: ReviewCandidate, incoming: ReviewCandidate): boolean => {
+    const exCal = isCalibrated(existing)
+    const inCal = isCalibrated(incoming)
+    if (exCal !== inCal) return inCal
+    const exManual = resolveCalibrationNoteOrigin(existing) === 'hr_manual' ? 1 : 0
+    const inManual = resolveCalibrationNoteOrigin(incoming) === 'hr_manual' ? 1 : 0
+    if (exManual !== inManual) return inManual > exManual
+    const exMs = existing.capturedAt ? Date.parse(existing.capturedAt) : 0
+    const inMs = incoming.capturedAt ? Date.parse(incoming.capturedAt) : 0
+    if (Number.isFinite(inMs) && Number.isFinite(exMs) && inMs !== exMs) {
+      return inMs > exMs
+    }
+    return false
+  }
   for (const c of candidates) {
     const key = toCandidateAccountKey(c.platform ?? '', c.uid, c.accountId)
-    if (seen.has(key)) continue
-    seen.add(key)
-    unique.push(c)
+    const existingIdx = indexByKey.get(key)
+    if (existingIdx === undefined) {
+      indexByKey.set(key, unique.length)
+      unique.push(c)
+    } else if (shouldReplace(unique[existingIdx]!, c)) {
+      unique[existingIdx] = c
+    }
   }
   return unique
 }

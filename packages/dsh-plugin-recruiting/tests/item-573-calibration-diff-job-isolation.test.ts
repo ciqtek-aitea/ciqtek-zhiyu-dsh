@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -10,6 +11,7 @@ import { CalibrationDiffDrawer } from '../src/client/components/CalibrationDiffD
 import { RecruitingReviewTab } from '../src/client/components/RecruitingReviewTab.js'
 import { ReviewWorkbench } from '../src/client/components/ReviewWorkbench.js'
 import {
+  buildJobPromptKeyShared,
   collectCalibrationFeedbackItems,
   collectCalibrationFeedbackSummary,
   computeCalibrationMetrics,
@@ -19,16 +21,16 @@ import {
   isCalibrationFeedbackItemMatchingScope
 } from '../src/client/lib/calibration-utils.js'
 import { createDemoDiagnostics, createDemoRound } from '../src/client/lib/demo-data.js'
-import { buildFallbackCaptureBatches } from '../src/client/lib/review-utils.js'
+import { buildFallbackCaptureBatches, dedupeCandidatesByUid } from '../src/client/lib/review-utils.js'
 import type { RecruitingApiClient } from '../src/client/types.js'
 import { createRecruitingHttpRouter } from '../src/host/http-api.js'
 import { CaptureBatchStore } from '../src/host/services/capture-batch-store.js'
 import { ChannelSessionCoordinator } from '../src/host/services/channel-coordinator.js'
 import { ConfigStore } from '../src/host/services/config-store.js'
 import { JobPromptGenerator } from '../src/host/services/job-prompt-generator.js'
-import { JobPromptStore } from '../src/host/services/job-prompt-store.js'
+import { buildJobPromptKey, JobPromptStore } from '../src/host/services/job-prompt-store.js'
 import { SecretStore } from '../src/host/services/secret-store.js'
-import type { TalentPoolStore } from '../src/host/services/talent-pool-store.js'
+import { TalentPoolStore } from '../src/host/services/talent-pool-store.js'
 import { ZhiyuClient } from '../src/host/services/zhiyu-client.js'
 import { ZhiyuFeedbackSyncService } from '../src/host/services/zhiyu-feedback-sync-service.js'
 import type {
@@ -42,7 +44,9 @@ import type {
   JobPromptRecord,
   JobZhiyuConversionSummary,
   PlatformId,
+  PushTransaction,
   ReviewCandidate,
+  ReviewRoundFile,
   TalentPoolIndexEntry
 } from '../src/shared/types.js'
 
@@ -510,6 +514,14 @@ class FakeWindow {
 // ---------------------------------------------------------------------------
 
 function makeCandidate(overrides: Partial<ReviewCandidate> = {}): ReviewCandidate {
+  const platform = overrides.platform ?? 'zhilian'
+  const jobTitle = 'jobTitle' in overrides ? overrides.jobTitle : '系统工程师-互感器'
+  const defaultJobKey =
+    platform === 'zhilian' && jobTitle === '系统工程师-互感器'
+      ? 'zhilian:CC-HGQ'
+      : jobTitle && jobTitle.trim()
+        ? `${platform}:id-${jobTitle.trim()}`
+        : null
   return {
     uid: overrides.uid ?? 'cand-1',
     name: overrides.name ?? '张工',
@@ -531,9 +543,9 @@ function makeCandidate(overrides: Partial<ReviewCandidate> = {}): ReviewCandidat
       requestId: null,
       batchId: null
     },
-    jobTitle: overrides.jobTitle ?? '系统工程师-互感器',
-    jobKey: overrides.jobKey ?? 'zhilian:CC-HGQ',
-    platform: overrides.platform ?? 'zhilian',
+    jobTitle,
+    jobKey: 'jobKey' in overrides ? overrides.jobKey : defaultJobKey,
+    platform,
     ...overrides
   }
 }
@@ -3163,5 +3175,1748 @@ describe('Item #573: CalibrationDiffDrawer Cross-Job Isolation, Backend Guard & 
     const dupFb = collectCalibrationFeedbackSummary(dupOrder, '客户经理')
     expect(dupMetrics.calibratedCount).toBe(1)
     expect(dupFb.totalCount).toBe(1)
+  })
+
+  it('T14 (R3 P0-1: E330/E305/E307): isolates identical UID across accounts & same-account job switches in real ZhiyuFeedbackSyncService and refuses ambiguous legacy bare cache', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'item573-r3-p0-1-'))
+    tmpDirs.push(dir)
+    const ts = '2026-12-22T02:00:00.000Z'
+    const configStore = new ConfigStore({ hrWorkspace: dir })
+    const talentPoolStore = new TalentPoolStore({ configStore })
+    const captureBatchStore = new CaptureBatchStore({ configStore, talentPoolStore })
+
+    // E330: Account 1 (Job A, NOT pushed) vs Account 2 (Job B, pushed to on2) with identical UID
+    const roundAcc1: ReviewRoundFile = {
+      schemaVersion: 1,
+      platform: 'boss',
+      roundId: 'r3-round-1',
+      updatedAt: ts,
+      jobContext: { title: '系统工程师-互感器', key: 'boss@boss_acc_1:BK1' },
+      candidates: [
+        makeCandidate({
+          uid: 'identical',
+          name: '合成identical',
+          platform: 'boss',
+          accountId: 'boss_acc_1',
+          jobTitle: '系统工程师-互感器',
+          jobKey: 'boss@boss_acc_1:BK1',
+          humanVerdict: 'aligned',
+          calibrationNote: '',
+          pushState: { status: 'not_pushed', requestId: null, batchId: null }
+        })
+      ]
+    }
+    const roundAcc2: ReviewRoundFile = {
+      schemaVersion: 1,
+      platform: 'boss',
+      roundId: 'r3-round-2',
+      updatedAt: ts,
+      jobContext: { title: '客户经理', key: 'boss@boss_acc_2:BK2' },
+      candidates: [
+        makeCandidate({
+          uid: 'identical',
+          name: '合成identical',
+          platform: 'boss',
+          accountId: 'boss_acc_2',
+          jobTitle: '客户经理',
+          jobKey: 'boss@boss_acc_2:BK2',
+          humanVerdict: 'aligned',
+          calibrationNote: '',
+          pushState: { status: 'succeeded', requestId: 'req-on2', batchId: 'on2', pushedAt: ts }
+        })
+      ]
+    }
+    await configStore.writeRound(roundAcc1)
+    await talentPoolStore.recordRoundEvaluations(roundAcc1)
+    await configStore.writeRound(roundAcc2)
+    await talentPoolStore.recordRoundEvaluations(roundAcc2)
+
+    const fakeZhiyuClient = {
+      getOrigin: () => 'http://127.0.0.1',
+      callReadOnlySkillTool: async (method: string) =>
+        method === 'screening_get_batch'
+          ? {
+              batch: { title: '仅账号2提交' },
+              candidates: [
+                {
+                  uid: 'identical',
+                  name: '合成identical',
+                  reviews: [
+                    {
+                      reviewerName: '离线面试官',
+                      status: 'reject',
+                      note: '账号2的客户经理驳回',
+                      role: '客户经理',
+                      updatedAt: ts
+                    }
+                  ]
+                }
+              ]
+            }
+          : { hasFeedback: true }
+    } as unknown as ZhiyuClient
+
+    const syncSvc = new ZhiyuFeedbackSyncService({
+      configStore,
+      talentPoolStore,
+      zhiyuClient: fakeZhiyuClient
+    })
+
+    const syncRes = await syncSvc.syncResults({ force: true })
+    expect(syncRes.updatedCandidates).toBe(1)
+
+    // Cache key MUST be scoped by (platform, accountId, uid, batchId), NEVER bare `boss:identical`
+    const rawCache = JSON.parse(await fs.readFile(syncSvc.getCachePath(), 'utf8')) as {
+      byCandidateKey: Record<string, unknown>
+    }
+    expect(Object.keys(rawCache.byCandidateKey)).toEqual(['boss@boss_acc_2:identical#on2'])
+
+    // Account 1 MUST NOT receive Account 2's on2 feedback in talent pool, capture batches, or summaries
+    const poolEnriched = await syncSvc.enrichTalentPoolList(
+      await talentPoolStore.listTalentPool({ foregroundOnly: false })
+    )
+    const poolAcc1 = poolEnriched.items.find((x) => x.accountId === 'boss_acc_1')!
+    const poolAcc2 = poolEnriched.items.find((x) => x.accountId === 'boss_acc_2')!
+    expect(poolAcc1.zhiyuScreening).toBeUndefined()
+    expect(poolAcc2.zhiyuScreening?.primaryNote).toBe('账号2的客户经理驳回')
+
+    const batchesEnriched = await syncSvc.enrichCaptureBatches(
+      await captureBatchStore.listCaptureBatches()
+    )
+    const flatEnriched = batchesEnriched.batches.flatMap((b) => b.candidates)
+    const candAcc1 = flatEnriched.find((c) => c.accountId === 'boss_acc_1')!
+    const candAcc2 = flatEnriched.find((c) => c.accountId === 'boss_acc_2')!
+    expect(candAcc1.zhiyuScreening).toBeUndefined()
+    expect(candAcc2.zhiyuScreening?.primaryNote).toBe('账号2的客户经理驳回')
+
+    const allSummaries = await syncSvc.buildJobConversionSummaries({})
+    expect(allSummaries.map((s) => s.jobTitle)).toEqual(['客户经理'])
+    expect(allSummaries[0]!.rejectFeedbackSamples).toHaveLength(1)
+    expect(allSummaries[0]!.rejectFeedbackSamples[0]!.accountId).toBe('boss_acc_2')
+    const acc1Summaries = await syncSvc.buildJobConversionSummaries({
+      platform: 'boss',
+      accountId: 'boss_acc_1'
+    })
+    expect(acc1Summaries).toEqual([])
+
+    // Legacy bare cache entry (`boss:identical`) with multi-account ambiguity MUST be refused
+    const legacyDir = await fs.mkdtemp(path.join(os.tmpdir(), 'item573-r3-p0-1-legacy-'))
+    tmpDirs.push(legacyDir)
+    const legacyConfig = new ConfigStore({ hrWorkspace: legacyDir })
+    const legacyPoolItems: TalentPoolIndexEntry[] = [
+      {
+        uid: 'identical',
+        name: '合成identical',
+        platform: 'boss',
+        accountId: 'boss_acc_1',
+        latestJobKey: 'boss@boss_acc_1:BK1',
+        latestJobTitle: '系统工程师-互感器',
+        latestAiDecision: 'recommend',
+        updatedAt: ts,
+        latestPushState: { status: 'not_pushed', requestId: null, batchId: null }
+      } as TalentPoolIndexEntry,
+      {
+        uid: 'identical',
+        name: '合成identical',
+        platform: 'boss',
+        accountId: 'boss_acc_2',
+        latestJobKey: 'boss@boss_acc_2:BK2',
+        latestJobTitle: '客户经理',
+        latestAiDecision: 'recommend',
+        updatedAt: ts,
+        latestPushState: { status: 'not_pushed', requestId: null, batchId: null }
+      } as TalentPoolIndexEntry
+    ]
+    const legacySvc = new ZhiyuFeedbackSyncService({
+      configStore: legacyConfig,
+      talentPoolStore: {
+        listTalentPool: async () => ({ items: legacyPoolItems, total: 2, hasMore: false })
+      } as unknown as TalentPoolStore,
+      zhiyuClient: fakeZhiyuClient
+    })
+    await fs.mkdir(path.dirname(legacySvc.getCachePath()), { recursive: true })
+    await fs.writeFile(
+      legacySvc.getCachePath(),
+      JSON.stringify({
+        schemaVersion: 1,
+        updatedAt: ts,
+        lastSyncAt: ts,
+        lastAttemptAt: ts,
+        lastError: null,
+        batches: {},
+        byCandidateKey: {
+          'boss:identical': {
+            batchId: 'legacy-ambig',
+            batchUrl: 'http://127.0.0.1/b/legacy-ambig',
+            aggregatedStatus: 'reject',
+            reviewerCount: 1,
+            primaryReviewerName: '面试官',
+            primaryNote: '不可自动归属的旧缓存',
+            latestUpdatedAt: ts,
+            reviewers: [{ reviewerName: '面试官', status: 'reject', note: '不可自动归属的旧缓存', updatedAt: ts }],
+            syncedAt: ts,
+            matchMethod: 'uid_exact'
+          }
+        }
+      }),
+      'utf8'
+    )
+    const legacyEnriched = await legacySvc.enrichTalentPoolList({
+      items: legacyPoolItems,
+      total: 2,
+      hasMore: false
+    } as unknown as Awaited<ReturnType<TalentPoolStore['listTalentPool']>>)
+    expect(legacyEnriched.items.every((x) => x.zhiyuScreening === undefined)).toBe(true)
+    expect(await legacySvc.buildJobConversionSummaries({})).toEqual([])
+
+    // E307: Same-account job switch — pushed for Job B via PushTransaction, later evaluated for Job A
+    const switchDir = await fs.mkdtemp(path.join(os.tmpdir(), 'item573-r3-p0-1-switch-'))
+    tmpDirs.push(switchDir)
+    const switchTxs: PushTransaction[] = [
+      {
+        requestId: 'req-switch',
+        platform: 'boss',
+        accountId: 'boss_acc_1',
+        roundId: 'round-b-old',
+        sourceBatchId: 'src-b',
+        sourceRunId: 'run-b',
+        sourceJobTitle: '客户经理',
+        title: '客户经理批次',
+        account: 'boss_acc_1',
+        candidateUids: ['S'],
+        reviewerIds: [],
+        materialIds: {},
+        status: 'succeeded',
+        batchId: 'ONLY-2',
+        locked: false,
+        createdAt: ts,
+        updatedAt: ts,
+        pushedAt: ts,
+        reconciledAt: ts,
+        lastError: null
+      }
+    ]
+    const switchPoolItems: TalentPoolIndexEntry[] = [
+      {
+        uid: 'S',
+        name: '同名S',
+        platform: 'boss',
+        accountId: 'boss_acc_1',
+        latestJobKey: 'boss@boss_acc_1:AK1',
+        latestJobTitle: '系统工程师-互感器',
+        latestAiDecision: 'recommend',
+        updatedAt: ts,
+        latestPushState: { status: 'not_pushed', requestId: null, batchId: null }
+      } as TalentPoolIndexEntry
+    ]
+    const switchSvc = new ZhiyuFeedbackSyncService({
+      configStore: {
+        getWorkbenchDir: () => switchDir,
+        listPushTransactions: async () => switchTxs
+      } as unknown as ConfigStore,
+      talentPoolStore: {
+        listTalentPool: async () => ({ items: switchPoolItems, total: 1, hasMore: false })
+      } as unknown as TalentPoolStore,
+      zhiyuClient: {
+        getOrigin: () => 'http://127.0.0.1',
+        callReadOnlySkillTool: async (method: string) =>
+          method === 'screening_get_batch'
+            ? {
+                batch: { title: 'ONLY-2' },
+                candidates: [
+                  {
+                    uid: 'S',
+                    name: '同名S',
+                    reviews: [
+                      {
+                        reviewerName: '业务2',
+                        status: 'reject',
+                        note: '仅属于客户经理的驳回',
+                        role: '客户经理',
+                        updatedAt: ts
+                      }
+                    ]
+                  }
+                ]
+              }
+            : { hasFeedback: true }
+      } as unknown as ZhiyuClient
+    })
+    await switchSvc.syncResults({ force: true })
+    const switchPoolAfter = await switchSvc.enrichTalentPoolList({
+      items: switchPoolItems,
+      total: 1,
+      hasMore: false
+    } as unknown as Awaited<ReturnType<TalentPoolStore['listTalentPool']>>)
+    // Candidate now on Job A MUST NOT inherit old push feedback from Job B
+    expect(switchPoolAfter.items[0]!.zhiyuScreening).toBeUndefined()
+    const switchSummaries = await switchSvc.buildJobConversionSummaries({})
+    expect(switchSummaries.map((s) => s.jobTitle)).toEqual(['客户经理'])
+    expect(switchSummaries.find((s) => s.jobTitle === '系统工程师-互感器')).toBeUndefined()
+  })
+
+  it('T15 (R3 P0-2: E370/E309-312): Account 2 with live option (hasPrompt=false) or without saved prompt NEVER hijacks or overwrites Account 1 prompt', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'item573-r3-p0-2-'))
+    tmpDirs.push(dir)
+    const configStore = new ConfigStore({ hrWorkspace: dir })
+    const jobPromptStore = new JobPromptStore({ configStore })
+    const acc1Prompt = await jobPromptStore.upsert({
+      jobKey: 'boss@boss_acc_1:BK1',
+      platform: 'boss',
+      accountId: 'boss_acc_1',
+      jobId: 'BK1',
+      jobTitle: '客户经理',
+      prompt: '原账号1'
+    })
+    expect(acc1Prompt.version).toBe(1)
+
+    const candX = makeCandidate({
+      uid: 'X',
+      name: 'X先生',
+      jobTitle: '客户经理',
+      jobKey: 'boss@boss_acc_1:BK1',
+      platform: 'boss',
+      accountId: 'boss_acc_1',
+      humanVerdict: 'false_positive',
+      calibrationNote: 'HR理由X'
+    })
+    const candY = makeCandidate({
+      uid: 'Y',
+      name: 'Y先生',
+      jobTitle: '客户经理',
+      jobKey: 'boss@boss_acc_2:BK2',
+      platform: 'boss',
+      accountId: 'boss_acc_2',
+      humanVerdict: 'false_positive',
+      calibrationNote: 'HR理由Y'
+    })
+    const liveAcc2Opt: AvailableJobOption = {
+      jobKey: 'boss@boss_acc_2:BK2',
+      jobId: 'BK2',
+      jobTitle: '客户经理',
+      platform: 'boss',
+      accountId: 'boss_acc_2',
+      source: 'live_platform',
+      hasPrompt: false,
+      jobStatus: 'active',
+      updatedAt: '2026-12-22T02:00:00.000Z'
+    }
+
+    const calibratedPayloads: JobPromptCalibrateRequest[] = []
+    const makeBatchList = (cands: ReviewCandidate[]) => ({
+      batches: [
+        {
+          batchId: 'b-p02',
+          batchNumber: 1,
+          platform: 'boss' as const,
+          accountId: 'boss_acc_2',
+          jobTitle: '客户经理',
+          roundId: 'r-p02',
+          source: 'review_round' as const,
+          createdAt: '2026-12-22T02:00:00.000Z',
+          updatedAt: '2026-12-22T02:00:00.000Z',
+          candidateCount: cands.length,
+          isLatest: true,
+          candidates: cands
+        }
+      ],
+      totalUniqueCandidates: cands.length,
+      totalBatchEntries: cands.length
+    })
+
+    const runScenario = async (availableJobs: AvailableJobOption[]) => {
+      calibratedPayloads.length = 0
+      let notifySaveDone: (() => void) | null = null
+      const saveDonePromise = () =>
+        new Promise<void>((resolve) => {
+          notifySaveDone = resolve
+        })
+      const fakeClient = {
+        listBatches: async () => makeBatchList([candX, candY]),
+        listRounds: async () => [],
+        getRound: async () => createDemoRound(),
+        listTalentPool: async () => ({ items: [] }),
+        getHealth: async () => createDemoDiagnostics(),
+        listJobPrompts: async () => ({
+          items: await jobPromptStore.list(),
+          availableJobs,
+          historicalStandards: [],
+          archivedJobs: [],
+          matched: null,
+          hasPrompt: true
+        }),
+        getZhiyuResultsSummary: async () => ({
+          lastSyncAt: null,
+          degradedError: null,
+          totals: { pushed: 0, interview: 0, reject: 0, hold: 0, pending: 0, interviewRate: null },
+          jobs: []
+        }),
+        calibrateJobPrompt: async (payload: JobPromptCalibrateRequest) => {
+          calibratedPayloads.push(payload)
+          return {
+            jobKey: payload.jobKey,
+            jobTitle: payload.jobTitle,
+            revisedPrompt: '账号2独立新版画像',
+            changeSummary: ['基于账号2样本修订'],
+            usedFeedbackCount: payload.feedbackItems.length,
+            provider: 'mock',
+            model: 'offline'
+          }
+        },
+        saveJobPrompt: async (
+          jobKey: string,
+          payload: Parameters<NonNullable<RecruitingApiClient['saveJobPrompt']>>[1]
+        ) => {
+          const item = await jobPromptStore.upsert({
+            jobKey,
+            platform: payload.platform,
+            accountId: payload.accountId,
+            jobId: payload.jobId ?? null,
+            jobTitle: payload.jobTitle,
+            prompt: payload.prompt,
+            platformKeywords: payload.platformKeywords,
+            calibrationStatus: payload.calibrationStatus,
+            revisionSummary: payload.revisionSummary,
+            feedbackCount: payload.feedbackCount
+          })
+          notifySaveDone?.()
+          return { item }
+        },
+        deleteJobPrompt: async () => undefined
+      } as unknown as RecruitingApiClient
+
+      if (root) {
+        await act(async () => {
+          root!.unmount()
+        })
+        root = null
+      }
+      await act(async () => {
+        root = createRoot(mountContainer as unknown as Element)
+        root.render(
+          createElement(RecruitingReviewTab, {
+            apiClient: fakeClient,
+            isActive: false
+          })
+        )
+        await new Promise((r) => setTimeout(r, 25))
+      })
+
+      // Filter explicitly to Account 2
+      const acc2Btn = mountContainer.querySelector('[data-testid="review-account-filter-boss:boss_acc_2"]')
+      expect(acc2Btn).not.toBeNull()
+      await act(async () => {
+        acc2Btn!.click()
+        await Promise.resolve()
+      })
+
+      // Open Calibration Diff Drawer from top strip
+      await act(async () => {
+        mountContainer.querySelector('[data-testid="strip-open-diff-btn"]')!.click()
+        await Promise.resolve()
+      })
+
+      // Trigger Diff generation
+      const runBtn =
+        mountContainer.querySelector('[data-testid="run-calibration-diff-btn"]') ??
+        mountContainer
+          .querySelectorAll('button')
+          .find((b) => b.textContent.includes('立即生成修订建议与 Diff'))!
+      await act(async () => {
+        runBtn.click()
+        await new Promise((r) => setTimeout(r, 20))
+      })
+      expect(calibratedPayloads).toHaveLength(1)
+      expect(calibratedPayloads[0]!.jobKey).toBe('boss@boss_acc_2:BK2')
+      expect(calibratedPayloads[0]!.accountId).toBe('boss_acc_2')
+      expect(calibratedPayloads[0]!.feedbackItems.map((f) => f.uid)).toEqual(['Y'])
+
+      // Confirm & apply -> MUST write BK2, NEVER touch BK1!
+      const waitSave = saveDonePromise()
+      await act(async () => {
+        mountContainer.querySelector('[data-testid="confirm-apply-diff-btn"]')!.click()
+        await waitSave
+        await new Promise((r) => setTimeout(r, 30))
+      })
+    }
+
+    // Case A: Account 2 has live_platform option (hasPrompt=false)
+    await runScenario([liveAcc2Opt])
+    let storedItems = await jobPromptStore.list()
+    const afterAcc1A = storedItems.find((i) => i.jobKey === 'boss@boss_acc_1:BK1')!
+    const afterAcc2A = storedItems.find((i) => i.jobKey === 'boss@boss_acc_2:BK2')!
+    expect(afterAcc1A.version).toBe(1)
+    expect(afterAcc1A.prompt).toBe('原账号1')
+    expect(afterAcc2A.version).toBe(1)
+    expect(afterAcc2A.accountId).toBe('boss_acc_2')
+    expect(afterAcc2A.prompt).toBe('账号2独立新版画像')
+
+    // Case B: Delete Account 2 prompt and open with availableJobs = [] (no prompt AND no live option)
+    await jobPromptStore.remove('boss@boss_acc_2:BK2')
+    await runScenario([])
+    storedItems = await jobPromptStore.list()
+    const afterAcc1B = storedItems.find((i) => i.jobKey === 'boss@boss_acc_1:BK1')!
+    const afterAcc2B = storedItems.find((i) => i.jobKey === 'boss@boss_acc_2:BK2')!
+    expect(afterAcc1B.version).toBe(1)
+    expect(afterAcc1B.prompt).toBe('原账号1')
+    expect(afterAcc2B.accountId).toBe('boss_acc_2')
+    expect(afterAcc2B.prompt).toBe('账号2独立新版画像')
+  })
+
+  it('T16 (R3 P0-3 & P1-6: E333/E324-328): enforces atomic same-record attribution, treats undefined/null/empty/blank identically, and keeps writeRound/TalentPool/CaptureBatch/HTTP filter 100% consistent', async () => {
+    const ts = '2026-12-22T02:00:00.000Z'
+
+    // 16a. E333: Old batch member with null jobTitle + old note MUST NOT inherit newer round's jobTitle
+    const dirOld = await fs.mkdtemp(path.join(os.tmpdir(), 'item573-r3-p0-3-old-'))
+    tmpDirs.push(dirOld)
+    const cfgOld = new ConfigStore({ hrWorkspace: dirOld })
+    const poolOld = new TalentPoolStore({ configStore: cfgOld })
+    const batchOld = new CaptureBatchStore({ configStore: cfgOld, talentPoolStore: poolOld })
+    const coordOld = new ChannelSessionCoordinator({
+      liepinSessionPath: path.join(dirOld, 'lp.json'),
+      hrWorkspace: dirOld
+    })
+    const routerOld = createRecruitingHttpRouter({
+      configStore: cfgOld,
+      talentPoolStore: poolOld,
+      captureBatchStore: batchOld,
+      jobPromptStore: new JobPromptStore({ configStore: cfgOld }),
+      coordinator: coordOld,
+      zhiyuClient: new ZhiyuClient({
+        configStore: cfgOld,
+        secretStore: new SecretStore({ filePath: path.join(dirOld, 'secrets.json') }),
+        origin: 'https://zhiyu.example.com'
+      })
+    })
+
+    await batchOld.recordReviewBatch({
+      platform: 'boss',
+      roundId: 'old-job',
+      jobTitle: '系统工程师-互感器',
+      jobKey: 'boss@boss_acc_1:AK',
+      capturedAt: '2026-12-22T01:00:00.000Z',
+      candidates: [
+        makeCandidate({
+          uid: 'a1',
+          platform: 'boss',
+          accountId: null,
+          jobTitle: null,
+          jobKey: null,
+          humanVerdict: 'false_positive',
+          calibrationNote: '旧批次原始备注A'
+        })
+      ]
+    })
+    const newRoundB: ReviewRoundFile = {
+      schemaVersion: 1,
+      platform: 'boss',
+      roundId: 'new-job',
+      updatedAt: ts,
+      jobContext: { title: '客户经理', key: 'boss:BK1' },
+      candidates: [
+        makeCandidate({
+          uid: 'a1',
+          platform: 'boss',
+          accountId: null,
+          jobTitle: '客户经理',
+          jobKey: 'boss:BK1',
+          humanVerdict: 'unreviewed',
+          calibrationNote: ''
+        })
+      ]
+    }
+    await cfgOld.writeRound(newRoundB)
+    await poolOld.recordRoundEvaluations(newRoundB)
+
+    const listedOld = await batchOld.listCaptureBatches()
+    const oldMemberView = listedOld.batches.flatMap((b) => b.candidates).find((c) => c.uid === 'a1')!
+    expect(oldMemberView.jobTitle).toBeNull()
+    expect(oldMemberView.jobTitleSource).toBe('unattributed')
+    expect(oldMemberView.calibrationNote).toBe('旧批次原始备注A')
+
+    const httpFilteredOld = await routerOld.handleRequest({
+      method: 'GET',
+      path: '/api/recruiting/batches',
+      query: { jobTitle: '客户经理' }
+    })
+    expect(httpFilteredOld.status).toBe(200)
+    const filteredOldCands = (
+      httpFilteredOld.body as { data: { batches: CaptureBatchView[] } }
+    ).data.batches.flatMap((b) => b.candidates)
+    expect(filteredOldCands.map((c) => c.uid)).toEqual([])
+
+    // 16b. E324-325: recordReviewBatch treats undefined (omitted), null, '', '  ' identically as unattributed
+    const dirRaw = await fs.mkdtemp(path.join(os.tmpdir(), 'item573-r3-p0-3-raw-'))
+    tmpDirs.push(dirRaw)
+    const cfgRaw = new ConfigStore({ hrWorkspace: dirRaw })
+    const poolRaw = new TalentPoolStore({ configStore: cfgRaw })
+    const batchRaw = new CaptureBatchStore({ configStore: cfgRaw, talentPoolStore: poolRaw })
+    const routerRaw = createRecruitingHttpRouter({
+      configStore: cfgRaw,
+      talentPoolStore: poolRaw,
+      captureBatchStore: batchRaw,
+      jobPromptStore: new JobPromptStore({ configStore: cfgRaw }),
+      coordinator: new ChannelSessionCoordinator({
+        liepinSessionPath: path.join(dirRaw, 'lp.json'),
+        hrWorkspace: dirRaw
+      }),
+      zhiyuClient: new ZhiyuClient({
+        configStore: cfgRaw,
+        secretStore: new SecretStore({ filePath: path.join(dirRaw, 'secrets.json') }),
+        origin: 'https://zhiyu.example.com'
+      })
+    })
+    const mixedTitles: Array<string | null | undefined> = ['客户经理', null, undefined, '', '  ']
+    const mixedCands: ReviewCandidate[] = mixedTitles.map((t, i) => {
+      const base = makeCandidate({
+        uid: `d${i}`,
+        platform: 'boss',
+        accountId: 'boss_acc_1',
+        humanVerdict: 'false_positive',
+        calibrationNote: `手写d${i}`,
+        jobKey: i === 0 ? 'boss@boss_acc_1:BK1' : null,
+        jobTitle: t ?? null
+      })
+      if (i === 2) {
+        delete base.jobTitle
+      }
+      return base
+    })
+    await batchRaw.recordReviewBatch({
+      platform: 'boss',
+      accountId: 'boss_acc_1',
+      roundId: 'mixed',
+      jobTitle: '客户经理',
+      jobKey: 'boss@boss_acc_1:BK1',
+      capturedAt: ts,
+      candidates: mixedCands
+    })
+    const rawList = await batchRaw.listCaptureBatches()
+    const rawFlat = rawList.batches.flatMap((b) => b.candidates)
+    expect(rawFlat.find((c) => c.uid === 'd0')?.jobTitle).toBe('客户经理')
+    expect(rawFlat.find((c) => c.uid === 'd0')?.jobTitleSource).toBe('candidate')
+    for (const badUid of ['d1', 'd2', 'd3', 'd4']) {
+      const item = rawFlat.find((c) => c.uid === badUid)!
+      expect(item.jobTitle).toBeNull()
+      expect(item.jobTitleSource).toBe('unattributed')
+    }
+    expect(collectCalibrationFeedbackItems(rawFlat, '客户经理').map((x) => x.uid)).toEqual(['d0'])
+
+    const httpFilteredRaw = await routerRaw.handleRequest({
+      method: 'GET',
+      path: '/api/recruiting/batches',
+      query: { jobTitle: '客户经理' }
+    })
+    expect(httpFilteredRaw.status).toBe(200)
+    expect(
+      (httpFilteredRaw.body as { data: { batches: CaptureBatchView[] } }).data.batches
+        .flatMap((b) => b.candidates)
+        .map((c) => c.uid)
+    ).toEqual(['d0'])
+
+    // 16c. E327-328 (P1-6): ConfigStore.writeRound + GET /rounds/mixed + TalentPoolStore + CaptureBatchStore all agree on 1 valid (d0) + 4 unattributed (d1..d4)
+    const dirRound = await fs.mkdtemp(path.join(os.tmpdir(), 'item573-r3-p1-6-round-'))
+    tmpDirs.push(dirRound)
+    const cfgRound = new ConfigStore({ hrWorkspace: dirRound })
+    const poolRound = new TalentPoolStore({ configStore: cfgRound })
+    const batchRound = new CaptureBatchStore({ configStore: cfgRound, talentPoolStore: poolRound })
+    const routerRound = createRecruitingHttpRouter({
+      configStore: cfgRound,
+      talentPoolStore: poolRound,
+      captureBatchStore: batchRound,
+      jobPromptStore: new JobPromptStore({ configStore: cfgRound }),
+      coordinator: new ChannelSessionCoordinator({
+        liepinSessionPath: path.join(dirRound, 'lp.json'),
+        hrWorkspace: dirRound
+      }),
+      zhiyuClient: new ZhiyuClient({
+        configStore: cfgRound,
+        secretStore: new SecretStore({ filePath: path.join(dirRound, 'secrets.json') }),
+        origin: 'https://zhiyu.example.com'
+      })
+    })
+    await cfgRound.writeRound({
+      schemaVersion: 1,
+      platform: 'boss',
+      roundId: 'mixed',
+      updatedAt: ts,
+      jobContext: { title: '客户经理', key: 'boss@boss_acc_1:BK1' },
+      candidates: mixedCands
+    })
+    const roundRes = await routerRound.handleRequest({
+      method: 'GET',
+      path: '/api/recruiting/rounds/mixed'
+    })
+    expect(roundRes.status).toBe(200)
+    const roundCands = (roundRes.body as { data: ReviewRoundFile }).data.candidates
+    expect(roundCands.find((c) => c.uid === 'd0')?.jobTitle).toBe('客户经理')
+    expect(roundCands.find((c) => c.uid === 'd0')?.jobKey).toBe('boss@boss_acc_1:BK1')
+    for (const badUid of ['d1', 'd2', 'd3', 'd4']) {
+      expect((roundCands.find((c) => c.uid === badUid)?.jobTitle ?? '').trim()).toBe('')
+    }
+
+    const roundPool = (await poolRound.listTalentPool({ foregroundOnly: false })).items
+    expect(roundPool.find((p) => p.uid === 'd0')?.latestJobTitle).toBe('客户经理')
+    for (const badUid of ['d1', 'd2', 'd3', 'd4']) {
+      const p = roundPool.find((x) => x.uid === badUid)!
+      expect(p.latestJobTitle).toBeNull()
+      expect(p.latestJobTitleSource).toBe('unattributed')
+    }
+    const roundBatches = await batchRound.listCaptureBatches()
+    const roundFlat = roundBatches.batches.flatMap((b) => b.candidates)
+    expect(collectCalibrationFeedbackItems(roundFlat, '客户经理').map((x) => x.uid)).toEqual(['d0'])
+  })
+
+  it('T17 (R3 P0-4: E565/E567/E568/E570): real HTTP /job-prompts/calibrate returns 400 FEEDBACK_JOB_MISMATCH (0 LLM calls) on incomplete/contradictory scopes while allowing valid unified & raw-ID matches', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'item573-r3-p0-4-'))
+    tmpDirs.push(dir)
+    const configStore = new ConfigStore({ hrWorkspace: dir })
+    const jobPromptStore = new JobPromptStore({ configStore })
+    const coordinator = new ChannelSessionCoordinator({
+      liepinSessionPath: path.join(dir, 'lp.json'),
+      hrWorkspace: dir
+    })
+    let llmCalls = 0
+    const router = createRecruitingHttpRouter({
+      configStore,
+      jobPromptStore,
+      jobPromptGenerator: new JobPromptGenerator({
+        customCalibrator: async () => {
+          llmCalls += 1
+          return {
+            provider: 'mock',
+            model: 'offline',
+            rawText: JSON.stringify({ revisedPrompt: '新版画像', changeSummary: ['ok'] })
+          }
+        }
+      }),
+      coordinator,
+      zhiyuClient: new ZhiyuClient({
+        configStore,
+        secretStore: new SecretStore({ filePath: path.join(dir, 'secrets.json') }),
+        origin: 'https://zhiyu.example.com'
+      })
+    })
+
+    const postCalibrate = (body: Record<string, unknown>) =>
+      router.handleRequest({
+        method: 'POST',
+        path: '/api/recruiting/job-prompts/calibrate',
+        body
+      })
+
+    // E565: Legacy single-platform `boss:BK1` mixing unattributed accountId + explicit boss_acc_2 -> 400
+    const r565 = await postCalibrate({
+      jobKey: 'boss:BK1',
+      jobTitle: '客户经理',
+      platform: 'boss',
+      currentPrompt: '原稿',
+      feedbackItems: [
+        {
+          uid: 'u1',
+          jobTitle: '客户经理',
+          jobKey: 'boss:BK1',
+          platform: 'boss',
+          aiDecision: 'recommend',
+          humanVerdict: 'false_positive',
+          calibrationNote: '缺账号样本'
+        },
+        {
+          uid: 'u2',
+          jobTitle: '客户经理',
+          jobKey: 'boss:BK1',
+          platform: 'boss',
+          accountId: 'boss_acc_2',
+          aiDecision: 'recommend',
+          humanVerdict: 'false_positive',
+          calibrationNote: '账号2样本'
+        }
+      ]
+    })
+    expect(r565.status).toBe(400)
+    expect((r565.body as { error?: { code?: string } }).error?.code).toBe('FEEDBACK_JOB_MISMATCH')
+
+    // E567: Target synthetic unified key for 客户经理 paired with contradictory jobTitle 系统工程师-互感器 -> 400
+    const r567 = await postCalibrate({
+      jobKey: buildJobPromptKey('all', null, '客户经理'),
+      jobTitle: '系统工程师-互感器',
+      platform: 'all',
+      currentPrompt: '原稿',
+      feedbackItems: [
+        {
+          uid: 'u3',
+          jobTitle: '系统工程师-互感器',
+          platform: 'zhilian',
+          aiDecision: 'recommend',
+          humanVerdict: 'false_positive',
+          calibrationNote: '互感器样本'
+        }
+      ]
+    })
+    expect(r567.status).toBe(400)
+    expect((r567.body as { error?: { code?: string } }).error?.code).toBe('FEEDBACK_JOB_MISMATCH')
+
+    // E568: Sample claims 客户经理 but carries synthetic unified key for 系统工程师-互感器 -> 400
+    const r568 = await postCalibrate({
+      jobKey: buildJobPromptKey('all', null, '客户经理'),
+      jobTitle: '客户经理',
+      platform: 'all',
+      currentPrompt: '原稿',
+      feedbackItems: [
+        {
+          uid: 'u4',
+          jobTitle: '客户经理',
+          jobKey: buildJobPromptKey('all', null, '系统工程师-互感器'),
+          platform: 'boss',
+          aiDecision: 'recommend',
+          humanVerdict: 'false_positive',
+          calibrationNote: '矛盾合成键样本'
+        }
+      ]
+    })
+    expect(r568.status).toBe(400)
+    expect((r568.body as { error?: { code?: string } }).error?.code).toBe('FEEDBACK_JOB_MISMATCH')
+
+    // E570: Raw real platform jobId `BK1` paired with `platform: 'all'` and sample `boss:NOTBK1` -> 400
+    const r570 = await postCalibrate({
+      jobKey: 'BK1',
+      jobTitle: '客户经理',
+      platform: 'all',
+      currentPrompt: '原稿',
+      feedbackItems: [
+        {
+          uid: 'u5',
+          jobTitle: '客户经理',
+          jobKey: 'boss:NOTBK1',
+          platform: 'boss',
+          aiDecision: 'recommend',
+          humanVerdict: 'false_positive',
+          calibrationNote: '跨真实ID样本'
+        }
+      ]
+    })
+    expect(r570.status).toBe(400)
+    expect((r570.body as { error?: { code?: string } }).error?.code).toBe('FEEDBACK_JOB_MISMATCH')
+    expect(llmCalls).toBe(0)
+
+    // Positive control 1: Legitimate unified `all:title:...` mixing BOSS + Zhilian same-title samples -> 200
+    const rOkUnified = await postCalibrate({
+      jobKey: buildJobPromptKey('all', null, '客户经理'),
+      jobTitle: '客户经理',
+      platform: 'all',
+      currentPrompt: '原稿',
+      feedbackItems: [
+        {
+          uid: 'ok1',
+          jobTitle: '客户经理',
+          jobKey: 'boss@boss_acc_1:BK1',
+          platform: 'boss',
+          accountId: 'boss_acc_1',
+          aiDecision: 'recommend',
+          humanVerdict: 'false_positive',
+          calibrationNote: 'BOSS同岗'
+        },
+        {
+          uid: 'ok2',
+          jobTitle: '客户经理',
+          jobKey: 'zhilian:ZL1',
+          platform: 'zhilian',
+          accountId: 'default',
+          aiDecision: 'recommend',
+          humanVerdict: 'false_positive',
+          calibrationNote: '智联同岗'
+        }
+      ]
+    })
+    expect(rOkUnified.status).toBe(200)
+    expect(llmCalls).toBe(1)
+
+    // Positive control 2: Raw target ID `BK1` matching prefixed `boss@boss_acc_1:BK1` -> 200
+    const rOkRawId = await postCalibrate({
+      jobKey: 'BK1',
+      jobTitle: '客户经理',
+      platform: 'boss',
+      currentPrompt: '原稿',
+      feedbackItems: [
+        {
+          uid: 'ok3',
+          jobTitle: '客户经理',
+          jobKey: 'boss@boss_acc_1:BK1',
+          platform: 'boss',
+          accountId: 'boss_acc_1',
+          aiDecision: 'recommend',
+          humanVerdict: 'false_positive',
+          calibrationNote: '真实ID等价匹配'
+        }
+      ]
+    })
+    expect(rOkRawId.status).toBe(200)
+    expect(llmCalls).toBe(2)
+  })
+
+  it('T18 (R3 P1-1 & P1-2: E366-367/E401-403): aborts stale handoff receipt, disables manual title during save, and clears stale extraHint after manual rename post-work', async () => {
+    const recA = makePromptItem({
+      jobKey: 'zhilian:CC836842350J40905122310',
+      platform: 'zhilian',
+      jobId: 'CC836842350J40905122310',
+      jobTitle: '系统工程师-互感器',
+      prompt: '原稿A',
+      version: 1
+    })
+    const recB = makePromptItem({
+      jobKey: buildJobPromptKey('all', null, '客户经理'),
+      platform: 'all',
+      jobTitle: '客户经理',
+      prompt: '原稿B',
+      version: 4
+    })
+    const cands = [
+      makeCandidate({
+        uid: 'a1',
+        jobTitle: '系统工程师-互感器',
+        jobKey: recA.jobKey,
+        platform: 'zhilian',
+        accountId: 'default',
+        humanVerdict: 'false_positive',
+        calibrationNote: '误报A'
+      }),
+      makeCandidate({
+        uid: 'b1',
+        jobTitle: '客户经理',
+        jobKey: 'boss@boss_acc_1:BK1',
+        platform: 'boss',
+        accountId: 'boss_acc_1',
+        humanVerdict: 'false_positive',
+        calibrationNote: '误报B'
+      })
+    ]
+
+    let resolveSave!: (rec: JobPromptRecord) => void
+    const handoffCalls: string[] = []
+    const closeCalls: number[] = []
+    const calPayloads: JobPromptCalibrateRequest[] = []
+
+    const renderDrawer = async (open: boolean, initialJobTitle: string | null, initialTab: 'master' | 'diff') => {
+      await act(async () => {
+        if (!root) root = createRoot(mountContainer as unknown as Element)
+        root.render(
+          createElement(CalibrationDiffDrawer, {
+            open,
+            initialTab,
+            initialJobTitle,
+            isDemoMode: false,
+            items: [recA, recB],
+            availableJobs: [],
+            candidates: cands,
+            syncingLive: false,
+            liveSyncError: null,
+            onSyncLiveJobs: async () => undefined,
+            onCalibratePrompt: async (p) => {
+              calPayloads.push(p)
+              return {
+                jobKey: p.jobKey,
+                jobTitle: p.jobTitle,
+                revisedPrompt: `新版${p.jobTitle}`,
+                changeSummary: [`改${p.jobTitle}`],
+                usedFeedbackCount: p.feedbackItems.length,
+                provider: 'mock',
+                model: 'offline'
+              }
+            },
+            onSavePrompt: () =>
+              new Promise<JobPromptRecord>((resolve) => {
+                resolveSave = resolve
+              }),
+            onHandoffToBot: async (jobTitle) => {
+              handoffCalls.push(jobTitle)
+            },
+            onDeletePrompt: async () => undefined,
+            onClose: () => {
+              closeCalls.push(Date.now())
+            }
+          })
+        )
+      })
+    }
+
+    // P1-1a (E366-367, E403): Click handoff on A, close, reopen on B & generate Diff, then resolve A's stale save
+    await renderDrawer(true, '系统工程师-互感器', 'master')
+    await act(async () => {
+      mountContainer.querySelector('[data-testid="handoff-bot-btn"]')!.click()
+    })
+    await renderDrawer(false, null, 'diff')
+    await renderDrawer(true, '客户经理', 'diff')
+    await act(async () => {
+      mountContainer
+        .querySelectorAll('button')
+        .find((b) => b.textContent.includes('立即生成修订建议与 Diff'))!
+        .click()
+      await Promise.resolve()
+    })
+    expect(mountContainer.querySelector('[data-testid="calibration-diff-view"]')?.textContent).toContain('新版客户经理')
+
+    await act(async () => {
+      resolveSave({ ...recA, prompt: 'A定稿回执', version: 2, calibrationStatus: 'calibrated' })
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    // Stale A handoff MUST NOT trigger onHandoffToBot, MUST NOT call onClose, MUST keep B's Diff intact!
+    expect(handoffCalls).toEqual([])
+    expect(closeCalls).toEqual([])
+    expect(mountContainer.querySelector('[data-testid="calibration-diff-view"]')?.textContent).toContain('新版客户经理')
+
+    // P1-1b (E402) & P1-2 (E401): Manual title disabled during save + extraHint cleared on rename after Diff generation
+    await renderDrawer(false, null, 'master')
+    await renderDrawer(true, '系统工程师-互感器', 'master')
+    await act(async () => {
+      mountContainer.querySelector('[data-testid="add-manual-job-btn"]')!.click()
+    })
+    const titleInput = () =>
+      mountContainer
+        .querySelectorAll('input')
+        .find((i) => (i.getAttribute('placeholder') ?? '').includes('高级嵌入式软件工程师'))!
+    const hintInput = () =>
+      mountContainer
+        .querySelectorAll('input')
+        .find((i) => (i.getAttribute('placeholder') ?? '').includes('可选补充要求'))!
+
+    // Before generation, typing title preserves extraHint
+    await setControlledValue(titleInput(), '临时岗')
+    await setControlledValue(hintInput(), '甲专用补充')
+    await setControlledValue(titleInput(), '临时岗甲')
+    expect(hintInput().value).toBe('甲专用补充')
+
+    // Generate Diff on 临时岗甲 -> carries extraHint
+    calPayloads.length = 0
+    await act(async () => {
+      mountContainer.querySelector('[data-testid="calibration-tab-diff"]')!.click()
+    })
+    await act(async () => {
+      mountContainer
+        .querySelectorAll('button')
+        .find((b) => b.textContent.includes('立即生成修订建议与 Diff'))!
+        .click()
+      await Promise.resolve()
+    })
+    expect(calPayloads).toHaveLength(1)
+    expect(calPayloads[0]!.extraHint).toBe('甲专用补充')
+
+    // Rename 临时岗甲 -> 客户经理 after generation -> MUST clear stale extraHint!
+    await act(async () => {
+      mountContainer.querySelector('[data-testid="calibration-tab-master"]')!.click()
+    })
+    await setControlledValue(titleInput(), '客户经理')
+    expect(hintInput().value).toBe('')
+
+    // Save manual prompt in-flight -> manual title input MUST be disabled!
+    const promptTextarea = mountContainer.querySelector('textarea')!
+    await setControlledValue(promptTextarea, '临时手写画像')
+    await act(async () => {
+      mountContainer.querySelector('[data-testid="save-master-prompt-btn"]')!.click()
+    })
+    expect(titleInput().disabled).toBe(true)
+    await act(async () => {
+      resolveSave({ ...recB, prompt: '临时手写画像', version: 5 })
+      await Promise.resolve()
+    })
+  })
+
+  it('T19 (R3 P1-3 & P1-4: E336-337/E363/E248/E347): matches JobPromptStore SHA-256 keys byte-for-byte, updates colliding unified prompt v1->v2 without duplication, and rejects mismatched model response identity', async () => {
+    // P1-3a: Byte-identical SHA-256 key generation between pure-TS shared helper, JobPromptStore, and node:crypto
+    for (const title of ['客户经理', '系统工程师-互感器', 'Quantum Control FPGA Engineer (Senior)']) {
+      const expectedHash = createHash('sha256')
+        .update(title.trim().replace(/\s+/g, ' ').toLowerCase(), 'utf8')
+        .digest('hex')
+        .slice(0, 8)
+      const sharedKey = buildJobPromptKeyShared('all', null, title)
+      const storeKey = buildJobPromptKey('all', null, title)
+      expect(sharedKey).toBe(storeKey)
+      expect(sharedKey.endsWith(`-${expectedHash}`)).toBe(true)
+    }
+    expect(buildJobPromptKeyShared('all', null, '客户经理')).toBe('all:title:客户经理-c1c4d7fd')
+
+    // P1-3b: Real JobPromptStore collision updates v1 -> v2 (NO duplicate v1!)
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'item573-r3-p1-3-'))
+    tmpDirs.push(dir)
+    const configStore = new ConfigStore({ hrWorkspace: dir })
+    const jobPromptStore = new JobPromptStore({ configStore })
+    const existing = await jobPromptStore.upsert({
+      platform: 'all',
+      jobTitle: '客户经理',
+      prompt: '生成器已有统一画像'
+    })
+    expect(existing.jobKey).toBe('all:title:客户经理-c1c4d7fd')
+    expect(existing.version).toBe(1)
+
+    await act(async () => {
+      root = createRoot(mountContainer as unknown as Element)
+      root.render(
+        createElement(CalibrationDiffDrawer, {
+          open: true,
+          initialTab: 'master',
+          isDemoMode: false,
+          items: [existing],
+          availableJobs: [],
+          candidates: [],
+          syncingLive: false,
+          liveSyncError: null,
+          onSyncLiveJobs: async () => undefined,
+          onSavePrompt: async (jobKey, payload) =>
+            jobPromptStore.upsert({
+              jobKey,
+              platform: payload.platform,
+              jobId: payload.jobId ?? null,
+              jobTitle: payload.jobTitle,
+              prompt: payload.prompt,
+              platformKeywords: payload.platformKeywords
+            }),
+          onDeletePrompt: async () => undefined,
+          onClose: () => undefined
+        })
+      )
+    })
+    await act(async () => {
+      mountContainer.querySelector('[data-testid="add-manual-job-btn"]')!.click()
+    })
+    const titleInput = mountContainer
+      .querySelectorAll('input')
+      .find((i) => (i.getAttribute('placeholder') ?? '').includes('高级嵌入式软件工程师'))!
+    await setControlledValue(titleInput, '客户经理')
+    expect(mountContainer.querySelector('[data-testid="manual-overwrite-warning"]')?.textContent).toContain('v2')
+    await setControlledValue(mountContainer.querySelector('textarea')!, '手工新版本')
+    await act(async () => {
+      mountContainer.querySelector('[data-testid="save-master-prompt-btn"]')!.click()
+      await new Promise((r) => setTimeout(r, 40))
+    })
+    const allStored = await jobPromptStore.list()
+    expect(allStored).toHaveLength(1)
+    expect(allStored[0]!.jobKey).toBe('all:title:客户经理-c1c4d7fd')
+    expect(allStored[0]!.version).toBe(2)
+    expect(allStored[0]!.prompt).toBe('手工新版本')
+
+    // P1-4 (E248, E347): Injecting mismatched { jobKey: A, jobTitle: A } into B's calibrate response is rejected immediately
+    const saveSpy = vi.fn(async () => allStored[0]!)
+    await act(async () => {
+      root!.unmount()
+    })
+    root = null
+    await act(async () => {
+      root = createRoot(mountContainer as unknown as Element)
+      root.render(
+        createElement(CalibrationDiffDrawer, {
+          open: true,
+          initialTab: 'diff',
+          initialJobTitle: '客户经理',
+          isDemoMode: false,
+          items: [allStored[0]!],
+          availableJobs: [],
+          candidates: [
+            makeCandidate({
+              uid: 'b1',
+              jobTitle: '客户经理',
+              jobKey: 'boss@boss_acc_1:BK1',
+              platform: 'boss',
+              accountId: 'boss_acc_1',
+              humanVerdict: 'false_positive',
+              calibrationNote: 'B岗纠偏'
+            })
+          ],
+          syncingLive: false,
+          liveSyncError: null,
+          onSyncLiveJobs: async () => undefined,
+          onCalibratePrompt: async () => ({
+            jobKey: 'zhilian:CC836842350J40905122310',
+            jobTitle: '系统工程师-互感器',
+            revisedPrompt: '新版A',
+            changeSummary: ['改动A'],
+            usedFeedbackCount: 1,
+            provider: 'mock',
+            model: 'offline'
+          }),
+          onSavePrompt: saveSpy,
+          onDeletePrompt: async () => undefined,
+          onClose: () => undefined
+        })
+      )
+    })
+    await act(async () => {
+      mountContainer
+        .querySelectorAll('button')
+        .find((b) => b.textContent.includes('立即生成修订建议与 Diff'))!
+        .click()
+      await new Promise((r) => setTimeout(r, 20))
+    })
+    expect(mountContainer.querySelector('[data-testid="calibration-diff-view"]')).toBeNull()
+    expect(mountContainer.querySelector('[data-testid="confirm-apply-diff-btn"]')).toBeNull()
+    expect(mountContainer.textContent).toContain('模型返回的岗位标识与当前目标岗位不一致')
+    expect(saveSpy).toHaveBeenCalledTimes(0)
+  })
+
+  it('T20 (R3 P1-5: E338-339/E406/E678): never inherits hr_manual calibrationNoteSource across rounds and persists consistent accountId on recordReviewBatch members', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'item573-r3-p1-5-'))
+    tmpDirs.push(dir)
+    const configStore = new ConfigStore({ hrWorkspace: dir })
+    const talentPoolStore = new TalentPoolStore({ configStore })
+    const captureBatchStore = new CaptureBatchStore({ configStore, talentPoolStore })
+
+    // Round 1: explicit hr_manual
+    const r1: ReviewRoundFile = {
+      schemaVersion: 1,
+      platform: 'boss',
+      roundId: 'noteorigin1',
+      updatedAt: '2026-12-22T01:00:00.000Z',
+      jobContext: { title: '客户经理', key: 'boss@boss_acc_1:BK1' },
+      candidates: [
+        makeCandidate({
+          uid: 'only',
+          name: '合成only',
+          platform: 'boss',
+          accountId: 'boss_acc_1',
+          jobTitle: '客户经理',
+          jobKey: 'boss@boss_acc_1:BK1',
+          draftReason: 'AI1',
+          humanVerdict: 'false_positive',
+          calibrationNote: '明确手写',
+          calibrationNoteSource: 'hr_manual'
+        })
+      ]
+    }
+    await configStore.writeRound(r1)
+    await talentPoolStore.recordRoundEvaluations(r1)
+
+    // Round 2: same UID with calibrationNote === draftReason ('AI2') and NO calibrationNoteSource
+    const r2: ReviewRoundFile = {
+      schemaVersion: 1,
+      platform: 'boss',
+      roundId: 'noteorigin2',
+      updatedAt: '2026-12-22T02:00:00.000Z',
+      jobContext: { title: '客户经理', key: 'boss@boss_acc_1:BK1' },
+      candidates: [
+        makeCandidate({
+          uid: 'only',
+          name: '合成only',
+          platform: 'boss',
+          accountId: 'boss_acc_1',
+          jobTitle: '客户经理',
+          jobKey: 'boss@boss_acc_1:BK1',
+          draftReason: 'AI2',
+          humanVerdict: 'false_positive',
+          calibrationNote: 'AI2'
+        })
+      ]
+    }
+    await configStore.writeRound(r2)
+    await talentPoolStore.recordRoundEvaluations(r2)
+
+    const poolAfterR2 = (await talentPoolStore.listTalentPool({ foregroundOnly: false })).items
+    expect(poolAfterR2).toHaveLength(1)
+    expect(poolAfterR2[0]!.latestRoundId).toBe('noteorigin2')
+    expect(poolAfterR2[0]!.latestCalibrationNote).toBe('AI2')
+    expect(poolAfterR2[0]!.latestCalibrationNoteSource).toBeNull()
+
+    const batchesAfterR2 = await captureBatchStore.listCaptureBatches()
+    const flatR2 = batchesAfterR2.batches.flatMap((b) => b.candidates)
+    expect(flatR2[0]!.calibrationNoteSource ?? null).toBeNull()
+    const fbR2 = collectCalibrationFeedbackItems(flatR2, '客户经理')
+    expect(fbR2).toHaveLength(1)
+    expect(fbR2[0]!.noteOrigin).toBe('legacy_copied_ai')
+    expect(fbR2[0]!.calibrationNote).toBe('')
+    expect(fbR2[0]!.aiReason).toBe('AI2')
+
+    // recordReviewBatch persists accountId consistently on member -> NO split two rows!
+    const dirSplit = await fs.mkdtemp(path.join(os.tmpdir(), 'item573-r3-p1-5-split-'))
+    tmpDirs.push(dirSplit)
+    const cfgSplit = new ConfigStore({ hrWorkspace: dirSplit })
+    const poolSplit = new TalentPoolStore({ configStore: cfgSplit })
+    const batchSplit = new CaptureBatchStore({ configStore: cfgSplit, talentPoolStore: poolSplit })
+    const rSrc: ReviewRoundFile = {
+      schemaVersion: 1,
+      platform: 'boss',
+      roundId: 'source',
+      updatedAt: '2026-12-22T02:00:00.000Z',
+      jobContext: { title: '客户经理', key: 'boss@boss_acc_1:BK1' },
+      candidates: [
+        makeCandidate({
+          uid: 'Q',
+          platform: 'boss',
+          accountId: 'boss_acc_1',
+          jobTitle: '客户经理',
+          jobKey: 'boss@boss_acc_1:BK1',
+          humanVerdict: 'unreviewed',
+          calibrationNote: ''
+        })
+      ]
+    }
+    await cfgSplit.writeRound(rSrc)
+    await poolSplit.recordRoundEvaluations(rSrc)
+    await batchSplit.recordReviewBatch({
+      platform: 'boss',
+      accountId: 'boss_acc_1',
+      roundId: 'source',
+      jobTitle: '客户经理',
+      jobKey: 'boss@boss_acc_1:BK1',
+      candidates: rSrc.candidates
+    })
+    const splitBatches = await batchSplit.listCaptureBatches()
+    const qRows = splitBatches.batches.flatMap((b) => b.candidates).filter((c) => c.uid === 'Q')
+    expect(qRows).toHaveLength(1)
+    expect(qRows[0]!.accountId).toBe('boss_acc_1')
+  })
+
+  it('T21 (R3 P1-7: E308/E319/E360/E394-395): isolates Zhiyu accuracy overview strip per account and accurately counts >20 business rejects (25+1=26) and >500 merged sets (502+5-1=506)', async () => {
+    // 21a. E360: ReviewWorkbench accuracy strip hides Account 2 reject reasons when filtered to Account 1
+    const summaryWithScoped: JobZhiyuConversionSummary = {
+      jobTitle: '客户经理',
+      normJobTitle: '客户经理',
+      pushedCount: 2,
+      interviewCount: 0,
+      rejectCount: 2,
+      holdCount: 0,
+      pendingCount: 0,
+      interviewRate: 0,
+      topRejectReasons: [
+        { reason: '仅属账号1的业务评语', count: 1 },
+        { reason: '仅属账号2的业务评语', count: 1 }
+      ],
+      rejectFeedbackSamples: [
+        {
+          platform: 'boss',
+          accountId: 'boss_acc_1',
+          uid: 'X',
+          name: 'X先生',
+          jobTitle: '客户经理',
+          jobKey: 'boss@boss_acc_1:BK1',
+          aiDecision: 'recommend',
+          reviewerName: '业务1',
+          note: '仅属账号1的业务评语',
+          batchId: 'b1',
+          updatedAt: '2026-12-22T02:00:00.000Z'
+        },
+        {
+          platform: 'boss',
+          accountId: 'boss_acc_2',
+          uid: 'Y',
+          name: 'Y先生',
+          jobTitle: '客户经理',
+          jobKey: 'boss@boss_acc_2:BK2',
+          aiDecision: 'recommend',
+          reviewerName: '业务2',
+          note: '仅属账号2的业务评语',
+          batchId: 'b2',
+          updatedAt: '2026-12-22T02:00:00.000Z'
+        }
+      ],
+      scopedBreakdowns: [
+        {
+          platform: 'boss',
+          accountId: 'boss_acc_1',
+          pushedCount: 1,
+          interviewCount: 0,
+          rejectCount: 1,
+          holdCount: 0,
+          pendingCount: 0,
+          interviewRate: 0,
+          topRejectReasons: [{ reason: '仅属账号1的业务评语', count: 1 }]
+        },
+        {
+          platform: 'boss',
+          accountId: 'boss_acc_2',
+          pushedCount: 1,
+          interviewCount: 0,
+          rejectCount: 1,
+          holdCount: 0,
+          pendingCount: 0,
+          interviewRate: 0,
+          topRejectReasons: [{ reason: '仅属账号2的业务评语', count: 1 }]
+        }
+      ]
+    }
+    const candX = makeCandidate({
+      uid: 'X',
+      name: 'X先生',
+      platform: 'boss',
+      accountId: 'boss_acc_1',
+      jobTitle: '客户经理',
+      jobKey: 'boss@boss_acc_1:BK1',
+      humanVerdict: 'false_positive',
+      calibrationNote: 'HR1'
+    })
+    const candY = makeCandidate({
+      uid: 'Y',
+      name: 'Y先生',
+      platform: 'boss',
+      accountId: 'boss_acc_2',
+      jobTitle: '客户经理',
+      jobKey: 'boss@boss_acc_2:BK2',
+      humanVerdict: 'false_positive',
+      calibrationNote: 'HR2'
+    })
+    await act(async () => {
+      root = createRoot(mountContainer as unknown as Element)
+      root.render(
+        createElement(ReviewWorkbench, {
+          round: null,
+          batches: [
+            {
+              batchId: 'b-wb',
+              batchNumber: 1,
+              platform: 'boss',
+              jobTitle: '客户经理',
+              roundId: 'r-wb',
+              source: 'review_round',
+              createdAt: '2026-12-22T02:00:00.000Z',
+              updatedAt: '2026-12-22T02:00:00.000Z',
+              candidateCount: 2,
+              isLatest: true,
+              candidates: [candX, candY]
+            }
+          ],
+          isDemoMode: false,
+          loading: false,
+          selectedUids: new Set<string>(),
+          onToggleSelect: () => undefined,
+          onToggleSelectAllVisible: () => undefined,
+          onClearSelection: () => undefined,
+          inspectorOpen: false,
+          activeCandidateUid: null,
+          inspectorTab: 'ai',
+          highlightedCitation: null,
+          onOpenInspector: () => undefined,
+          onCloseInspector: () => undefined,
+          onChangeInspectorTab: () => undefined,
+          onHighlightCitation: () => undefined,
+          onUpdateCandidate: () => undefined,
+          onOpenPushPreview: () => undefined,
+          onOpenUnknownReconcile: () => undefined,
+          onOpenAttachmentPreview: () => undefined,
+          onOpenZhiyuBatch: () => undefined,
+          onStartQuickSourcing: () => undefined,
+          zhiyuJobSummaries: [summaryWithScoped],
+          jobPromptItems: [
+            makePromptItem({
+              jobKey: 'boss@boss_acc_1:BK1',
+              platform: 'boss',
+              accountId: 'boss_acc_1',
+              jobId: 'BK1',
+              jobTitle: '客户经理'
+            }),
+            makePromptItem({
+              jobKey: 'boss@boss_acc_2:BK2',
+              platform: 'boss',
+              accountId: 'boss_acc_2',
+              jobId: 'BK2',
+              jobTitle: '客户经理'
+            })
+          ]
+        })
+      )
+    })
+    await act(async () => {
+      mountContainer.querySelector('[data-testid="review-account-filter-boss:boss_acc_1"]')!.click()
+    })
+    const stripTextAcc1 = mountContainer.querySelector('[data-testid="zhiyu-accuracy-strip"]')?.textContent ?? ''
+    expect(stripTextAcc1).toContain('仅属账号1的业务评语')
+    expect(stripTextAcc1).not.toContain('仅属账号2的业务评语')
+
+    // 21b. E308/E319: Real ZhiyuFeedbackSyncService with 25 business rejects returns ALL 25 (uncapped)
+    const dir25 = await fs.mkdtemp(path.join(os.tmpdir(), 'item573-r3-p1-7-25-'))
+    tmpDirs.push(dir25)
+    const ts = '2026-12-22T02:00:00.000Z'
+    const many25: TalentPoolIndexEntry[] = Array.from({ length: 25 }, (_, i) => ({
+      uid: `D${i}`,
+      name: `业务拒${i}`,
+      platform: 'boss',
+      accountId: 'boss_acc_2',
+      latestJobKey: 'boss@boss_acc_2:BK2',
+      latestJobTitle: '客户经理',
+      latestAiDecision: 'recommend',
+      updatedAt: ts,
+      latestPushState: { status: 'succeeded', requestId: `r${i}`, batchId: 'BATCH-25', pushedAt: ts }
+    })) as TalentPoolIndexEntry[]
+    const svc25 = new ZhiyuFeedbackSyncService({
+      configStore: {
+        getWorkbenchDir: () => dir25,
+        listPushTransactions: async () => []
+      } as unknown as ConfigStore,
+      talentPoolStore: {
+        listTalentPool: async () => ({ items: many25, total: 25, hasMore: false })
+      } as unknown as TalentPoolStore,
+      zhiyuClient: {
+        getOrigin: () => 'http://127.0.0.1',
+        callReadOnlySkillTool: async (method: string) =>
+          method === 'screening_get_batch'
+            ? {
+                batch: { title: 'BATCH-25' },
+                candidates: many25.map((m) => ({
+                  uid: m.uid,
+                  name: m.name,
+                  reviews: [{ reviewerName: '业务官', status: 'reject', note: `驳回${m.uid}`, role: '客户经理', updatedAt: ts }]
+                }))
+              }
+            : { hasFeedback: true }
+      } as unknown as ZhiyuClient
+    })
+    await svc25.syncResults({ force: true })
+    const sum25 = await svc25.buildJobConversionSummaries({})
+    expect(sum25[0]!.rejectCount).toBe(25)
+    expect(sum25[0]!.rejectFeedbackSamples).toHaveLength(25)
+
+    // 25 business rejects + 1 distinct HR -> total 26, sliced to 20
+    const biz25Items: CalibrationFeedbackItem[] = sum25[0]!.rejectFeedbackSamples.map((s) => ({
+      uid: s.uid,
+      name: s.name,
+      jobTitle: s.jobTitle,
+      jobKey: s.jobKey,
+      platform: s.platform,
+      accountId: s.accountId,
+      aiDecision: s.aiDecision,
+      humanVerdict: 'false_positive',
+      calibrationNote: s.note,
+      source: 'zhiyu_business_reject',
+      reviewerName: s.reviewerName
+    }))
+    const html26 = renderToStaticMarkup(
+      createElement(CalibrationDiffDrawer, {
+        open: true,
+        initialTab: 'diff',
+        initialJobTitle: '客户经理',
+        initialJobKey: 'boss@boss_acc_2:BK2',
+        initialPlatformFilter: 'boss',
+        initialAccountId: 'boss_acc_2',
+        initialFeedbackOverride: biz25Items,
+        isDemoMode: false,
+        items: [
+          makePromptItem({
+            jobKey: 'boss@boss_acc_2:BK2',
+            platform: 'boss',
+            accountId: 'boss_acc_2',
+            jobId: 'BK2',
+            jobTitle: '客户经理'
+          })
+        ],
+        availableJobs: [],
+        candidates: [
+          makeCandidate({
+            uid: 'HR_ONLY_1',
+            name: '独立HR1',
+            platform: 'boss',
+            accountId: 'boss_acc_2',
+            jobTitle: '客户经理',
+            jobKey: 'boss@boss_acc_2:BK2',
+            humanVerdict: 'false_positive',
+            calibrationNote: 'HR独立理由'
+          })
+        ],
+        syncingLive: false,
+        liveSyncError: null,
+        onSyncLiveJobs: async () => undefined,
+        onSavePrompt: async () => makePromptItem({ jobTitle: '客户经理' }),
+        onDeletePrompt: async () => undefined,
+        onClose: () => undefined
+      })
+    )
+    expect(html26).toMatch(/共 <strong[^>]*>26<\/strong> 条.*本次送审前 <strong[^>]*>20<\/strong> 条/)
+
+    // 21c. E395: 502 HR + 5 business rejects (1 overlap) -> total 506 (NOT truncated to 504!), sliced to 20
+    const hr502: ReviewCandidate[] = Array.from({ length: 502 }, (_, i) =>
+      makeCandidate({
+        uid: `H${i}`,
+        name: `H${i}先生`,
+        platform: 'boss',
+        accountId: 'boss_acc_1',
+        jobTitle: '客户经理',
+        jobKey: 'boss@boss_acc_1:BK1',
+        humanVerdict: 'false_positive',
+        calibrationNote: `HR理由${i}`
+      })
+    )
+    const biz5: CalibrationFeedbackItem[] = [
+      {
+        uid: 'H0',
+        name: 'H0先生',
+        jobTitle: '客户经理',
+        jobKey: 'boss@boss_acc_1:BK1',
+        platform: 'boss',
+        accountId: 'boss_acc_1',
+        aiDecision: 'recommend',
+        humanVerdict: 'false_positive',
+        calibrationNote: '重叠业务驳回H0',
+        source: 'zhiyu_business_reject',
+        reviewerName: '业务官'
+      },
+      ...Array.from({ length: 4 }, (_, i) => ({
+        uid: `BIZ_EXTRA_${i}`,
+        name: `业务${i}`,
+        jobTitle: '客户经理',
+        jobKey: 'boss@boss_acc_1:BK1',
+        platform: 'boss' as const,
+        accountId: 'boss_acc_1',
+        aiDecision: 'recommend' as const,
+        humanVerdict: 'false_positive' as const,
+        calibrationNote: `业务驳回${i}`,
+        source: 'zhiyu_business_reject' as const,
+        reviewerName: '业务官'
+      }))
+    ]
+    const html506 = renderToStaticMarkup(
+      createElement(CalibrationDiffDrawer, {
+        open: true,
+        initialTab: 'diff',
+        initialJobTitle: '客户经理',
+        initialFeedbackOverride: biz5,
+        isDemoMode: false,
+        items: [makePromptItem({ jobTitle: '客户经理' })],
+        availableJobs: [],
+        candidates: hr502,
+        syncingLive: false,
+        liveSyncError: null,
+        onSyncLiveJobs: async () => undefined,
+        onSavePrompt: async () => makePromptItem({ jobTitle: '客户经理' }),
+        onDeletePrompt: async () => undefined,
+        onClose: () => undefined
+      })
+    )
+    expect(html506).toMatch(
+      /共 <strong[^>]*>506<\/strong> 条（共 <strong[^>]*>506<\/strong> 条分歧：知遇不合适 <strong[^>]*>5<\/strong> · 误报 <strong[^>]*>501<\/strong>.*本次送审前 <strong[^>]*>20<\/strong> 条/
+    )
+  })
+
+  it('T22 (R3 P1-8: E287/E373/E396-400/E408): aligns legacy multi-account ambiguity between metrics & feedback, prefers calibrated in parent dedupe, and rejects missing accountId & conflicting jobKey account on frontend', () => {
+    // E397: Legacy zhilian with 1 calibrated primary + 1 unreviewed secondary -> BOTH metrics & feedback agree (1)
+    const legacyUnreviewedSec: ReviewCandidate[] = [
+      makeCandidate({
+        uid: 'A1',
+        platform: 'zhilian',
+        accountId: 'default',
+        jobTitle: '系统工程师-互感器',
+        jobKey: 'zhilian:CC-HGQ',
+        humanVerdict: 'false_positive',
+        calibrationNote: '主号纠偏'
+      }),
+      makeCandidate({
+        uid: 'A2',
+        platform: 'zhilian',
+        accountId: 'zl_acc_2',
+        jobTitle: '系统工程师-互感器',
+        jobKey: 'zhilian:CC-HGQ',
+        humanVerdict: 'unreviewed',
+        calibrationNote: ''
+      })
+    ]
+    const scopeOptLegacy = {
+      platform: 'zhilian' as const,
+      accountId: null,
+      jobKey: 'zhilian:CC-HGQ',
+      disallowMultiAccountMerge: true
+    }
+    const m397 = computeCalibrationMetrics(
+      filterCandidatesForCalibrationScope(legacyUnreviewedSec, '系统工程师-互感器', scopeOptLegacy)
+    )
+    const fb397 = collectCalibrationFeedbackSummary(legacyUnreviewedSec, '系统工程师-互感器', scopeOptLegacy)
+    expect(m397.calibratedCount).toBe(1)
+    expect(fb397.totalCount).toBe(1)
+    expect(fb397.ambiguousMultiAccountBlocked).toBeUndefined()
+
+    // E398: Both accounts calibrated -> BOTH metrics (0) & feedback (0 + ambiguousMultiAccountBlocked) block!
+    const legacyTwoCalibrated: ReviewCandidate[] = [
+      legacyUnreviewedSec[0]!,
+      { ...legacyUnreviewedSec[1]!, humanVerdict: 'false_positive', calibrationNote: '副号纠偏' }
+    ]
+    const m398 = computeCalibrationMetrics(
+      filterCandidatesForCalibrationScope(legacyTwoCalibrated, '系统工程师-互感器', scopeOptLegacy)
+    )
+    const fb398 = collectCalibrationFeedbackSummary(legacyTwoCalibrated, '系统工程师-互感器', scopeOptLegacy)
+    expect(m398.calibratedCount).toBe(0)
+    expect(fb398.totalCount).toBe(0)
+    expect(fb398.ambiguousMultiAccountBlocked).toBe(true)
+
+    // E408: Legacy `boss:BK1` mixing missing accountId + explicit boss_acc_2 -> BOTH metrics (0) & feedback (0 + blocked)
+    const legacyMixed = [
+      makeCandidate({
+        uid: 'M1',
+        platform: 'boss',
+        accountId: undefined,
+        jobTitle: '客户经理',
+        jobKey: 'boss:BK1',
+        humanVerdict: 'false_positive',
+        calibrationNote: '缺账号'
+      }),
+      makeCandidate({
+        uid: 'M2',
+        platform: 'boss',
+        accountId: 'boss_acc_2',
+        jobTitle: '客户经理',
+        jobKey: 'boss:BK1',
+        humanVerdict: 'false_positive',
+        calibrationNote: '账号2'
+      })
+    ]
+    const scopeBossLegacy = {
+      platform: 'boss' as const,
+      accountId: null,
+      jobKey: 'boss:BK1',
+      disallowMultiAccountMerge: true
+    }
+    expect(
+      computeCalibrationMetrics(filterCandidatesForCalibrationScope(legacyMixed, '客户经理', scopeBossLegacy))
+        .calibratedCount
+    ).toBe(0)
+    const fb408 = collectCalibrationFeedbackSummary(legacyMixed, '客户经理', scopeBossLegacy)
+    expect(fb408.totalCount).toBe(0)
+    expect(fb408.ambiguousMultiAccountBlocked).toBe(true)
+
+    // E400: Parent `dedupeCandidatesByUid` prefers calibrated entry over earlier unreviewed entry
+    const parentDeduped = dedupeCandidatesByUid([
+      makeCandidate({
+        uid: 'dup-parent',
+        platform: 'boss',
+        accountId: 'boss_acc_1',
+        jobTitle: '客户经理',
+        jobKey: 'boss@boss_acc_1:BK1',
+        humanVerdict: 'unreviewed',
+        calibrationNote: ''
+      }),
+      makeCandidate({
+        uid: 'dup-parent',
+        platform: 'boss',
+        accountId: 'boss_acc_1',
+        jobTitle: '客户经理',
+        jobKey: 'boss@boss_acc_1:BK1',
+        humanVerdict: 'false_positive',
+        calibrationNote: '后出现的已校准',
+        calibrationNoteSource: 'hr_manual'
+      })
+    ])
+    expect(parentDeduped).toHaveLength(1)
+    expect(parentDeduped[0]!.humanVerdict).toBe('false_positive')
+    expect(parentDeduped[0]!.calibrationNote).toBe('后出现的已校准')
+
+    // E399: Missing accountId is NOT silently treated as 'default' for scoped `boss@default:BK1`
+    const missingAccCand = makeCandidate({
+      uid: 'without',
+      platform: 'boss',
+      accountId: undefined,
+      jobTitle: '客户经理',
+      jobKey: 'boss:BK1',
+      humanVerdict: 'false_positive',
+      calibrationNote: '无账号'
+    })
+    const scopeDefault = { platform: 'boss' as const, accountId: 'default', jobKey: 'boss@default:BK1' }
+    expect(filterCandidatesForCalibrationScope([missingAccCand], '客户经理', scopeDefault)).toEqual([])
+    expect(collectCalibrationFeedbackSummary([missingAccCand], '客户经理', scopeDefault).totalCount).toBe(0)
+
+    // E396/E373/E684: Sample with conflicting account inside jobKey (`boss@boss_acc_2:BK1`) excluded on frontend
+    const conflictedKeyCand = makeCandidate({
+      uid: 'bad',
+      platform: 'boss',
+      accountId: 'boss_acc_1',
+      jobTitle: '客户经理',
+      jobKey: 'boss@boss_acc_2:BK1',
+      humanVerdict: 'false_positive',
+      calibrationNote: '账号与键冲突'
+    })
+    const scopeAcc1 = { platform: 'boss' as const, accountId: 'boss_acc_1', jobKey: 'boss@boss_acc_1:BK1' }
+    expect(filterCandidatesForCalibrationScope([conflictedKeyCand], '客户经理', scopeAcc1)).toEqual([])
+    expect(collectCalibrationFeedbackSummary([conflictedKeyCand], '客户经理', scopeAcc1).totalCount).toBe(0)
   })
 })

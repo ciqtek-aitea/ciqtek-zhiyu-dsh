@@ -487,6 +487,7 @@ interface CanonicalCandidateData {
   latestRoundId: string | null
   latestJobKey: string | null
   latestJobTitle: string | null
+  latestJobTitleSource?: 'candidate' | 'batch_inferred' | 'unattributed' | null
   latestDecision: CandidateDecision | null
   latestScore: number | null
   latestSummary: string | null
@@ -1473,7 +1474,21 @@ export class CaptureBatchStore {
    * chunked `save_review` continuations within window so interjections never fragment one task into many batches.
    */
   async recordReviewBatch(input: RecordReviewBatchInput): Promise<CaptureBatchRecord> {
-    const resolvedCtx = this.resolveEffectiveTurn(input.sessionId, input.turnId, input.platform)
+    const storeCtx = this.executionContextStorage.getStore()
+    const explicitBatchAccountId =
+      normalizeOptionalString(input.accountId) ??
+      normalizeOptionalString(storeCtx?.accountId) ??
+      null
+    const explicitBatchAccountLabel =
+      normalizeOptionalString(input.accountLabel) ??
+      normalizeOptionalString(storeCtx?.accountLabel) ??
+      null
+    const resolvedCtx = this.resolveEffectiveTurn(
+      input.sessionId,
+      input.turnId,
+      input.platform,
+      explicitBatchAccountId
+    )
     return this.runSerialized(async () => {
       const index = await this.readIndex()
       const capturedAt = normalizeOptionalString(input.capturedAt) ?? new Date().toISOString()
@@ -1486,10 +1501,26 @@ export class CaptureBatchStore {
       const incomingUidSet = new Set(input.candidates.map((c) => c.uid.trim()))
       const activeLive =
         turnId || isTaskTicketSession(sessionId)
-          ? this.liveBatches.get(
+          ? (this.liveBatches.get(
+              this.toLiveKey(
+                sessionId ?? '__default__',
+                turnId ?? 'ticket',
+                platform,
+                explicitBatchAccountId
+              )
+            ) ??
+            this.liveBatches.get(
               this.toLiveKey(sessionId ?? '__default__', turnId ?? 'ticket', platform)
-            )
+            ))
           : undefined
+      const batchAccountId =
+        explicitBatchAccountId ?? normalizeOptionalString(activeLive?.accountId) ?? null
+      const batchAccountLabel =
+        explicitBatchAccountLabel ?? normalizeOptionalString(activeLive?.accountLabel) ?? null
+      const matchesBatchAccount = (bAcc?: string | null): boolean => {
+        if (!batchAccountId) return true
+        return (normalizeOptionalString(bAcc) ?? 'default') === batchAccountId
+      }
 
       let targetBatch: CaptureBatchRecord | undefined
 
@@ -1499,6 +1530,7 @@ export class CaptureBatchStore {
           .filter(
             (b) =>
               b.platform === platform &&
+              matchesBatchAccount(b.accountId) &&
               b.sessionId === sessionId &&
               (!b.roundId || b.roundId === roundId)
           )
@@ -1511,6 +1543,7 @@ export class CaptureBatchStore {
         targetBatch = index.batches.find(
           (b) =>
             b.platform === platform &&
+            matchesBatchAccount(b.accountId) &&
             b.turnId === turnId &&
             (b.sessionId ?? '__default__') === (sessionId ?? '__default__')
         )
@@ -1522,6 +1555,7 @@ export class CaptureBatchStore {
         const recentUnassignedOverlap = index.batches
           .filter((b) => {
             if (b.platform !== platform || b.source !== 'ai_turn') return false
+            if (!matchesBatchAccount(b.accountId)) return false
             if (b.roundId !== null) return false
             const batchUpdatedMs = parseTimestampMs(b.updatedAt) || parseTimestampMs(b.createdAt)
             if (Math.abs(capturedMs - batchUpdatedMs) > this.windowMs) return false
@@ -1538,6 +1572,7 @@ export class CaptureBatchStore {
         const recentSameRoundChunk = index.batches
           .filter((b) => {
             if (b.platform !== platform || b.roundId !== roundId) return false
+            if (!matchesBatchAccount(b.accountId)) return false
             const batchUpdatedMs = parseTimestampMs(b.updatedAt) || parseTimestampMs(b.createdAt)
             if (Math.abs(capturedMs - batchUpdatedMs) > this.windowMs) return false
             const hasAlreadyScoredOverlap = b.members.some(
@@ -1553,6 +1588,8 @@ export class CaptureBatchStore {
         targetBatch = {
           batchId: allocateUniqueBatchId(index, platform, capturedAt, activeLive?.batchId),
           platform,
+          ...(batchAccountId ? { accountId: batchAccountId } : {}),
+          ...(batchAccountLabel ? { accountLabel: batchAccountLabel } : {}),
           jobKey: jobKey ?? activeLive?.jobKey ?? null,
           jobTitle: jobTitle ?? activeLive?.jobTitle ?? null,
           roundId,
@@ -1565,6 +1602,8 @@ export class CaptureBatchStore {
         }
         index.batches.push(targetBatch)
       } else {
+        if (batchAccountId && !targetBatch.accountId) targetBatch.accountId = batchAccountId
+        if (batchAccountLabel && !targetBatch.accountLabel) targetBatch.accountLabel = batchAccountLabel
         if (jobKey) targetBatch.jobKey = jobKey
         if (jobTitle) targetBatch.jobTitle = jobTitle
         if (roundId) targetBatch.roundId = roundId
@@ -1590,28 +1629,29 @@ export class CaptureBatchStore {
       for (const cand of input.candidates) {
         const uid = cand.uid.trim()
         const candRoundId = normalizeOptionalString(cand.roundId) ?? roundId
-        const hasOwnJobTitleField = Object.prototype.hasOwnProperty.call(cand, 'jobTitle')
-        const hasOwnJobKeyField = Object.prototype.hasOwnProperty.call(cand, 'jobKey')
-        const candJobTitle =
-          cand.jobTitleSource === 'batch_inferred'
-            ? null
-            : hasOwnJobTitleField
-              ? normalizeOptionalString(cand.jobTitle)
-              : jobTitle
+        // Item #573 P0-3: Treat undefined (omitted), null, empty, and whitespace-only jobTitle identically
+        // as unattributed (NEVER backfill batch display jobTitle onto individual members!).
+        const isUntrustedSource =
+          cand.jobTitleSource === 'batch_inferred' || cand.jobTitleSource === 'unattributed'
+        const candJobTitle = isUntrustedSource ? null : normalizeOptionalString(cand.jobTitle)
         const candJobKey =
-          cand.jobTitleSource === 'batch_inferred'
-            ? null
-            : hasOwnJobKeyField
-              ? normalizeOptionalString(cand.jobKey)
-              : candJobTitle
-                ? jobKey
-                : null
+          isUntrustedSource || !candJobTitle ? null : normalizeOptionalString(cand.jobKey)
         const verifiedAtt =
           cand.attachment.kind === 'original_attachment' && cand.attachment.verified === true
         const hasResume = Boolean(cand.hasArchivedOriginalResume)
 
         const existingIdx = targetBatch.members.findIndex((m) => m.uid === uid)
         const existingMember = existingIdx >= 0 ? targetBatch.members[existingIdx]! : undefined
+        const candAccountId =
+          normalizeOptionalString(cand.accountId) ??
+          normalizeOptionalString(existingMember?.accountId) ??
+          normalizeOptionalString(targetBatch.accountId) ??
+          batchAccountId
+        const candAccountLabel =
+          normalizeOptionalString(cand.accountLabel) ??
+          normalizeOptionalString(existingMember?.accountLabel) ??
+          normalizeOptionalString(targetBatch.accountLabel) ??
+          batchAccountLabel
         const resolvedChannel =
           normalizeSourcingChannel(cand.sourcingChannel) ??
           normalizeSourcingChannel(existingMember?.sourcingChannel) ??
@@ -1632,6 +1672,8 @@ export class CaptureBatchStore {
         const nextMember: CaptureBatchMember = {
           uid,
           capturedAt: existingMember ? existingMember.capturedAt : capturedAt,
+          ...(candAccountId ? { accountId: candAccountId } : {}),
+          ...(candAccountLabel ? { accountLabel: candAccountLabel } : {}),
           roundId: candRoundId,
           jobKey: candJobKey,
           jobTitle: candJobTitle,
@@ -1763,7 +1805,7 @@ export class CaptureBatchStore {
       }
       if (input.calibrationNote !== undefined) {
         member.calibrationNote = input.calibrationNote
-        if (!input.calibrationNote.trim() && input.calibrationNoteSource === undefined) {
+        if (input.calibrationNoteSource === undefined) {
           member.calibrationNoteSource = null
         }
       }
@@ -1909,8 +1951,19 @@ export class CaptureBatchStore {
         pushState: entryPushState,
         evaluationCount: entry.evaluationCount,
         latestRoundId: entry.latestRoundId ?? null,
-        latestJobKey: entry.latestJobKey ?? null,
-        latestJobTitle: entry.latestJobTitle ?? null,
+        latestJobKey:
+          entry.latestJobTitleSource === 'unattributed' ||
+          entry.latestJobTitleSource === 'batch_inferred'
+            ? null
+            : (entry.latestJobKey ?? null),
+        latestJobTitle:
+          entry.latestJobTitleSource === 'unattributed' ||
+          entry.latestJobTitleSource === 'batch_inferred'
+            ? null
+            : (entry.latestJobTitle ?? null),
+        ...(entry.latestJobTitleSource !== undefined
+          ? { latestJobTitleSource: entry.latestJobTitleSource }
+          : {}),
         latestDecision: entry.latestDecision ?? null,
         latestScore: entry.latestScore ?? null,
         latestSummary: entry.latestSummary ?? null,
@@ -1950,11 +2003,50 @@ export class CaptureBatchStore {
         title: round.jobContext.title,
         key: round.jobContext.key
       })
+      const roundHasExplicitCandJob = round.candidates.some(
+        (c) =>
+          Object.prototype.hasOwnProperty.call(c, 'jobTitle') ||
+          Object.prototype.hasOwnProperty.call(c, 'jobKey') ||
+          Object.prototype.hasOwnProperty.call(c, 'jobTitleSource')
+      )
       for (const cand of round.candidates) {
         const platform = cand.platform ?? round.platform
         const candAccountId = normalizeOptionalString(cand.accountId) ?? null
         const key = resolveCanonicalKey(platform, cand.uid, candAccountId)
         const existing = canonicalMap.get(key)
+        const hasOwnJobTitle = Object.prototype.hasOwnProperty.call(cand, 'jobTitle')
+        const hasOwnJobKey = Object.prototype.hasOwnProperty.call(cand, 'jobKey')
+        const isExplicitUntrusted =
+          cand.jobTitleSource === 'batch_inferred' || cand.jobTitleSource === 'unattributed'
+        const cleanCandTitle = isExplicitUntrusted ? null : normalizeOptionalString(cand.jobTitle)
+        const cleanCandKey =
+          isExplicitUntrusted || !cleanCandTitle ? null : normalizeOptionalString(cand.jobKey)
+        let resolvedRoundCandJobTitle: string | null
+        let resolvedRoundCandJobKey: string | null
+        let resolvedRoundCandJobSource: 'candidate' | 'unattributed'
+        if (cleanCandTitle) {
+          resolvedRoundCandJobTitle = cleanCandTitle
+          resolvedRoundCandJobKey =
+            cleanCandKey ??
+            (hasOwnJobKey && cand.jobKey === null ? null : normalizeOptionalString(round.jobContext.key))
+          resolvedRoundCandJobSource = 'candidate'
+        } else if (
+          isExplicitUntrusted ||
+          hasOwnJobTitle ||
+          (hasOwnJobKey && cand.jobKey === null) ||
+          roundHasExplicitCandJob
+        ) {
+          resolvedRoundCandJobTitle = null
+          resolvedRoundCandJobKey = null
+          resolvedRoundCandJobSource = 'unattributed'
+        } else {
+          resolvedRoundCandJobTitle = normalizeOptionalString(round.jobContext.title)
+          resolvedRoundCandJobKey = resolvedRoundCandJobTitle
+            ? normalizeOptionalString(round.jobContext.key)
+            : null
+          resolvedRoundCandJobSource = resolvedRoundCandJobTitle ? 'candidate' : 'unattributed'
+        }
+
         if (existing) {
           existing.pushState = mergeCanonicalPushState(existing.pushState, cand.pushState)
           existing.attachment = mergeCanonicalAttachment(existing.attachment, cand.attachment)
@@ -1977,20 +2069,31 @@ export class CaptureBatchStore {
             existing.originalResumeCharCount ?? cand.originalResumeCharCount ?? null
           existing.originalResumeArchivedAt =
             existing.originalResumeArchivedAt ?? cand.originalResumeArchivedAt ?? null
+          const isSameRound = existing.latestRoundId === round.roundId
           if (!existing.latestRoundId) {
             existing.latestRoundId = round.roundId
-            existing.latestJobKey = round.jobContext.key
-            existing.latestJobTitle = round.jobContext.title
+            existing.latestJobKey = resolvedRoundCandJobKey
+            existing.latestJobTitle = resolvedRoundCandJobTitle
+            existing.latestJobTitleSource = resolvedRoundCandJobSource
             existing.latestDecision = cand.decision
             existing.latestScore = cand.score
             existing.latestSummary = cand.summary
             existing.latestEvidence = cand.evidence.map((e) => ({ ...e }))
             existing.latestGaps = [...cand.gaps]
             existing.latestDraftReason = cand.draftReason
+            existing.latestAiDecision = cand.aiDecision ?? null
+            existing.latestHumanVerdict = cand.humanVerdict ?? null
+            existing.latestCalibrationNote = cand.calibrationNote ?? null
+            existing.latestCalibrationNoteSource =
+              cand.calibrationNote !== undefined ? (cand.calibrationNoteSource ?? null) : null
+          } else if (isSameRound) {
+            if (cand.aiDecision) existing.latestAiDecision = cand.aiDecision
+            if (cand.humanVerdict) existing.latestHumanVerdict = cand.humanVerdict
+            if (cand.calibrationNote !== undefined) {
+              existing.latestCalibrationNote = cand.calibrationNote
+              existing.latestCalibrationNoteSource = cand.calibrationNoteSource ?? null
+            }
           }
-          if (cand.aiDecision) existing.latestAiDecision = cand.aiDecision
-          if (cand.humanVerdict) existing.latestHumanVerdict = cand.humanVerdict
-          if (cand.calibrationNote !== undefined) existing.latestCalibrationNote = cand.calibrationNote
           if (cand.communicationConfirmations?.length) {
             const merged = mergeCommunicationConfirmations(
               existing.communicationConfirmations,
@@ -2034,8 +2137,9 @@ export class CaptureBatchStore {
             pushState: { ...cand.pushState },
             evaluationCount: cand.evaluationCount ?? 1,
             latestRoundId: cand.roundId ?? round.roundId,
-            latestJobKey: cand.jobKey ?? round.jobContext.key,
-            latestJobTitle: cand.jobTitle ?? round.jobContext.title,
+            latestJobKey: resolvedRoundCandJobKey,
+            latestJobTitle: resolvedRoundCandJobTitle,
+            latestJobTitleSource: resolvedRoundCandJobSource,
             latestDecision: cand.decision,
             latestScore: cand.score,
             latestSummary: cand.summary,
@@ -2045,6 +2149,8 @@ export class CaptureBatchStore {
             latestAiDecision: cand.aiDecision ?? null,
             latestHumanVerdict: cand.humanVerdict ?? null,
             latestCalibrationNote: cand.calibrationNote ?? null,
+            latestCalibrationNoteSource:
+              cand.calibrationNote !== undefined ? (cand.calibrationNoteSource ?? null) : null,
             ...(cand.communicationConfirmations?.length
               ? {
                   communicationConfirmations: mergeCommunicationConfirmations(
@@ -2363,6 +2469,9 @@ export class CaptureBatchStore {
         sourcingChannel: SourcingChannel | null
         humanVerdict: HumanCalibrationVerdict | undefined
         calibrationNote: string | null | undefined
+        calibrationNoteSource: CalibrationNoteSource | null | undefined
+        calibrationRoundId: string | null
+        calibrationJobTitle: string | null
         communicationConfirmations?: CommunicationConfirmation[]
         handoffProfile?: CandidateHandoffProfile
       }
@@ -2446,6 +2555,10 @@ export class CaptureBatchStore {
             sourcingChannel: memberChannel,
             humanVerdict: memberVerdict,
             calibrationNote: member.calibrationNote,
+            calibrationNoteSource:
+              member.calibrationNote !== undefined ? (member.calibrationNoteSource ?? null) : undefined,
+            calibrationRoundId: normalizeOptionalString(member.roundId) ?? normalizeOptionalString(batch.roundId),
+            calibrationJobTitle: normalizeOptionalString(member.jobTitle),
             ...(member.communicationConfirmations?.length
               ? {
                   communicationConfirmations: member.communicationConfirmations.map((c) => ({
@@ -2465,8 +2578,16 @@ export class CaptureBatchStore {
           if (memberChannel) {
             prevProv.sourcingChannel = mergeSourcingChannel(prevProv.sourcingChannel, memberChannel, false)
           }
-          if (memberVerdict) prevProv.humanVerdict = memberVerdict
-          if (member.calibrationNote !== undefined) prevProv.calibrationNote = member.calibrationNote
+          if (memberVerdict || member.calibrationNote !== undefined) {
+            prevProv.humanVerdict = memberVerdict ?? prevProv.humanVerdict
+            if (member.calibrationNote !== undefined) {
+              prevProv.calibrationNote = member.calibrationNote
+              prevProv.calibrationNoteSource = member.calibrationNoteSource ?? null
+            }
+            prevProv.calibrationRoundId =
+              normalizeOptionalString(member.roundId) ?? normalizeOptionalString(batch.roundId)
+            prevProv.calibrationJobTitle = normalizeOptionalString(member.jobTitle)
+          }
           if (member.communicationConfirmations?.length) {
             prevProv.communicationConfirmations = mergeCommunicationConfirmations(
               prevProv.communicationConfirmations,
@@ -2542,8 +2663,13 @@ export class CaptureBatchStore {
           : { status: 'not_pushed', requestId: null, batchId: null }
 
         const memberUnscored = member.score === null && member.evidence.length === 0
+        const memberHasOwnCalibration = Boolean(
+          (member.humanVerdict && member.humanVerdict !== 'unreviewed') ||
+            member.calibrationNote !== undefined
+        )
         const inheritCanonicalReview =
           memberUnscored &&
+          !memberHasOwnCalibration &&
           Boolean(
             canonical &&
               (canonical.latestScore !== null || canonical.latestEvidence.length > 0)
@@ -2556,15 +2682,87 @@ export class CaptureBatchStore {
               ? '已归档在线简历（待 AI 评分）'
               : '已归档留痕候选人'
 
-        const resolvedAiDecision = member.aiDecision ?? canonical?.latestAiDecision ?? undefined
-        const resolvedHumanVerdict =
-          (member.humanVerdict && member.humanVerdict !== 'unreviewed'
-            ? member.humanVerdict
-            : undefined) ??
-          prov?.humanVerdict ??
-          canonical?.latestHumanVerdict ??
-          member.humanVerdict ??
-          undefined
+        // Item #573 P0-3 & P1-5: ATOMIC SAME-RECORD ATTRIBUTION!
+        // Never stitch canonical's newer-round jobTitle/jobKey/calibrationNoteSource onto an older/separate member's
+        // calibrationNote, and never inherit provenance calibration across different rounds or jobs.
+        const memberJobTitle = normalizeOptionalString(member.jobTitle)
+        const memberJobKey = memberJobTitle ? normalizeOptionalString(member.jobKey) : null
+        const memberRoundId =
+          normalizeOptionalString(member.roundId) ?? normalizeOptionalString(batch.roundId)
+        const canonicalHasTrustedJob = Boolean(
+          canonical &&
+            canonical.latestJobTitleSource !== 'unattributed' &&
+            canonical.latestJobTitleSource !== 'batch_inferred' &&
+            normalizeOptionalString(canonical.latestJobTitle)
+        )
+        const canonicalJobTitle = canonicalHasTrustedJob
+          ? normalizeOptionalString(canonical?.latestJobTitle)
+          : null
+        const canonicalJobKey = canonicalJobTitle
+          ? normalizeOptionalString(canonical?.latestJobKey)
+          : null
+
+        const provMatchesMemberContext = Boolean(
+          prov &&
+            (!prov.calibrationRoundId || !memberRoundId || prov.calibrationRoundId === memberRoundId) &&
+            (!prov.calibrationJobTitle ||
+              !memberJobTitle ||
+              prov.calibrationJobTitle.trim().toLowerCase() === memberJobTitle.trim().toLowerCase()) &&
+            Boolean(memberJobTitle) === Boolean(prov.calibrationJobTitle)
+        )
+
+        const sameRoundAsCanonical = Boolean(
+          canonical &&
+            memberRoundId &&
+            canonical.latestRoundId &&
+            canonical.latestRoundId === memberRoundId
+        )
+
+        let ownMemberJobTitle: string | null
+        let ownMemberJobKey: string | null
+        let resolvedAiDecision: CandidateDecision | undefined
+        let resolvedHumanVerdict: HumanCalibrationVerdict | undefined
+        let resolvedCalibrationNote: string | null | undefined
+        let resolvedCalibrationNoteSource: CalibrationNoteSource | null
+
+        if (inheritCanonicalReview && canonical) {
+          ownMemberJobTitle = canonicalJobTitle
+          ownMemberJobKey = canonicalJobKey
+          resolvedAiDecision = canonical.latestAiDecision ?? undefined
+          resolvedHumanVerdict = canonical.latestHumanVerdict ?? undefined
+          resolvedCalibrationNote = canonical.latestCalibrationNote
+          resolvedCalibrationNoteSource =
+            canonical.latestCalibrationNote !== undefined
+              ? (canonical.latestCalibrationNoteSource ?? null)
+              : null
+        } else {
+          // Member owns its own evaluation/calibration record — NEVER backfill canonical's newer-round jobTitle
+          // or noteSource! Only allow reading the exact same round's trusted canonical job attribution (for legacy
+          // callers that recorded a ReviewRoundFile without per-candidate jobTitle before calling recordReviewBatch).
+          ownMemberJobTitle = memberJobTitle ?? (sameRoundAsCanonical ? canonicalJobTitle : null)
+          ownMemberJobKey = memberJobTitle
+            ? memberJobKey
+            : sameRoundAsCanonical
+              ? canonicalJobKey
+              : null
+          resolvedAiDecision = member.aiDecision ?? undefined
+          if (memberHasOwnCalibration) {
+            resolvedHumanVerdict = member.humanVerdict ?? undefined
+            resolvedCalibrationNote = member.calibrationNote
+            resolvedCalibrationNoteSource =
+              member.calibrationNote !== undefined ? (member.calibrationNoteSource ?? null) : null
+          } else if (provMatchesMemberContext && prov) {
+            resolvedHumanVerdict = prov.humanVerdict ?? member.humanVerdict ?? undefined
+            resolvedCalibrationNote = prov.calibrationNote
+            resolvedCalibrationNoteSource =
+              prov.calibrationNote !== undefined ? (prov.calibrationNoteSource ?? null) : null
+          } else {
+            resolvedHumanVerdict = member.humanVerdict ?? undefined
+            resolvedCalibrationNote = undefined
+            resolvedCalibrationNoteSource = null
+          }
+        }
+
         const resolvedDecision =
           member.decision ?? (inheritCanonicalReview ? canonical?.latestDecision : null) ?? 'review'
         const resolvedScore =
@@ -2597,16 +2795,6 @@ export class CaptureBatchStore {
         )
         const resolvedGreetedAt =
           member.greetedAt ?? prov?.greetedAt ?? canonical?.greetedAt ?? null
-        const resolvedCalibrationNote =
-          member.calibrationNote ?? prov?.calibrationNote ?? canonical?.latestCalibrationNote
-        const resolvedCalibrationNoteSource =
-          member.calibrationNoteSource ?? canonical?.latestCalibrationNoteSource ?? null
-        const ownMemberJobTitle =
-          normalizeOptionalString(member.jobTitle) ??
-          normalizeOptionalString(canonical?.latestJobTitle)
-        const ownMemberJobKey =
-          normalizeOptionalString(member.jobKey) ??
-          normalizeOptionalString(canonical?.latestJobKey)
         const batchDisplayJobTitle = normalizeOptionalString(batch.jobTitle)
         const resolvedConfirmations = mergeCommunicationConfirmations(
           mergeCommunicationConfirmations(
@@ -2679,13 +2867,14 @@ export class CaptureBatchStore {
             member.roundId ??
             batch.roundId ??
             (inheritCanonicalReview ? canonical?.latestRoundId ?? null : null),
-          jobKey: ownMemberJobKey,
+          jobKey: ownMemberJobTitle ? ownMemberJobKey : null,
           jobTitle: ownMemberJobTitle,
           ...(ownMemberJobTitle
             ? { jobTitleSource: 'candidate' as const }
-            : batchDisplayJobTitle
-              ? { batchDisplayJobTitle, jobTitleSource: 'batch_inferred' as const }
-              : {}),
+            : {
+                jobTitleSource: 'unattributed' as const,
+                ...(batchDisplayJobTitle ? { batchDisplayJobTitle } : {})
+              }),
           platform: batch.platform,
           ...((member.accountId ?? canonical?.accountId ?? batch.accountId)
             ? { accountId: member.accountId ?? canonical?.accountId ?? batch.accountId ?? null }

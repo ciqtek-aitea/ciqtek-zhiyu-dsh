@@ -11,6 +11,7 @@ import type {
   PlatformId,
   PushTransaction,
   ReviewCandidate,
+  ScopedZhiyuConversionBreakdown,
   TalentPoolCandidateDetail,
   TalentPoolIndexEntry,
   TalentPoolListResponse,
@@ -23,7 +24,12 @@ import type {
   ZhiyuSyncResultsRequest,
   ZhiyuSyncResultsResponse
 } from '../../shared/types.js'
-import { normalizeAccountScopeId } from '../../shared/calibration-scope.js'
+import {
+  isComparableRealJobIdConflict,
+  normalizeAccountScopeId,
+  normalizeOptionalAccountId,
+  parseCalibrationJobKey
+} from '../../shared/calibration-scope.js'
 import type { ConfigStore } from './config-store.js'
 import { normalizeJobTitleForMatch } from './job-prompt-store.js'
 import type { TalentPoolStore } from './talent-pool-store.js'
@@ -64,17 +70,77 @@ interface ZhiyuScreeningCacheFile {
   lastAttemptAt: string | null
   lastError: ZhiyuSyncDegradedError | null
   batches: Record<string, CachedBatchRecord>
-  /** Keyed by `${platform}:${canonicalUid}` */
+  /** Keyed by scoped `${platform}@${accountId}:${canonicalUid}#${batchId}` (legacy bare `${platform}:${uid}` read-compat) */
   byCandidateKey: Record<string, CandidateZhiyuScreeningSnapshot>
+}
+
+interface ParsedZhiyuCacheKey {
+  platform: PlatformId | null
+  accountId: string | null
+  uid: string
+  batchId: string | null
+  isLegacyBare: boolean
+}
+
+function buildScopedZhiyuCacheKey(
+  platform: PlatformId,
+  accountId: string | null | undefined,
+  uid: string,
+  batchId: string
+): string {
+  return `${platform}@${normalizeAccountScopeId(accountId)}:${uid}#${batchId}`
+}
+
+function parseZhiyuCacheKey(rawKey: string): ParsedZhiyuCacheKey {
+  const scopedWithBatch = /^(liepin|boss|zhilian|51job)@([^:]+):(.+)#([^#]+)$/.exec(rawKey)
+  if (scopedWithBatch) {
+    return {
+      platform: scopedWithBatch[1] as PlatformId,
+      accountId: scopedWithBatch[2]!.trim() || null,
+      uid: scopedWithBatch[3]!.trim(),
+      batchId: scopedWithBatch[4]!.trim() || null,
+      isLegacyBare: false
+    }
+  }
+  const scopedNoBatch = /^(liepin|boss|zhilian|51job)@([^:]+):(.+)$/.exec(rawKey)
+  if (scopedNoBatch) {
+    return {
+      platform: scopedNoBatch[1] as PlatformId,
+      accountId: scopedNoBatch[2]!.trim() || null,
+      uid: scopedNoBatch[3]!.trim(),
+      batchId: null,
+      isLegacyBare: false
+    }
+  }
+  const bare = /^(liepin|boss|zhilian|51job):(.+)$/.exec(rawKey)
+  if (bare) {
+    return {
+      platform: bare[1] as PlatformId,
+      accountId: null,
+      uid: bare[2]!.trim(),
+      batchId: null,
+      isLegacyBare: true
+    }
+  }
+  return {
+    platform: null,
+    accountId: null,
+    uid: rawKey.trim(),
+    batchId: null,
+    isLegacyBare: true
+  }
 }
 
 interface DiscoveredLocalCandidate {
   key: string
   platform: PlatformId
+  accountId: string
   uid: string
+  batchId: string
   aliases: Set<string>
   name: string
   normName: string
+  jobKey: string | null
   jobTitle: string | null
   recommendedJobTitle: string | null
   materialId: string | null
@@ -83,6 +149,19 @@ interface DiscoveredLocalCandidate {
   experienceYears?: string
   aiDecision: CandidateDecision
   summarySnippet?: string
+}
+
+interface ResolvedCachedSnapshot {
+  cacheKey: string
+  platform: PlatformId
+  accountId: string
+  uid: string
+  aliases: Set<string>
+  batchId: string
+  jobKey: string | null
+  jobTitle: string | null
+  poolEntry: TalentPoolIndexEntry | null
+  snapshot: CandidateZhiyuScreeningSnapshot
 }
 
 interface DiscoveredPushedBatch {
@@ -322,30 +401,66 @@ export class ZhiyuFeedbackSyncService {
     return next
   }
 
+  private async safeListPushTransactions(): Promise<PushTransaction[]> {
+    if (typeof this.configStore?.listPushTransactions !== 'function') {
+      return []
+    }
+    return this.configStore.listPushTransactions().catch(() => [] as PushTransaction[])
+  }
+
+  private async safeListTalentPool(): Promise<TalentPoolIndexEntry[]> {
+    if (typeof this.talentPoolStore?.listTalentPool !== 'function') {
+      return []
+    }
+    const res = await this.talentPoolStore
+      .listTalentPool({ foregroundOnly: false })
+      .catch(() => ({ items: [] as TalentPoolIndexEntry[] }))
+    return res.items ?? []
+  }
+
+  private collectPoolAliases(item: TalentPoolIndexEntry): string[] {
+    const out = new Set<string>()
+    for (const raw of [
+      item.uid,
+      stripPlatformPrefix(item.uid, item.platform),
+      item.candidateRef,
+      item.candidateId,
+      item.resumeId,
+      ...(item.aliases ?? [])
+    ]) {
+      const clean = raw?.trim()
+      if (clean) out.add(clean)
+    }
+    return [...out]
+  }
+
   private async discoverPushedBatches(): Promise<{
     batches: DiscoveredPushedBatch[]
     candidateByKey: Map<string, DiscoveredLocalCandidate>
+    poolItems: TalentPoolIndexEntry[]
+    transactions: PushTransaction[]
   }> {
-    const [transactions, poolRes] = await Promise.all([
-      this.configStore.listPushTransactions().catch(() => [] as PushTransaction[]),
-      this.talentPoolStore.listTalentPool({ foregroundOnly: false }).catch(() => ({ items: [] as TalentPoolIndexEntry[] }))
+    const [transactions, poolItems] = await Promise.all([
+      this.safeListPushTransactions(),
+      this.safeListTalentPool()
     ])
 
-    const poolByKey = new Map<string, TalentPoolIndexEntry>()
-    const poolByAlias = new Map<string, TalentPoolIndexEntry>()
-    for (const item of poolRes.items) {
-      const key = `${item.platform}:${item.uid}`
-      poolByKey.set(key, item)
-      for (const alias of [
-        item.uid,
-        stripPlatformPrefix(item.uid, item.platform),
-        item.candidateRef,
-        item.candidateId,
-        item.resumeId,
-        ...(item.aliases ?? [])
-      ]) {
-        if (alias && alias.trim()) {
-          poolByAlias.set(`${item.platform}:${alias.trim()}`, item)
+    // Account-isolated pool indexes so identical UIDs across accounts NEVER overwrite each other
+    const poolByAccountUid = new Map<string, TalentPoolIndexEntry>()
+    const poolByAccountAlias = new Map<string, TalentPoolIndexEntry>()
+    const poolListByPlatformAlias = new Map<string, TalentPoolIndexEntry[]>()
+
+    for (const item of poolItems) {
+      const accScope = normalizeAccountScopeId(item.accountId)
+      poolByAccountUid.set(`${item.platform}@${accScope}:${item.uid}`, item)
+      for (const alias of this.collectPoolAliases(item)) {
+        poolByAccountAlias.set(`${item.platform}@${accScope}:${alias}`, item)
+        const platAliasKey = `${item.platform}:${alias}`
+        const list = poolListByPlatformAlias.get(platAliasKey)
+        if (list) {
+          if (!list.includes(item)) list.push(item)
+        } else {
+          poolListByPlatformAlias.set(platAliasKey, [item])
         }
       }
     }
@@ -373,33 +488,66 @@ export class ZhiyuFeedbackSyncService {
 
     const buildLocalCandidate = (
       platform: PlatformId,
+      accountId: string,
+      batchId: string,
       rawUid: string,
       poolEntry: TalentPoolIndexEntry | undefined,
       meta: {
+        jobKey?: string | null
         jobTitle?: string | null
         recommendedJobTitle?: string | null
         materialId?: string | null
+        preferMetaJobOverPool?: boolean
       }
     ): DiscoveredLocalCandidate => {
+      const accScope = normalizeAccountScopeId(accountId)
       const canonicalUid = poolEntry?.uid ?? rawUid
-      const key = `${platform}:${canonicalUid}`
-      const aliases = new Set<string>([rawUid, stripPlatformPrefix(rawUid, platform), canonicalUid, stripPlatformPrefix(canonicalUid, platform)])
+      const key = buildScopedZhiyuCacheKey(platform, accScope, canonicalUid, batchId)
+      const aliases = new Set<string>([
+        rawUid,
+        stripPlatformPrefix(rawUid, platform),
+        canonicalUid,
+        stripPlatformPrefix(canonicalUid, platform)
+      ])
       if (poolEntry) {
-        for (const a of [poolEntry.candidateRef, poolEntry.candidateId, poolEntry.resumeId, ...(poolEntry.aliases ?? [])]) {
-          if (a && a.trim()) aliases.add(a.trim())
+        for (const a of this.collectPoolAliases(poolEntry)) {
+          aliases.add(a)
         }
       }
       const displayName = poolEntry?.name?.trim() || canonicalUid
+      const metaJobTitle = cleanStr(meta.jobTitle)
+      const poolJobTitle =
+        poolEntry?.latestJobTitleSource === 'unattributed' ||
+        poolEntry?.latestJobTitleSource === 'batch_inferred'
+          ? null
+          : cleanStr(poolEntry?.latestJobTitle)
+      // Item #573 P0-1: Push-time transaction jobTitle ALWAYS takes precedence over candidate's later job switch!
+      const resolvedJobTitle = meta.preferMetaJobOverPool
+        ? (metaJobTitle ?? poolJobTitle)
+        : (poolJobTitle ?? metaJobTitle)
+      const metaJobKey = cleanStr(meta.jobKey)
+      const poolMatchesResolvedJob =
+        Boolean(poolEntry?.latestJobKey) &&
+        (!resolvedJobTitle ||
+          !poolJobTitle ||
+          normalizeJobTitleForMatch(poolJobTitle) === normalizeJobTitleForMatch(resolvedJobTitle))
+      const resolvedJobKey = meta.preferMetaJobOverPool
+        ? (metaJobKey ?? (poolMatchesResolvedJob ? cleanStr(poolEntry?.latestJobKey) : null))
+        : (cleanStr(poolEntry?.latestJobKey) ?? metaJobKey)
+
       const cand: DiscoveredLocalCandidate = {
         key,
         platform,
+        accountId: accScope,
         uid: canonicalUid,
+        batchId,
         aliases,
         name: displayName,
         normName: normalizeNameForMatch(displayName),
-        jobTitle: poolEntry?.latestJobTitle?.trim() || meta.jobTitle?.trim() || null,
-        recommendedJobTitle: meta.recommendedJobTitle?.trim() || null,
-        materialId: meta.materialId?.trim() || null,
+        jobKey: resolvedJobKey,
+        jobTitle: resolvedJobTitle,
+        recommendedJobTitle: cleanStr(meta.recommendedJobTitle),
+        materialId: cleanStr(meta.materialId),
         currentTitle: poolEntry?.currentTitle ?? undefined,
         company: poolEntry?.company ?? undefined,
         experienceYears: poolEntry?.experienceYears ?? undefined,
@@ -410,57 +558,96 @@ export class ZhiyuFeedbackSyncService {
       return cand
     }
 
-    // Source 1: ConfigStore succeeded PushTransactions (richest metadata: materialIds, recommendedJobTitle, timestamps)
+    // Source 1: ConfigStore succeeded PushTransactions (authoritative original account, jobTitle, jobKey, materialIds)
     for (const tx of transactions) {
       if (tx.status !== 'succeeded' || !tx.batchId?.trim()) continue
       const batchId = tx.batchId.trim()
       const pushedMs = parseIsoMs(tx.pushedAt || tx.updatedAt || tx.createdAt)
       const batch = ensureBatch(batchId, tx.platform, pushedMs)
-      if (tx.sourceJobTitle?.trim()) batch.jobTitles.add(tx.sourceJobTitle.trim())
+      const txExplicitAccount = normalizeOptionalAccountId(tx.accountId)
+      const txSourceJobTitle =
+        cleanStr(tx.sourceJobTitle) ?? cleanStr(tx.batchContextSnapshot?.title) ?? null
+      const txSourceJobKey =
+        cleanStr(tx.effectiveJobContextKey) ??
+        cleanStr(tx.batchContextSnapshot?.key) ??
+        cleanStr(tx.autoPushJobKey) ??
+        null
+      if (txSourceJobTitle) batch.jobTitles.add(txSourceJobTitle)
       if (tx.recommendedJobTitle?.trim()) batch.jobTitles.add(tx.recommendedJobTitle.trim())
 
       for (const rawUid of tx.candidateUids) {
         const cleanUid = rawUid.trim()
         if (!cleanUid) continue
-        const poolEntry =
-          poolByKey.get(`${tx.platform}:${cleanUid}`) ??
-          poolByAlias.get(`${tx.platform}:${cleanUid}`) ??
-          poolByAlias.get(`${tx.platform}:${stripPlatformPrefix(cleanUid, tx.platform)}`)
-        const cand = buildLocalCandidate(tx.platform, cleanUid, poolEntry, {
-          jobTitle: tx.sourceJobTitle ?? null,
+        const bareUid = stripPlatformPrefix(cleanUid, tx.platform)
+
+        let poolEntry: TalentPoolIndexEntry | undefined
+        if (txExplicitAccount) {
+          const accScope = normalizeAccountScopeId(txExplicitAccount)
+          poolEntry =
+            poolByAccountUid.get(`${tx.platform}@${accScope}:${cleanUid}`) ??
+            poolByAccountAlias.get(`${tx.platform}@${accScope}:${cleanUid}`) ??
+            poolByAccountAlias.get(`${tx.platform}@${accScope}:${bareUid}`)
+        } else {
+          const poolMatches = [
+            ...(poolListByPlatformAlias.get(`${tx.platform}:${cleanUid}`) ?? []),
+            ...(poolListByPlatformAlias.get(`${tx.platform}:${bareUid}`) ?? [])
+          ].filter((item, idx, arr) => arr.indexOf(item) === idx)
+          const byBatch = poolMatches.filter((item) => item.latestPushState?.batchId?.trim() === batchId)
+          if (byBatch.length === 1) {
+            poolEntry = byBatch[0]
+          } else if (poolMatches.length === 1) {
+            poolEntry = poolMatches[0]
+          }
+        }
+
+        const resolvedAccountId =
+          txExplicitAccount ?? (poolEntry ? normalizeAccountScopeId(poolEntry.accountId) : 'default')
+
+        const cand = buildLocalCandidate(tx.platform, resolvedAccountId, batchId, cleanUid, poolEntry, {
+          jobKey: txSourceJobKey,
+          jobTitle: txSourceJobTitle ?? cleanStr(tx.recommendedJobTitle),
           recommendedJobTitle: tx.recommendedJobTitle ?? null,
-          materialId: tx.materialIds?.[cleanUid] ?? null
+          materialId: tx.materialIds?.[cleanUid] ?? null,
+          preferMetaJobOverPool: true
         })
         if (cand.jobTitle) batch.jobTitles.add(cand.jobTitle)
-        if (!batch.candidates.some((c) => c.key === cand.key)) {
+        const existing = batch.candidates.find((c) => c.key === cand.key)
+        if (!existing) {
           batch.candidates.push(cand)
         } else {
-          // Merge materialId if a later append tx added it
-          const existing = batch.candidates.find((c) => c.key === cand.key)!
           if (!existing.materialId && cand.materialId) existing.materialId = cand.materialId
+          if (!existing.jobKey && cand.jobKey) existing.jobKey = cand.jobKey
+          if (!existing.jobTitle && cand.jobTitle) existing.jobTitle = cand.jobTitle
           for (const a of cand.aliases) existing.aliases.add(a)
         }
       }
     }
 
     // Source 2: TalentPoolStore succeeded pushes (covers legacy/reconciled batches without local tx)
-    for (const item of poolRes.items) {
+    for (const item of poolItems) {
       const ps = item.latestPushState
       if (!ps || ps.status !== 'succeeded' || !ps.batchId?.trim()) continue
       const batchId = ps.batchId.trim()
+      const accScope = normalizeAccountScopeId(item.accountId)
       const pushedMs = parseIsoMs(ps.pushedAt || ps.autoPushedAt || ps.reconciledAt || item.updatedAt)
       const batch = ensureBatch(batchId, item.platform, pushedMs)
-      const cand = buildLocalCandidate(item.platform, item.uid, item, {
-        jobTitle: item.latestJobTitle ?? null
+      const scopedKey = buildScopedZhiyuCacheKey(item.platform, accScope, item.uid, batchId)
+      const existing = batch.candidates.find((c) => c.key === scopedKey)
+      if (existing) {
+        for (const a of this.collectPoolAliases(item)) existing.aliases.add(a)
+        continue
+      }
+      const cand = buildLocalCandidate(item.platform, accScope, batchId, item.uid, item, {
+        jobKey: item.latestJobKey ?? null,
+        jobTitle: item.latestJobTitle ?? null,
+        preferMetaJobOverPool: false
       })
       if (cand.jobTitle) batch.jobTitles.add(cand.jobTitle)
-      if (!batch.candidates.some((c) => c.key === cand.key)) {
-        batch.candidates.push(cand)
-      }
+      batch.candidates.push(cand)
     }
 
     const batches = [...batchMap.values()].sort((a, b) => b.latestPushedAtMs - a.latestPushedAtMs)
-    return { batches, candidateByKey }
+    return { batches, candidateByKey, poolItems, transactions }
   }
 
   private parseRemoteCandidateReviews(rawCandidate: Record<string, unknown>): ZhiyuReviewerFeedbackItem[] {
@@ -595,6 +782,13 @@ export class ZhiyuFeedbackSyncService {
           batchId: batch.batchId,
           batchTitle,
           batchUrl,
+          platform: local.platform,
+          accountId: local.accountId,
+          sourceJobKey: local.jobKey,
+          sourceJobTitle: local.jobTitle,
+          recommendedJobTitle: local.recommendedJobTitle,
+          candidateUid: local.uid,
+          candidateName: local.name,
           aggregatedStatus,
           reviewerCount: reviewers.length,
           primaryReviewerName: primaryReviewer?.reviewerName ?? null,
@@ -910,6 +1104,19 @@ export class ZhiyuFeedbackSyncService {
           const matchOut = this.matchBatchCandidates(batch, remoteCandidates, batchTitle, nowIso)
           for (const entry of matchOut.matched) {
             nextByCandidateKey[entry.key] = entry.snapshot
+            // Clean up any obsolete legacy bare `${platform}:${uid}` entry for this same batchId so it cannot cross-leak
+            if (entry.snapshot.platform && entry.snapshot.candidateUid) {
+              const bareKey1 = `${entry.snapshot.platform}:${entry.snapshot.candidateUid}`
+              const bareKey2 = `${entry.snapshot.platform}:${stripPlatformPrefix(entry.snapshot.candidateUid, entry.snapshot.platform)}`
+              for (const legacyKey of [bareKey1, bareKey2]) {
+                if (
+                  legacyKey !== entry.key &&
+                  nextByCandidateKey[legacyKey]?.batchId === batch.batchId
+                ) {
+                  delete nextByCandidateKey[legacyKey]
+                }
+              }
+            }
             updatedCandidates += 1
           }
           ambiguousSkippedCount += matchOut.ambiguousSkippedCount
@@ -985,27 +1192,346 @@ export class ZhiyuFeedbackSyncService {
     }
   }
 
+  /**
+   * Resolves every cached snapshot to a strictly attributed `(platform, accountId, uid, batchId, jobTitle, jobKey)`.
+   * Legacy bare `${platform}:${uid}` entries without embedded attribution are recovered ONLY when push history
+   * or local TalentPool uniquely identifies a single `(accountId, job)` — ambiguous entries are REFUSED (`null`)
+   * to guarantee zero cross-account or cross-job leakage.
+   */
+  private resolveCachedSnapshots(
+    cache: ZhiyuScreeningCacheFile,
+    poolItems: readonly TalentPoolIndexEntry[],
+    transactions: readonly PushTransaction[]
+  ): ResolvedCachedSnapshot[] {
+    const poolByAccountAlias = new Map<string, TalentPoolIndexEntry>()
+    const poolByPlatformAlias = new Map<string, TalentPoolIndexEntry[]>()
+    for (const item of poolItems) {
+      const accScope = normalizeAccountScopeId(item.accountId)
+      for (const alias of this.collectPoolAliases(item)) {
+        poolByAccountAlias.set(`${item.platform}@${accScope}:${alias}`, item)
+        const pKey = `${item.platform}:${alias}`
+        const list = poolByPlatformAlias.get(pKey)
+        if (list) {
+          if (!list.includes(item)) list.push(item)
+        } else {
+          poolByPlatformAlias.set(pKey, [item])
+        }
+      }
+    }
+
+    const txByBatch = new Map<string, PushTransaction[]>()
+    for (const tx of transactions) {
+      if (tx.status !== 'succeeded' || !tx.batchId?.trim()) continue
+      const bid = tx.batchId.trim()
+      const list = txByBatch.get(bid)
+      if (list) list.push(tx)
+      else txByBatch.set(bid, [tx])
+    }
+
+    const out: ResolvedCachedSnapshot[] = []
+    for (const [cacheKey, snap] of Object.entries(cache.byCandidateKey)) {
+      if (!snap) continue
+      const parsed = parseZhiyuCacheKey(cacheKey)
+      const platform = snap.platform ?? parsed.platform
+      const rawUid = cleanStr(snap.candidateUid) ?? parsed.uid
+      if (!platform || !rawUid) continue
+      const bareUid = stripPlatformPrefix(rawUid, platform)
+      const batchId = cleanStr(snap.batchId) ?? parsed.batchId ?? ''
+
+      const explicitAcc = normalizeOptionalAccountId(snap.accountId) ?? normalizeOptionalAccountId(parsed.accountId)
+
+      if (!parsed.isLegacyBare || explicitAcc !== null) {
+        const accScope = normalizeAccountScopeId(explicitAcc)
+        const poolEntry =
+          poolByAccountAlias.get(`${platform}@${accScope}:${rawUid}`) ??
+          poolByAccountAlias.get(`${platform}@${accScope}:${bareUid}`) ??
+          null
+
+        let jobTitle = cleanStr(snap.sourceJobTitle)
+        let jobKey = cleanStr(snap.sourceJobKey)
+        if (!jobTitle && batchId) {
+          const batchTxs = (txByBatch.get(batchId) ?? []).filter(
+            (tx) =>
+              tx.platform === platform &&
+              (!normalizeOptionalAccountId(tx.accountId) ||
+                normalizeAccountScopeId(tx.accountId) === accScope) &&
+              tx.candidateUids.some((u) => u.trim() === rawUid || stripPlatformPrefix(u, platform) === bareUid)
+          )
+          const txTitles = [
+            ...new Set(
+              batchTxs
+                .map((tx) => cleanStr(tx.sourceJobTitle) ?? cleanStr(tx.batchContextSnapshot?.title))
+                .filter((t): t is string => Boolean(t))
+            )
+          ]
+          if (txTitles.length === 1) {
+            jobTitle = txTitles[0]!
+            jobKey =
+              jobKey ??
+              cleanStr(batchTxs[0]?.effectiveJobContextKey) ??
+              cleanStr(batchTxs[0]?.batchContextSnapshot?.key) ??
+              null
+          }
+        }
+        if (!jobTitle && poolEntry) {
+          const poolUntrusted =
+            poolEntry.latestJobTitleSource === 'unattributed' ||
+            poolEntry.latestJobTitleSource === 'batch_inferred'
+          if (!poolUntrusted && cleanStr(poolEntry.latestJobTitle)) {
+            jobTitle = cleanStr(poolEntry.latestJobTitle)
+            jobKey = jobKey ?? cleanStr(poolEntry.latestJobKey)
+          }
+        }
+
+        const aliases = new Set<string>([rawUid, bareUid])
+        if (poolEntry) {
+          for (const a of this.collectPoolAliases(poolEntry)) aliases.add(a)
+        }
+        out.push({
+          cacheKey,
+          platform,
+          accountId: accScope,
+          uid: poolEntry?.uid ?? rawUid,
+          aliases,
+          batchId,
+          jobKey,
+          jobTitle,
+          poolEntry,
+          snapshot: snap
+        })
+        continue
+      }
+
+      // Legacy bare `${platform}:${uid}` entry without embedded account/job attribution:
+      // Recover ONLY if push history or TalentPool uniquely identifies a single `(accountId, job)`; otherwise REFUSE!
+      const matchingTxs = batchId
+        ? (txByBatch.get(batchId) ?? []).filter(
+            (tx) =>
+              tx.platform === platform &&
+              tx.candidateUids.some((u) => u.trim() === rawUid || stripPlatformPrefix(u, platform) === bareUid)
+          )
+        : []
+
+      const matchingPool = [
+        ...(poolByPlatformAlias.get(`${platform}:${rawUid}`) ?? []),
+        ...(poolByPlatformAlias.get(`${platform}:${bareUid}`) ?? [])
+      ].filter((item, idx, arr) => arr.indexOf(item) === idx)
+
+      if (matchingTxs.length > 0) {
+        const distinctTxAccounts = new Set<string>()
+        const distinctTxJobs = new Set<string>()
+        for (const tx of matchingTxs) {
+          const acc = normalizeOptionalAccountId(tx.accountId)
+          if (acc) distinctTxAccounts.add(normalizeAccountScopeId(acc))
+          const jt = cleanStr(tx.sourceJobTitle) ?? cleanStr(tx.batchContextSnapshot?.title)
+          if (jt) distinctTxJobs.add(normalizeJobTitleForMatch(jt))
+        }
+        if (distinctTxAccounts.size > 1 || distinctTxJobs.size > 1) {
+          continue
+        }
+        let resolvedAcc: string | null =
+          distinctTxAccounts.size === 1 ? [...distinctTxAccounts][0]! : null
+        let poolEntry: TalentPoolIndexEntry | null = null
+        if (resolvedAcc) {
+          poolEntry =
+            poolByAccountAlias.get(`${platform}@${resolvedAcc}:${rawUid}`) ??
+            poolByAccountAlias.get(`${platform}@${resolvedAcc}:${bareUid}`) ??
+            null
+        } else {
+          const byBatchPool = matchingPool.filter((p) => p.latestPushState?.batchId?.trim() === batchId)
+          const distinctPoolAccs = new Set(matchingPool.map((p) => normalizeAccountScopeId(p.accountId)))
+          if (byBatchPool.length === 1) {
+            poolEntry = byBatchPool[0]!
+            resolvedAcc = normalizeAccountScopeId(poolEntry.accountId)
+          } else if (distinctPoolAccs.size === 1 && matchingPool.length >= 1) {
+            poolEntry = matchingPool[0]!
+            resolvedAcc = [...distinctPoolAccs][0]!
+          } else if (matchingPool.length === 0) {
+            resolvedAcc = 'default'
+          } else {
+            // Multiple accounts in pool and tx didn't record accountId -> refuse ambiguous auto-attribution
+            continue
+          }
+        }
+        const txJobTitle =
+          cleanStr(matchingTxs[0]!.sourceJobTitle) ??
+          cleanStr(matchingTxs[0]!.batchContextSnapshot?.title) ??
+          cleanStr(matchingTxs[0]!.recommendedJobTitle)
+        const txJobKey =
+          cleanStr(matchingTxs[0]!.effectiveJobContextKey) ??
+          cleanStr(matchingTxs[0]!.batchContextSnapshot?.key) ??
+          null
+        const aliases = new Set<string>([rawUid, bareUid])
+        if (poolEntry) {
+          for (const a of this.collectPoolAliases(poolEntry)) aliases.add(a)
+        }
+        out.push({
+          cacheKey,
+          platform,
+          accountId: resolvedAcc,
+          uid: poolEntry?.uid ?? rawUid,
+          aliases,
+          batchId,
+          jobKey: txJobKey,
+          jobTitle: txJobTitle,
+          poolEntry,
+          snapshot: snap
+        })
+        continue
+      }
+
+      // No matching PushTransaction: check pool items uniquely matching `batchId` first
+      const byBatchPool = batchId
+        ? matchingPool.filter((p) => p.latestPushState?.status === 'succeeded' && p.latestPushState?.batchId?.trim() === batchId)
+        : []
+      let uniquePool: TalentPoolIndexEntry | null = null
+      if (byBatchPool.length === 1) {
+        uniquePool = byBatchPool[0]!
+      } else if (byBatchPool.length > 1) {
+        continue
+      } else if (matchingPool.length === 1) {
+        uniquePool = matchingPool[0]!
+      } else {
+        // 0 or >=2 pool records across accounts/jobs without push history -> refuse auto-attribution!
+        continue
+      }
+
+      const accScope = normalizeAccountScopeId(uniquePool.accountId)
+      const poolUntrusted =
+        uniquePool.latestJobTitleSource === 'unattributed' ||
+        uniquePool.latestJobTitleSource === 'batch_inferred'
+      const jobTitle = poolUntrusted ? null : cleanStr(uniquePool.latestJobTitle)
+      const jobKey = jobTitle ? cleanStr(uniquePool.latestJobKey) : null
+      const aliases = new Set<string>([rawUid, bareUid, ...this.collectPoolAliases(uniquePool)])
+      out.push({
+        cacheKey,
+        platform,
+        accountId: accScope,
+        uid: uniquePool.uid,
+        aliases,
+        batchId,
+        jobKey,
+        jobTitle,
+        poolEntry: uniquePool,
+        snapshot: snap
+      })
+    }
+    return out
+  }
+
+  private findBestSnapshotForTarget(
+    resolvedSnapshots: readonly ResolvedCachedSnapshot[],
+    target: {
+      platform: PlatformId
+      uid: string
+      aliases?: readonly (string | null | undefined)[]
+      accountId?: string | null
+      requireAccountMatch: boolean
+      jobTitle?: string | null
+      requireJobMatchWhenNull?: boolean
+      jobKey?: string | null
+      pushBatchId?: string | null
+    }
+  ): CandidateZhiyuScreeningSnapshot | null {
+    const uidSet = new Set<string>([target.uid.trim(), stripPlatformPrefix(target.uid, target.platform)])
+    for (const a of target.aliases ?? []) {
+      const clean = a?.trim()
+      if (clean) {
+        uidSet.add(clean)
+        uidSet.add(stripPlatformPrefix(clean, target.platform))
+      }
+    }
+    const targetAccScope =
+      target.accountId !== undefined && target.accountId !== null && target.accountId.trim()
+        ? normalizeAccountScopeId(target.accountId)
+        : target.requireAccountMatch
+          ? normalizeAccountScopeId(target.accountId)
+          : null
+    const targetNormJob = normalizeJobTitleForMatch(target.jobTitle)
+    const targetPushBatchId = cleanStr(target.pushBatchId)
+
+    const candidates: ResolvedCachedSnapshot[] = []
+    for (const r of resolvedSnapshots) {
+      if (r.platform !== target.platform) continue
+      const uidMatched = [...uidSet].some((u) => u && (r.uid === u || r.aliases.has(u)))
+      if (!uidMatched) continue
+      if (targetAccScope !== null && r.accountId !== targetAccScope) continue
+
+      const snapNormJob = normalizeJobTitleForMatch(r.jobTitle)
+      if (snapNormJob && targetNormJob && snapNormJob !== targetNormJob) {
+        continue
+      }
+      if (
+        snapNormJob &&
+        !targetNormJob &&
+        target.requireJobMatchWhenNull &&
+        (!targetPushBatchId || targetPushBatchId !== r.batchId)
+      ) {
+        continue
+      }
+      const snapRealJobId = parseCalibrationJobKey(r.jobKey)?.comparableRealJobId ?? null
+      if (
+        snapRealJobId &&
+        target.jobKey &&
+        isComparableRealJobIdConflict({
+          targetRealJobId: snapRealJobId,
+          targetPlatform: r.platform,
+          sampleJobKey: target.jobKey,
+          samplePlatform: target.platform
+        })
+      ) {
+        continue
+      }
+      candidates.push(r)
+    }
+
+    if (candidates.length === 0) return null
+    if (targetAccScope === null) {
+      const distinctAccounts = new Set(candidates.map((c) => c.accountId))
+      if (distinctAccounts.size > 1) {
+        return null
+      }
+    }
+    if (targetPushBatchId) {
+      const exactBatch = candidates.find((c) => c.batchId === targetPushBatchId)
+      if (exactBatch) return exactBatch.snapshot
+    }
+    candidates.sort((a, b) => {
+      const syncDiff = parseIsoMs(b.snapshot.syncedAt) - parseIsoMs(a.snapshot.syncedAt)
+      if (syncDiff !== 0) return syncDiff
+      return parseIsoMs(b.snapshot.latestUpdatedAt) - parseIsoMs(a.snapshot.latestUpdatedAt)
+    })
+    return candidates[0]!.snapshot
+  }
+
   async getCandidateScreeningSnapshot(
     platform: PlatformId,
     uid: string,
-    aliases?: readonly (string | null | undefined)[]
+    aliases?: readonly (string | null | undefined)[],
+    options?: {
+      accountId?: string | null
+      jobTitle?: string | null
+      jobKey?: string | null
+      pushBatchId?: string | null
+    }
   ): Promise<CandidateZhiyuScreeningSnapshot | null> {
     const cache = await this.ensureCacheLoaded()
-    const direct = cache.byCandidateKey[`${platform}:${uid}`]
-    if (direct) return direct
-    const bare = stripPlatformPrefix(uid, platform)
-    if (bare !== uid && cache.byCandidateKey[`${platform}:${bare}`]) {
-      return cache.byCandidateKey[`${platform}:${bare}`]!
-    }
-    if (aliases) {
-      for (const alias of aliases) {
-        const clean = alias?.trim()
-        if (!clean) continue
-        const hit = cache.byCandidateKey[`${platform}:${clean}`]
-        if (hit) return hit
-      }
-    }
-    return null
+    const [poolItems, transactions] = await Promise.all([
+      this.safeListTalentPool(),
+      this.safeListPushTransactions()
+    ])
+    const resolved = this.resolveCachedSnapshots(cache, poolItems, transactions)
+    return this.findBestSnapshotForTarget(resolved, {
+      platform,
+      uid,
+      aliases,
+      accountId: options?.accountId,
+      requireAccountMatch: options?.accountId !== undefined,
+      jobTitle: options?.jobTitle,
+      requireJobMatchWhenNull: options?.jobTitle === null,
+      jobKey: options?.jobKey,
+      pushBatchId: options?.pushBatchId
+    })
   }
 
   async getCacheMeta(): Promise<{
@@ -1021,17 +1547,31 @@ export class ZhiyuFeedbackSyncService {
 
   /**
    * In-memory read-only enrichment of CaptureBatchListResponse (0 disk writes to batch files).
+   * Enforces full `(platform, accountId, uid, job)` attribution isolation.
    */
   async enrichCaptureBatches(list: CaptureBatchListResponse): Promise<CaptureBatchListResponse> {
     const cache = await this.ensureCacheLoaded()
+    const [poolItems, transactions] = await Promise.all([
+      this.safeListTalentPool(),
+      this.safeListPushTransactions()
+    ])
+    const resolved = this.resolveCachedSnapshots(cache, poolItems, transactions)
     const enrichedBatches: CaptureBatchView[] = list.batches.map((batch) => ({
       ...batch,
       candidates: batch.candidates.map((cand) => {
         const plat = cand.platform ?? batch.platform
-        const snap =
-          cache.byCandidateKey[`${plat}:${cand.uid}`] ??
-          cache.byCandidateKey[`${plat}:${stripPlatformPrefix(cand.uid, plat)}`] ??
-          null
+        const untrustedJob =
+          cand.jobTitleSource === 'batch_inferred' || cand.jobTitleSource === 'unattributed'
+        const snap = this.findBestSnapshotForTarget(resolved, {
+          platform: plat,
+          uid: cand.uid,
+          accountId: cand.accountId ?? batch.accountId ?? null,
+          requireAccountMatch: true,
+          jobTitle: untrustedJob ? null : (cand.jobTitle ?? null),
+          requireJobMatchWhenNull: true,
+          jobKey: untrustedJob ? null : (cand.jobKey ?? null),
+          pushBatchId: cand.pushState?.batchId ?? null
+        })
         return snap ? { ...cand, zhiyuScreening: snap } : cand
       })
     }))
@@ -1045,16 +1585,33 @@ export class ZhiyuFeedbackSyncService {
 
   /**
    * In-memory read-only enrichment of TalentPoolListResponse (0 disk writes to talent pool).
+   * Enforces full `(platform, accountId, uid, job)` attribution isolation.
    */
   async enrichTalentPoolList(list: TalentPoolListResponse): Promise<TalentPoolListResponse> {
     const cache = await this.ensureCacheLoaded()
+    const [poolItems, transactions] = await Promise.all([
+      this.safeListTalentPool(),
+      this.safeListPushTransactions()
+    ])
+    const effectivePool = poolItems.length > 0 ? poolItems : list.items
+    const resolved = this.resolveCachedSnapshots(cache, effectivePool, transactions)
     return {
       ...list,
       items: list.items.map((item) => {
-        const snap =
-          cache.byCandidateKey[`${item.platform}:${item.uid}`] ??
-          cache.byCandidateKey[`${item.platform}:${stripPlatformPrefix(item.uid, item.platform)}`] ??
-          null
+        const untrustedJob =
+          item.latestJobTitleSource === 'batch_inferred' ||
+          item.latestJobTitleSource === 'unattributed'
+        const snap = this.findBestSnapshotForTarget(resolved, {
+          platform: item.platform,
+          uid: item.uid,
+          aliases: this.collectPoolAliases(item),
+          accountId: item.accountId ?? null,
+          requireAccountMatch: true,
+          jobTitle: untrustedJob ? null : (item.latestJobTitle ?? null),
+          requireJobMatchWhenNull: true,
+          jobKey: untrustedJob ? null : (item.latestJobKey ?? null),
+          pushBatchId: item.latestPushState?.batchId ?? null
+        })
         return snap ? { ...item, zhiyuScreening: snap } : item
       })
     }
@@ -1064,12 +1621,25 @@ export class ZhiyuFeedbackSyncService {
    * In-memory read-only enrichment of TalentPoolCandidateDetail (0 disk writes to profile).
    */
   async enrichTalentPoolDetail(detail: TalentPoolCandidateDetail): Promise<TalentPoolCandidateDetail> {
-    const snap = await this.getCandidateScreeningSnapshot(detail.profile.platform, detail.profile.uid, [
-      detail.profile.candidateRef,
-      detail.profile.candidateId,
-      detail.profile.resumeId,
-      ...(detail.profile.aliases ?? [])
-    ])
+    const untrustedJob =
+      detail.profile.latestJobTitleSource === 'batch_inferred' ||
+      detail.profile.latestJobTitleSource === 'unattributed'
+    const snap = await this.getCandidateScreeningSnapshot(
+      detail.profile.platform,
+      detail.profile.uid,
+      [
+        detail.profile.candidateRef,
+        detail.profile.candidateId,
+        detail.profile.resumeId,
+        ...(detail.profile.aliases ?? [])
+      ],
+      {
+        accountId: detail.profile.accountId ?? null,
+        jobTitle: untrustedJob ? null : (detail.profile.latestJobTitle ?? null),
+        jobKey: untrustedJob ? null : (detail.profile.latestJobKey ?? null),
+        pushBatchId: detail.profile.latestPushState?.batchId ?? null
+      }
+    )
     if (!snap) return detail
     return {
       ...detail,
@@ -1087,43 +1657,131 @@ export class ZhiyuFeedbackSyncService {
     accountId?: string
   } = {}): Promise<JobZhiyuConversionSummary[]> {
     const cache = await this.ensureCacheLoaded()
-    const poolRes = await this.talentPoolStore
-      .listTalentPool({ foregroundOnly: false })
-      .catch(() => ({ items: [] as TalentPoolIndexEntry[] }))
+    const { batches: discoveredBatches, poolItems, transactions } = await this.discoverPushedBatches()
+    const resolvedSnapshots = this.resolveCachedSnapshots(cache, poolItems, transactions)
+
+    const snapshotByScopedKey = new Map<string, ResolvedCachedSnapshot>()
+    for (const r of resolvedSnapshots) {
+      if (r.batchId) {
+        snapshotByScopedKey.set(buildScopedZhiyuCacheKey(r.platform, r.accountId, r.uid, r.batchId), r)
+      }
+    }
 
     const filterNormJob = normalizeJobTitleForMatch(filters.jobTitle)
-    const filterAccount = filters.accountId?.trim() || null
+    const filterAccount = filters.accountId?.trim()
+      ? normalizeAccountScopeId(filters.accountId)
+      : null
 
-    interface JobBucket {
-      jobTitle: string
-      normJobTitle: string
-      seenKeys: Set<string>
+    interface PushedRecordEntry {
+      platform: PlatformId
+      accountId: string
+      uid: string
+      batchId: string
+      jobTitle: string | null
+      jobKey: string | null
+      name: string
+      currentTitle?: string
+      company?: string
+      experienceYears?: string
+      aiDecision: CandidateDecision
+      summarySnippet?: string
+      snapshot: CandidateZhiyuScreeningSnapshot | null
+    }
+
+    const pushedRecords: PushedRecordEntry[] = []
+    const coveredScopedKeys = new Set<string>()
+    const coveredPoolKeys = new Set<string>()
+
+    // Source 1: Discovered pushed candidates (preserves exact push-time accountId, jobTitle, jobKey, batchId!)
+    for (const batch of discoveredBatches) {
+      for (const local of batch.candidates) {
+        const scopedKey = buildScopedZhiyuCacheKey(local.platform, local.accountId, local.uid, batch.batchId)
+        coveredScopedKeys.add(scopedKey)
+        coveredPoolKeys.add(`${local.platform}@${local.accountId}:${local.uid}`)
+        const matchedSnap =
+          snapshotByScopedKey.get(scopedKey)?.snapshot ??
+          this.findBestSnapshotForTarget(resolvedSnapshots, {
+            platform: local.platform,
+            uid: local.uid,
+            aliases: [...local.aliases],
+            accountId: local.accountId,
+            requireAccountMatch: true,
+            jobTitle: local.jobTitle,
+            jobKey: local.jobKey,
+            pushBatchId: batch.batchId
+          })
+        pushedRecords.push({
+          platform: local.platform,
+          accountId: local.accountId,
+          uid: local.uid,
+          batchId: batch.batchId,
+          jobTitle: local.jobTitle,
+          jobKey: local.jobKey,
+          name: local.name,
+          currentTitle: local.currentTitle,
+          company: local.company,
+          experienceYears: local.experienceYears,
+          aiDecision: local.aiDecision,
+          summarySnippet: local.summarySnippet,
+          snapshot: matchedSnap
+        })
+      }
+    }
+
+    // Source 2: Remaining unambiguously attributed cached snapshots not covered by Source 1
+    // (e.g. pre-populated cache files without latestPushState.status === 'succeeded')
+    for (const r of resolvedSnapshots) {
+      const scopedKey = r.batchId
+        ? buildScopedZhiyuCacheKey(r.platform, r.accountId, r.uid, r.batchId)
+        : ''
+      const poolKey = `${r.platform}@${r.accountId}:${r.uid}`
+      if ((scopedKey && coveredScopedKeys.has(scopedKey)) || (!scopedKey && coveredPoolKeys.has(poolKey))) {
+        continue
+      }
+      if (scopedKey) coveredScopedKeys.add(scopedKey)
+      coveredPoolKeys.add(poolKey)
+      pushedRecords.push({
+        platform: r.platform,
+        accountId: r.accountId,
+        uid: r.uid,
+        batchId: r.batchId,
+        jobTitle: r.jobTitle,
+        jobKey: r.jobKey,
+        name: r.poolEntry?.name ?? r.snapshot.candidateName ?? r.uid,
+        currentTitle: r.poolEntry?.currentTitle ?? undefined,
+        company: r.poolEntry?.company ?? undefined,
+        experienceYears: r.poolEntry?.experienceYears ?? undefined,
+        aiDecision: r.poolEntry?.latestAiDecision ?? r.poolEntry?.latestDecision ?? 'recommend',
+        summarySnippet: r.poolEntry?.latestSummary ? r.poolEntry.latestSummary.slice(0, 240) : undefined,
+        snapshot: r.snapshot
+      })
+    }
+
+    interface ScopedAccumulator {
+      platform: PlatformId
+      accountId: string
+      pushedCount: number
       interviewCount: number
       rejectCount: number
       holdCount: number
       pendingCount: number
       rejectNotes: string[]
-      rejectFeedbackSamples: ZhiyuRejectFeedbackSample[]
+    }
+
+    interface JobBucket {
+      jobTitle: string
+      normJobTitle: string
+      /** Deduplicated best pushed record per `${platform}:${accountId}:${uid}` inside this job bucket */
+      entriesByCandidate: Map<string, PushedRecordEntry>
     }
 
     const buckets = new Map<string, JobBucket>()
 
-    for (const item of poolRes.items) {
-      if (filters.platform && item.platform !== filters.platform) continue
-      if (filterAccount && (item.accountId ?? 'default') !== filterAccount) continue
+    for (const rec of pushedRecords) {
+      if (filters.platform && rec.platform !== filters.platform) continue
+      if (filterAccount && rec.accountId !== filterAccount) continue
 
-      const ps = item.latestPushState
-      const cacheKey = `${item.platform}:${item.uid}`
-      const accountScope = normalizeAccountScopeId(item.accountId)
-      const dedupeKey = `${item.platform}:${accountScope}:${item.uid}`
-      const snap =
-        cache.byCandidateKey[cacheKey] ??
-        cache.byCandidateKey[`${item.platform}:${stripPlatformPrefix(item.uid, item.platform)}`] ??
-        null
-      const isPushed = ps?.status === 'succeeded' || Boolean(snap)
-      if (!isPushed) continue
-
-      const rawJobTitle = item.latestJobTitle?.trim() || ''
+      const rawJobTitle = rec.jobTitle?.trim() || ''
       const jobTitle = rawJobTitle || '未分类岗位'
       const normJobTitle = normalizeJobTitleForMatch(jobTitle)
       if (filterNormJob && normJobTitle !== filterNormJob) continue
@@ -1133,75 +1791,133 @@ export class ZhiyuFeedbackSyncService {
         bucket = {
           jobTitle,
           normJobTitle,
-          seenKeys: new Set<string>(),
-          interviewCount: 0,
-          rejectCount: 0,
-          holdCount: 0,
-          pendingCount: 0,
-          rejectNotes: [],
-          rejectFeedbackSamples: []
+          entriesByCandidate: new Map<string, PushedRecordEntry>()
         }
         buckets.set(normJobTitle, bucket)
       }
-      if (bucket.seenKeys.has(dedupeKey)) continue
-      bucket.seenKeys.add(dedupeKey)
 
-      const status: ZhiyuScreeningStatus = snap?.aggregatedStatus ?? 'pending'
-      if (status === 'interview') bucket.interviewCount += 1
-      else if (status === 'reject') bucket.rejectCount += 1
-      else if (status === 'hold') bucket.holdCount += 1
-      else bucket.pendingCount += 1
-
-      if (status === 'reject' && snap) {
-        const rejectReviewers = snap.reviewers.filter((r) => r.status === 'reject')
-        const primaryRej =
-          rejectReviewers.find((r) => r.note) ?? rejectReviewers[0] ?? snap.reviewers[0]
-        const noteText = primaryRej?.note ?? snap.primaryNote ?? ''
-        if (noteText) {
-          bucket.rejectNotes.push(noteText)
+      const dedupeKey = `${rec.platform}:${rec.accountId}:${rec.uid}`
+      const prev = bucket.entriesByCandidate.get(dedupeKey)
+      if (!prev) {
+        bucket.entriesByCandidate.set(dedupeKey, rec)
+      } else {
+        const prevPriority = STATUS_PRIORITY[prev.snapshot?.aggregatedStatus ?? 'pending'] ?? 1
+        const nextPriority = STATUS_PRIORITY[rec.snapshot?.aggregatedStatus ?? 'pending'] ?? 1
+        const prevMs = parseIsoMs(prev.snapshot?.latestUpdatedAt ?? prev.snapshot?.syncedAt)
+        const nextMs = parseIsoMs(rec.snapshot?.latestUpdatedAt ?? rec.snapshot?.syncedAt)
+        if (nextPriority > prevPriority || (nextPriority === prevPriority && nextMs >= prevMs)) {
+          bucket.entriesByCandidate.set(dedupeKey, rec)
         }
-        bucket.rejectFeedbackSamples.push({
-          uid: item.uid,
-          platform: item.platform,
-          accountId: accountScope,
-          jobKey: item.latestJobKey ?? null,
-          ...(rawJobTitle ? { jobTitle: rawJobTitle } : {}),
-          name: item.name,
-          currentTitle: item.currentTitle ?? undefined,
-          company: item.company ?? undefined,
-          experienceYears: item.experienceYears ?? undefined,
-          aiDecision: item.latestAiDecision ?? item.latestDecision ?? 'recommend',
-          reviewerName: primaryRej?.reviewerName ?? snap.primaryReviewerName ?? '业务面试官',
-          note: noteText || '知遇业务筛选标记不合适',
-          batchId: snap.batchId,
-          updatedAt: primaryRej?.updatedAt ?? snap.latestUpdatedAt,
-          summarySnippet: item.latestSummary ? item.latestSummary.slice(0, 240) : undefined
-        })
       }
     }
 
     return [...buckets.values()]
       .map((b): JobZhiyuConversionSummary => {
-        const pushedCount = b.seenKeys.size
+        let interviewCount = 0
+        let rejectCount = 0
+        let holdCount = 0
+        let pendingCount = 0
+        const rejectNotes: string[] = []
+        const rejectFeedbackSamples: ZhiyuRejectFeedbackSample[] = []
+        const scopedMap = new Map<string, ScopedAccumulator>()
+
+        for (const rec of b.entriesByCandidate.values()) {
+          const snap = rec.snapshot
+          const status: ZhiyuScreeningStatus = snap?.aggregatedStatus ?? 'pending'
+          if (status === 'interview') interviewCount += 1
+          else if (status === 'reject') rejectCount += 1
+          else if (status === 'hold') holdCount += 1
+          else pendingCount += 1
+
+          const scopeKey = `${rec.platform}:${rec.accountId}`
+          let acc = scopedMap.get(scopeKey)
+          if (!acc) {
+            acc = {
+              platform: rec.platform,
+              accountId: rec.accountId,
+              pushedCount: 0,
+              interviewCount: 0,
+              rejectCount: 0,
+              holdCount: 0,
+              pendingCount: 0,
+              rejectNotes: []
+            }
+            scopedMap.set(scopeKey, acc)
+          }
+          acc.pushedCount += 1
+          if (status === 'interview') acc.interviewCount += 1
+          else if (status === 'reject') acc.rejectCount += 1
+          else if (status === 'hold') acc.holdCount += 1
+          else acc.pendingCount += 1
+
+          if (status === 'reject' && snap) {
+            const rejectReviewers = snap.reviewers.filter((r) => r.status === 'reject')
+            const primaryRej =
+              rejectReviewers.find((r) => r.note) ?? rejectReviewers[0] ?? snap.reviewers[0]
+            const noteText = primaryRej?.note ?? snap.primaryNote ?? ''
+            if (noteText) {
+              rejectNotes.push(noteText)
+              acc.rejectNotes.push(noteText)
+            }
+            const rawJobTitle = rec.jobTitle?.trim() || ''
+            rejectFeedbackSamples.push({
+              uid: rec.uid,
+              platform: rec.platform,
+              accountId: rec.accountId,
+              jobKey: rec.jobKey ?? null,
+              ...(rawJobTitle ? { jobTitle: rawJobTitle } : {}),
+              name: rec.name,
+              currentTitle: rec.currentTitle,
+              company: rec.company,
+              experienceYears: rec.experienceYears,
+              aiDecision: rec.aiDecision,
+              reviewerName: primaryRej?.reviewerName ?? snap.primaryReviewerName ?? '业务面试官',
+              note: noteText || '知遇业务筛选标记不合适',
+              batchId: snap.batchId,
+              updatedAt: primaryRej?.updatedAt ?? snap.latestUpdatedAt,
+              summarySnippet: rec.summarySnippet
+            })
+          }
+        }
+
+        const pushedCount = b.entriesByCandidate.size
+        const scopedBreakdowns: ScopedZhiyuConversionBreakdown[] = [...scopedMap.values()].map(
+          (acc) => ({
+            platform: acc.platform,
+            accountId: acc.accountId,
+            pushedCount: acc.pushedCount,
+            interviewCount: acc.interviewCount,
+            rejectCount: acc.rejectCount,
+            holdCount: acc.holdCount,
+            pendingCount: acc.pendingCount,
+            interviewRate:
+              acc.pushedCount > 0 ? Math.round((acc.interviewCount / acc.pushedCount) * 100) : null,
+            topRejectReasons: extractTopBusinessRejectReasons(acc.rejectNotes, 3)
+          })
+        )
+
+        // Item #573 P1-7: Return FULL deduplicated rejectFeedbackSamples (NO early 20-item slice!)
+        // so frontend accurately computes merged deduped totals (e.g., 25 business + 1 HR = 26) before slicing top 20.
+        const sortedRejectSamples = rejectFeedbackSamples.sort((a, bSample) => {
+          const aHasNote = a.note !== '知遇业务筛选标记不合适' ? 1 : 0
+          const bHasNote = bSample.note !== '知遇业务筛选标记不合适' ? 1 : 0
+          if (bHasNote !== aHasNote) return bHasNote - aHasNote
+          return parseIsoMs(bSample.updatedAt) - parseIsoMs(a.updatedAt)
+        })
+
         return {
           jobTitle: b.jobTitle,
           normJobTitle: b.normJobTitle,
           pushedCount,
-          interviewCount: b.interviewCount,
-          rejectCount: b.rejectCount,
-          holdCount: b.holdCount,
-          pendingCount: b.pendingCount,
+          interviewCount,
+          rejectCount,
+          holdCount,
+          pendingCount,
           interviewRate:
-            pushedCount > 0 ? Math.round((b.interviewCount / pushedCount) * 100) : null,
-          topRejectReasons: extractTopBusinessRejectReasons(b.rejectNotes, 3),
-          rejectFeedbackSamples: b.rejectFeedbackSamples
-            .sort((a, bSample) => {
-              const aHasNote = a.note !== '知遇业务筛选标记不合适' ? 1 : 0
-              const bHasNote = bSample.note !== '知遇业务筛选标记不合适' ? 1 : 0
-              if (bHasNote !== aHasNote) return bHasNote - aHasNote
-              return parseIsoMs(bSample.updatedAt) - parseIsoMs(a.updatedAt)
-            })
-            .slice(0, 20)
+            pushedCount > 0 ? Math.round((interviewCount / pushedCount) * 100) : null,
+          topRejectReasons: extractTopBusinessRejectReasons(rejectNotes, 3),
+          rejectFeedbackSamples: sortedRejectSamples,
+          scopedBreakdowns
         }
       })
       .sort((a, b) => b.pushedCount - a.pushedCount || a.jobTitle.localeCompare(b.jobTitle, 'zh-CN'))

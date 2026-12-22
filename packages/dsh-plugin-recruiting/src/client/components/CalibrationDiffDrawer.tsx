@@ -55,6 +55,7 @@ import {
   aggregateUnifiedJobs,
   buildAccountScopedJobKey,
   buildCalibrationFeedbackCollection,
+  buildJobPromptKeyShared,
   calibrationStatusLabel,
   collectCalibrationFeedbackSummary,
   computeAccountFilterOptions,
@@ -62,6 +63,7 @@ import {
   computeLineDiff,
   computePlatformFilterCounts,
   dedupeCandidatesForCalibration,
+  doesSyntheticTitleKeyMatchTitle,
   filterCandidatesForCalibrationScope,
   filterHistoricalStandardsByAccount,
   filterUnifiedJobsByAccount,
@@ -72,6 +74,7 @@ import {
   isSinglePlatformId,
   mergePlatformKeywords,
   normalizeCalibrationTitleKey,
+  parseCalibrationJobKey,
   parseKeywordsInput,
   recommendHistoricalStandards,
   resolveCalibrationNoteOrigin,
@@ -148,7 +151,7 @@ function isTargetSnapshotMatch(
   )
 }
 
-function isInitialPreviewCompatibleWithTarget(
+function isCalibrateResponseCompatibleWithTarget(
   preview: JobPromptCalibrateResponse | null | undefined,
   target: CalibrationTargetSnapshot | null
 ): boolean {
@@ -156,32 +159,28 @@ function isInitialPreviewCompatibleWithTarget(
   if (preview.targetSnapshot && !isTargetSnapshotMatch(preview.targetSnapshot, target)) {
     return false
   }
-  const previewKey = preview.jobKey?.trim() || ''
-  if (
-    previewKey &&
-    previewKey !== target.targetJobKey &&
-    previewKey !== (target.calibrationJobKey ?? '')
-  ) {
-    return false
-  }
   const previewTitle = preview.jobTitle?.trim() || ''
   if (previewTitle && normalizeCalibrationTitleKey(previewTitle) !== target.normalizedTitle) {
     return false
+  }
+  const previewKey = preview.jobKey?.trim() || ''
+  if (previewKey) {
+    const matchesDirectKey =
+      previewKey === target.targetJobKey || previewKey === (target.calibrationJobKey ?? '')
+    const matchesLegalUnifiedUpgrade =
+      !matchesDirectKey &&
+      previewKey.startsWith('all:title:') &&
+      target.targetJobKey.startsWith('all:title:') &&
+      doesSyntheticTitleKeyMatchTitle(parseCalibrationJobKey(previewKey), target.normalizedTitle)
+    if (!matchesDirectKey && !matchesLegalUnifiedUpgrade) {
+      return false
+    }
   }
   return true
 }
 
 function buildMasterJobKey(jobTitle: string): string {
-  const norm = normalizeCalibrationTitleKey(jobTitle)
-  const slug = norm
-    .replace(/[^a-z0-9\u4e00-\u9fa5._-]+/gi, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, 48)
-  let hash = 0
-  for (let i = 0; i < norm.length; i += 1) {
-    hash = (hash * 31 + norm.charCodeAt(i)) >>> 0
-  }
-  return `all:title:${slug || 'job'}-${hash.toString(16).padStart(8, '0')}`
+  return buildJobPromptKeyShared('all', null, jobTitle)
 }
 
 function formatDateTime(iso: string | null | undefined): string {
@@ -287,7 +286,7 @@ export function CalibrationDiffDrawer({
   )
 
   // Active partition: exclude pure-offline jobs & disabled-only platforms (unconfigured offline shells hidden)
-  const unifiedJobs = useMemo<UnifiedJobEntry[]>(
+  const baseUnifiedJobs = useMemo<UnifiedJobEntry[]>(
     () =>
       allUnifiedJobs.filter((j) => {
         if (j.isOfflineOnly) return false
@@ -298,6 +297,77 @@ export function CalibrationDiffDrawer({
       }),
     [allUnifiedJobs, disabledPlatformSet]
   )
+
+  // Item #573 P0-2: When opened for an explicit single-platform + account target that has neither a saved prompt
+  // nor a live option yet (e.g. Account 2 without saved prompt), materialize an explicit account-bound draft entry
+  // so it NEVER hijacks Account 1's saved prompt or silently falls into unified `all:title:...` mode.
+  const unifiedJobs = useMemo<UnifiedJobEntry[]>(() => {
+    const cleanTitle = initialJobTitle?.trim() || ''
+    const cleanAcc = initialAccountId?.trim() || ''
+    if (
+      !open ||
+      !cleanTitle ||
+      !isSinglePlatformId(initialPlatformFilter) ||
+      !cleanAcc ||
+      cleanAcc === 'all'
+    ) {
+      return baseUnifiedJobs
+    }
+    const baseRes = resolveUnifiedJobEntryTarget(baseUnifiedJobs, {
+      entryKey: initialEntryKey,
+      jobKey: initialJobKey,
+      jobTitle: cleanTitle,
+      platform: initialPlatformFilter,
+      accountId: cleanAcc
+    })
+    if (baseRes.entry || baseRes.ambiguous.length > 0) {
+      return baseUnifiedJobs
+    }
+    const norm = normalizeCalibrationTitleKey(cleanTitle)
+    const normAcc = normalizeAccountId(cleanAcc)
+    const draftEntryKey = `${initialPlatformFilter}@${normAcc}::${norm}`
+    if (baseUnifiedJobs.some((j) => j.entryKey === draftEntryKey)) {
+      return baseUnifiedJobs
+    }
+    const parsedInitKey = parseCalibrationJobKey(initialJobKey)
+    const draftJobId =
+      parsedInitKey &&
+      !parsedInitKey.isUnifiedAll &&
+      !parsedInitKey.isSyntheticTitleKey &&
+      (!parsedInitKey.platform || parsedInitKey.platform === initialPlatformFilter) &&
+      (!parsedInitKey.accountId || normalizeAccountId(parsedInitKey.accountId) === normAcc)
+        ? parsedInitKey.comparableRealJobId
+        : null
+    const draftEntry: UnifiedJobEntry = {
+      entryKey: draftEntryKey,
+      normTitle: norm,
+      jobTitle: cleanTitle,
+      masterRecord: null,
+      legacyRecord: null,
+      platforms: [initialPlatformFilter],
+      syncedActivePlatforms: [],
+      platformStatus: { [initialPlatformFilter]: 'linked' },
+      scopedPlatform: initialPlatformFilter,
+      accountId: normAcc,
+      accountLabel: null,
+      accountName: null,
+      jobId: draftJobId,
+      isManualOnly: false,
+      hasPrompt: false,
+      calibrationStatus: 'draft',
+      version: 0,
+      updatedAt: null
+    }
+    return [draftEntry, ...baseUnifiedJobs]
+  }, [
+    open,
+    baseUnifiedJobs,
+    initialEntryKey,
+    initialJobKey,
+    initialJobTitle,
+    initialPlatformFilter,
+    initialAccountId
+  ])
 
   // Historical Standard Library: configured offline prompts only, strictly respecting disabledPlatforms
   const effectiveHistoricalStandards = useMemo<HistoricalStandardEntry[]>(() => {
@@ -527,10 +597,23 @@ export function CalibrationDiffDrawer({
       isSinglePlatformId(activeRecord.platform)
   )
 
-  // Deterministic save target key (manual mode ALWAYS derives fresh all:title:... key; legal legacy single-platform upgrades to all:title:...)
+  // Item #573 P1-3: Reuse existing unified record's exact jobKey on collision so PUT updates v1 -> v2 instead of spawning a duplicate v1!
+  const manualTargetJobKey = useMemo(() => {
+    const clean = activeJobTitle || 'job'
+    if (
+      addingManual &&
+      manualCollidingRecord &&
+      (manualCollidingRecord.platform === 'all' || manualCollidingRecord.jobKey.startsWith('all:'))
+    ) {
+      return manualCollidingRecord.jobKey
+    }
+    return buildMasterJobKey(clean)
+  }, [addingManual, activeJobTitle, manualCollidingRecord])
+
+  // Deterministic save target key (manual mode reuses colliding unified key or derives shared SHA-256 all:title:... key)
   const saveTargetJobKey = useMemo(() => {
     if (addingManual) {
-      return buildMasterJobKey(activeJobTitle || 'job')
+      return manualTargetJobKey
     }
     if (isScopedAccountJob && selectedEntry) {
       return (
@@ -547,17 +630,18 @@ export function CalibrationDiffDrawer({
       return activeRecord.jobKey
     }
     return buildMasterJobKey(activeJobTitle || 'job')
-  }, [addingManual, activeJobTitle, isScopedAccountJob, selectedEntry, activeRecord])
+  }, [addingManual, manualTargetJobKey, activeJobTitle, isScopedAccountJob, selectedEntry, activeRecord])
 
   // Calibration request jobKey: preserves legacy single-platform key for backend scope checks while manual mode NEVER reuses previous jobKey
   const activeJobKey = addingManual
-    ? buildMasterJobKey(activeJobTitle || 'job')
+    ? manualTargetJobKey
     : (activeRecord?.jobKey ?? saveTargetJobKey)
 
   const openNonceRef = useRef(0)
   const asyncEpochRef = useRef(0)
   const saveSeqRef = useRef(0)
   const prevOpenRef = useRef(false)
+  const manualWorkBoundTitleRef = useRef<string | null>(null)
   const lastSyncedRecordRef = useRef<string | null>(null)
   const prevScopeKeyRef = useRef<string | null>(null)
   const pendingOpenScopeKeyRef = useRef<string | null>(null)
@@ -585,6 +669,7 @@ export function CalibrationDiffDrawer({
       setInfoMsg(null)
       if (!options?.preserveExtraHint) {
         setExtraHint('')
+        manualWorkBoundTitleRef.current = null
       }
       if (!options?.preserveKeywordsOpen) {
         setKeywordsOpen(true)
@@ -661,10 +746,9 @@ export function CalibrationDiffDrawer({
       const clean = manualTitle.trim()
       if (!clean) return null
       const norm = normalizeCalibrationTitleKey(clean)
-      const manualKey = buildMasterJobKey(clean)
       return {
-        targetJobKey: manualKey,
-        calibrationJobKey: manualKey,
+        targetJobKey: manualTargetJobKey,
+        calibrationJobKey: manualTargetJobKey,
         normalizedTitle: norm,
         effectivePlatform: 'all',
         effectiveAccountId: null,
@@ -687,6 +771,7 @@ export function CalibrationDiffDrawer({
   }, [
     addingManual,
     manualTitle,
+    manualTargetJobKey,
     manualCollidingRecord?.version,
     selectedEntry,
     saveTargetJobKey,
@@ -724,7 +809,7 @@ export function CalibrationDiffDrawer({
     (!prevOpenRef.current &&
     open &&
     initialDiffPreview &&
-    isInitialPreviewCompatibleWithTarget(initialDiffPreview, currentTargetSnapshot)
+    isCalibrateResponseCompatibleWithTarget(initialDiffPreview, currentTargetSnapshot)
       ? initialDiffPreview
       : null)
   const effectiveDiffDraftPrompt =
@@ -756,6 +841,7 @@ export function CalibrationDiffDrawer({
       setDiffDraftPrompt('')
       setEditingDiffFinal(false)
       setExtraHint('')
+      manualWorkBoundTitleRef.current = null
       setKeywordsOpen(true)
       setErrorMsg(null)
       setInfoMsg(null)
@@ -778,6 +864,7 @@ export function CalibrationDiffDrawer({
     setPlatformFilter(initialPlatformFilter)
     setAccountFilter(initialAccountId?.trim() || 'all')
     setExtraHint('')
+    manualWorkBoundTitleRef.current = null
     setKeywordsOpen(true)
     setErrorMsg(null)
     setInfoMsg(null)
@@ -915,7 +1002,7 @@ export function CalibrationDiffDrawer({
     prevScopeKeyRef.current = expectedScopeKey
 
     if (initialDiffPreview) {
-      if (isInitialPreviewCompatibleWithTarget(initialDiffPreview, initTargetSnap)) {
+      if (isCalibrateResponseCompatibleWithTarget(initialDiffPreview, initTargetSnap)) {
         setDiffResult(initialDiffPreview)
         setDiffTargetSnapshot(initTargetSnap)
         setDiffDraftPrompt(initialDiffPreview.revisedPrompt)
@@ -962,14 +1049,27 @@ export function CalibrationDiffDrawer({
     if (prevScopeKeyRef.current !== null && prevScopeKeyRef.current !== currentScopeKey) {
       const sameManualMode =
         prevScopeKeyRef.current.startsWith('manual:') && currentScopeKey.startsWith('manual:')
+      const prevManualNorm = sameManualMode
+        ? prevScopeKeyRef.current.slice('manual:'.length).split('|')[0] ?? ''
+        : ''
+      const nextManualNorm = sameManualMode
+        ? currentScopeKey.slice('manual:'.length).split('|')[0] ?? ''
+        : ''
+      const manualTitleChangedAfterWork =
+        sameManualMode &&
+        prevManualNorm !== nextManualNorm &&
+        (diffResult !== null ||
+          diffTargetSnapshot !== null ||
+          (manualWorkBoundTitleRef.current !== null &&
+            manualWorkBoundTitleRef.current !== nextManualNorm))
       resetTransientDiffState({
         invalidateOverride: true,
-        preserveExtraHint: sameManualMode,
+        preserveExtraHint: sameManualMode && !manualTitleChangedAfterWork,
         preserveKeywordsOpen: sameManualMode
       })
     }
     prevScopeKeyRef.current = currentScopeKey
-  }, [open, currentScopeKey, resetTransientDiffState])
+  }, [open, currentScopeKey, resetTransientDiffState, diffResult, diffTargetSnapshot])
 
   // Sync editor fields when selected job changes
   useEffect(() => {
@@ -1135,7 +1235,7 @@ export function CalibrationDiffDrawer({
       if (candidates !== undefined) {
         const hrFull = collectCalibrationFeedbackSummary(candidates, selectedEntry.jobTitle, {
           ...scopeOpts,
-          maxItems: 500
+          maxItems: Number.MAX_SAFE_INTEGER
         })
         for (const hrItem of hrFull.items) {
           const compKey = `${hrItem.platform ?? ''}:${normalizeAccountId(hrItem.accountId)}:${hrItem.uid}`
@@ -1352,6 +1452,9 @@ export function CalibrationDiffDrawer({
     const snapshotScoped = isScopedAccountJob
     const wasManualCreate = addingManual
     const targetKey = saveTargetJobKey
+    if (wasManualCreate) {
+      manualWorkBoundTitleRef.current = normalizeCalibrationTitleKey(title)
+    }
 
     setSaving(true)
     setErrorMsg(null)
@@ -1374,9 +1477,10 @@ export function CalibrationDiffDrawer({
         revisionSummary: overrides?.revisionSummary,
         feedbackCount: overrides?.feedbackCount
       })
-      // Item #573 P0-3: If target changed or drawer closed while save was in-flight, NEVER jump back or clobber new job state
+      // Item #573 P0-3 & P1-1: If target changed or drawer closed while save was in-flight,
+      // abort cleanly and return `null` so callers (including handoff-to-bot) NEVER close the new drawer or open stale modals!
       if (!isAsyncTokenCurrent(reqToken)) {
-        return saved
+        return null
       }
       setAddingManual(false)
       setSelectedNormTitle(
@@ -1420,6 +1524,9 @@ export function CalibrationDiffDrawer({
       return
     }
     const reqToken = captureAsyncToken()
+    if (addingManual) {
+      manualWorkBoundTitleRef.current = normalizeCalibrationTitleKey(title)
+    }
     setGenerating(true)
     setErrorMsg(null)
     setInfoMsg(null)
@@ -1458,6 +1565,9 @@ export function CalibrationDiffDrawer({
     }
     const reqToken = captureAsyncToken()
     const snapshotAtRequest = currentTargetSnapshot
+    if (addingManual) {
+      manualWorkBoundTitleRef.current = normalizeCalibrationTitleKey(title)
+    }
     setCalibrating(true)
     setErrorMsg(null)
     setInfoMsg(null)
@@ -1476,6 +1586,15 @@ export function CalibrationDiffDrawer({
         !isAsyncTokenCurrent(reqToken) ||
         !isTargetSnapshotMatch(snapshotAtRequest, latestTargetSnapshotRef.current)
       ) {
+        return
+      }
+      // Item #573 P1-4: Verify returned response's own jobKey/jobTitle matches active target snapshot!
+      if (!isCalibrateResponseCompatibleWithTarget(res, snapshotAtRequest)) {
+        setDiffResult(null)
+        setDiffTargetSnapshot(null)
+        setDiffDraftPrompt('')
+        setEditingDiffFinal(false)
+        setErrorMsg('检测到模型返回的岗位标识与当前目标岗位不一致，已自动拦截以防跨岗覆盖，请重试。')
         return
       }
       setDiffResult(res)
@@ -1497,21 +1616,22 @@ export function CalibrationDiffDrawer({
   const handleConfirmDiffApply = async () => {
     const activePreview = effectiveDiffResult
     if (!activePreview) return
-    // Item #573 P0-1: Re-verify full target identity snapshot before applying Diff
+    // Item #573 P0-1 & P1-4: Re-verify BOTH target snapshot AND response identity before applying Diff
     const boundSnapshot =
       diffTargetSnapshot ??
-      (isInitialPreviewCompatibleWithTarget(activePreview, currentTargetSnapshot)
+      (isCalibrateResponseCompatibleWithTarget(activePreview, currentTargetSnapshot)
         ? currentTargetSnapshot
         : null)
     if (
       !currentTargetSnapshot ||
       !boundSnapshot ||
-      !isTargetSnapshotMatch(boundSnapshot, currentTargetSnapshot)
+      !isTargetSnapshotMatch(boundSnapshot, currentTargetSnapshot) ||
+      !isCalibrateResponseCompatibleWithTarget(activePreview, currentTargetSnapshot)
     ) {
       setDiffResult(null)
       setDiffTargetSnapshot(null)
       setEditingDiffFinal(false)
-      setErrorMsg('当前目标岗位、名称、模式或基准版本已变更，已阻断旧 Diff 应用，请重新生成 Diff 后再确认生效。')
+      setErrorMsg('当前目标岗位、名称、模式、响应标识或基准版本已变更，已阻断旧 Diff 应用，请重新生成 Diff 后再确认生效。')
       return
     }
     const reqToken = captureAsyncToken()
@@ -1567,13 +1687,19 @@ export function CalibrationDiffDrawer({
   }
 
   const handleMarkCalibratedAndHandoff = async () => {
+    const reqToken = captureAsyncToken()
     const saved = await handleSaveMaster({
       calibrationStatus: 'calibrated',
       revisionSummary: '定稿放行并移交 Bot 常态寻聘'
     })
-    if (saved && onHandoffToBot) {
+    if (!saved || !isAsyncTokenCurrent(reqToken)) {
+      return
+    }
+    if (onHandoffToBot) {
       await onHandoffToBot(saved.jobTitle, saved)
-      onClose()
+      if (isAsyncTokenCurrent(reqToken)) {
+        onClose()
+      }
     }
   }
 
@@ -2584,23 +2710,31 @@ export function CalibrationDiffDrawer({
                       </label>
                       <input
                         type="text"
+                        disabled={saving}
                         value={manualTitle}
                         onChange={(e) => {
+                          if (saving) return
                           const nextVal = e.target.value
+                          const nextNorm = normalizeCalibrationTitleKey(nextVal)
+                          const prevNorm = normalizeCalibrationTitleKey(manualTitle)
                           if (
-                            normalizeCalibrationTitleKey(nextVal) !==
-                              normalizeCalibrationTitleKey(manualTitle) &&
-                            (diffResult !== null || diffTargetSnapshot !== null)
+                            nextNorm !== prevNorm &&
+                            (diffResult !== null ||
+                              diffTargetSnapshot !== null ||
+                              (manualWorkBoundTitleRef.current !== null &&
+                                manualWorkBoundTitleRef.current !== nextNorm))
                           ) {
                             setDiffResult(null)
                             setDiffTargetSnapshot(null)
                             setDiffDraftPrompt('')
                             setEditingDiffFinal(false)
+                            setExtraHint('')
+                            manualWorkBoundTitleRef.current = null
                           }
                           setManualTitle(nextVal)
                         }}
                         placeholder="例如：高级嵌入式软件工程师 / 量子测控硬件工程师"
-                        className="w-full rounded-lg border border-border-default bg-bg-subtle px-3 py-2 text-[13px] text-text-primary focus:border-accent-ai focus:outline-none"
+                        className="w-full rounded-lg border border-border-default bg-bg-subtle px-3 py-2 text-[13px] text-text-primary focus:border-accent-ai focus:outline-none disabled:cursor-not-allowed disabled:opacity-60"
                       />
                       {manualCollidingRecord && (
                         <div

@@ -789,7 +789,10 @@ export function filterAndProjectCaptureBatches(
     }
     for (const c of batch.candidates) {
       if (!includeAllArchived && !isVisibleInCalibrationWorkbench(c)) continue
-      const jt = (c.jobTitle ?? batch.jobTitle ?? '').trim()
+      const jt =
+        c.jobTitleSource === 'batch_inferred' || c.jobTitleSource === 'unattributed'
+          ? ''
+          : (c.jobTitle ?? '').trim()
       if (jt) {
         jobCounts.set(jt, (jobCounts.get(jt) ?? 0) + 1)
       }
@@ -901,7 +904,10 @@ export function filterAndProjectCaptureBatches(
       }
 
       if (jobTitleFilter) {
-        const candJob = (c.jobTitle ?? batch.jobTitle ?? '').trim()
+        const candJob =
+          c.jobTitleSource === 'batch_inferred' || c.jobTitleSource === 'unattributed'
+            ? ''
+            : (c.jobTitle ?? '').trim()
         if (candJob !== jobTitleFilter) continue
       }
 
@@ -1794,7 +1800,7 @@ export function createRecruitingHttpRouter(
           })
           const enrichedCandidates = await talentPoolStore.recordRoundEvaluations(updatedRound)
           const poolDetail = await talentPoolStore
-            .getTalentPoolCandidate(uid, updatedRound.platform)
+            .getTalentPoolCandidate(uid, updatedRound.platform, patch.accountId)
             .catch(() => null)
           const roundAliasUids = [
             uid,
@@ -1806,6 +1812,7 @@ export function createRecruitingHttpRouter(
           await captureBatchStore
             .updateMemberReview({
               platform: updatedRound.platform,
+              accountId: patch.accountId ?? poolDetail?.profile.accountId ?? null,
               roundId,
               uid,
               aliasUids: roundAliasUids,
@@ -2957,6 +2964,48 @@ export function createRecruitingHttpRouter(
         // 20b. POST /api/recruiting/job-prompts/calibrate (HITL preview only; never writes disk)
         if (method === 'POST' && cleanPath === '/api/recruiting/job-prompts/calibrate') {
           const parsed = calibrateJobPromptInputSchema.parse(req.body)
+          // Item #573 P0-4: Cross-check stored jobPromptStore record when jobKey already exists so
+          // contradictory `(jobKey, jobTitle, platform, accountId)` cannot widen scope.
+          const reqJobKey = parsed.jobKey?.trim()
+          if (reqJobKey) {
+            const storedItems = await jobPromptStore.list().catch(() => [])
+            const storedRec = storedItems.find((it) => it.jobKey === reqJobKey)
+            if (storedRec) {
+              const normStoredTitle = storedRec.jobTitle.trim().replace(/\s+/g, ' ').toLowerCase()
+              const normReqTitle = parsed.jobTitle.trim().replace(/\s+/g, ' ').toLowerCase()
+              if (normStoredTitle && normReqTitle && normStoredTitle !== normReqTitle) {
+                return jsonError(
+                  400,
+                  'FEEDBACK_JOB_MISMATCH',
+                  `目标岗位标识冲突：已存画像键「${reqJobKey}」对应岗位「${storedRec.jobTitle}」，与请求岗位「${parsed.jobTitle}」不一致，已拦截以防跨岗污染。`
+                )
+              }
+              if (
+                storedRec.platform !== 'all' &&
+                parsed.platform &&
+                parsed.platform !== 'all' &&
+                parsed.platform !== storedRec.platform
+              ) {
+                return jsonError(
+                  400,
+                  'FEEDBACK_JOB_MISMATCH',
+                  `目标岗位平台冲突：已存画像键「${reqJobKey}」属于「${storedRec.platform}」，与请求平台「${parsed.platform}」不一致，已拦截以防跨平台污染。`
+                )
+              }
+              if (
+                storedRec.platform !== 'all' &&
+                storedRec.accountId?.trim() &&
+                parsed.accountId?.trim() &&
+                normalizeAccountId(storedRec.accountId) !== normalizeAccountId(parsed.accountId)
+              ) {
+                return jsonError(
+                  400,
+                  'FEEDBACK_JOB_MISMATCH',
+                  `目标岗位账号冲突：已存画像键「${reqJobKey}」绑定账号「${storedRec.accountId}」，与请求账号「${parsed.accountId}」不一致，已拦截以防跨账号污染。`
+                )
+              }
+            }
+          }
           const calibrated = await jobPromptGenerator.calibrateFromFeedback(parsed)
           return jsonOk({ ok: true, data: calibrated, ...calibrated })
         }

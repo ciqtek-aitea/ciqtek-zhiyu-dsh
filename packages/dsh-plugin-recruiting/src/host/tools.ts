@@ -4713,17 +4713,6 @@ export function createRecruitingToolRegistry(
         }
         const dedupedBatch = batchUidOrder.map((uid) => batchByUid.get(uid)!)
 
-        let mergedCandidates: ReviewCandidate[]
-        if (existingRound && mergeMode !== 'replace') {
-          const incomingUidSet = new Set(batchUidOrder)
-          const preservedExisting = existingRound.candidates.filter(
-            (cand) => !incomingUidSet.has(cand.uid)
-          )
-          mergedCandidates = [...preservedExisting, ...dedupedBatch]
-        } else {
-          mergedCandidates = dedupedBatch
-        }
-
         let resolvedReviewAccountId: string | undefined
         if (input.account) {
           const resolvedAcc = await resolveToolAccount({
@@ -4793,13 +4782,73 @@ export function createRecruitingToolRegistry(
                 }
               : baseJobContext
 
+        // Stamp explicit candidate-level job attribution on freshly evaluated candidates while preserving any
+        // explicit per-candidate attribution (or explicit null/unattributed markers) untouched.
+        const attributedBatch: ReviewCandidate[] = dedupedBatch.map((cand) => {
+          const hasOwnTitle = Object.prototype.hasOwnProperty.call(cand, 'jobTitle')
+          const hasOwnKey = Object.prototype.hasOwnProperty.call(cand, 'jobKey')
+          const isExplicitUntrusted =
+            cand.jobTitleSource === 'batch_inferred' || cand.jobTitleSource === 'unattributed'
+          if (isExplicitUntrusted) {
+            return {
+              ...cand,
+              jobTitle: null,
+              jobKey: null,
+              jobTitleSource: 'unattributed' as const
+            }
+          }
+          if (hasOwnTitle) {
+            const cleanOwnTitle = typeof cand.jobTitle === 'string' ? cand.jobTitle.trim() : ''
+            if (!cleanOwnTitle) {
+              return {
+                ...cand,
+                jobTitle: null,
+                jobKey: null,
+                jobTitleSource: 'unattributed' as const
+              }
+            }
+            const cleanOwnKey =
+              hasOwnKey && typeof cand.jobKey === 'string' && cand.jobKey.trim()
+                ? cand.jobKey.trim()
+                : hasOwnKey && cand.jobKey === null
+                  ? null
+                  : auditedJobContext.key
+            return {
+              ...cand,
+              jobTitle: cleanOwnTitle,
+              jobKey: cleanOwnKey,
+              jobTitleSource: 'candidate' as const
+            }
+          }
+          return {
+            ...cand,
+            jobTitle: auditedJobContext.title,
+            jobKey:
+              hasOwnKey && typeof cand.jobKey === 'string' && cand.jobKey.trim()
+                ? cand.jobKey.trim()
+                : auditedJobContext.key,
+            jobTitleSource: 'candidate' as const
+          }
+        })
+
+        let finalMergedCandidates: ReviewCandidate[]
+        if (existingRound && mergeMode !== 'replace') {
+          const incomingUidSet = new Set(batchUidOrder)
+          const preservedExisting = existingRound.candidates.filter(
+            (cand) => !incomingUidSet.has(cand.uid)
+          )
+          finalMergedCandidates = [...preservedExisting, ...attributedBatch]
+        } else {
+          finalMergedCandidates = attributedBatch
+        }
+
         const roundFile: ReviewRoundFile = reviewRoundFileSchema.parse({
           schemaVersion: 1,
           platform: input.platform,
           roundId: input.roundId,
           jobContext: auditedJobContext,
           updatedAt: new Date().toISOString(),
-          candidates: mergedCandidates
+          candidates: finalMergedCandidates
         })
 
         const saved = await configStore.writeRound(roundFile)
@@ -4811,13 +4860,14 @@ export function createRecruitingToolRegistry(
         }
         if (captureBatchStore) {
           const enrichedByUid = new Map((enrichedSavedCandidates ?? []).map((c) => [c.uid, c]))
-          const batchMembers = dedupedBatch.map((c) => enrichedByUid.get(c.uid) ?? c)
+          const batchMembers = attributedBatch.map((c) => enrichedByUid.get(c.uid) ?? c)
           await captureBatchStore
             .recordReviewBatch({
               platform: saved.platform,
               roundId: saved.roundId,
               jobKey: saved.jobContext.key,
               jobTitle: saved.jobContext.title,
+              ...(resolvedReviewAccountId ? { accountId: resolvedReviewAccountId } : {}),
               candidates: batchMembers,
               capturedAt: saved.updatedAt
             })
