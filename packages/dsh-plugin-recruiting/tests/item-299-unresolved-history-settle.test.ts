@@ -3,7 +3,6 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
-  formatAggregatedPlatformTooltip,
   resolvePlatformDotTone
 } from '../src/client/lib/bots-panel-bridge.js'
 import { createRecruitingHostPlugin } from '../src/host/index.js'
