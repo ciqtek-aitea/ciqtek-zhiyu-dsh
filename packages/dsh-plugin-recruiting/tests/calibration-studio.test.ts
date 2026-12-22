@@ -26,6 +26,7 @@ import { ChannelSessionCoordinator } from '../src/host/services/channel-coordina
 import { ConfigStore } from '../src/host/services/config-store.js'
 import { JobPromptGenerator } from '../src/host/services/job-prompt-generator.js'
 import { JobPromptStore } from '../src/host/services/job-prompt-store.js'
+import { NodeCliRunner } from '../src/host/services/node-cli-runner.js'
 import { SecretStore } from '../src/host/services/secret-store.js'
 import { TalentPoolStore } from '../src/host/services/talent-pool-store.js'
 import { ZhiyuClient } from '../src/host/services/zhiyu-client.js'
@@ -121,10 +122,15 @@ describe('Calibration Studio (C01-C06)', () => {
     expect(liepinResolved.matched?.prompt).toContain('高速PCB、科学仪器')
 
     // Bot tool `recruit_job_prompt_get` returns assembled prompt + calibration metadata
-    const secretStore = new SecretStore({ configStore })
-    const coordinator = new ChannelSessionCoordinator({ configStore })
+    const secretStore = new SecretStore({ filePath: path.join(dir, 'secrets.json') })
+    const coordinator = new ChannelSessionCoordinator({
+      liepinSessionPath: path.join(dir, 'liepin-session.json'),
+      hrWorkspace: dir
+    })
+    const cliRunner = new NodeCliRunner({ recruitingSkillsPath: dir, hrWorkspace: dir })
     const zhiyuClient = new ZhiyuClient({ configStore, secretStore, origin: 'https://zhiyu.example.com' })
     const registry = createRecruitingToolRegistry({
+      cliRunner,
       configStore,
       jobPromptStore,
       coordinator,
@@ -225,8 +231,11 @@ describe('Calibration Studio (C01-C06)', () => {
     const configStore = new ConfigStore({ hrWorkspace: dir })
     const talentPoolStore = new TalentPoolStore({ configStore })
     const captureBatchStore = new CaptureBatchStore({ configStore, talentPoolStore })
-    const coordinator = new ChannelSessionCoordinator({ configStore })
-    const secretStore = new SecretStore({ configStore })
+    const coordinator = new ChannelSessionCoordinator({
+      liepinSessionPath: path.join(dir, 'liepin-session.json'),
+      hrWorkspace: dir
+    })
+    const secretStore = new SecretStore({ filePath: path.join(dir, 'secrets.json') })
     const zhiyuClient = new ZhiyuClient({ configStore, secretStore, origin: 'https://zhiyu.example.com' })
 
     const round: ReviewRoundFile = {
@@ -331,8 +340,11 @@ describe('Calibration Studio (C01-C06)', () => {
     const dir = await makeTempDir()
     const configStore = new ConfigStore({ hrWorkspace: dir })
     const jobPromptStore = new JobPromptStore({ configStore })
-    const coordinator = new ChannelSessionCoordinator({ configStore })
-    const secretStore = new SecretStore({ configStore })
+    const coordinator = new ChannelSessionCoordinator({
+      liepinSessionPath: path.join(dir, 'liepin-session.json'),
+      hrWorkspace: dir
+    })
+    const secretStore = new SecretStore({ filePath: path.join(dir, 'secrets.json') })
     const zhiyuClient = new ZhiyuClient({ configStore, secretStore, origin: 'https://zhiyu.example.com' })
 
     const saved = await jobPromptStore.upsert({
@@ -375,6 +387,7 @@ describe('Calibration Studio (C01-C06)', () => {
         feedbackItems: [
           {
             uid: 'u2',
+            jobTitle: '高级硬件工程师',
             aiDecision: 'recommend',
             humanVerdict: 'false_positive',
             calibrationNote: '电话 13800138000 仅做纯软件外包',
@@ -538,9 +551,14 @@ describe('Calibration Studio (C01-C06)', () => {
   })
 
   it('C08: CalibrationDiffDrawer enforces viewport height bounds, visible close controls, Escape/backdrop close, and Tailwind paren arbitrary classes', async () => {
-    const manyJobs = Array.from({ length: 30 }, (_, i) => ({
+    const manyJobs: AvailableJobOption[] = Array.from({ length: 30 }, (_, i) => ({
+      jobKey: `liepin:dev-${i + 1}`,
+      jobId: `dev-${i + 1}`,
       jobTitle: `研发岗位 ${i + 1}`,
-      platform: 'liepin' as const
+      platform: 'liepin' as const,
+      hasPrompt: false,
+      source: 'live_platform' as const,
+      updatedAt: null
     }))
     const html = renderToStaticMarkup(
       createElement(CalibrationDiffDrawer, {

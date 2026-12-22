@@ -28,6 +28,7 @@ import type {
   BindFromHistoryOverwritePreview,
   BindFromHistoryResult,
   CalibrationFeedbackItem,
+  CalibrationTargetSnapshot,
   ConfiguredAccountsByPlatform,
   HistoricalStandardEntry,
   JobCalibrationStatus,
@@ -50,15 +51,17 @@ import {
 import {
   CALIBRATION_PLATFORMS,
   EMPTY_CALIBRATION_METRICS,
+  EMPTY_FEEDBACK_COLLECTION,
   aggregateUnifiedJobs,
   buildAccountScopedJobKey,
+  buildCalibrationFeedbackCollection,
   calibrationStatusLabel,
   collectCalibrationFeedbackSummary,
   computeAccountFilterOptions,
-  computeCalibrationFeedbackBreakdown,
   computeCalibrationMetrics,
   computeLineDiff,
   computePlatformFilterCounts,
+  dedupeCandidatesForCalibration,
   filterCandidatesForCalibrationScope,
   filterHistoricalStandardsByAccount,
   filterUnifiedJobsByAccount,
@@ -71,9 +74,12 @@ import {
   normalizeCalibrationTitleKey,
   parseKeywordsInput,
   recommendHistoricalStandards,
+  resolveCalibrationNoteOrigin,
   resolveSelectionAfterFilterChange,
   resolveSyncTargetForFilter,
+  resolveUnifiedJobEntryTarget,
   summarizeDiffStats,
+  type CalibrationFeedbackCollection,
   type CalibrationMetrics,
   type PlatformFilterValue,
   type UnifiedJobEntry
@@ -97,6 +103,8 @@ export interface CalibrationDiffDrawerProps {
   initialDiffPreview?: JobPromptCalibrateResponse | null
   initialPlatformFilter?: PlatformFilterValue
   initialAccountId?: string | null
+  initialJobKey?: string | null
+  initialEntryKey?: string | null
   isDemoMode: boolean
   items: JobPromptRecord[]
   availableJobs: AvailableJobOption[]
@@ -122,6 +130,45 @@ export interface CalibrationDiffDrawerProps {
   onRollbackPrompt?: (jobKey: string, version: number) => Promise<JobPromptRecord>
   onHandoffToBot?: (jobTitle: string, record: JobPromptRecord | null) => Promise<void>
   onClose: () => void
+}
+
+function isTargetSnapshotMatch(
+  a: CalibrationTargetSnapshot | null | undefined,
+  b: CalibrationTargetSnapshot | null | undefined
+): boolean {
+  if (!a || !b) return false
+  return (
+    a.targetJobKey === b.targetJobKey &&
+    a.normalizedTitle === b.normalizedTitle &&
+    a.effectivePlatform === b.effectivePlatform &&
+    (a.effectiveAccountId ?? null) === (b.effectiveAccountId ?? null) &&
+    a.baseVersion === b.baseVersion &&
+    a.mode === b.mode &&
+    (a.entryKey ?? null) === (b.entryKey ?? null)
+  )
+}
+
+function isInitialPreviewCompatibleWithTarget(
+  preview: JobPromptCalibrateResponse | null | undefined,
+  target: CalibrationTargetSnapshot | null
+): boolean {
+  if (!preview || !target) return false
+  if (preview.targetSnapshot && !isTargetSnapshotMatch(preview.targetSnapshot, target)) {
+    return false
+  }
+  const previewKey = preview.jobKey?.trim() || ''
+  if (
+    previewKey &&
+    previewKey !== target.targetJobKey &&
+    previewKey !== (target.calibrationJobKey ?? '')
+  ) {
+    return false
+  }
+  const previewTitle = preview.jobTitle?.trim() || ''
+  if (previewTitle && normalizeCalibrationTitleKey(previewTitle) !== target.normalizedTitle) {
+    return false
+  }
+  return true
 }
 
 function buildMasterJobKey(jobTitle: string): string {
@@ -158,6 +205,8 @@ export function CalibrationDiffDrawer({
   initialDiffPreview = null,
   initialPlatformFilter = 'all',
   initialAccountId = null,
+  initialJobKey = null,
+  initialEntryKey = null,
   isDemoMode,
   items,
   availableJobs,
@@ -213,8 +262,9 @@ export function CalibrationDiffDrawer({
   // Calibration AI diff state (HITL preview — NEVER auto-saves)
   const [calibrating, setCalibrating] = useState(false)
   const [generating, setGenerating] = useState(false)
-  const [diffResult, setDiffResult] = useState<JobPromptCalibrateResponse | null>(initialDiffPreview)
-  const [diffDraftPrompt, setDiffDraftPrompt] = useState(initialDiffPreview?.revisedPrompt ?? '')
+  const [diffResult, setDiffResult] = useState<JobPromptCalibrateResponse | null>(null)
+  const [diffTargetSnapshot, setDiffTargetSnapshot] = useState<CalibrationTargetSnapshot | null>(null)
+  const [diffDraftPrompt, setDiffDraftPrompt] = useState('')
   const [editingDiffFinal, setEditingDiffFinal] = useState(false)
   const [applySuggestedKeywords, setApplySuggestedKeywords] = useState(true)
   const [overrideInvalidated, setOverrideInvalidated] = useState(false)
@@ -374,42 +424,63 @@ export function CalibrationDiffDrawer({
     [platformFilteredJobs, accountFilterOptions.length, accountFilter]
   )
 
-  const initialMatchedEntry = useMemo(() => {
-    if (!initialJobTitle?.trim()) return null
-    const norm = normalizeCalibrationTitleKey(initialJobTitle)
-    return (
-      (initialAccountId?.trim()
-        ? unifiedJobs.find(
-            (j) =>
-              j.normTitle === norm &&
-              normalizeAccountId(j.accountId) === normalizeAccountId(initialAccountId) &&
-              (initialPlatformFilter === 'all' ||
-                initialPlatformFilter === 'manual' ||
-                j.scopedPlatform === initialPlatformFilter ||
-                j.platforms.includes(initialPlatformFilter))
-          )
-        : undefined) ??
-      unifiedJobs.find((j) => j.normTitle === norm) ??
-      null
-    )
-  }, [initialJobTitle, initialAccountId, initialPlatformFilter, unifiedJobs])
-
-  // Look up selectedEntry across all unifiedJobs so switching platform filters NEVER drops unsaved edits
-  const selectedEntry = useMemo(
+  // Item #573 P0-4: Strict multi-stage initial target resolution
+  const initialTargetResolution = useMemo(
     () =>
-      (selectedNormTitle !== null
-        ? unifiedJobs.find(
-            (j) => j.entryKey === selectedNormTitle || j.normTitle === selectedNormTitle
-          )
-        : initialMatchedEntry) ??
-      filteredJobs[0] ??
-      unifiedJobs[0] ??
-      null,
-    [unifiedJobs, filteredJobs, selectedNormTitle, initialMatchedEntry]
+      resolveUnifiedJobEntryTarget(unifiedJobs, {
+        entryKey: initialEntryKey,
+        jobKey: initialJobKey,
+        jobTitle: initialJobTitle,
+        platform: isSinglePlatformId(initialPlatformFilter) ? initialPlatformFilter : null,
+        accountId: initialAccountId
+      }),
+    [
+      unifiedJobs,
+      initialEntryKey,
+      initialJobKey,
+      initialJobTitle,
+      initialPlatformFilter,
+      initialAccountId
+    ]
   )
 
-  const baseActiveRecord = selectedEntry?.masterRecord ?? selectedEntry?.legacyRecord ?? null
+  const hasExplicitInitialTarget = Boolean(
+    initialEntryKey?.trim() || initialJobKey?.trim() || initialJobTitle?.trim()
+  )
+
+  // Look up selectedEntry strictly by exact entryKey first (never let account row hijack unified row)
+  const selectedEntry = useMemo(() => {
+    if (addingManual) return null
+    if (selectedNormTitle !== null) {
+      const exactEntry = unifiedJobs.find((j) => j.entryKey === selectedNormTitle)
+      if (exactEntry) return exactEntry
+      const titleMatches = unifiedJobs.filter((j) => j.normTitle === selectedNormTitle)
+      if (titleMatches.length === 1) return titleMatches[0]!
+      return null
+    }
+    if (initialTargetResolution.entry) return initialTargetResolution.entry
+    if (initialTargetResolution.ambiguous.length > 1) return null
+    if (hasExplicitInitialTarget) return null
+    return filteredJobs[0] ?? unifiedJobs[0] ?? null
+  }, [
+    addingManual,
+    selectedNormTitle,
+    unifiedJobs,
+    initialTargetResolution,
+    hasExplicitInitialTarget,
+    filteredJobs
+  ])
+
+  const ambiguousTargetEntries = useMemo<UnifiedJobEntry[]>(() => {
+    if (addingManual || selectedEntry !== null || selectedNormTitle !== null) return []
+    return initialTargetResolution.ambiguous.length > 1 ? initialTargetResolution.ambiguous : []
+  }, [addingManual, selectedEntry, selectedNormTitle, initialTargetResolution.ambiguous])
+
+  const baseActiveRecord = addingManual
+    ? null
+    : (selectedEntry?.masterRecord ?? selectedEntry?.legacyRecord ?? null)
   const activeRecord =
+    !addingManual &&
     boundRecordOverride &&
     ((baseActiveRecord && boundRecordOverride.jobKey === baseActiveRecord.jobKey) ||
       (selectedEntry &&
@@ -421,37 +492,109 @@ export function CalibrationDiffDrawer({
     (!baseActiveRecord || boundRecordOverride.updatedAt >= baseActiveRecord.updatedAt)
       ? boundRecordOverride
       : baseActiveRecord
+
   const activeJobTitle = addingManual
     ? manualTitle.trim()
-    : selectedEntry?.jobTitle ?? initialJobTitle?.trim() ?? ''
-  const activeJobKey =
-    activeRecord?.jobKey ??
-    (selectedEntry?.scopedPlatform
-      ? buildAccountScopedJobKey(
-          selectedEntry.scopedPlatform,
+    : (selectedEntry?.jobTitle ?? (ambiguousTargetEntries.length > 0 ? '' : (initialJobTitle?.trim() ?? '')))
+
+  // Detect collision when manually creating a job whose title matches an existing saved prompt
+  const manualCollidingRecord = useMemo<JobPromptRecord | null>(() => {
+    if (!addingManual) return null
+    const clean = manualTitle.trim()
+    if (!clean) return null
+    const norm = normalizeCalibrationTitleKey(clean)
+    const targetKey = buildMasterJobKey(clean)
+    return (
+      items.find((it) => it.jobKey === targetKey && it.prompt.trim().length > 0) ??
+      items.find(
+        (it) =>
+          it.platform === 'all' &&
+          normalizeCalibrationTitleKey(it.jobTitle) === norm &&
+          it.prompt.trim().length > 0
+      ) ??
+      unifiedJobs.find((u) => !u.scopedPlatform && u.normTitle === norm && u.hasPrompt)?.masterRecord ??
+      unifiedJobs.find((u) => !u.scopedPlatform && u.normTitle === norm && u.hasPrompt)?.legacyRecord ??
+      null
+    )
+  }, [addingManual, manualTitle, items, unifiedJobs])
+
+  const isScopedAccountJob = Boolean(!addingManual && selectedEntry?.scopedPlatform)
+  const isLegacySinglePlatformRecord = Boolean(
+    !addingManual &&
+      selectedEntry &&
+      !selectedEntry.scopedPlatform &&
+      activeRecord &&
+      isSinglePlatformId(activeRecord.platform)
+  )
+
+  // Deterministic save target key (manual mode ALWAYS derives fresh all:title:... key; legal legacy single-platform upgrades to all:title:...)
+  const saveTargetJobKey = useMemo(() => {
+    if (addingManual) {
+      return buildMasterJobKey(activeJobTitle || 'job')
+    }
+    if (isScopedAccountJob && selectedEntry) {
+      return (
+        activeRecord?.jobKey ??
+        buildAccountScopedJobKey(
+          selectedEntry.scopedPlatform!,
           selectedEntry.accountId,
           selectedEntry.jobId,
           activeJobTitle || 'job'
         )
-      : buildMasterJobKey(activeJobTitle || 'job'))
+      )
+    }
+    if (activeRecord && activeRecord.platform === 'all') {
+      return activeRecord.jobKey
+    }
+    return buildMasterJobKey(activeJobTitle || 'job')
+  }, [addingManual, activeJobTitle, isScopedAccountJob, selectedEntry, activeRecord])
+
+  // Calibration request jobKey: preserves legacy single-platform key for backend scope checks while manual mode NEVER reuses previous jobKey
+  const activeJobKey = addingManual
+    ? buildMasterJobKey(activeJobTitle || 'job')
+    : (activeRecord?.jobKey ?? saveTargetJobKey)
+
+  const openNonceRef = useRef(0)
+  const asyncEpochRef = useRef(0)
+  const saveSeqRef = useRef(0)
   const prevOpenRef = useRef(false)
   const lastSyncedRecordRef = useRef<string | null>(null)
   const prevScopeKeyRef = useRef<string | null>(null)
-  const justOpenedSyncingRef = useRef(false)
-  const calibrateReqSeqRef = useRef(0)
+  const pendingOpenScopeKeyRef = useRef<string | null>(null)
+  const openSettledRef = useRef(false)
+  const latestTargetKeyRef = useRef<string>('')
+  const latestTargetSnapshotRef = useRef<CalibrationTargetSnapshot | null>(null)
 
-  const resetTransientDiffState = useCallback((options?: { invalidateOverride?: boolean }) => {
-    calibrateReqSeqRef.current += 1
-    setCalibrating(false)
-    setDiffResult(null)
-    setDiffDraftPrompt('')
-    setEditingDiffFinal(false)
-    setErrorMsg(null)
-    setInfoMsg(null)
-    if (options?.invalidateOverride) {
-      setOverrideInvalidated(true)
-    }
-  }, [])
+  const resetTransientDiffState = useCallback(
+    (options?: {
+      invalidateOverride?: boolean
+      preserveExtraHint?: boolean
+      preserveKeywordsOpen?: boolean
+    }) => {
+      asyncEpochRef.current += 1
+      pendingOpenScopeKeyRef.current = null
+      openSettledRef.current = true
+      setCalibrating(false)
+      setGenerating(false)
+      setRollingBackVersion(null)
+      setDiffResult(null)
+      setDiffTargetSnapshot(null)
+      setDiffDraftPrompt('')
+      setEditingDiffFinal(false)
+      setErrorMsg(null)
+      setInfoMsg(null)
+      if (!options?.preserveExtraHint) {
+        setExtraHint('')
+      }
+      if (!options?.preserveKeywordsOpen) {
+        setKeywordsOpen(true)
+      }
+      if (options?.invalidateOverride) {
+        setOverrideInvalidated(true)
+      }
+    },
+    []
+  )
 
   const hasUnsavedEdits = useMemo(() => {
     if (addingManual) {
@@ -480,57 +623,312 @@ export function CalibrationDiffDrawer({
     [addingManual, selectedEntry, filteredJobs]
   )
 
+  // Item #573 P0-6: Lock single-platform scope for BOTH multi-account scoped rows AND legacy single-platform records
+  const effectiveScopePlatform: PlatformId | 'all' =
+    !addingManual && selectedEntry
+      ? selectedEntry.scopedPlatform
+        ? selectedEntry.scopedPlatform
+        : isLegacySinglePlatformRecord && activeRecord && isSinglePlatformId(activeRecord.platform)
+          ? activeRecord.platform
+          : !selectedHiddenByFilter && isSinglePlatformId(platformFilter)
+            ? platformFilter
+            : 'all'
+      : 'all'
+
+  const effectiveScopeAccountId: string | null =
+    !addingManual && selectedEntry
+      ? selectedEntry.scopedPlatform
+        ? selectedEntry.accountId ?? 'default'
+        : isLegacySinglePlatformRecord && activeRecord
+          ? (activeRecord.accountId?.trim() ||
+              (!selectedHiddenByFilter && selectedAccountFilterOption
+                ? selectedAccountFilterOption.accountId
+                : null))
+          : !selectedHiddenByFilter && selectedAccountFilterOption
+            ? selectedAccountFilterOption.accountId
+            : null
+      : null
+
+  const isAccountlessLegacySinglePlatform = Boolean(
+    isLegacySinglePlatformRecord && !effectiveScopeAccountId
+  )
+
+  const effectiveScopeJobKey: string | null =
+    !addingManual && selectedEntry ? activeJobKey : null
+
+  const currentTargetSnapshot = useMemo<CalibrationTargetSnapshot | null>(() => {
+    if (addingManual) {
+      const clean = manualTitle.trim()
+      if (!clean) return null
+      const norm = normalizeCalibrationTitleKey(clean)
+      const manualKey = buildMasterJobKey(clean)
+      return {
+        targetJobKey: manualKey,
+        calibrationJobKey: manualKey,
+        normalizedTitle: norm,
+        effectivePlatform: 'all',
+        effectiveAccountId: null,
+        baseVersion: manualCollidingRecord?.version ?? 0,
+        mode: 'manual',
+        entryKey: null
+      }
+    }
+    if (!selectedEntry) return null
+    return {
+      targetJobKey: saveTargetJobKey,
+      calibrationJobKey: activeJobKey,
+      normalizedTitle: selectedEntry.normTitle,
+      effectivePlatform: effectiveScopePlatform,
+      effectiveAccountId: effectiveScopeAccountId,
+      baseVersion: activeRecord?.version ?? 0,
+      mode: 'existing',
+      entryKey: selectedEntry.entryKey
+    }
+  }, [
+    addingManual,
+    manualTitle,
+    manualCollidingRecord?.version,
+    selectedEntry,
+    saveTargetJobKey,
+    activeJobKey,
+    effectiveScopePlatform,
+    effectiveScopeAccountId,
+    activeRecord?.version
+  ])
+
+  const currentScopeKey = addingManual
+    ? `manual:${normalizeCalibrationTitleKey(manualTitle)}|v${manualCollidingRecord?.version ?? 0}`
+    : `${selectedEntry?.entryKey ?? 'none'}|${effectiveScopePlatform}|${effectiveScopeAccountId ?? 'all'}|v${activeRecord?.version ?? 0}`
+
+  latestTargetKeyRef.current = currentScopeKey
+  latestTargetSnapshotRef.current = currentTargetSnapshot
+
+  const captureAsyncToken = () => ({
+    openNonce: openNonceRef.current,
+    asyncEpoch: asyncEpochRef.current,
+    targetKey: latestTargetKeyRef.current
+  })
+
+  const isAsyncTokenCurrent = (token: {
+    openNonce: number
+    asyncEpoch: number
+    targetKey: string
+  }): boolean =>
+    token.openNonce === openNonceRef.current &&
+    token.asyncEpoch === asyncEpochRef.current &&
+    token.targetKey === latestTargetKeyRef.current
+
+  // SSR / initial-mount support for valid initialDiffPreview when rendered directly with open=true
+  const effectiveDiffResult =
+    diffResult ??
+    (!prevOpenRef.current &&
+    open &&
+    initialDiffPreview &&
+    isInitialPreviewCompatibleWithTarget(initialDiffPreview, currentTargetSnapshot)
+      ? initialDiffPreview
+      : null)
+  const effectiveDiffDraftPrompt =
+    diffResult !== null
+      ? diffDraftPrompt
+      : (effectiveDiffResult?.revisedPrompt ?? diffDraftPrompt)
+
   useEffect(() => {
     const justOpened = open && !prevOpenRef.current
+    const justClosed = !open && prevOpenRef.current
     prevOpenRef.current = open
+
+    if (justClosed) {
+      openNonceRef.current += 1
+      asyncEpochRef.current += 1
+      saveSeqRef.current += 1
+      openSettledRef.current = false
+      pendingOpenScopeKeyRef.current = null
+      prevScopeKeyRef.current = null
+      lastSyncedRecordRef.current = null
+      setSelectedNormTitle(null)
+      setAddingManual(false)
+      setSaving(false)
+      setCalibrating(false)
+      setGenerating(false)
+      setRollingBackVersion(null)
+      setDiffResult(null)
+      setDiffTargetSnapshot(null)
+      setDiffDraftPrompt('')
+      setEditingDiffFinal(false)
+      setExtraHint('')
+      setKeywordsOpen(true)
+      setErrorMsg(null)
+      setInfoMsg(null)
+      setOverrideInvalidated(false)
+      return
+    }
+
     if (!justOpened) return
-    calibrateReqSeqRef.current += 1
+
+    openNonceRef.current += 1
+    asyncEpochRef.current += 1
+    saveSeqRef.current += 1
+    openSettledRef.current = false
+    setSaving(false)
     setCalibrating(false)
+    setGenerating(false)
+    setRollingBackVersion(null)
     setOverrideInvalidated(false)
     setActiveTab(initialTab)
     setPlatformFilter(initialPlatformFilter)
     setAccountFilter(initialAccountId?.trim() || 'all')
+    setExtraHint('')
+    setKeywordsOpen(true)
     setErrorMsg(null)
     setInfoMsg(null)
-    setDiffResult(initialDiffPreview ?? null)
-    setDiffDraftPrompt(initialDiffPreview?.revisedPrompt ?? '')
     setEditingDiffFinal(false)
     setBoundRecordOverride(null)
-    lastSyncedRecordRef.current = null
-    prevScopeKeyRef.current = null
-    justOpenedSyncingRef.current = true
 
-    if (initialJobTitle?.trim()) {
-      const norm = normalizeCalibrationTitleKey(initialJobTitle)
-      const hit =
-        (initialAccountId?.trim()
-          ? unifiedJobs.find(
-              (j) =>
-                j.normTitle === norm &&
-                (j.accountId ?? 'default') === initialAccountId.trim() &&
-                (initialPlatformFilter === 'all' ||
-                  initialPlatformFilter === 'manual' ||
-                  j.scopedPlatform === initialPlatformFilter ||
-                  j.platforms.includes(initialPlatformFilter))
-            )
-          : undefined) ??
-        unifiedJobs.find((j) => j.normTitle === norm)
-      if (hit) {
-        setSelectedNormTitle(hit.entryKey)
-        setAddingManual(false)
-      } else {
-        setManualTitle(initialJobTitle.trim())
-        setAddingManual(true)
-      }
+    const resolution = resolveUnifiedJobEntryTarget(unifiedJobs, {
+      entryKey: initialEntryKey,
+      jobKey: initialJobKey,
+      jobTitle: initialJobTitle,
+      platform: isSinglePlatformId(initialPlatformFilter) ? initialPlatformFilter : null,
+      accountId: initialAccountId
+    })
+
+    let resolvedEntry: UnifiedJobEntry | null = null
+    let nextAddingManual = false
+    let nextManualTitle = ''
+
+    if (resolution.entry) {
+      resolvedEntry = resolution.entry
+      setSelectedNormTitle(resolution.entry.entryKey)
+      setAddingManual(false)
+    } else if (resolution.ambiguous.length > 1) {
+      resolvedEntry = null
+      setSelectedNormTitle(null)
+      setAddingManual(false)
+    } else if (initialJobTitle?.trim()) {
+      nextAddingManual = true
+      nextManualTitle = initialJobTitle.trim()
+      setManualTitle(nextManualTitle)
+      setAddingManual(true)
+      setSelectedNormTitle(null)
     } else if (unifiedJobs.length > 0) {
-      setSelectedNormTitle((prev) =>
-        prev && unifiedJobs.some((j) => j.entryKey === prev || j.normTitle === prev)
-          ? prev
-          : unifiedJobs[0]!.entryKey
-      )
+      resolvedEntry = unifiedJobs[0]!
+      setSelectedNormTitle(resolvedEntry.entryKey)
       setAddingManual(false)
     } else {
+      nextAddingManual = true
       setAddingManual(true)
+      setSelectedNormTitle(null)
+    }
+
+    // Atomically hydrate editor state & expected scopeKey on open so initialFeedbackOverride is NEVER wiped by stale pre-open selection
+    const initRec = resolvedEntry
+      ? (resolvedEntry.masterRecord ?? resolvedEntry.legacyRecord ?? null)
+      : null
+    const initSyncStamp = nextAddingManual
+      ? null
+      : initRec
+        ? `${initRec.jobKey}@${initRec.updatedAt}`
+        : `empty:${resolvedEntry?.entryKey ?? ''}`
+    lastSyncedRecordRef.current = initSyncStamp
+    setDraftPrompt(initRec?.prompt ?? '')
+    setKeywordInputs({
+      liepin: (initRec?.platformKeywords?.liepin ?? []).join('、'),
+      boss: (initRec?.platformKeywords?.boss ?? []).join('、'),
+      zhilian: (initRec?.platformKeywords?.zhilian ?? []).join('、'),
+      '51job': (initRec?.platformKeywords?.['51job'] ?? []).join('、')
+    })
+
+    const initLegacySinglePlatform = Boolean(
+      resolvedEntry &&
+        !resolvedEntry.scopedPlatform &&
+        initRec &&
+        isSinglePlatformId(initRec.platform)
+    )
+    const initEffectivePlatform: PlatformId | 'all' = resolvedEntry
+      ? resolvedEntry.scopedPlatform
+        ? resolvedEntry.scopedPlatform
+        : initLegacySinglePlatform && initRec && isSinglePlatformId(initRec.platform)
+          ? initRec.platform
+          : isSinglePlatformId(initialPlatformFilter)
+            ? initialPlatformFilter
+            : 'all'
+      : 'all'
+    const initAccountTrim = initialAccountId?.trim() || ''
+    const initMatchedAccountOpt =
+      initAccountTrim && initAccountTrim !== 'all'
+        ? accountFilterOptions.find(
+            (opt) => opt.slotKey === initAccountTrim || opt.accountId === initAccountTrim
+          ) ?? null
+        : null
+    const initEffectiveAccountId: string | null = resolvedEntry
+      ? resolvedEntry.scopedPlatform
+        ? resolvedEntry.accountId ?? 'default'
+        : initLegacySinglePlatform && initRec
+          ? (initRec.accountId?.trim() || initMatchedAccountOpt?.accountId || null)
+          : (initMatchedAccountOpt?.accountId ?? null)
+      : null
+
+    const initSaveKey = nextAddingManual
+      ? buildMasterJobKey(nextManualTitle || 'job')
+      : resolvedEntry?.scopedPlatform
+        ? (initRec?.jobKey ??
+          buildAccountScopedJobKey(
+            resolvedEntry.scopedPlatform,
+            resolvedEntry.accountId,
+            resolvedEntry.jobId,
+            resolvedEntry.jobTitle
+          ))
+        : initRec && initRec.platform === 'all'
+          ? initRec.jobKey
+          : buildMasterJobKey(resolvedEntry?.jobTitle || 'job')
+
+    const initTargetSnap: CalibrationTargetSnapshot | null = nextAddingManual
+      ? nextManualTitle
+        ? {
+            targetJobKey: initSaveKey,
+            calibrationJobKey: initSaveKey,
+            normalizedTitle: normalizeCalibrationTitleKey(nextManualTitle),
+            effectivePlatform: 'all',
+            effectiveAccountId: null,
+            baseVersion: 0,
+            mode: 'manual',
+            entryKey: null
+          }
+        : null
+      : resolvedEntry
+        ? {
+            targetJobKey: initSaveKey,
+            calibrationJobKey: initRec?.jobKey ?? initSaveKey,
+            normalizedTitle: resolvedEntry.normTitle,
+            effectivePlatform: initEffectivePlatform,
+            effectiveAccountId: initEffectiveAccountId,
+            baseVersion: initRec?.version ?? 0,
+            mode: 'existing',
+            entryKey: resolvedEntry.entryKey
+          }
+        : null
+
+    const expectedScopeKey = nextAddingManual
+      ? `manual:${normalizeCalibrationTitleKey(nextManualTitle)}|v0`
+      : `${resolvedEntry?.entryKey ?? 'none'}|${initEffectivePlatform}|${initEffectiveAccountId ?? 'all'}|v${initRec?.version ?? 0}`
+    pendingOpenScopeKeyRef.current = expectedScopeKey
+    prevScopeKeyRef.current = expectedScopeKey
+
+    if (initialDiffPreview) {
+      if (isInitialPreviewCompatibleWithTarget(initialDiffPreview, initTargetSnap)) {
+        setDiffResult(initialDiffPreview)
+        setDiffTargetSnapshot(initTargetSnap)
+        setDiffDraftPrompt(initialDiffPreview.revisedPrompt)
+      } else {
+        setDiffResult(null)
+        setDiffTargetSnapshot(null)
+        setDiffDraftPrompt('')
+        setErrorMsg('检测到与当前岗位不匹配的预载 Diff 草稿，已自动拦截以防跨岗覆盖，请重新生成 Diff。')
+      }
+    } else {
+      setDiffResult(null)
+      setDiffTargetSnapshot(null)
+      setDiffDraftPrompt('')
     }
   }, [
     open,
@@ -538,56 +936,47 @@ export function CalibrationDiffDrawer({
     initialDiffPreview,
     initialPlatformFilter,
     initialAccountId,
+    initialJobKey,
+    initialEntryKey,
     initialJobTitle,
-    unifiedJobs
+    unifiedJobs,
+    accountFilterOptions
   ])
 
-  const effectiveScopePlatform: PlatformId | 'all' =
-    !addingManual && selectedEntry
-      ? selectedEntry.scopedPlatform
-        ? selectedEntry.scopedPlatform
-        : !selectedHiddenByFilter && isSinglePlatformId(platformFilter)
-          ? platformFilter
-          : 'all'
-      : 'all'
-
-  const effectiveScopeAccountId: string | null =
-    !addingManual && selectedEntry
-      ? selectedEntry.scopedPlatform
-        ? selectedEntry.accountId ?? 'default'
-        : !selectedHiddenByFilter && selectedAccountFilterOption
-          ? selectedAccountFilterOption.accountId
-          : null
-      : null
-
-  // Invalidate stale Diff preview & initial override whenever active job or platform/account scope changes
+  // Invalidate stale Diff preview & initial override whenever active job, manual title, version, or platform/account scope changes AFTER open settles
   useEffect(() => {
     if (!open) return
-    const scopeKey = `${addingManual ? 'manual' : (selectedEntry?.entryKey ?? 'none')}|${effectiveScopePlatform}|${effectiveScopeAccountId ?? 'all'}`
-    if (justOpenedSyncingRef.current) {
-      justOpenedSyncingRef.current = false
-      prevScopeKeyRef.current = scopeKey
+    if (pendingOpenScopeKeyRef.current !== null) {
+      if (currentScopeKey === pendingOpenScopeKeyRef.current) {
+        pendingOpenScopeKeyRef.current = null
+        prevScopeKeyRef.current = currentScopeKey
+        openSettledRef.current = true
+      }
       return
     }
-    if (prevScopeKeyRef.current !== null && prevScopeKeyRef.current !== scopeKey) {
-      resetTransientDiffState({ invalidateOverride: true })
+    if (!openSettledRef.current) {
+      prevScopeKeyRef.current = currentScopeKey
+      openSettledRef.current = true
+      return
     }
-    prevScopeKeyRef.current = scopeKey
-  }, [
-    open,
-    addingManual,
-    selectedEntry?.entryKey,
-    effectiveScopePlatform,
-    effectiveScopeAccountId,
-    resetTransientDiffState
-  ])
+    if (prevScopeKeyRef.current !== null && prevScopeKeyRef.current !== currentScopeKey) {
+      const sameManualMode =
+        prevScopeKeyRef.current.startsWith('manual:') && currentScopeKey.startsWith('manual:')
+      resetTransientDiffState({
+        invalidateOverride: true,
+        preserveExtraHint: sameManualMode,
+        preserveKeywordsOpen: sameManualMode
+      })
+    }
+    prevScopeKeyRef.current = currentScopeKey
+  }, [open, currentScopeKey, resetTransientDiffState])
 
   // Sync editor fields when selected job changes
   useEffect(() => {
-    if (!open || addingManual) return
+    if (!open || addingManual || !selectedEntry) return
     const syncStamp = activeRecord
       ? `${activeRecord.jobKey}@${activeRecord.updatedAt}`
-      : `empty:${selectedEntry?.entryKey ?? ''}`
+      : `empty:${selectedEntry.entryKey}`
     if (lastSyncedRecordRef.current === syncStamp) return
     const hadPriorSync = lastSyncedRecordRef.current !== null
     lastSyncedRecordRef.current = syncStamp
@@ -598,10 +987,10 @@ export function CalibrationDiffDrawer({
       zhilian: (activeRecord?.platformKeywords?.zhilian ?? []).join('、'),
       '51job': (activeRecord?.platformKeywords?.['51job'] ?? []).join('、')
     })
-    if (hadPriorSync) {
+    if (hadPriorSync && openSettledRef.current) {
       resetTransientDiffState({ invalidateOverride: true })
     }
-  }, [open, addingManual, activeRecord, selectedEntry?.entryKey, resetTransientDiffState])
+  }, [open, addingManual, activeRecord, selectedEntry, resetTransientDiffState])
 
   const currentPlatformKeywords = useMemo<PlatformKeywordsMap>(() => {
     const out: PlatformKeywordsMap = {}
@@ -622,8 +1011,8 @@ export function CalibrationDiffDrawer({
   }, [keywordInputs.zhilian, addingManual, activeRecord])
 
   const diffLines = useMemo(
-    () => (diffResult ? computeLineDiff(draftPrompt, diffDraftPrompt) : []),
-    [diffResult, draftPrompt, diffDraftPrompt]
+    () => (effectiveDiffResult ? computeLineDiff(draftPrompt, effectiveDiffDraftPrompt) : []),
+    [effectiveDiffResult, draftPrompt, effectiveDiffDraftPrompt]
   )
   const diffStats = useMemo(() => summarizeDiffStats(diffLines), [diffLines])
 
@@ -671,7 +1060,9 @@ export function CalibrationDiffDrawer({
     if (candidates !== undefined) {
       const scoped = filterCandidatesForCalibrationScope(candidates, selectedEntry.jobTitle, {
         platform: effectiveScopePlatform,
-        accountId: effectiveScopeAccountId
+        accountId: effectiveScopeAccountId,
+        jobKey: effectiveScopeJobKey,
+        disallowMultiAccountMerge: isAccountlessLegacySinglePlatform
       })
       return computeCalibrationMetrics(scoped)
     }
@@ -688,43 +1079,73 @@ export function CalibrationDiffDrawer({
     candidates,
     effectiveScopePlatform,
     effectiveScopeAccountId,
+    effectiveScopeJobKey,
+    isAccountlessLegacySinglePlatform,
     initialJobTitle,
     metrics
   ])
 
-  const effectiveFeedbackState = useMemo(() => {
+  const effectiveFeedbackState = useMemo<CalibrationFeedbackCollection>(() => {
     if (addingManual || !selectedEntry) {
-      return {
-        items: [] as CalibrationFeedbackItem[],
-        totalCount: 0,
-        selectedCount: 0,
-        truncated: false,
-        breakdown: { zhiyuReject: 0, falsePositive: 0, falseNegative: 0, aligned: 0 }
-      }
+      return EMPTY_FEEDBACK_COLLECTION
     }
     const scopeOpts = {
       platform: effectiveScopePlatform,
-      accountId: effectiveScopeAccountId
+      accountId: effectiveScopeAccountId,
+      jobKey: effectiveScopeJobKey,
+      disallowMultiAccountMerge: isAccountlessLegacySinglePlatform
     }
     if (isInitialOverrideActive && initialFeedbackOverride) {
-      const scopedOverride = initialFeedbackOverride
-        .filter((fb) => isCalibrationFeedbackItemMatchingScope(fb, selectedEntry.jobTitle, scopeOpts))
-        .slice(0, 20)
-      const totalCount =
-        candidates !== undefined
-          ? Math.max(
-              scopedOverride.length,
-              collectCalibrationFeedbackSummary(candidates, selectedEntry.jobTitle, scopeOpts)
-                .totalCount
-            )
-          : scopedOverride.length
-      return {
-        items: scopedOverride,
-        totalCount,
-        selectedCount: scopedOverride.length,
-        truncated: totalCount > scopedOverride.length,
-        breakdown: computeCalibrationFeedbackBreakdown(scopedOverride)
+      // Build trusted local lookup for unique attribution recovery when override samples lack accountId
+      const localByPlatUid = new Map<string, ReviewCandidate[]>()
+      if (candidates !== undefined) {
+        for (const c of dedupeCandidatesForCalibration(candidates)) {
+          if (!c.platform || !c.uid) continue
+          const k = `${c.platform}:${c.uid}`
+          const arr = localByPlatUid.get(k)
+          if (arr) arr.push(c)
+          else localByPlatUid.set(k, [c])
+        }
       }
+
+      const mergedAll: CalibrationFeedbackItem[] = []
+      const seenComposite = new Set<string>()
+      let excludedUnattributedCount = 0
+
+      for (const rawFb of initialFeedbackOverride) {
+        let fb = rawFb
+        if (effectiveScopeAccountId && !fb.accountId?.trim() && fb.platform && fb.uid) {
+          const localMatches = localByPlatUid.get(`${fb.platform}:${fb.uid}`) ?? []
+          if (localMatches.length === 1 && localMatches[0]!.accountId?.trim()) {
+            fb = { ...fb, accountId: localMatches[0]!.accountId }
+          } else {
+            excludedUnattributedCount += 1
+            continue
+          }
+        }
+        if (!isCalibrationFeedbackItemMatchingScope(fb, selectedEntry.jobTitle, scopeOpts)) {
+          continue
+        }
+        const compKey = `${fb.platform ?? ''}:${normalizeAccountId(fb.accountId)}:${fb.uid}`
+        if (seenComposite.has(compKey)) continue
+        seenComposite.add(compKey)
+        mergedAll.push(fb)
+      }
+
+      if (candidates !== undefined) {
+        const hrFull = collectCalibrationFeedbackSummary(candidates, selectedEntry.jobTitle, {
+          ...scopeOpts,
+          maxItems: 500
+        })
+        for (const hrItem of hrFull.items) {
+          const compKey = `${hrItem.platform ?? ''}:${normalizeAccountId(hrItem.accountId)}:${hrItem.uid}`
+          if (seenComposite.has(compKey)) continue
+          seenComposite.add(compKey)
+          mergedAll.push(hrItem)
+        }
+      }
+
+      return buildCalibrationFeedbackCollection(mergedAll, 20, { excludedUnattributedCount })
     }
     if (candidates !== undefined) {
       return collectCalibrationFeedbackSummary(candidates, selectedEntry.jobTitle, scopeOpts)
@@ -733,29 +1154,19 @@ export function CalibrationDiffDrawer({
       ? normalizeCalibrationTitleKey(initialJobTitle)
       : ''
     if (normInitialTitle && selectedEntry.normTitle !== normInitialTitle) {
-      return {
-        items: [] as CalibrationFeedbackItem[],
-        totalCount: 0,
-        selectedCount: 0,
-        truncated: false,
-        breakdown: { zhiyuReject: 0, falsePositive: 0, falseNegative: 0, aligned: 0 }
-      }
+      return EMPTY_FEEDBACK_COLLECTION
     }
-    const safeLegacy = feedbackItems
-      .filter((fb) => isCalibrationFeedbackItemMatchingScope(fb, selectedEntry.jobTitle, scopeOpts))
-      .slice(0, 20)
-    return {
-      items: safeLegacy,
-      totalCount: safeLegacy.length,
-      selectedCount: safeLegacy.length,
-      truncated: false,
-      breakdown: computeCalibrationFeedbackBreakdown(safeLegacy)
-    }
+    const safeLegacy = feedbackItems.filter((fb) =>
+      isCalibrationFeedbackItemMatchingScope(fb, selectedEntry.jobTitle, scopeOpts)
+    )
+    return buildCalibrationFeedbackCollection(safeLegacy, 20)
   }, [
     addingManual,
     selectedEntry,
     effectiveScopePlatform,
     effectiveScopeAccountId,
+    effectiveScopeJobKey,
+    isAccountlessLegacySinglePlatform,
     isInitialOverrideActive,
     initialFeedbackOverride,
     candidates,
@@ -766,6 +1177,10 @@ export function CalibrationDiffDrawer({
   const jobFeedbackItems = effectiveFeedbackState.items
   const totalFeedbackCount = effectiveFeedbackState.totalCount
   const diffFeedbackBreakdown = effectiveFeedbackState.breakdown
+  const fullFeedbackBreakdown = effectiveFeedbackState.fullBreakdown
+  const totalDisagreementsCount = effectiveFeedbackState.totalDisagreements
+  const excludedUnattributedCount = effectiveFeedbackState.excludedUnattributedCount ?? 0
+  const ambiguousMultiAccountBlocked = Boolean(effectiveFeedbackState.ambiguousMultiAccountBlocked)
 
   const recommendedHistory = useMemo(() => {
     if (addingManual || !selectedEntry || effectiveHistoricalStandards.length === 0) return []
@@ -931,28 +1346,25 @@ export function CalibrationDiffDrawer({
       setErrorMsg('通用核心 JD 画像内容不能为空。')
       return null
     }
+    const reqToken = captureAsyncToken()
+    const mySaveSeq = ++saveSeqRef.current
+    const snapshotEntry = selectedEntry
+    const snapshotScoped = isScopedAccountJob
+    const wasManualCreate = addingManual
+    const targetKey = saveTargetJobKey
+
     setSaving(true)
     setErrorMsg(null)
     setInfoMsg(null)
     try {
-      const isScopedAccountJob = Boolean(!addingManual && selectedEntry?.scopedPlatform)
-      const targetKey = isScopedAccountJob
-        ? activeRecord?.jobKey ??
-          buildAccountScopedJobKey(
-            selectedEntry!.scopedPlatform!,
-            selectedEntry!.accountId,
-            selectedEntry!.jobId,
-            title
-          )
-        : buildMasterJobKey(title)
       const saved = await onSavePrompt(targetKey, {
-        platform: isScopedAccountJob ? selectedEntry!.scopedPlatform! : 'all',
-        ...(isScopedAccountJob
+        platform: snapshotScoped && snapshotEntry ? snapshotEntry.scopedPlatform! : 'all',
+        ...(snapshotScoped && snapshotEntry
           ? {
-              accountId: selectedEntry!.accountId ?? 'default',
-              accountLabel: selectedEntry!.accountLabel ?? null,
-              accountName: selectedEntry!.accountName ?? null,
-              jobId: selectedEntry!.jobId ?? null
+              accountId: snapshotEntry.accountId ?? 'default',
+              accountLabel: snapshotEntry.accountLabel ?? null,
+              accountName: snapshotEntry.accountName ?? null,
+              jobId: snapshotEntry.jobId ?? null
             }
           : { jobId: null }),
         jobTitle: title,
@@ -962,31 +1374,41 @@ export function CalibrationDiffDrawer({
         revisionSummary: overrides?.revisionSummary,
         feedbackCount: overrides?.feedbackCount
       })
-      const wasManualCreate = addingManual
+      // Item #573 P0-3: If target changed or drawer closed while save was in-flight, NEVER jump back or clobber new job state
+      if (!isAsyncTokenCurrent(reqToken)) {
+        return saved
+      }
       setAddingManual(false)
       setSelectedNormTitle(
-        isScopedAccountJob && selectedEntry
-          ? selectedEntry.entryKey
+        snapshotScoped && snapshotEntry
+          ? snapshotEntry.entryKey
           : normalizeCalibrationTitleKey(saved.jobTitle)
       )
       if (wasManualCreate && platformFilter !== 'all' && platformFilter !== 'manual') {
         setPlatformFilter('all')
       }
+      lastSyncedRecordRef.current = `${saved.jobKey}@${saved.updatedAt}`
       setDraftPrompt(saved.prompt)
       setDiffResult(null)
+      setDiffTargetSnapshot(null)
       setEditingDiffFinal(false)
-      const accountSuffix = isScopedAccountJob && selectedEntry
-        ? `（${PLATFORM_META_BY_ID[selectedEntry.scopedPlatform!].label}·${formatJobAccountDisplayName(selectedEntry)} 独立口径）`
-        : '（四平台 Bot 自动装配生效）'
+      const accountSuffix =
+        snapshotScoped && snapshotEntry
+          ? `（${PLATFORM_META_BY_ID[snapshotEntry.scopedPlatform!].label}·${formatJobAccountDisplayName(snapshotEntry)} 独立口径）`
+          : '（四平台 Bot 自动装配生效）'
       setInfoMsg(
         `已保存「${saved.jobTitle}」岗位画像 v${saved.version ?? 1}${accountSuffix}`
       )
       return saved
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err))
+      if (isAsyncTokenCurrent(reqToken)) {
+        setErrorMsg(err instanceof Error ? err.message : String(err))
+      }
       return null
     } finally {
-      setSaving(false)
+      if (saveSeqRef.current === mySaveSeq) {
+        setSaving(false)
+      }
     }
   }
 
@@ -997,31 +1419,36 @@ export function CalibrationDiffDrawer({
       setErrorMsg('请先输入岗位名称。')
       return
     }
+    const reqToken = captureAsyncToken()
     setGenerating(true)
     setErrorMsg(null)
     setInfoMsg(null)
     try {
       const res = await onGeneratePrompt({
         jobTitle: title,
-        platform: 'all',
+        platform: effectiveScopePlatform === 'all' ? 'all' : effectiveScopePlatform,
         currentPrompt: draftPrompt,
         extraHint: extraHint.trim() || undefined
       })
+      if (!isAsyncTokenCurrent(reqToken)) return
       setDraftPrompt(res.prompt)
       setInfoMsg(
         `已由 ${res.model} ${res.mode === 'polish' ? '润色' : '起草'}主画像草稿，请核对后点击「保存主画像」。`
       )
     } catch (err) {
+      if (!isAsyncTokenCurrent(reqToken)) return
       setErrorMsg(err instanceof Error ? err.message : String(err))
     } finally {
-      setGenerating(false)
+      if (isAsyncTokenCurrent(reqToken)) {
+        setGenerating(false)
+      }
     }
   }
 
   const handleRunCalibrationDiff = async () => {
     if (!onCalibratePrompt) return
     const title = activeJobTitle.trim()
-    if (!title) {
+    if (!title || !currentTargetSnapshot) {
       setErrorMsg('请先选择或输入岗位名称。')
       return
     }
@@ -1029,50 +1456,77 @@ export function CalibrationDiffDrawer({
       setErrorMsg('请先在审阅台对至少 1 名候选人标注「误报/漏报/认同」，或填写一句补充纠偏说明。')
       return
     }
-    const reqSeq = ++calibrateReqSeqRef.current
+    const reqToken = captureAsyncToken()
+    const snapshotAtRequest = currentTargetSnapshot
     setCalibrating(true)
     setErrorMsg(null)
     setInfoMsg(null)
     try {
       const res = await onCalibratePrompt({
-        jobKey: activeJobKey,
+        jobKey: snapshotAtRequest.calibrationJobKey ?? snapshotAtRequest.targetJobKey,
         jobTitle: title,
         ...(effectiveScopePlatform !== 'all' ? { platform: effectiveScopePlatform } : {}),
+        ...(effectiveScopeAccountId ? { accountId: effectiveScopeAccountId } : {}),
         currentPrompt: draftPrompt,
         currentPlatformKeywords: currentPlatformKeywords,
         feedbackItems: jobFeedbackItems,
         extraHint: extraHint.trim() || undefined
       })
-      if (reqSeq !== calibrateReqSeqRef.current) return
+      if (
+        !isAsyncTokenCurrent(reqToken) ||
+        !isTargetSnapshotMatch(snapshotAtRequest, latestTargetSnapshotRef.current)
+      ) {
+        return
+      }
       setDiffResult(res)
+      setDiffTargetSnapshot(snapshotAtRequest)
       setDiffDraftPrompt(res.revisedPrompt)
       setEditingDiffFinal(false)
       setApplySuggestedKeywords(true)
       setActiveTab('diff')
     } catch (err) {
-      if (reqSeq !== calibrateReqSeqRef.current) return
+      if (!isAsyncTokenCurrent(reqToken)) return
       setErrorMsg(err instanceof Error ? err.message : String(err))
     } finally {
-      if (reqSeq === calibrateReqSeqRef.current) {
+      if (isAsyncTokenCurrent(reqToken)) {
         setCalibrating(false)
       }
     }
   }
 
   const handleConfirmDiffApply = async () => {
-    if (!diffResult) return
+    const activePreview = effectiveDiffResult
+    if (!activePreview) return
+    // Item #573 P0-1: Re-verify full target identity snapshot before applying Diff
+    const boundSnapshot =
+      diffTargetSnapshot ??
+      (isInitialPreviewCompatibleWithTarget(activePreview, currentTargetSnapshot)
+        ? currentTargetSnapshot
+        : null)
+    if (
+      !currentTargetSnapshot ||
+      !boundSnapshot ||
+      !isTargetSnapshotMatch(boundSnapshot, currentTargetSnapshot)
+    ) {
+      setDiffResult(null)
+      setDiffTargetSnapshot(null)
+      setEditingDiffFinal(false)
+      setErrorMsg('当前目标岗位、名称、模式或基准版本已变更，已阻断旧 Diff 应用，请重新生成 Diff 后再确认生效。')
+      return
+    }
+    const reqToken = captureAsyncToken()
     const mergedKws =
-      applySuggestedKeywords && diffResult.suggestedPlatformKeywords
-        ? mergePlatformKeywords(currentPlatformKeywords, diffResult.suggestedPlatformKeywords)
+      applySuggestedKeywords && activePreview.suggestedPlatformKeywords
+        ? mergePlatformKeywords(currentPlatformKeywords, activePreview.suggestedPlatformKeywords)
         : currentPlatformKeywords
     const saved = await handleSaveMaster({
-      prompt: diffDraftPrompt,
+      prompt: effectiveDiffDraftPrompt,
       platformKeywords: mergedKws,
       calibrationStatus: activeRecord?.calibrationStatus === 'calibrated' ? 'calibrated' : 'calibrating',
-      revisionSummary: diffResult.changeSummary.slice(0, 2).join('；'),
-      feedbackCount: diffResult.usedFeedbackCount
+      revisionSummary: activePreview.changeSummary.slice(0, 2).join('；'),
+      feedbackCount: activePreview.usedFeedbackCount
     })
-    if (saved) {
+    if (saved && isAsyncTokenCurrent(reqToken)) {
       setKeywordInputs({
         liepin: (saved.platformKeywords?.liepin ?? []).join('、'),
         boss: (saved.platformKeywords?.boss ?? []).join('、'),
@@ -1085,11 +1539,14 @@ export function CalibrationDiffDrawer({
 
   const handleRollback = async (targetVersion: number) => {
     if (!onRollbackPrompt || !activeRecord) return
+    const reqToken = captureAsyncToken()
     setRollingBackVersion(targetVersion)
     setErrorMsg(null)
     setInfoMsg(null)
     try {
       const restored = await onRollbackPrompt(activeRecord.jobKey, targetVersion)
+      if (!isAsyncTokenCurrent(reqToken)) return
+      lastSyncedRecordRef.current = `${restored.jobKey}@${restored.updatedAt}`
       setDraftPrompt(restored.prompt)
       setKeywordInputs({
         liepin: (restored.platformKeywords?.liepin ?? []).join('、'),
@@ -1100,9 +1557,12 @@ export function CalibrationDiffDrawer({
       setInfoMsg(`已无损回滚至 v${targetVersion}（保存为新版本 v${restored.version ?? targetVersion + 1}）`)
       setActiveTab('master')
     } catch (err) {
+      if (!isAsyncTokenCurrent(reqToken)) return
       setErrorMsg(err instanceof Error ? err.message : String(err))
     } finally {
-      setRollingBackVersion(null)
+      if (isAsyncTokenCurrent(reqToken)) {
+        setRollingBackVersion(null)
+      }
     }
   }
 
@@ -1136,6 +1596,7 @@ export function CalibrationDiffDrawer({
   const syncTargetMeta = syncTarget === 'all' ? null : PLATFORM_META_BY_ID[syncTarget]
 
   const handleSelectPlatformFilter = (nextFilter: PlatformFilterValue) => {
+    if (saving) return
     const nextFiltered = filterUnifiedJobsByPlatform(unifiedJobs, nextFilter)
     if (nextFilter !== platformFilter) {
       resetTransientDiffState({ invalidateOverride: true })
@@ -1154,6 +1615,7 @@ export function CalibrationDiffDrawer({
   }
 
   const handleSelectAccountFilter = (nextAccountKey: string) => {
+    if (saving) return
     if (nextAccountKey !== accountFilter) {
       resetTransientDiffState({ invalidateOverride: true })
     }
@@ -1272,8 +1734,8 @@ export function CalibrationDiffDrawer({
         onClick={(e) => e.stopPropagation()}
       >
         {/* Drawer Header */}
-        <div className="flex shrink-0 items-center justify-between gap-3 border-b border-border-subtle bg-bg-subtle px-4 py-3">
-          <div className="flex min-w-0 items-center gap-2.5">
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border-subtle bg-bg-subtle px-4 py-3">
+          <div className="flex min-w-0 flex-1 items-center gap-2.5">
             <Sparkles className="h-4 w-4 shrink-0 text-accent-ai" />
             <div className="min-w-0">
               <h2 className="truncate text-[14px] font-semibold text-text-primary">
@@ -1288,7 +1750,7 @@ export function CalibrationDiffDrawer({
           <div className="flex shrink-0 items-center gap-2">
             <button
               type="button"
-              disabled={syncingLive}
+              disabled={syncingLive || saving}
               data-testid="sync-live-jobs-btn"
               data-sync-target={selectedAccountFilterOption?.platform ?? syncTarget}
               data-sync-account={selectedAccountFilterOption?.accountId ?? 'all'}
@@ -1313,10 +1775,59 @@ export function CalibrationDiffDrawer({
           </div>
         </div>
 
-        {/* Main 2-Pane Body */}
-        <div className="flex min-h-0 flex-1 overflow-hidden">
+        {/* Narrow-viewport (< 640px) compact job selector so feedback rows keep full readable width */}
+        <div
+          className="flex shrink-0 flex-wrap items-center gap-2 border-b border-border-subtle bg-bg-subtle/60 px-3 py-2 sm:hidden"
+          data-testid="calibration-narrow-job-bar"
+        >
+          <select
+            aria-label="选择在招岗位"
+            disabled={saving}
+            value={addingManual ? '__manual__' : (selectedEntry?.entryKey ?? '')}
+            onChange={(e) => {
+              if (saving) return
+              const val = e.target.value
+              if (val === '__manual__') {
+                resetTransientDiffState({ invalidateOverride: true })
+                lastSyncedRecordRef.current = null
+                setAddingManual(true)
+                setManualTitle('')
+                setDraftPrompt('')
+                setKeywordInputs({ liepin: '', boss: '', zhilian: '', '51job': '' })
+                setActiveTab('master')
+                return
+              }
+              const target = unifiedJobs.find((u) => u.entryKey === val)
+              if (target) {
+                if (addingManual || selectedEntry?.entryKey !== target.entryKey) {
+                  resetTransientDiffState({ invalidateOverride: true })
+                }
+                setAddingManual(false)
+                setSelectedNormTitle(target.entryKey)
+              }
+            }}
+            className="min-w-0 flex-1 rounded-md border border-border-default bg-bg-canvas px-2 py-1 text-[12px] text-text-primary"
+          >
+            {ambiguousTargetEntries.length > 1 && !selectedEntry && !addingManual && (
+              <option value="">请选择目标岗位口径…</option>
+            )}
+            {filteredJobs.map((job) => (
+              <option key={job.entryKey} value={job.entryKey}>
+                {job.scopedPlatform
+                  ? `[${PLATFORM_META_BY_ID[job.scopedPlatform].label}·${formatJobAccountDisplayName(job, configuredAccounts)}] `
+                  : ''}
+                {job.jobTitle}
+                {job.version > 0 ? ` (v${job.version})` : ''}
+              </option>
+            ))}
+            <option value="__manual__">+ 新建手动岗位</option>
+          </select>
+        </div>
+
+        {/* Main 2-Pane Body (stacks cleanly on < 640px; keeps 280px left rail on >= 640px) */}
+        <div className="flex min-h-0 flex-1 flex-col overflow-hidden sm:flex-row">
           {/* Left Unified Job List (280px Dual Partition: 在招岗位 | 过往标准库) */}
-          <aside className="flex min-h-0 w-[280px] shrink-0 flex-col overflow-hidden border-r border-border-subtle bg-bg-subtle/60">
+          <aside className="hidden min-h-0 w-[280px] shrink-0 flex-col overflow-hidden border-r border-border-subtle bg-bg-subtle/60 sm:flex">
             {/* Dual-Partition Segmented Toggle */}
             <div
               className="flex shrink-0 items-center gap-1 border-b border-border-subtle bg-bg-inset/70 p-1.5"
@@ -1327,9 +1838,11 @@ export function CalibrationDiffDrawer({
               <button
                 type="button"
                 role="tab"
+                disabled={saving}
                 aria-selected={railSection === 'active'}
                 data-testid="drawer-section-active"
                 onClick={() => {
+                  if (saving) return
                   setRailSection('active')
                   setDeleteHistoryConfirmKey(null)
                 }}
@@ -1344,9 +1857,11 @@ export function CalibrationDiffDrawer({
               <button
                 type="button"
                 role="tab"
+                disabled={saving}
                 aria-selected={railSection === 'historical'}
                 data-testid="drawer-section-historical"
                 onClick={() => {
+                  if (saving) return
                   setRailSection('historical')
                   setDeleteHistoryConfirmKey(null)
                   if (!selectedHistoryKey && effectiveHistoricalStandards[0]) {
@@ -1372,16 +1887,19 @@ export function CalibrationDiffDrawer({
               {railSection === 'active' && (
                 <button
                   type="button"
+                  disabled={saving}
                   data-testid="add-manual-job-btn"
                   onClick={() => {
+                    if (saving) return
                     resetTransientDiffState({ invalidateOverride: true })
+                    lastSyncedRecordRef.current = null
                     setAddingManual(true)
                     setManualTitle('')
                     setDraftPrompt('')
                     setKeywordInputs({ liepin: '', boss: '', zhilian: '', '51job': '' })
                     setActiveTab('master')
                   }}
-                  className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-accent-ai hover:bg-accent-ai-soft"
+                  className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-accent-ai hover:bg-accent-ai-soft disabled:opacity-50"
                 >
                   <Plus className="h-3 w-3" />
                   <span>新建岗位</span>
@@ -1402,6 +1920,7 @@ export function CalibrationDiffDrawer({
                   <button
                     key={opt.id}
                     type="button"
+                    disabled={saving}
                     aria-pressed={active}
                     data-testid={`calibration-platform-filter-${opt.id}`}
                     onClick={() => handleSelectPlatformFilter(opt.id)}
@@ -1424,6 +1943,7 @@ export function CalibrationDiffDrawer({
               >
                 <button
                   type="button"
+                  disabled={saving}
                   aria-pressed={accountFilter === 'all'}
                   data-testid="calibration-account-filter-all"
                   onClick={() => handleSelectAccountFilter('all')}
@@ -1455,6 +1975,7 @@ export function CalibrationDiffDrawer({
                     <button
                       key={acc.slotKey ?? acc.accountId}
                       type="button"
+                      disabled={saving}
                       aria-pressed={active}
                       data-testid={`calibration-account-filter-${inAllPlatformView ? (acc.slotKey ?? acc.accountId) : acc.accountId}`}
                       onClick={() => handleSelectAccountFilter(filterKey)}
@@ -1624,15 +2145,17 @@ export function CalibrationDiffDrawer({
                     <button
                       key={job.entryKey}
                       type="button"
+                      disabled={saving}
                       data-testid={`calibration-job-card-${job.entryKey}`}
                       onClick={() => {
+                        if (saving) return
                         if (addingManual || selectedEntry?.entryKey !== job.entryKey) {
                           resetTransientDiffState({ invalidateOverride: true })
                         }
                         setAddingManual(false)
                         setSelectedNormTitle(job.entryKey)
                       }}
-                      className={`w-full rounded-lg border px-2.5 py-2 text-left transition-colors ${
+                      className={`w-full rounded-lg border px-2.5 py-2 text-left transition-colors disabled:opacity-60 ${
                         isSelected
                           ? 'border-accent-ai-border bg-accent-ai-soft/70 text-text-primary'
                           : 'border-transparent bg-transparent text-text-secondary hover:bg-bg-canvas'
@@ -1741,7 +2264,7 @@ export function CalibrationDiffDrawer({
 
               {selectedEntry && !addingManual && (
                 <div
-                  className="flex items-center gap-2 text-[11px] text-text-muted"
+                  className="flex flex-wrap items-center gap-2 text-[11px] text-text-muted"
                   data-testid="calibration-drawer-metrics"
                 >
                   <span>
@@ -1751,10 +2274,65 @@ export function CalibrationDiffDrawer({
                     {effectiveMetrics.agreementRate !== null
                       ? ` · 一致率 ${effectiveMetrics.agreementRate}%`
                       : ''}
+                    {effectiveMetrics.mismatchCount > 0 ? (
+                      <>
+                        {' · '}分歧{' '}
+                        <strong className="text-text-primary">
+                          {effectiveMetrics.mismatchCount}
+                        </strong>
+                        （误报{' '}
+                        <strong className="text-rose-400">
+                          {effectiveMetrics.falsePositiveCount}
+                        </strong>
+                        {' / '}漏报{' '}
+                        <strong className="text-amber-400">
+                          {effectiveMetrics.falseNegativeCount}
+                        </strong>
+                        ）
+                      </>
+                    ) : null}
                   </span>
                 </div>
               )}
             </div>
+
+            {/* Ambiguous multi-account disambiguation banner (Item #573 P0-4) */}
+            {ambiguousTargetEntries.length > 1 && (
+              <div
+                className="border-b border-status-warning-border bg-status-warning-bg/70 px-4 py-2.5 text-[12px] text-status-warning"
+                data-testid="calibration-ambiguous-target-banner"
+              >
+                <div className="flex items-center gap-1.5 font-medium">
+                  <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                  <span>
+                    检测到「{initialJobTitle}」存在 {ambiguousTargetEntries.length}{' '}
+                    个同名口径，为防跨账号误校准，请先明确选择目标口径：
+                  </span>
+                </div>
+                <div className="mt-2 flex flex-wrap gap-1.5">
+                  {ambiguousTargetEntries.map((entry) => (
+                    <button
+                      key={entry.entryKey}
+                      type="button"
+                      disabled={saving}
+                      data-testid={`disambiguate-job-btn-${entry.entryKey}`}
+                      onClick={() => {
+                        if (saving) return
+                        resetTransientDiffState({ invalidateOverride: false })
+                        setAddingManual(false)
+                        setSelectedNormTitle(entry.entryKey)
+                      }}
+                      className="er-btn er-btn-sm er-btn-outline"
+                    >
+                      {entry.scopedPlatform
+                        ? `${PLATFORM_META_BY_ID[entry.scopedPlatform].label} · ${formatJobAccountDisplayName(entry, configuredAccounts)}`
+                        : '全平台通用主画像'}
+                      {entry.version > 0 ? ` (v${entry.version})` : ''}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
 
             {/* Alerts */}
             {(liveSyncSummary || liveSyncError || errorMsg || infoMsg) && (
@@ -2007,10 +2585,36 @@ export function CalibrationDiffDrawer({
                       <input
                         type="text"
                         value={manualTitle}
-                        onChange={(e) => setManualTitle(e.target.value)}
+                        onChange={(e) => {
+                          const nextVal = e.target.value
+                          if (
+                            normalizeCalibrationTitleKey(nextVal) !==
+                              normalizeCalibrationTitleKey(manualTitle) &&
+                            (diffResult !== null || diffTargetSnapshot !== null)
+                          ) {
+                            setDiffResult(null)
+                            setDiffTargetSnapshot(null)
+                            setDiffDraftPrompt('')
+                            setEditingDiffFinal(false)
+                          }
+                          setManualTitle(nextVal)
+                        }}
                         placeholder="例如：高级嵌入式软件工程师 / 量子测控硬件工程师"
                         className="w-full rounded-lg border border-border-default bg-bg-subtle px-3 py-2 text-[13px] text-text-primary focus:border-accent-ai focus:outline-none"
                       />
+                      {manualCollidingRecord && (
+                        <div
+                          className="mt-2 flex items-start gap-1.5 rounded-lg border border-status-warning-border bg-status-warning-bg px-3 py-2 text-[11.5px] text-status-warning"
+                          data-testid="manual-overwrite-warning"
+                        >
+                          <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                          <span>
+                            注意：该名称已命中现有主画像「{manualCollidingRecord.jobTitle}」（v
+                            {manualCollidingRecord.version ?? 1}），保存或应用 Diff 将覆盖更新为 v
+                            {(manualCollidingRecord.version ?? 1) + 1}（旧版会自动留存于版本历史）。
+                          </span>
+                        </div>
+                      )}
                     </div>
                   ) : (
                     <>
@@ -2402,65 +3006,156 @@ export function CalibrationDiffDrawer({
 
               {railSection === 'active' && activeTab === 'diff' && (
                 <div className="space-y-3">
-                  {/* Calibration Input Summary */}
+                  {/* Calibration Input Summary (Item #573 P1-3: honest full disagreement + top-20 slice disclosure) */}
                   <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border-subtle bg-bg-subtle/60 p-3">
                     <div
-                      className="text-[12px] text-text-secondary"
+                      className="min-w-0 flex-1 text-[12px] text-text-secondary"
                       data-testid="diff-feedback-summary"
                     >
                       本轮待反哺样本：
                       {totalFeedbackCount > jobFeedbackItems.length ? (
                         <>
-                          已取前{' '}
-                          <strong className="text-text-primary">{jobFeedbackItems.length}</strong> /
-                          共 <strong className="text-text-primary">{totalFeedbackCount}</strong>{' '}
-                          条（优先误报/漏报 ·{' '}
+                          共 <strong className="text-text-primary">{totalFeedbackCount}</strong> 条（共{' '}
+                          <strong className="text-text-primary">{totalDisagreementsCount}</strong>{' '}
+                          条分歧：
+                          {fullFeedbackBreakdown.zhiyuReject > 0 && (
+                            <>
+                              知遇不合适{' '}
+                              <strong className="text-rose-400">
+                                {fullFeedbackBreakdown.zhiyuReject}
+                              </strong>{' '}
+                              ·{' '}
+                            </>
+                          )}
+                          误报{' '}
+                          <strong className="text-rose-400">
+                            {fullFeedbackBreakdown.falsePositive}
+                          </strong>{' '}
+                          · 漏报{' '}
+                          <strong className="text-amber-400">
+                            {fullFeedbackBreakdown.falseNegative}
+                          </strong>
+                          {fullFeedbackBreakdown.aligned > 0 && (
+                            <>
+                              {' · '}认同{' '}
+                              <strong className="text-emerald-400">
+                                {fullFeedbackBreakdown.aligned}
+                              </strong>
+                            </>
+                          )}
+                          ），本次送审前{' '}
+                          <strong className="text-text-primary">{jobFeedbackItems.length}</strong>{' '}
+                          条（
+                          {diffFeedbackBreakdown.zhiyuReject > 0 && (
+                            <>
+                              知遇不合适{' '}
+                              <strong className="text-rose-400">
+                                {diffFeedbackBreakdown.zhiyuReject}
+                              </strong>{' '}
+                              ·{' '}
+                            </>
+                          )}
+                          误报{' '}
+                          <strong className="text-rose-400">
+                            {diffFeedbackBreakdown.falsePositive}
+                          </strong>{' '}
+                          · 漏报{' '}
+                          <strong className="text-amber-400">
+                            {diffFeedbackBreakdown.falseNegative}
+                          </strong>{' '}
+                          · {diffFeedbackBreakdown.aligned > 0 ? '认同补位' : '认同'}{' '}
+                          <strong className="text-emerald-400">
+                            {diffFeedbackBreakdown.aligned}
+                          </strong>
+                          ）
                         </>
                       ) : (
                         <>
                           <strong className="text-text-primary">{jobFeedbackItems.length}</strong>{' '}
                           条（
-                        </>
-                      )}
-                      {diffFeedbackBreakdown.zhiyuReject > 0 && (
-                        <>
-                          知遇不合适{' '}
+                          {diffFeedbackBreakdown.zhiyuReject > 0 && (
+                            <>
+                              知遇不合适{' '}
+                              <strong className="text-rose-400">
+                                {diffFeedbackBreakdown.zhiyuReject}
+                              </strong>{' '}
+                              ·{' '}
+                            </>
+                          )}
+                          误报{' '}
                           <strong className="text-rose-400">
-                            {diffFeedbackBreakdown.zhiyuReject}
+                            {diffFeedbackBreakdown.falsePositive}
                           </strong>{' '}
-                          ·{' '}
+                          · 漏报{' '}
+                          <strong className="text-amber-400">
+                            {diffFeedbackBreakdown.falseNegative}
+                          </strong>{' '}
+                          · 认同{' '}
+                          <strong className="text-emerald-400">
+                            {diffFeedbackBreakdown.aligned}
+                          </strong>
+                          ）
                         </>
                       )}
-                      误报{' '}
-                      <strong className="text-rose-400">
-                        {diffFeedbackBreakdown.falsePositive}
-                      </strong>{' '}
-                      · 漏报{' '}
-                      <strong className="text-amber-400">
-                        {diffFeedbackBreakdown.falseNegative}
-                      </strong>{' '}
-                      · 认同{' '}
-                      <strong className="text-emerald-400">{diffFeedbackBreakdown.aligned}</strong>）
                     </div>
                     <button
                       type="button"
-                      disabled={calibrating}
+                      disabled={calibrating || saving || ambiguousTargetEntries.length > 1}
                       onClick={() => void handleRunCalibrationDiff()}
-                      className="er-btn er-btn-sm er-btn-primary"
+                      className="er-btn er-btn-sm er-btn-primary shrink-0"
                     >
                       {calibrating ? (
                         <Loader2 className="h-3.5 w-3.5 animate-spin" />
                       ) : (
                         <GitCompare className="h-3.5 w-3.5" />
                       )}
-                      <span>{diffResult ? '重新生成 Diff' : '立即生成修订建议与 Diff'}</span>
+                      <span>{effectiveDiffResult ? '重新生成 Diff' : '立即生成修订建议与 Diff'}</span>
                     </button>
                   </div>
 
-                  {/* Pre-loaded Feedback Samples Preview (clearly marks Zhiyu business rejects) */}
+                  {excludedUnattributedCount > 0 && (
+                    <div
+                      className="flex items-center gap-1.5 rounded-lg border border-status-warning-border bg-status-warning-bg/70 px-3 py-1.5 text-[11px] text-status-warning"
+                      data-testid="diff-excluded-unattributed-notice"
+                    >
+                      <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                      <span>
+                        已自动排除 {excludedUnattributedCount}{' '}
+                        条缺少平台或账号归属的业务反馈，以防止跨账号串入当前独立口径。
+                      </span>
+                    </div>
+                  )}
+
+                  {ambiguousMultiAccountBlocked && (
+                    <div
+                      className="flex items-center gap-1.5 rounded-lg border border-status-warning-border bg-status-warning-bg/70 px-3 py-1.5 text-[11px] text-status-warning"
+                      data-testid="diff-ambiguous-multi-account-notice"
+                    >
+                      <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                      <span>
+                        该旧版单平台画像下存在多个账号的同名校准样本，为防止跨账号静默合并已暂停自动汇总；请先在左侧按账号筛选后再生成 Diff。
+                      </span>
+                    </div>
+                  )}
+
+                  {addingManual && manualCollidingRecord && (
+                    <div
+                      className="flex items-start gap-1.5 rounded-lg border border-status-warning-border bg-status-warning-bg px-3 py-2 text-[11.5px] text-status-warning"
+                      data-testid="manual-diff-overwrite-warning"
+                    >
+                      <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                      <span>
+                        注意：当前手动名称「{activeJobTitle}」将覆盖已有主画像「
+                        {manualCollidingRecord.jobTitle}」（v{manualCollidingRecord.version ?? 1}
+                        ），确认生效后会升级为 v{(manualCollidingRecord.version ?? 1) + 1}。
+                      </span>
+                    </div>
+                  )}
+
+                  {/* Pre-loaded Feedback Samples Preview (clearly marks Zhiyu business rejects & honest AI-reason separation) */}
                   {jobFeedbackItems.length > 0 && (
                     <div
-                      className="max-h-[148px] space-y-1.5 overflow-y-auto rounded-lg border border-border-subtle bg-bg-subtle/40 p-2.5"
+                      className="max-h-[168px] space-y-2 overflow-y-auto rounded-lg border border-border-subtle bg-bg-subtle/40 p-2.5"
                       data-testid="diff-feedback-samples"
                     >
                       {jobFeedbackItems.map((fb, idx) => {
@@ -2482,39 +3177,66 @@ export function CalibrationDiffDrawer({
                             : fb.humanVerdict === 'false_negative'
                               ? 'bg-amber-500/15 text-amber-400'
                               : 'bg-emerald-500/15 text-emerald-400'
-                        const displayNote =
-                          fb.calibrationNote.trim() ||
-                          formatEmptyCalibrationNotePlaceholder(fb.humanVerdict)
+                        const noteOrigin = resolveCalibrationNoteOrigin(fb)
+                        const isZhiyu = fb.source === 'zhiyu_business_reject'
+                        const primaryNoteText = isZhiyu
+                          ? fb.calibrationNote.trim() || '知遇业务筛选标记不合适'
+                          : noteOrigin === 'hr_manual'
+                            ? fb.calibrationNote.trim()
+                            : noteOrigin === 'legacy_copied_ai'
+                              ? '与 AI 初筛相同（旧版快捷操作，未确认独立 HR 理由）'
+                              : formatEmptyCalibrationNotePlaceholder(fb.humanVerdict)
+                        const rawSecondaryAi = isZhiyu
+                          ? fb.aiReason?.trim() && fb.aiReason.trim() !== primaryNoteText
+                            ? fb.aiReason.trim()
+                            : ''
+                          : noteOrigin === 'legacy_copied_ai'
+                            ? (fb.aiReason || fb.calibrationNote || '').trim()
+                            : noteOrigin === 'none'
+                              ? (fb.aiReason || '').trim()
+                              : fb.aiReason?.trim() && fb.aiReason.trim() !== primaryNoteText
+                                ? fb.aiReason.trim()
+                                : ''
                         return (
                           <div
-                            key={`${fb.uid}-${idx}`}
+                            key={`${fb.platform ?? ''}:${fb.accountId ?? ''}:${fb.uid}-${idx}`}
                             data-testid="diff-feedback-sample-row"
-                            className="flex items-baseline gap-1.5 text-[11.5px]"
+                            className="flex flex-col gap-1 text-[11.5px] sm:flex-row sm:items-baseline sm:gap-1.5"
                           >
-                            {fb.source === 'zhiyu_business_reject' ? (
+                            <div className="flex min-w-0 flex-wrap items-center gap-1.5 sm:contents">
+                              {isZhiyu ? (
+                                <span
+                                  className="er-zy-pill is-reject shrink-0"
+                                  data-testid="diff-feedback-zhiyu-badge"
+                                >
+                                  [知遇业务筛选·{fb.reviewerName || '业务面试官'}]
+                                </span>
+                              ) : (
+                                <span className="shrink-0 rounded bg-bg-inset px-1.5 py-0.5 text-[10px] text-text-secondary">
+                                  HR 校准
+                                </span>
+                              )}
                               <span
-                                className="er-zy-pill is-reject shrink-0"
-                                data-testid="diff-feedback-zhiyu-badge"
+                                className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium ${attributionClass}`}
+                                data-testid="diff-feedback-attribution-badge"
                               >
-                                [知遇业务筛选·{fb.reviewerName || '业务面试官'}]
+                                {attributionLabel}
                               </span>
-                            ) : (
-                              <span className="shrink-0 rounded bg-bg-inset px-1.5 py-0.5 text-[10px] text-text-secondary">
-                                HR 校准
-                              </span>
-                            )}
+                              <span className="shrink-0 font-medium text-text-primary">{fb.name}</span>
+                            </div>
                             <span
-                              className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium ${attributionClass}`}
-                              data-testid="diff-feedback-attribution-badge"
-                            >
-                              {attributionLabel}
-                            </span>
-                            <span className="shrink-0 font-medium text-text-primary">{fb.name}</span>
-                            <span
-                              className="min-w-0 flex-1 break-words text-text-secondary"
+                              className="min-w-0 w-full flex-1 break-words text-text-secondary sm:w-auto"
                               data-testid="diff-feedback-sample-note"
                             >
-                              {displayNote}
+                              <span>{primaryNoteText}</span>
+                              {rawSecondaryAi && (
+                                <span
+                                  data-testid="diff-feedback-ai-reason"
+                                  className="mt-0.5 block text-[10.5px] text-text-muted"
+                                >
+                                  AI 初筛依据：{rawSecondaryAi}
+                                </span>
+                              )}
                             </span>
                           </div>
                         )
@@ -2522,7 +3244,7 @@ export function CalibrationDiffDrawer({
                     </div>
                   )}
 
-                  {!diffResult ? (
+                  {!effectiveDiffResult ? (
                     <div className="rounded-lg border border-dashed border-border-default px-4 py-10 text-center text-[12.5px] text-text-muted">
                       <p>点击上方按钮，AI 将结合本轮「误报 / 漏报」理由生成主画像修订版与逐行 Diff。</p>
                       <p className="mt-1 text-[11.5px]">
@@ -2534,22 +3256,22 @@ export function CalibrationDiffDrawer({
                       {/* Change Summary */}
                       <div className="rounded-lg border border-accent-ai-border bg-accent-ai-soft/40 p-3">
                         <div className="mb-1.5 flex items-center justify-between text-[12px] font-semibold text-text-primary">
-                          <span>AI 修订要点摘要（{diffResult.model}）</span>
+                          <span>AI 修订要点摘要（{effectiveDiffResult.model}）</span>
                           <span className="font-mono text-[11px] font-normal text-text-muted">
                             <span className="text-emerald-400">+{diffStats.added}</span> /{' '}
                             <span className="text-rose-400">-{diffStats.removed}</span> 行
                           </span>
                         </div>
                         <ul className="list-disc space-y-1 pl-4 text-[12px] text-text-secondary">
-                          {diffResult.changeSummary.map((item, idx) => (
+                          {effectiveDiffResult.changeSummary.map((item, idx) => (
                             <li key={idx}>{item}</li>
                           ))}
                         </ul>
                       </div>
 
                       {/* Suggested Platform Keywords */}
-                      {diffResult.suggestedPlatformKeywords &&
-                        Object.keys(diffResult.suggestedPlatformKeywords).length > 0 && (
+                      {effectiveDiffResult.suggestedPlatformKeywords &&
+                        Object.keys(effectiveDiffResult.suggestedPlatformKeywords).length > 0 && (
                           <label className="flex items-start gap-2 rounded-lg border border-border-subtle bg-bg-subtle/60 p-2.5 text-[12px]">
                             <input
                               type="checkbox"
@@ -2562,7 +3284,7 @@ export function CalibrationDiffDrawer({
                                 同步合并建议的平台检索关键词
                               </div>
                               <div className="mt-0.5 text-[11px] text-text-muted">
-                                {Object.entries(diffResult.suggestedPlatformKeywords)
+                                {Object.entries(effectiveDiffResult.suggestedPlatformKeywords)
                                   .map(([p, kws]) => `${p}: ${(kws ?? []).join('、')}`)
                                   .join(' ｜ ')}
                               </div>
@@ -2586,7 +3308,7 @@ export function CalibrationDiffDrawer({
 
                       {editingDiffFinal ? (
                         <textarea
-                          value={diffDraftPrompt}
+                          value={effectiveDiffDraftPrompt}
                           onChange={(e) => setDiffDraftPrompt(e.target.value.slice(0, MAX_PROMPT_LENGTH))}
                           rows={12}
                           className="w-full rounded-lg border border-border-default bg-bg-subtle p-3 font-mono text-[12px] leading-relaxed text-text-primary focus:border-accent-ai focus:outline-none"
@@ -2700,7 +3422,7 @@ export function CalibrationDiffDrawer({
                     </button>
                   </div>
                 </>
-              ) : activeTab === 'diff' && diffResult ? (
+              ) : activeTab === 'diff' && effectiveDiffResult ? (
                 <>
                   <span className="text-[11.5px] text-text-secondary">
                     人工复核修订 Diff 后点击确认生效，未确认前不会修改当前在招岗标准
@@ -2712,6 +3434,7 @@ export function CalibrationDiffDrawer({
                       disabled={saving}
                       onClick={() => {
                         setDiffResult(null)
+                        setDiffTargetSnapshot(null)
                         setEditingDiffFinal(false)
                       }}
                       className="er-btn er-btn-sm er-btn-ghost"
@@ -2730,7 +3453,12 @@ export function CalibrationDiffDrawer({
                       ) : (
                         <Check className="h-3.5 w-3.5" />
                       )}
-                      <span>确认应用新版画像（v{(activeRecord?.version ?? 0) + 1}）</span>
+                      <span>
+                        确认应用新版画像（v
+                        {((addingManual ? manualCollidingRecord?.version : activeRecord?.version) ??
+                          0) + 1}
+                        ）
+                      </span>
                     </button>
                   </div>
                 </>

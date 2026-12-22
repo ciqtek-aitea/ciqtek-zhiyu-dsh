@@ -433,6 +433,7 @@ export interface RecruitingApiClient {
       aiDecision?: CandidateDecision
       humanVerdict?: HumanCalibrationVerdict
       calibrationNote?: string
+      calibrationNoteSource?: 'hr_manual' | null
       batchId?: string
       accountId?: string
     }
@@ -447,6 +448,7 @@ export interface RecruitingApiClient {
       aiDecision?: CandidateDecision
       humanVerdict?: HumanCalibrationVerdict
       calibrationNote?: string
+      calibrationNoteSource?: 'hr_manual' | null
       batchId?: string
     }
   ) => Promise<TalentPoolIndexEntry>

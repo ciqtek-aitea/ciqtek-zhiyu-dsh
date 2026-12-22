@@ -6,6 +6,7 @@ import type {
   BindFromHistoryInput,
   BindFromHistoryResult,
   CalibrationFeedbackItem,
+  CalibrationTargetRef,
   CandidateDecision,
   CaptureBatchView,
   ConfiguredAccountsByPlatform,
@@ -34,7 +35,9 @@ import {
   buildBotHandoffCommand,
   collectCalibrationFeedbackItems,
   computeCalibrationMetrics,
-  extractZhiyuRejectFeedbackItems
+  extractZhiyuRejectFeedbackSummary,
+  filterCandidatesForCalibrationScope,
+  isSinglePlatformId
 } from '../lib/calibration-utils.js'
 import { CalibrationDiffDrawer } from './CalibrationDiffDrawer.js'
 import {
@@ -117,6 +120,9 @@ function mapTalentEntryToUnifiedCandidate(entry: TalentPoolIndexEntry): ReviewCa
     ...(entry.latestCalibrationNote != null
       ? { calibrationNote: entry.latestCalibrationNote }
       : {}),
+    ...(entry.latestCalibrationNoteSource != null
+      ? { calibrationNoteSource: entry.latestCalibrationNoteSource }
+      : {}),
     ...(entry.communicationConfirmations?.length
       ? {
           communicationConfirmations: entry.communicationConfirmations.map((item) => ({ ...item }))
@@ -163,14 +169,44 @@ function mapTalentEntryToUnifiedCandidate(entry: TalentPoolIndexEntry): ReviewCa
 }
 
 function mapRoundToUnifiedCandidates(round: ReviewRoundFile): ReviewCandidate[] {
-  return round.candidates.map((c) => ({
-    ...c,
-    roundId: c.roundId ?? round.roundId,
-    jobKey: c.jobKey ?? round.jobContext.key,
-    jobTitle: c.jobTitle ?? round.jobContext.title,
-    platform: c.platform ?? round.platform,
-    evaluationCount: c.evaluationCount ?? 1
-  }))
+  const isDemo = isDemoRoundId(round.roundId)
+  return round.candidates.map((c) => {
+    const ownTitle = typeof c.jobTitle === 'string' ? c.jobTitle.trim() : ''
+    const ownKey = typeof c.jobKey === 'string' ? c.jobKey.trim() : ''
+    if (ownTitle) {
+      return {
+        ...c,
+        roundId: c.roundId ?? round.roundId,
+        jobKey: ownKey || round.jobContext.key,
+        jobTitle: ownTitle,
+        jobTitleSource: 'candidate' as const,
+        platform: c.platform ?? round.platform,
+        evaluationCount: c.evaluationCount ?? 1
+      }
+    }
+    if (isDemo) {
+      return {
+        ...c,
+        roundId: c.roundId ?? round.roundId,
+        jobKey: ownKey || round.jobContext.key,
+        jobTitle: round.jobContext.title,
+        jobTitleSource: 'candidate' as const,
+        platform: c.platform ?? round.platform,
+        evaluationCount: c.evaluationCount ?? 1
+      }
+    }
+    // Item #573 P0-7: NEVER fabricate round-level jobTitle onto empty/null/missing-jobTitle records for calibration
+    return {
+      ...c,
+      roundId: c.roundId ?? round.roundId,
+      jobKey: ownKey || null,
+      jobTitle: null,
+      jobTitleSource: 'batch_inferred' as const,
+      batchDisplayJobTitle: round.jobContext.title,
+      platform: c.platform ?? round.platform,
+      evaluationCount: c.evaluationCount ?? 1
+    }
+  })
 }
 
 export function RecruitingReviewTab({
@@ -294,6 +330,8 @@ export function RecruitingReviewTab({
   const [jobPromptsInitialPlatform, setJobPromptsInitialPlatform] = useState<'all' | PlatformId>('all')
   const [jobPromptsInitialAccountId, setJobPromptsInitialAccountId] = useState<string | null>(null)
   const [jobPromptsInitialTitle, setJobPromptsInitialTitle] = useState<string | null>(null)
+  const [jobPromptsInitialJobKey, setJobPromptsInitialJobKey] = useState<string | null>(null)
+  const [jobPromptsInitialEntryKey, setJobPromptsInitialEntryKey] = useState<string | null>(null)
   const [jobPromptsFeedbackOverride, setJobPromptsFeedbackOverride] = useState<
     CalibrationFeedbackItem[] | null
   >(null)
@@ -857,6 +895,7 @@ export function RecruitingReviewTab({
       aiDecision?: CandidateDecision
       humanVerdict?: HumanCalibrationVerdict
       calibrationNote?: string
+      calibrationNoteSource?: 'hr_manual' | null
     },
     batchId?: string | null
   ) => {
@@ -1266,15 +1305,27 @@ export function RecruitingReviewTab({
   const handleOpenJobPromptsModal = useCallback(
     (
       jobTitle?: string | null,
-      platform?: PlatformId,
+      platform?: PlatformId | 'all',
       tab: 'master' | 'diff' | 'history' = 'master',
       accountId?: string | null,
-      feedbackOverride?: CalibrationFeedbackItem[] | null
+      feedbackOverride?: CalibrationFeedbackItem[] | null,
+      target?: CalibrationTargetRef | null
     ) => {
       captureFocusTrigger()
-      setJobPromptsInitialTitle(jobTitle ?? null)
-      setJobPromptsInitialPlatform(platform ?? 'all')
-      setJobPromptsInitialAccountId(accountId ?? null)
+      const resolvedTitle = target?.jobTitle ?? jobTitle ?? null
+      const resolvedPlatform: 'all' | PlatformId =
+        target?.platform && (target.platform === 'all' || isSinglePlatformId(target.platform))
+          ? target.platform
+          : platform && (platform === 'all' || isSinglePlatformId(platform))
+            ? platform
+            : 'all'
+      const resolvedAccountId =
+        target && 'accountId' in target ? (target.accountId ?? null) : (accountId ?? null)
+      setJobPromptsInitialTitle(resolvedTitle)
+      setJobPromptsInitialPlatform(resolvedPlatform)
+      setJobPromptsInitialAccountId(resolvedAccountId)
+      setJobPromptsInitialJobKey(target?.jobKey ?? null)
+      setJobPromptsInitialEntryKey(target?.entryKey ?? null)
       setJobPromptsInitialTab(tab)
       setJobPromptsFeedbackOverride(feedbackOverride ?? null)
       setJobPromptsLiveSyncError(null)
@@ -1543,11 +1594,8 @@ export function RecruitingReviewTab({
   )
 
   const activeCalibrationMetrics = useMemo(() => {
-    const norm = activeCalibrationJobTitle?.trim().replace(/\s+/g, ' ').toLowerCase() ?? ''
-    if (!norm) return EMPTY_CALIBRATION_METRICS
-    const scoped = displayedCandidates.filter(
-      (c) => (c.jobTitle ?? '').trim().replace(/\s+/g, ' ').toLowerCase() === norm
-    )
+    if (!activeCalibrationJobTitle?.trim()) return EMPTY_CALIBRATION_METRICS
+    const scoped = filterCandidatesForCalibrationScope(displayedCandidates, activeCalibrationJobTitle)
     return computeCalibrationMetrics(scoped)
   }, [displayedCandidates, activeCalibrationJobTitle])
 
@@ -1590,18 +1638,41 @@ export function RecruitingReviewTab({
   }, [effectiveAvailablePromptJobs, effectivePromptItems, historicalStandards, archivedPromptJobs])
 
   const handleOpenBusinessFeedbackDiff = useCallback(
-    (jobTitle: string | null) => {
-      const norm = jobTitle?.trim().replace(/\s+/g, ' ').toLowerCase() ?? ''
+    (jobTitle: string | null, target?: CalibrationTargetRef | null) => {
+      const effectiveTitle = target?.jobTitle ?? jobTitle
+      const norm = effectiveTitle?.trim().replace(/\s+/g, ' ').toLowerCase() ?? ''
       const jobSummary =
         zhiyuJobSummaries.find((s) => s.normJobTitle === norm) ?? null
-      const hrFeedback = collectCalibrationFeedbackItems(displayedCandidates, jobTitle)
-      const merged = extractZhiyuRejectFeedbackItems({
-        candidates: displayedCandidates,
-        jobTitle,
-        summarySamples: jobSummary?.rejectFeedbackSamples,
-        existingHrFeedback: hrFeedback
+      const scopePlatform =
+        target?.platform && (target.platform === 'all' || isSinglePlatformId(target.platform))
+          ? target.platform
+          : undefined
+      const scopeAccountId = target?.accountId ?? null
+      const scopeJobKey = target?.jobKey ?? null
+      const hrFeedback = collectCalibrationFeedbackItems(displayedCandidates, effectiveTitle, {
+        platform: scopePlatform,
+        accountId: scopeAccountId,
+        jobKey: scopeJobKey,
+        maxItems: 500
       })
-      handleOpenJobPromptsModal(jobTitle, undefined, 'diff', null, merged)
+      const mergedSummary = extractZhiyuRejectFeedbackSummary({
+        candidates: displayedCandidates,
+        jobTitle: effectiveTitle,
+        platform: scopePlatform,
+        accountId: scopeAccountId,
+        jobKey: scopeJobKey,
+        summarySamples: jobSummary?.rejectFeedbackSamples,
+        existingHrFeedback: hrFeedback,
+        maxItems: 500
+      })
+      handleOpenJobPromptsModal(
+        effectiveTitle,
+        scopePlatform,
+        'diff',
+        scopeAccountId,
+        mergedSummary.items,
+        target
+      )
     },
     [zhiyuJobSummaries, displayedCandidates, handleOpenJobPromptsModal]
   )
@@ -1825,15 +1896,15 @@ export function RecruitingReviewTab({
           onExitDemoMode={handleExitDemoMode}
           onSyncTalentPool={() => void handleSyncAndRefresh()}
           configuredJobTitles={configuredJobTitles}
-          onOpenJobPromptForJob={(jobTitle, platform, accountId) =>
-            handleOpenJobPromptsModal(jobTitle, platform, 'master', accountId)
+          onOpenJobPromptForJob={(jobTitle, platform, accountId, target) =>
+            handleOpenJobPromptsModal(jobTitle, platform, 'master', accountId, null, target)
           }
           rounds={demoRound ? [] : rounds}
           activeRoundScope={activeRoundScope}
           onChangeRoundScope={(scope) => setActiveRoundScope(scope)}
           configuredPromptCount={configuredPromptCount}
-          onOpenJobPrompts={(jobTitle, platform, accountId) =>
-            handleOpenJobPromptsModal(jobTitle, platform, 'master', accountId)
+          onOpenJobPrompts={(jobTitle, platform, accountId, target) =>
+            handleOpenJobPromptsModal(jobTitle, platform, 'master', accountId, null, target)
           }
           jobPromptItems={effectivePromptItems}
           activeJobTitles={activeOnlineJobTitles}
@@ -1845,7 +1916,16 @@ export function RecruitingReviewTab({
           onSyncZhiyuResults={(opts) => void triggerZhiyuResultsSync({ force: true, ...opts })}
           onOpenZhiyuAuth={onOpenZhiyuBatch ? () => onOpenZhiyuBatch('') : undefined}
           onOpenBusinessFeedbackDiff={handleOpenBusinessFeedbackDiff}
-          onOpenCalibrationDiff={(jobTitle) => handleOpenJobPromptsModal(jobTitle, undefined, 'diff')}
+          onOpenCalibrationDiff={(jobTitle, target) =>
+            handleOpenJobPromptsModal(
+              target?.jobTitle ?? jobTitle,
+              target?.platform ?? undefined,
+              'diff',
+              target?.accountId ?? null,
+              null,
+              target
+            )
+          }
           onHandoffToBot={(jobTitle, rec) => void handleHandoffToBot(jobTitle, rec)}
           syncing={syncing}
           syncMessage={syncMessage}
@@ -1960,6 +2040,8 @@ export function RecruitingReviewTab({
         initialTab={jobPromptsInitialTab}
         initialPlatformFilter={jobPromptsInitialPlatform}
         initialAccountId={jobPromptsInitialAccountId}
+        initialJobKey={jobPromptsInitialJobKey}
+        initialEntryKey={jobPromptsInitialEntryKey}
         isDemoMode={Boolean(demoRound)}
         items={effectivePromptItems}
         availableJobs={effectiveAvailablePromptJobs}
@@ -1986,6 +2068,8 @@ export function RecruitingReviewTab({
           setJobPromptsInitialTitle(null)
           setJobPromptsInitialPlatform('all')
           setJobPromptsInitialAccountId(null)
+          setJobPromptsInitialJobKey(null)
+          setJobPromptsInitialEntryKey(null)
           setJobPromptsFeedbackOverride(null)
           restoreFocusTrigger()
         }}

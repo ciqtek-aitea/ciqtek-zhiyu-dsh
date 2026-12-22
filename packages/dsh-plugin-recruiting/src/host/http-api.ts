@@ -262,6 +262,7 @@ export const patchCandidateBodySchema = z.object({
   aiDecision: z.enum(['recommend', 'review', 'reject']).optional(),
   humanVerdict: humanCalibrationVerdictSchema.optional(),
   calibrationNote: z.string().max(1_000).optional(),
+  calibrationNoteSource: z.enum(['hr_manual']).nullable().optional(),
   batchId: z.string().min(1).optional(),
   platform: platformIdSchema.optional(),
   accountId: z.string().min(1).optional()
@@ -1788,7 +1789,8 @@ export function createRecruitingHttpRouter(
             draftReason: patch.draftReason,
             aiDecision: patch.aiDecision,
             humanVerdict: patch.humanVerdict,
-            calibrationNote: patch.calibrationNote
+            calibrationNote: patch.calibrationNote,
+            calibrationNoteSource: patch.calibrationNoteSource
           })
           const enrichedCandidates = await talentPoolStore.recordRoundEvaluations(updatedRound)
           const poolDetail = await talentPoolStore
@@ -1812,7 +1814,8 @@ export function createRecruitingHttpRouter(
               draftReason: patch.draftReason,
               aiDecision: patch.aiDecision,
               humanVerdict: patch.humanVerdict,
-              calibrationNote: patch.calibrationNote
+              calibrationNote: patch.calibrationNote,
+              calibrationNoteSource: patch.calibrationNoteSource
             })
             .catch(() => undefined)
           return jsonOk({
@@ -1982,7 +1985,8 @@ export function createRecruitingHttpRouter(
             draftReason: patch.draftReason,
             aiDecision: patch.aiDecision,
             humanVerdict: patch.humanVerdict,
-            calibrationNote: patch.calibrationNote
+            calibrationNote: patch.calibrationNote,
+            calibrationNoteSource: patch.calibrationNoteSource
           })
           if (!updatedEntry) {
             return jsonError(404, 'TALENT_NOT_FOUND', `留痕人才库中未找到候选人：${uid}`)
@@ -2005,7 +2009,8 @@ export function createRecruitingHttpRouter(
               draftReason: patch.draftReason,
               aiDecision: patch.aiDecision,
               humanVerdict: patch.humanVerdict,
-              calibrationNote: patch.calibrationNote
+              calibrationNote: patch.calibrationNote,
+              calibrationNoteSource: patch.calibrationNoteSource
             })
             .catch(() => undefined)
           return jsonOk({ ok: true, data: updatedEntry })

@@ -1,10 +1,19 @@
+import {
+  formatCalibrationPlatformLabel,
+  isComparableRealJobIdConflict,
+  normalizeAccountScopeId,
+  normalizeCalibrationTitle,
+  normalizeOptionalAccountId,
+  parseCalibrationJobKey,
+  resolveCalibrationNoteOrigin,
+  resolveTargetCalibrationScope
+} from '../../shared/calibration-scope.js'
 import type {
   JobPromptCalibrateRequest,
   JobPromptCalibrateResponse,
   JobPromptGenerateRequest,
   JobPromptGenerateResponse,
   JobPromptPlatform,
-  PlatformId,
   PlatformKeywordsMap
 } from '../../shared/types.js'
 import { normalizePlatformKeywords } from './job-prompt-store.js'
@@ -717,34 +726,122 @@ export class JobPromptGenerator {
     const extraHint = (rawReq.extraHint ?? '').trim()
     const incomingFeedback = rawReq.feedbackItems ?? []
 
-    // Item #573 P0: Hard cross-job & single-platform guard before calling LLM (never contaminate target prompt)
-    const normalizeTitle = (value: string): string =>
-      value.trim().replace(/\s+/g, ' ').toLowerCase()
-    const targetNormTitle = normalizeTitle(jobTitle)
-    const resolveTargetSinglePlatform = (): PlatformId | null => {
-      if (rawReq.platform && rawReq.platform !== 'all') {
-        return rawReq.platform
-      }
-      const rawKey = (rawReq.jobKey ?? '').trim()
-      const match = /^(liepin|boss|zhilian|51job)(?:@[^:]+)?:/.exec(rawKey)
-      return (match?.[1] as PlatformId | undefined) ?? null
+    // Item #573 P0-6 & P0-8: Fail-closed target + per-item attribution validation BEFORE calling LLM
+    const targetScopeRes = resolveTargetCalibrationScope({
+      jobKey: rawReq.jobKey,
+      jobTitle,
+      platform: rawReq.platform,
+      accountId: rawReq.accountId
+    })
+    if (!targetScopeRes.ok) {
+      throw new JobPromptGeneratorError(targetScopeRes.code, 400, targetScopeRes.message)
     }
-    const targetSinglePlatform = resolveTargetSinglePlatform()
+    const targetScope = targetScopeRes.scope
+    const seenAccountsOnAccountlessSinglePlatform = new Set<string>()
 
     for (const item of incomingFeedback) {
       const itemTitle = typeof item.jobTitle === 'string' ? item.jobTitle.trim() : ''
-      if (itemTitle && normalizeTitle(itemTitle) !== targetNormTitle) {
+      const parsedItemKey = parseCalibrationJobKey(item.jobKey)
+      const explicitItemAccount = normalizeOptionalAccountId(item.accountId)
+
+      if (!itemTitle) {
+        const missingAllAttribution = !parsedItemKey && !item.platform && !explicitItemAccount
         throw new JobPromptGeneratorError(
           'FEEDBACK_JOB_MISMATCH',
           400,
-          `检测到跨岗位反哺样本（样本岗位「${itemTitle}」与当前目标岗位「${jobTitle}」不一致），已拦截以防污染主画像。`
+          missingAllAttribution
+            ? '检测到缺少岗位归属信息的旧版校准样本，为防止跨岗污染已拦截，请刷新页面或升级客户端后重新打开校准台。'
+            : '检测到缺少岗位名称的反哺样本，为防止跨岗污染已拦截，请刷新页面或重新选择岗位后重试。'
         )
       }
-      if (targetSinglePlatform && item.platform && item.platform !== targetSinglePlatform) {
+
+      if (normalizeCalibrationTitle(itemTitle) !== targetScope.normJobTitle) {
         throw new JobPromptGeneratorError(
           'FEEDBACK_JOB_MISMATCH',
           400,
-          `检测到跨平台反哺样本（样本平台「${platformDisplayName(item.platform)}」与目标岗位平台「${platformDisplayName(targetSinglePlatform)}」不一致），已拦截以防污染主画像。`
+          `检测到跨岗位反哺样本（样本岗位「${itemTitle}」与当前目标岗位「${targetScope.jobTitle}」不一致），已拦截以防污染主画像。`
+        )
+      }
+
+      if (item.platform && parsedItemKey?.platform && item.platform !== parsedItemKey.platform) {
+        throw new JobPromptGeneratorError(
+          'FEEDBACK_JOB_MISMATCH',
+          400,
+          `检测到反哺样本平台与职位键冲突（平台「${formatCalibrationPlatformLabel(item.platform)}」与职位键「${item.jobKey}」不一致），已拦截以防污染主画像。`
+        )
+      }
+
+      if (
+        explicitItemAccount &&
+        parsedItemKey?.accountId &&
+        normalizeAccountScopeId(explicitItemAccount) !== normalizeAccountScopeId(parsedItemKey.accountId)
+      ) {
+        throw new JobPromptGeneratorError(
+          'FEEDBACK_JOB_MISMATCH',
+          400,
+          `检测到反哺样本账号与职位键冲突（账号「${explicitItemAccount}」与职位键「${item.jobKey}」不一致），已拦截以防污染主画像。`
+        )
+      }
+
+      if (targetScope.platform) {
+        const effectiveItemPlatform = item.platform ?? parsedItemKey?.platform ?? null
+        if (!effectiveItemPlatform) {
+          throw new JobPromptGeneratorError(
+            'FEEDBACK_JOB_MISMATCH',
+            400,
+            `检测到缺少平台归属的反哺样本，无法确认是否属于「${formatCalibrationPlatformLabel(targetScope.platform)}」，已拦截以防跨平台污染。`
+          )
+        }
+        if (effectiveItemPlatform !== targetScope.platform) {
+          throw new JobPromptGeneratorError(
+            'FEEDBACK_JOB_MISMATCH',
+            400,
+            `检测到跨平台反哺样本（样本平台「${formatCalibrationPlatformLabel(effectiveItemPlatform)}」与目标岗位平台「${formatCalibrationPlatformLabel(targetScope.platform)}」不一致），已拦截以防污染主画像。`
+          )
+        }
+      }
+
+      if (targetScope.accountId) {
+        if (!explicitItemAccount) {
+          throw new JobPromptGeneratorError(
+            'FEEDBACK_JOB_MISMATCH',
+            400,
+            `检测到缺少账号归属的反哺样本（目标账号「${targetScope.accountId}」），已拦截以防跨账号污染。`
+          )
+        }
+        if (normalizeAccountScopeId(explicitItemAccount) !== targetScope.accountId) {
+          throw new JobPromptGeneratorError(
+            'FEEDBACK_JOB_MISMATCH',
+            400,
+            `检测到跨账号反哺样本（样本账号「${explicitItemAccount}」与目标账号「${targetScope.accountId}」不一致），已拦截以防污染主画像。`
+          )
+        }
+      } else if (targetScope.platform) {
+        const sampleAccount = explicitItemAccount ?? parsedItemKey?.accountId ?? null
+        if (sampleAccount) {
+          seenAccountsOnAccountlessSinglePlatform.add(normalizeAccountScopeId(sampleAccount))
+          if (seenAccountsOnAccountlessSinglePlatform.size > 1) {
+            throw new JobPromptGeneratorError(
+              'FEEDBACK_JOB_MISMATCH',
+              400,
+              '检测到单平台旧画像同时混入多个账号的反哺样本，请先在左侧筛选单一账号后重新生成 Diff。'
+            )
+          }
+        }
+      }
+
+      if (
+        isComparableRealJobIdConflict({
+          targetRealJobId: targetScope.comparableRealJobId,
+          targetPlatform: targetScope.platform,
+          sampleJobKey: item.jobKey,
+          samplePlatform: item.platform ?? parsedItemKey?.platform ?? null
+        })
+      ) {
+        throw new JobPromptGeneratorError(
+          'FEEDBACK_JOB_MISMATCH',
+          400,
+          `检测到跨职位ID反哺样本（样本职位键「${item.jobKey}」与目标职位键「${rawReq.jobKey}」不一致），已拦截以防污染主画像。`
         )
       }
     }
@@ -775,26 +872,37 @@ export class JobPromptGenerator {
         .filter((s) => typeof s === 'string' && s.trim().length > 0)
         .map((s) => sanitizePii(s!).slice(0, 40))
         .join(' · ')
-      const note = sanitizePii(item.calibrationNote || '').slice(0, 200)
-      const aiReason =
-        item.aiReason && item.aiReason.trim() !== (item.calibrationNote || '').trim()
-          ? sanitizePii(item.aiReason).slice(0, 160)
-          : ''
-      const snippet = item.summarySnippet ? sanitizePii(item.summarySnippet).slice(0, 180) : ''
       const isZhiyuBusinessReject = item.source === 'zhiyu_business_reject'
+      const noteOrigin = resolveCalibrationNoteOrigin(item)
+      const note = sanitizePii(item.calibrationNote || '').slice(0, 200)
+      const rawAiReason =
+        item.aiReason ||
+        (noteOrigin === 'legacy_copied_ai' ? item.calibrationNote || '' : '')
+      const aiReason = rawAiReason.trim() ? sanitizePii(rawAiReason).slice(0, 160) : ''
+      const snippet = item.summarySnippet ? sanitizePii(item.summarySnippet).slice(0, 180) : ''
       const tag = isZhiyuBusinessReject
         ? `[知遇业务不合适·面试官:${sanitizePii(item.reviewerName || '业务面试官').slice(0, 30)} | AI原判:${item.aiDecision}]`
         : `[${verdictLabel(item.humanVerdict)} | AI原判:${item.aiDecision}]`
-      const notePrefix = isZhiyuBusinessReject ? '业务面试官评语' : 'HR纠偏理由'
-      return [
-        `${idx + 1}. ${tag}`,
-        roleInfo ? `背景：${roleInfo}` : '',
-        note ? `${notePrefix}：${note}` : '',
-        aiReason ? `AI初筛备注：${aiReason}` : '',
-        snippet ? `简历摘要：${snippet}` : ''
-      ]
-        .filter(Boolean)
-        .join(' | ')
+      const parts: string[] = [`${idx + 1}. ${tag}`]
+      if (roleInfo) parts.push(`背景：${roleInfo}`)
+      if (isZhiyuBusinessReject) {
+        if (note) parts.push(`业务面试官评语：${note}`)
+        if (aiReason && aiReason !== note) parts.push(`AI原初筛依据：${aiReason}`)
+      } else if (noteOrigin === 'hr_manual' && note) {
+        parts.push(`HR纠偏理由：${note}`)
+        if (aiReason && aiReason !== note) parts.push(`AI原初筛依据：${aiReason}`)
+      } else {
+        const verdictNoManualText =
+          item.humanVerdict === 'false_positive'
+            ? 'HR判定不合适（未填写独立手写理由）'
+            : item.humanVerdict === 'false_negative'
+              ? 'HR判定漏报（未填写独立手写理由）'
+              : 'HR认同AI判定（未填写独立手写理由）'
+        parts.push(verdictNoManualText)
+        if (aiReason) parts.push(`AI原初筛依据：${aiReason}`)
+      }
+      if (snippet) parts.push(`简历摘要：${snippet}`)
+      return parts.join(' | ')
     })
 
     const userLines: string[] = [
@@ -973,7 +1081,9 @@ export class JobPromptGenerator {
         ...(suggestedPlatformKeywords ? { suggestedPlatformKeywords } : {}),
         usedFeedbackCount: feedbackItems.length,
         provider,
-        model
+        model,
+        ...(rawReq.jobKey ? { jobKey: rawReq.jobKey } : {}),
+        jobTitle
       }
     } catch (err) {
       if (err instanceof JobPromptGeneratorError) throw err

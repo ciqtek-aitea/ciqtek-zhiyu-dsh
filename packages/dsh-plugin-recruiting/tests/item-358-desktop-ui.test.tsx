@@ -769,6 +769,7 @@ describe('Item #358 E-358-07: Desktop Calibration Studio UI & Zhiyu Feedback Loo
           {
             uid: 'boss:r1',
             name: '刘科研',
+            jobTitle: '嵌入式软件工程师',
             aiDecision: 'recommend',
             humanVerdict: 'false_positive',
             calibrationNote: '缺少工业级量产经验',
@@ -778,6 +779,7 @@ describe('Item #358 E-358-07: Desktop Calibration Studio UI & Zhiyu Feedback Loo
           {
             uid: 'boss:r2',
             name: '周原型',
+            jobTitle: '嵌入式软件工程师',
             aiDecision: 'recommend',
             humanVerdict: 'false_positive',
             calibrationNote: '缺少工业级量产经验',
@@ -787,6 +789,7 @@ describe('Item #358 E-358-07: Desktop Calibration Studio UI & Zhiyu Feedback Loo
           {
             uid: 'boss:a1',
             name: '陈量产',
+            jobTitle: '嵌入式软件工程师',
             aiDecision: 'recommend',
             humanVerdict: 'aligned',
             calibrationNote: '量产吻合'
@@ -794,6 +797,7 @@ describe('Item #358 E-358-07: Desktop Calibration Studio UI & Zhiyu Feedback Loo
           {
             uid: 'boss:a2',
             name: '赵驱动',
+            jobTitle: '嵌入式软件工程师',
             aiDecision: 'recommend',
             humanVerdict: 'aligned',
             calibrationNote: '架构扎实'

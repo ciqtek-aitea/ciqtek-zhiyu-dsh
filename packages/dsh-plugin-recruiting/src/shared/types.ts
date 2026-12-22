@@ -716,6 +716,7 @@ export interface ReviewCandidate {
   aiDecision?: CandidateDecision
   humanVerdict?: HumanCalibrationVerdict
   calibrationNote?: string
+  calibrationNoteSource?: CalibrationNoteSource | null
   attachment: CandidateAttachment
   onlineResumeExport?: ReviewCandidateOnlineResumeExport | null
   pushState: CandidatePushState
@@ -737,6 +738,8 @@ export interface ReviewCandidate {
   roundId?: string | null
   jobKey?: string | null
   jobTitle?: string | null
+  jobTitleSource?: 'candidate' | 'batch_inferred'
+  batchDisplayJobTitle?: string | null
   platform?: PlatformId
   accountId?: string | null
   accountLabel?: string | null
@@ -796,6 +799,7 @@ export interface CaptureBatchMember {
   aiDecision?: CandidateDecision | null
   humanVerdict?: HumanCalibrationVerdict | null
   calibrationNote?: string | null
+  calibrationNoteSource?: CalibrationNoteSource | null
   communicationConfirmations?: CommunicationConfirmation[]
   handoffProfile?: CandidateHandoffProfile
   sourcingChannel?: SourcingChannel | null
@@ -1192,6 +1196,7 @@ export interface TalentPoolEvaluationRecord {
   aiDecision?: CandidateDecision
   humanVerdict?: HumanCalibrationVerdict
   calibrationNote?: string
+  calibrationNoteSource?: CalibrationNoteSource | null
   communicationConfirmations?: CommunicationConfirmation[]
   sourcingChannel?: SourcingChannel | null
   pushState: CandidatePushState
@@ -1403,6 +1408,7 @@ export interface TalentPoolCandidateProfile {
   latestAiDecision?: CandidateDecision | null
   latestHumanVerdict?: HumanCalibrationVerdict | null
   latestCalibrationNote?: string | null
+  latestCalibrationNoteSource?: CalibrationNoteSource | null
   communicationConfirmations?: CommunicationConfirmation[]
   handoffProfile?: CandidateHandoffProfile
   sourcingChannel?: SourcingChannel | null
@@ -1461,6 +1467,7 @@ export interface TalentPoolIndexEntry {
   latestAiDecision?: CandidateDecision | null
   latestHumanVerdict?: HumanCalibrationVerdict | null
   latestCalibrationNote?: string | null
+  latestCalibrationNoteSource?: CalibrationNoteSource | null
   communicationConfirmationCount?: number
   communicationConfirmations?: CommunicationConfirmation[]
   handoffProfile?: CandidateHandoffProfile
@@ -1763,6 +1770,9 @@ export interface ZhiyuSyncDegradedError {
 export interface ZhiyuRejectFeedbackSample {
   uid: string
   platform: PlatformId
+  accountId?: string | null
+  jobKey?: string | null
+  jobTitle?: string
   name: string
   currentTitle?: string
   company?: string
@@ -1936,6 +1946,29 @@ export interface JobPromptGenerateResponse {
   usedCandidateContextCount: number
 }
 
+export type CalibrationNoteSource = 'hr_manual'
+
+export type CalibrationNoteOrigin = 'hr_manual' | 'legacy_copied_ai' | 'none'
+
+export interface CalibrationTargetRef {
+  entryKey?: string | null
+  jobKey?: string | null
+  jobTitle?: string | null
+  platform?: PlatformId | 'all' | null
+  accountId?: string | null
+}
+
+export interface CalibrationTargetSnapshot {
+  targetJobKey: string
+  calibrationJobKey?: string | null
+  normalizedTitle: string
+  effectivePlatform: PlatformId | 'all'
+  effectiveAccountId: string | null
+  baseVersion: number
+  mode: 'manual' | 'existing'
+  entryKey: string | null
+}
+
 export interface CalibrationFeedbackItem {
   uid: string
   name?: string
@@ -1949,6 +1982,7 @@ export interface CalibrationFeedbackItem {
   aiDecision: CandidateDecision
   humanVerdict: Exclude<HumanCalibrationVerdict, 'unreviewed'>
   calibrationNote: string
+  noteOrigin?: CalibrationNoteOrigin
   summarySnippet?: string
   aiReason?: string
   source?: 'hr_calibration' | 'zhiyu_business_reject'
@@ -1960,6 +1994,7 @@ export interface JobPromptCalibrateRequest {
   jobKey?: string | null
   jobTitle: string
   platform?: PlatformId | 'all'
+  accountId?: string | null
   currentPrompt: string
   currentPlatformKeywords?: PlatformKeywordsMap
   feedbackItems: CalibrationFeedbackItem[]
@@ -1973,6 +2008,9 @@ export interface JobPromptCalibrateResponse {
   usedFeedbackCount: number
   provider: string
   model: string
+  jobKey?: string | null
+  jobTitle?: string | null
+  targetSnapshot?: CalibrationTargetSnapshot | null
 }
 
 // ============================================================================

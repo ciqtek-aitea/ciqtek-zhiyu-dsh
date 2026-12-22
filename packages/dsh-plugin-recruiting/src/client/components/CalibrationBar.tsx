@@ -9,6 +9,7 @@ import type {
 import {
   QUICK_CALIBRATION_REASONS,
   calibrationStatusLabel,
+  resolveCalibrationNoteOrigin,
   type CalibrationMetrics
 } from '../lib/calibration-utils.js'
 import { isUnratedCandidate } from '../lib/review-utils.js'
@@ -135,7 +136,12 @@ export interface CandidateCalibrationBarProps {
     aiDecision?: CandidateDecision
     humanVerdict?: HumanCalibrationVerdict
     calibrationNote?: string
+    calibrationNoteSource?: 'hr_manual' | null
   }) => void
+}
+
+function getEditableManualNote(c: ReviewCandidate): string {
+  return resolveCalibrationNoteOrigin(c) === 'hr_manual' ? (c.calibrationNote ?? '') : ''
 }
 
 /**
@@ -148,15 +154,16 @@ export function CandidateCalibrationBar({
   onOpenCalibrationDiff,
   onCalibrate
 }: CandidateCalibrationBarProps) {
-  const [note, setNote] = useState(c.calibrationNote ?? '')
+  const [note, setNote] = useState(() => getEditableManualNote(c))
   const [savedPulse, setSavedPulse] = useState(false)
   const [chipsOpen, setChipsOpen] = useState(false)
 
   useEffect(() => {
-    setNote(c.calibrationNote ?? '')
+    setNote(getEditableManualNote(c))
     setSavedPulse(false)
     setChipsOpen(false)
-  }, [c.uid, c.calibrationNote])
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [c.uid, c.calibrationNote, c.calibrationNoteSource, c.draftReason])
 
   if (readOnly) return null
 
@@ -165,8 +172,12 @@ export function CandidateCalibrationBar({
   const isAiRejected = !unrated && aiOrigin === 'reject'
   const currentVerdict: HumanCalibrationVerdict = c.humanVerdict ?? 'unreviewed'
 
-  const applyVerdict = (verdict: Exclude<HumanCalibrationVerdict, 'unreviewed'>, customNote?: string) => {
-    const nextNote = customNote !== undefined ? customNote : note
+  const applyVerdict = (
+    verdict: Exclude<HumanCalibrationVerdict, 'unreviewed'>,
+    customNote?: string,
+    isExplicitManualInput?: boolean
+  ) => {
+    const nextNote = (customNote !== undefined ? customNote : note).trim()
     const nextDecision: CandidateDecision =
       verdict === 'false_positive'
         ? 'reject'
@@ -175,11 +186,16 @@ export function CandidateCalibrationBar({
           : unrated
             ? 'recommend'
             : aiOrigin
+    const noteSource: 'hr_manual' | null =
+      nextNote.length > 0 && (isExplicitManualInput || resolveCalibrationNoteOrigin(c) === 'hr_manual')
+        ? 'hr_manual'
+        : null
     onCalibrate({
       aiDecision: aiOrigin,
       humanVerdict: verdict,
       decision: nextDecision,
-      calibrationNote: nextNote.trim()
+      calibrationNote: nextNote,
+      calibrationNoteSource: noteSource
     })
     setSavedPulse(true)
   }
@@ -188,13 +204,15 @@ export function CandidateCalibrationBar({
     const clean = note.trim()
     const verdict: HumanCalibrationVerdict =
       currentVerdict === 'unreviewed' && clean ? 'false_positive' : currentVerdict
-    if (clean === (c.calibrationNote ?? '').trim() && verdict === currentVerdict) {
+    const currentEditable = getEditableManualNote(c).trim()
+    if (clean === currentEditable && verdict === currentVerdict) {
       return
     }
     onCalibrate({
       aiDecision: aiOrigin,
       humanVerdict: verdict,
-      calibrationNote: clean
+      calibrationNote: clean,
+      calibrationNoteSource: clean.length > 0 ? 'hr_manual' : null
     })
     setSavedPulse(true)
   }
@@ -212,7 +230,7 @@ export function CandidateCalibrationBar({
         : reason.includes('误杀') || reason.includes('匹配度高')
           ? 'false_negative'
           : 'false_positive'
-    applyVerdict(targetVerdict, next)
+    applyVerdict(targetVerdict, next, true)
   }
 
   return (

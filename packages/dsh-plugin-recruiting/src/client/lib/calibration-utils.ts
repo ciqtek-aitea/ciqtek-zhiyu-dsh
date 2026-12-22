@@ -2,6 +2,7 @@ import {
   DEFAULT_ACCOUNT_SLOT_ID,
   type AvailableJobOption,
   type CalibrationFeedbackItem,
+  type CalibrationTargetRef,
   type ChannelControlState,
   type ConfiguredAccountsByPlatform,
   type HistoricalStandardEntry,
@@ -22,6 +23,21 @@ import {
   normalizeAccountId,
   resolveEffectiveAccountDisplayName
 } from '../../shared/account-display.js'
+import {
+  isComparableRealJobIdConflict,
+  normalizeAccountScopeId,
+  normalizeCalibrationTitle,
+  normalizeOptionalAccountId,
+  parseCalibrationJobKey,
+  resolveCalibrationNoteOrigin,
+  resolveTargetCalibrationScope
+} from '../../shared/calibration-scope.js'
+export {
+  isComparableRealJobIdConflict,
+  parseCalibrationJobKey,
+  resolveCalibrationNoteOrigin,
+  resolveTargetCalibrationScope
+} from '../../shared/calibration-scope.js'
 export {
   computeRoleSimilarity,
   normalizeRoleCore,
@@ -65,6 +81,10 @@ export const EMPTY_CALIBRATION_METRICS: CalibrationMetrics = {
 export interface CalibrationFeedbackScopeOptions {
   platform?: PlatformId | 'all' | null
   accountId?: string | null
+  jobKey?: string | null
+  jobId?: string | null
+  /** When true on an account-less single-platform legacy record, refuses to silently merge multi-account samples. */
+  disallowMultiAccountMerge?: boolean
   maxItems?: number
 }
 
@@ -80,7 +100,24 @@ export interface CalibrationFeedbackCollection {
   totalCount: number
   selectedCount: number
   truncated: boolean
+  /** Breakdown of the selected slice (<= maxItems) */
   breakdown: CalibrationFeedbackBreakdown
+  /** Full breakdown across ALL matching samples BEFORE slicing */
+  fullBreakdown: CalibrationFeedbackBreakdown
+  totalDisagreements: number
+  totalFalsePositive: number
+  totalFalseNegative: number
+  totalAligned: number
+  selectedFalsePositive: number
+  selectedFalseNegative: number
+  selectedAligned: number
+  excludedUnattributedCount?: number
+  ambiguousMultiAccountBlocked?: boolean
+}
+
+export interface UnifiedJobTargetResolution {
+  entry: UnifiedJobEntry | null
+  ambiguous: UnifiedJobEntry[]
 }
 
 export const QUICK_CALIBRATION_REASONS: readonly string[] = [
@@ -852,24 +889,143 @@ export function summarizeDiffStats(lines: readonly DiffLine[]): DiffStats {
 }
 
 /**
- * Computes live AI-vs-HR calibration KPIs over unique candidates.
+ * Strict multi-stage target entry resolution (Item #573 P0-4).
+ * Never lets an account-scoped row hijack an explicit unified (`all:title:...`) selection,
+ * and never silently picks Account 1 when multiple same-name rows cannot be disambiguated.
+ */
+export function resolveUnifiedJobEntryTarget(
+  unifiedJobs: readonly UnifiedJobEntry[],
+  target: CalibrationTargetRef | null | undefined
+): UnifiedJobTargetResolution {
+  if (!target || unifiedJobs.length === 0) {
+    return { entry: null, ambiguous: [] }
+  }
+
+  const cleanEntryKey = target.entryKey?.trim() || ''
+  if (cleanEntryKey) {
+    const exactEntry = unifiedJobs.find((j) => j.entryKey === cleanEntryKey)
+    if (exactEntry) return { entry: exactEntry, ambiguous: [] }
+  }
+
+  const cleanJobKey = target.jobKey?.trim() || ''
+  if (cleanJobKey) {
+    const exactKey = unifiedJobs.find(
+      (j) => j.masterRecord?.jobKey === cleanJobKey || j.legacyRecord?.jobKey === cleanJobKey
+    )
+    if (exactKey) return { entry: exactKey, ambiguous: [] }
+  }
+
+  const normTitle = normalizeCalibrationTitle(target.jobTitle)
+  if (!normTitle) {
+    return { entry: null, ambiguous: [] }
+  }
+
+  const singlePlatform: PlatformId | null = isSinglePlatformId(target.platform)
+    ? target.platform
+    : null
+  const cleanAccountId = normalizeOptionalAccountId(target.accountId)
+
+  // Stage 3: explicit (normTitle + singlePlatform + accountId)
+  if (singlePlatform && cleanAccountId) {
+    const normAcc = normalizeAccountId(cleanAccountId)
+    const exactAccount = unifiedJobs.find(
+      (j) =>
+        j.normTitle === normTitle &&
+        (j.scopedPlatform === singlePlatform ||
+          (!j.scopedPlatform && j.platforms.includes(singlePlatform))) &&
+        normalizeAccountId(j.accountId) === normAcc
+    )
+    if (exactAccount) return { entry: exactAccount, ambiguous: [] }
+  }
+
+  // Stage 4: explicit unified target (`platform === 'all'` or `all:` jobKey) -> unified row only, NEVER hijack by account row
+  const explicitlyUnified =
+    target.platform === 'all' || (cleanJobKey.length > 0 && cleanJobKey.startsWith('all:'))
+  if (explicitlyUnified && !cleanAccountId) {
+    const unifiedRow = unifiedJobs.find(
+      (j) =>
+        j.normTitle === normTitle &&
+        (!j.scopedPlatform || j.masterRecord?.platform === 'all')
+    )
+    if (unifiedRow) return { entry: unifiedRow, ambiguous: [] }
+  }
+
+  // Stage 5: (normTitle + singlePlatform) without explicit accountId
+  if (singlePlatform) {
+    const platMatches = unifiedJobs.filter(
+      (j) =>
+        j.normTitle === normTitle &&
+        (j.scopedPlatform === singlePlatform ||
+          (!j.scopedPlatform && j.platforms.includes(singlePlatform)))
+    )
+    if (platMatches.length === 1) {
+      return { entry: platMatches[0]!, ambiguous: [] }
+    }
+    if (platMatches.length > 1) {
+      return { entry: null, ambiguous: platMatches }
+    }
+  }
+
+  // Stage 6: normTitle-only fallback MUST be globally unique
+  const titleMatches = unifiedJobs.filter((j) => j.normTitle === normTitle)
+  if (titleMatches.length === 1) {
+    return { entry: titleMatches[0]!, ambiguous: [] }
+  }
+  if (titleMatches.length > 1) {
+    return { entry: null, ambiguous: titleMatches }
+  }
+
+  return { entry: null, ambiguous: [] }
+}
+
+/**
+ * Shared candidate deduplication snapshot (Item #573 P1-3).
+ * Keyed by `(platform, accountId, uid)`, preferring calibrated over unreviewed entries,
+ * then manual HR notes over legacy/empty notes, then newer `capturedAt`.
+ */
+export function dedupeCandidatesForCalibration(
+  candidates: readonly ReviewCandidate[]
+): ReviewCandidate[] {
+  const unique = new Map<string, ReviewCandidate>()
+  const isCalibrated = (c: ReviewCandidate): boolean =>
+    Boolean(c.humanVerdict && c.humanVerdict !== 'unreviewed')
+  const shouldReplace = (existing: ReviewCandidate, incoming: ReviewCandidate): boolean => {
+    const exCal = isCalibrated(existing)
+    const inCal = isCalibrated(incoming)
+    if (exCal !== inCal) return inCal
+    const exManual = resolveCalibrationNoteOrigin(existing) === 'hr_manual' ? 1 : 0
+    const inManual = resolveCalibrationNoteOrigin(incoming) === 'hr_manual' ? 1 : 0
+    if (exManual !== inManual) return inManual > exManual
+    const exMs = existing.capturedAt ? Date.parse(existing.capturedAt) : 0
+    const inMs = incoming.capturedAt ? Date.parse(incoming.capturedAt) : 0
+    if (Number.isFinite(inMs) && Number.isFinite(exMs) && inMs !== exMs) {
+      return inMs > exMs
+    }
+    return false
+  }
+  for (const cand of candidates) {
+    const key = `${cand.platform ?? ''}:${normalizeAccountScope(cand.accountId)}:${cand.uid}`
+    const existing = unique.get(key)
+    if (!existing || shouldReplace(existing, cand)) {
+      unique.set(key, cand)
+    }
+  }
+  return [...unique.values()]
+}
+
+/**
+ * Computes live AI-vs-HR calibration KPIs over unique candidates using the shared dedup snapshot.
  */
 export function computeCalibrationMetrics(
   candidates: readonly ReviewCandidate[]
 ): CalibrationMetrics {
-  const unique = new Map<string, ReviewCandidate>()
-  for (const cand of candidates) {
-    const key = `${cand.platform ?? ''}:${normalizeAccountScope(cand.accountId)}:${cand.uid}`
-    if (!unique.has(key)) {
-      unique.set(key, cand)
-    }
-  }
+  const unique = dedupeCandidatesForCalibration(candidates)
 
   let alignedCount = 0
   let falsePositiveCount = 0
   let falseNegativeCount = 0
 
-  for (const c of unique.values()) {
+  for (const c of unique) {
     if (c.humanVerdict === 'aligned') alignedCount += 1
     else if (c.humanVerdict === 'false_positive') falsePositiveCount += 1
     else if (c.humanVerdict === 'false_negative') falseNegativeCount += 1
@@ -881,7 +1037,7 @@ export function computeCalibrationMetrics(
     calibratedCount > 0 ? Math.round((alignedCount / calibratedCount) * 100) : null
 
   return {
-    total: unique.size,
+    total: unique.length,
     calibratedCount,
     alignedCount,
     falsePositiveCount,
@@ -891,64 +1047,134 @@ export function computeCalibrationMetrics(
   }
 }
 
-function resolveScopePlatform(platform?: PlatformId | 'all' | null): PlatformId | null {
-  return platform && isSinglePlatformId(platform) ? platform : null
+export function isCandidateJobTitleTrusted(c: Pick<ReviewCandidate, 'jobTitle' | 'jobTitleSource'>): boolean {
+  if (c.jobTitleSource === 'batch_inferred') return false
+  return normalizeCalibrationTitle(c.jobTitle).length > 0
 }
 
-function resolveScopeAccountId(accountId?: string | null): string | null {
-  const clean = typeof accountId === 'string' ? accountId.trim() : ''
-  if (!clean || clean === 'all') return null
-  return normalizeAccountScope(clean)
+function detectMultiAccountAmbiguityOnLegacyPlatform(
+  candidates: readonly ReviewCandidate[],
+  scope: { platform: PlatformId | null; accountId: string | null },
+  disallowMultiAccountMerge?: boolean
+): boolean {
+  if (!disallowMultiAccountMerge || !scope.platform || scope.accountId) return false
+  const accounts = new Set<string>()
+  for (const c of candidates) {
+    accounts.add(normalizeAccountScopeId(c.accountId))
+    if (accounts.size > 1) return true
+  }
+  return false
 }
 
 /**
- * Strictly filters candidates for a single job (and optional platform/account scope).
- * Never leaks candidates with empty/null `jobTitle`, and never falls back to global pool
- * when `jobTitle` is empty.
+ * Strictly filters candidates for a single job (and platform/account/real-jobId scope).
+ * Never leaks candidates with empty/null/batch-inferred `jobTitle`, and never falls back to global pool
+ * when `jobTitle` is empty. Uses the shared dedup snapshot.
  */
 export function filterCandidatesForCalibrationScope(
   candidates: readonly ReviewCandidate[],
   jobTitle?: string | null,
   options?: CalibrationFeedbackScopeOptions
 ): ReviewCandidate[] {
-  const normJob = jobTitle?.trim().replace(/\s+/g, ' ').toLowerCase() ?? ''
-  if (!normJob) return []
-  const scopePlatform = resolveScopePlatform(options?.platform)
-  const scopeAccountId = resolveScopeAccountId(options?.accountId)
+  const scopeRes = resolveTargetCalibrationScope({
+    jobTitle: jobTitle ?? '',
+    jobKey: options?.jobKey,
+    platform: options?.platform,
+    accountId: options?.accountId,
+    jobId: options?.jobId
+  })
+  if (!scopeRes.ok) return []
+  const scope = scopeRes.scope
 
   const matched: ReviewCandidate[] = []
   for (const c of candidates) {
-    const cJob = (c.jobTitle ?? '').trim().replace(/\s+/g, ' ').toLowerCase()
-    if (!cJob || cJob !== normJob) continue
-    if (scopePlatform && c.platform !== scopePlatform) continue
-    if (scopeAccountId && normalizeAccountScope(c.accountId) !== scopeAccountId) continue
+    if (!isCandidateJobTitleTrusted(c)) continue
+    if (normalizeCalibrationTitle(c.jobTitle) !== scope.normJobTitle) continue
+    if (scope.platform && c.platform !== scope.platform) continue
+    if (scope.accountId && normalizeAccountScopeId(c.accountId) !== scope.accountId) continue
+    if (
+      isComparableRealJobIdConflict({
+        targetRealJobId: scope.comparableRealJobId,
+        targetPlatform: scope.platform,
+        sampleJobKey: c.jobKey,
+        samplePlatform: c.platform
+      })
+    ) {
+      continue
+    }
     matched.push(c)
   }
-  return matched
+
+  const deduped = dedupeCandidatesForCalibration(matched)
+  if (
+    detectMultiAccountAmbiguityOnLegacyPlatform(
+      deduped,
+      scope,
+      options?.disallowMultiAccountMerge
+    )
+  ) {
+    return []
+  }
+  return deduped
 }
 
 /**
- * Checks whether an individual feedback item belongs to the target job/platform/account scope.
+ * Checks whether an individual feedback item belongs to the target job/platform/account/jobId scope.
+ * Fail-closed: rejects empty/null/missing `jobTitle` and rejects missing `platform`/`accountId` when scoped.
  */
 export function isCalibrationFeedbackItemMatchingScope(
   item: CalibrationFeedbackItem,
   jobTitle?: string | null,
   options?: CalibrationFeedbackScopeOptions
 ): boolean {
-  const normJob = jobTitle?.trim().replace(/\s+/g, ' ').toLowerCase() ?? ''
-  if (!normJob) return false
-  const itemJob = (item.jobTitle ?? '').trim().replace(/\s+/g, ' ').toLowerCase()
-  if (itemJob && itemJob !== normJob) return false
-  const scopePlatform = resolveScopePlatform(options?.platform)
-  if (scopePlatform && item.platform && item.platform !== scopePlatform) return false
-  const scopeAccountId = resolveScopeAccountId(options?.accountId)
+  const scopeRes = resolveTargetCalibrationScope({
+    jobTitle: jobTitle ?? '',
+    jobKey: options?.jobKey,
+    platform: options?.platform,
+    accountId: options?.accountId,
+    jobId: options?.jobId
+  })
+  if (!scopeRes.ok) return false
+  const scope = scopeRes.scope
+
+  const itemJob = normalizeCalibrationTitle(item.jobTitle)
+  if (!itemJob || itemJob !== scope.normJobTitle) return false
+
+  const parsedItemKey = parseCalibrationJobKey(item.jobKey)
+  const explicitItemAccount = normalizeOptionalAccountId(item.accountId)
+
+  if (item.platform && parsedItemKey?.platform && item.platform !== parsedItemKey.platform) {
+    return false
+  }
   if (
-    scopeAccountId &&
-    item.accountId &&
-    normalizeAccountScope(item.accountId) !== scopeAccountId
+    explicitItemAccount &&
+    parsedItemKey?.accountId &&
+    normalizeAccountScopeId(explicitItemAccount) !== normalizeAccountScopeId(parsedItemKey.accountId)
   ) {
     return false
   }
+
+  if (scope.platform) {
+    const effectivePlatform = item.platform ?? parsedItemKey?.platform ?? null
+    if (!effectivePlatform || effectivePlatform !== scope.platform) return false
+  }
+
+  if (scope.accountId) {
+    if (!explicitItemAccount) return false
+    if (normalizeAccountScopeId(explicitItemAccount) !== scope.accountId) return false
+  }
+
+  if (
+    isComparableRealJobIdConflict({
+      targetRealJobId: scope.comparableRealJobId,
+      targetPlatform: scope.platform,
+      sampleJobKey: item.jobKey,
+      samplePlatform: item.platform ?? parsedItemKey?.platform ?? null
+    })
+  ) {
+    return false
+  }
+
   return true
 }
 
@@ -960,9 +1186,9 @@ export function formatEmptyCalibrationNotePlaceholder(
 ): string {
   switch (verdict) {
     case 'false_positive':
-      return 'HR 仅标不合适（未填理由）'
+      return 'HR 仅标不合适（未填手写理由）'
     case 'false_negative':
-      return 'HR 仅标漏报（未填理由）'
+      return 'HR 仅标漏报（未填手写理由）'
     case 'aligned':
       return 'HR 已认同'
   }
@@ -989,51 +1215,95 @@ export function computeCalibrationFeedbackBreakdown(
   return { zhiyuReject, falsePositive, falseNegative, aligned }
 }
 
+export function buildCalibrationFeedbackCollection(
+  allSortedItems: readonly CalibrationFeedbackItem[],
+  maxItems = 20,
+  extra?: {
+    excludedUnattributedCount?: number
+    ambiguousMultiAccountBlocked?: boolean
+  }
+): CalibrationFeedbackCollection {
+  const safeMax = Math.max(1, maxItems)
+  const fullBreakdown = computeCalibrationFeedbackBreakdown(allSortedItems)
+  const sliced = allSortedItems.slice(0, safeMax)
+  const breakdown = computeCalibrationFeedbackBreakdown(sliced)
+  return {
+    items: sliced,
+    totalCount: allSortedItems.length,
+    selectedCount: sliced.length,
+    truncated: allSortedItems.length > sliced.length,
+    breakdown,
+    fullBreakdown,
+    totalDisagreements:
+      fullBreakdown.zhiyuReject + fullBreakdown.falsePositive + fullBreakdown.falseNegative,
+    totalFalsePositive: fullBreakdown.falsePositive,
+    totalFalseNegative: fullBreakdown.falseNegative,
+    totalAligned: fullBreakdown.aligned,
+    selectedFalsePositive: breakdown.falsePositive,
+    selectedFalseNegative: breakdown.falseNegative,
+    selectedAligned: breakdown.aligned,
+    ...(extra?.excludedUnattributedCount ? { excludedUnattributedCount: extra.excludedUnattributedCount } : {}),
+    ...(extra?.ambiguousMultiAccountBlocked ? { ambiguousMultiAccountBlocked: true } : {})
+  }
+}
+
+export const EMPTY_FEEDBACK_COLLECTION: CalibrationFeedbackCollection =
+  buildCalibrationFeedbackCollection([])
+
 /**
  * Extracts deduplicated, PII-safe candidate calibration feedback items (mismatches first)
- * along with pre-truncation total count metadata for honest UI reporting.
- * Strictly isolates by jobTitle (never leaks empty jobTitle) and optional platform/accountId,
- * and NEVER copies AI `draftReason` into `calibrationNote`.
+ * along with pre-truncation full disagreement counts and selected-slice metadata.
+ * Shares the exact same deduplication snapshot as `computeCalibrationMetrics`,
+ * strictly isolates by jobTitle/platform/accountId/realJobId, and classifies legacy copied AI notes honestly.
  */
 export function collectCalibrationFeedbackSummary(
   candidates: readonly ReviewCandidate[],
   jobTitle?: string | null,
   options?: CalibrationFeedbackScopeOptions
 ): CalibrationFeedbackCollection {
-  const normJob = jobTitle?.trim().replace(/\s+/g, ' ').toLowerCase() ?? ''
-  if (!normJob) {
-    return {
-      items: [],
-      totalCount: 0,
-      selectedCount: 0,
-      truncated: false,
-      breakdown: { zhiyuReject: 0, falsePositive: 0, falseNegative: 0, aligned: 0 }
-    }
+  const scopeRes = resolveTargetCalibrationScope({
+    jobTitle: jobTitle ?? '',
+    jobKey: options?.jobKey,
+    platform: options?.platform,
+    accountId: options?.accountId,
+    jobId: options?.jobId
+  })
+  if (!scopeRes.ok) {
+    return EMPTY_FEEDBACK_COLLECTION
   }
-  const scopePlatform = resolveScopePlatform(options?.platform)
-  const scopeAccountId = resolveScopeAccountId(options?.accountId)
+  const scope = scopeRes.scope
   const maxItems = Math.max(1, options?.maxItems ?? 20)
 
-  const deduped = new Map<string, ReviewCandidate>()
-  for (const c of candidates) {
-    if (!c.humanVerdict || c.humanVerdict === 'unreviewed') continue
-    const cJob = (c.jobTitle ?? '').trim().replace(/\s+/g, ' ').toLowerCase()
-    if (!cJob || cJob !== normJob) continue
-    if (scopePlatform && c.platform !== scopePlatform) continue
-    if (scopeAccountId && normalizeAccountScope(c.accountId) !== scopeAccountId) continue
-    const dedupeKey = `${c.platform ?? ''}:${normalizeAccountScope(c.accountId)}:${c.uid}`
-    if (!deduped.has(dedupeKey)) deduped.set(dedupeKey, c)
+  // First filter without multi-account blocking so we can detect multi-account ambiguity explicitly
+  const scopedRaw = filterCandidatesForCalibrationScope(candidates, jobTitle, {
+    ...options,
+    disallowMultiAccountMerge: false
+  })
+  const calibrated = scopedRaw.filter(
+    (c) => Boolean(c.humanVerdict && c.humanVerdict !== 'unreviewed')
+  )
+  if (
+    detectMultiAccountAmbiguityOnLegacyPlatform(
+      calibrated,
+      scope,
+      options?.disallowMultiAccountMerge
+    )
+  ) {
+    return buildCalibrationFeedbackCollection([], maxItems, {
+      ambiguousMultiAccountBlocked: true
+    })
   }
 
   const priority = (v: ReviewCandidate['humanVerdict']) =>
     v === 'false_positive' ? 0 : v === 'false_negative' ? 1 : 2
 
-  const sorted = [...deduped.values()].sort(
+  const sorted = [...calibrated].sort(
     (a, b) => priority(a.humanVerdict) - priority(b.humanVerdict)
   )
-  const totalCount = sorted.length
-  const items: CalibrationFeedbackItem[] = sorted.slice(0, maxItems).map((c) => {
-    const cleanCalibrationNote = (c.calibrationNote ?? '').trim()
+
+  const allItems: CalibrationFeedbackItem[] = sorted.map((c) => {
+    const noteOrigin = resolveCalibrationNoteOrigin(c)
+    const cleanCalibrationNote = noteOrigin === 'hr_manual' ? (c.calibrationNote ?? '').trim() : ''
     const cleanDraftReason = (c.draftReason ?? '').trim()
     return {
       uid: c.uid,
@@ -1048,21 +1318,14 @@ export function collectCalibrationFeedbackSummary(
       aiDecision: c.aiDecision ?? c.decision,
       humanVerdict: c.humanVerdict as Exclude<HumanCalibrationVerdict, 'unreviewed'>,
       calibrationNote: cleanCalibrationNote,
+      noteOrigin,
       summarySnippet: c.summary ? c.summary.slice(0, 240) : undefined,
-      ...(cleanDraftReason && cleanDraftReason !== cleanCalibrationNote
-        ? { aiReason: cleanDraftReason.slice(0, 240) }
-        : {}),
+      ...(cleanDraftReason ? { aiReason: cleanDraftReason.slice(0, 240) } : {}),
       source: 'hr_calibration' as const
     }
   })
 
-  return {
-    items,
-    totalCount,
-    selectedCount: items.length,
-    truncated: totalCount > items.length,
-    breakdown: computeCalibrationFeedbackBreakdown(items)
-  }
+  return buildCalibrationFeedbackCollection(allItems, maxItems)
 }
 
 /**
@@ -1076,43 +1339,124 @@ export function collectCalibrationFeedbackItems(
   return collectCalibrationFeedbackSummary(candidates, jobTitle, options).items
 }
 
+function buildFeedbackCompositeKey(item: {
+  platform?: PlatformId | null
+  accountId?: string | null
+  uid: string
+}): string {
+  return `${item.platform ?? ''}:${normalizeAccountScopeId(item.accountId)}:${item.uid}`
+}
+
 /**
  * Extracts Zhiyu business-screening reject feedback items for a job and merges them
- * ahead of existing HR calibration feedback (deduplicated by uid, capped at 20).
- * Strictly prepares preview input for HITL Diff — never writes any prompt.
+ * ahead of existing HR calibration feedback with composite `(platform, accountId, uid)` dedup,
+ * preserving pre-truncation totals & breakdown and strictly isolating by platform/account/jobId.
  */
-export function extractZhiyuRejectFeedbackItems(params: {
+export function extractZhiyuRejectFeedbackSummary(params: {
   candidates: readonly ReviewCandidate[]
   jobTitle?: string | null
   platform?: PlatformId | 'all' | null
   accountId?: string | null
+  jobKey?: string | null
+  jobId?: string | null
   summarySamples?: readonly ZhiyuRejectFeedbackSample[]
   existingHrFeedback?: readonly CalibrationFeedbackItem[]
-}): CalibrationFeedbackItem[] {
-  const normJob = params.jobTitle?.trim().replace(/\s+/g, ' ').toLowerCase() ?? ''
-  if (!normJob) return []
-  const cleanTargetJobTitle = params.jobTitle?.trim() || undefined
-  const scopePlatform = resolveScopePlatform(params.platform)
-  const scopeAccountId = resolveScopeAccountId(params.accountId)
-  const businessItems: CalibrationFeedbackItem[] = []
-  const seenUids = new Set<string>()
+  maxItems?: number
+}): CalibrationFeedbackCollection {
+  const scopeRes = resolveTargetCalibrationScope({
+    jobTitle: params.jobTitle ?? '',
+    jobKey: params.jobKey,
+    platform: params.platform,
+    accountId: params.accountId,
+    jobId: params.jobId
+  })
+  if (!scopeRes.ok) return EMPTY_FEEDBACK_COLLECTION
+  const scope = scopeRes.scope
+  const maxItems = Math.max(1, params.maxItems ?? 20)
 
-  // Priority 1: pre-aggregated server reject samples (most complete reviewer attribution)
+  // Build trusted local lookup by `${platform}:${uid}` for unique attribution recovery
+  const localByPlatformUid = new Map<string, ReviewCandidate[]>()
+  for (const c of dedupeCandidatesForCalibration(params.candidates)) {
+    if (!c.platform || !c.uid) continue
+    const k = `${c.platform}:${c.uid}`
+    const arr = localByPlatformUid.get(k)
+    if (arr) arr.push(c)
+    else localByPlatformUid.set(k, [c])
+  }
+
+  const businessItems: CalibrationFeedbackItem[] = []
+  const seenKeys = new Set<string>()
+  let excludedUnattributedCount = 0
+
+  // Priority 1: pre-aggregated server reject samples (preserving original attribution; never stamping target title)
   for (const sample of params.summarySamples ?? []) {
-    if (!sample.uid || seenUids.has(sample.uid)) continue
-    if (scopePlatform && sample.platform && sample.platform !== scopePlatform) continue
-    seenUids.add(sample.uid)
+    if (!sample.uid) continue
+    const localMatches = sample.platform ? (localByPlatformUid.get(`${sample.platform}:${sample.uid}`) ?? []) : []
+    const uniqueLocal = localMatches.length === 1 ? localMatches[0]! : null
+
+    const resolvedPlatform: PlatformId | undefined = sample.platform ?? uniqueLocal?.platform
+    const resolvedAccountId: string | null =
+      normalizeOptionalAccountId(sample.accountId) ??
+      (uniqueLocal ? normalizeOptionalAccountId(uniqueLocal.accountId) : null)
+    const resolvedJobTitle: string | undefined =
+      sample.jobTitle?.trim() ||
+      (uniqueLocal && isCandidateJobTitleTrusted(uniqueLocal)
+        ? uniqueLocal.jobTitle!.trim()
+        : undefined)
+    const resolvedJobKey: string | null =
+      sample.jobKey ?? (uniqueLocal ? uniqueLocal.jobKey ?? null : null)
+
+    // Strict attribution gate: never allow unattributable business samples into scoped targets
+    if (!resolvedJobTitle || normalizeCalibrationTitle(resolvedJobTitle) !== scope.normJobTitle) {
+      if (!resolvedJobTitle) excludedUnattributedCount += 1
+      continue
+    }
+    if (scope.platform && (!resolvedPlatform || resolvedPlatform !== scope.platform)) {
+      if (!resolvedPlatform) excludedUnattributedCount += 1
+      continue
+    }
+    if (scope.accountId) {
+      if (!resolvedAccountId) {
+        excludedUnattributedCount += 1
+        continue
+      }
+      if (normalizeAccountScopeId(resolvedAccountId) !== scope.accountId) {
+        continue
+      }
+    }
+    if (
+      isComparableRealJobIdConflict({
+        targetRealJobId: scope.comparableRealJobId,
+        targetPlatform: scope.platform,
+        sampleJobKey: resolvedJobKey,
+        samplePlatform: resolvedPlatform ?? null
+      })
+    ) {
+      continue
+    }
+
+    const dedupeKey = buildFeedbackCompositeKey({
+      platform: resolvedPlatform ?? null,
+      accountId: resolvedAccountId,
+      uid: sample.uid
+    })
+    if (seenKeys.has(dedupeKey)) continue
+    seenKeys.add(dedupeKey)
+
     businessItems.push({
       uid: sample.uid,
       name: sample.name,
-      ...(cleanTargetJobTitle ? { jobTitle: cleanTargetJobTitle } : {}),
-      ...(sample.platform ? { platform: sample.platform } : {}),
+      jobTitle: resolvedJobTitle,
+      ...(resolvedJobKey !== null ? { jobKey: resolvedJobKey } : {}),
+      ...(resolvedPlatform ? { platform: resolvedPlatform } : {}),
+      ...(resolvedAccountId ? { accountId: resolvedAccountId } : {}),
       currentTitle: sample.currentTitle,
       company: sample.company,
       experienceYears: sample.experienceYears,
       aiDecision: sample.aiDecision,
       humanVerdict: 'false_positive',
       calibrationNote: (sample.note || '').trim() || '知遇业务筛选标记不合适',
+      noteOrigin: 'hr_manual',
       summarySnippet: sample.summarySnippet,
       source: 'zhiyu_business_reject',
       reviewerName: sample.reviewerName,
@@ -1120,16 +1464,23 @@ export function extractZhiyuRejectFeedbackItems(params: {
     })
   }
 
-  // Priority 2: candidate-level snapshots attached to visible candidates
-  for (const c of params.candidates) {
-    if (seenUids.has(c.uid)) continue
+  // Priority 2: candidate-level snapshots attached to visible scoped candidates
+  const scopedCandidates = filterCandidatesForCalibrationScope(params.candidates, params.jobTitle, {
+    platform: params.platform,
+    accountId: params.accountId,
+    jobKey: params.jobKey,
+    jobId: params.jobId
+  })
+  for (const c of scopedCandidates) {
     const snap = c.zhiyuScreening
     if (!snap || snap.aggregatedStatus !== 'reject') continue
-    const cJob = (c.jobTitle ?? '').trim().replace(/\s+/g, ' ').toLowerCase()
-    if (!cJob || cJob !== normJob) continue
-    if (scopePlatform && c.platform !== scopePlatform) continue
-    if (scopeAccountId && normalizeAccountScope(c.accountId) !== scopeAccountId) continue
-    seenUids.add(c.uid)
+    const dedupeKey = buildFeedbackCompositeKey({
+      platform: c.platform ?? null,
+      accountId: c.accountId ?? null,
+      uid: c.uid
+    })
+    if (seenKeys.has(dedupeKey)) continue
+    seenKeys.add(dedupeKey)
     const rejectReviewer =
       snap.reviewers.find((r) => r.status === 'reject' && r.note?.trim()) ??
       snap.reviewers.find((r) => r.status === 'reject') ??
@@ -1148,6 +1499,7 @@ export function extractZhiyuRejectFeedbackItems(params: {
       humanVerdict: 'false_positive',
       calibrationNote:
         (rejectReviewer?.note ?? snap.primaryNote ?? '').trim() || '知遇业务筛选标记不合适',
+      noteOrigin: 'hr_manual',
       summarySnippet: c.summary ? c.summary.slice(0, 240) : undefined,
       source: 'zhiyu_business_reject',
       reviewerName: rejectReviewer?.reviewerName ?? snap.primaryReviewerName ?? '业务面试官',
@@ -1155,25 +1507,53 @@ export function extractZhiyuRejectFeedbackItems(params: {
     })
   }
 
-  // Merge existing HR calibration samples after business reject samples
+  // Merge existing HR calibration samples after business reject samples with composite dedup
   const merged: CalibrationFeedbackItem[] = [...businessItems]
   for (const hrItem of params.existingHrFeedback ?? []) {
-    if (seenUids.has(hrItem.uid)) continue
     if (
       !isCalibrationFeedbackItemMatchingScope(hrItem, params.jobTitle, {
         platform: params.platform,
-        accountId: params.accountId
+        accountId: params.accountId,
+        jobKey: params.jobKey,
+        jobId: params.jobId
       })
     ) {
       continue
     }
-    seenUids.add(hrItem.uid)
+    const dedupeKey = buildFeedbackCompositeKey({
+      platform: hrItem.platform ?? null,
+      accountId: hrItem.accountId ?? null,
+      uid: hrItem.uid
+    })
+    if (seenKeys.has(dedupeKey)) continue
+    seenKeys.add(dedupeKey)
     merged.push({
       ...hrItem,
       source: hrItem.source ?? 'hr_calibration'
     })
   }
-  return merged.slice(0, 20)
+
+  return buildCalibrationFeedbackCollection(merged, maxItems, {
+    excludedUnattributedCount
+  })
+}
+
+/**
+ * Extracts Zhiyu business-screening reject feedback items for a job and merges them
+ * ahead of existing HR calibration feedback (deduplicated by platform+account+uid, capped at 20).
+ * Strictly prepares preview input for HITL Diff — never writes any prompt.
+ */
+export function extractZhiyuRejectFeedbackItems(params: {
+  candidates: readonly ReviewCandidate[]
+  jobTitle?: string | null
+  platform?: PlatformId | 'all' | null
+  accountId?: string | null
+  jobKey?: string | null
+  jobId?: string | null
+  summarySamples?: readonly ZhiyuRejectFeedbackSample[]
+  existingHrFeedback?: readonly CalibrationFeedbackItem[]
+}): CalibrationFeedbackItem[] {
+  return extractZhiyuRejectFeedbackSummary(params).items
 }
 
 /**

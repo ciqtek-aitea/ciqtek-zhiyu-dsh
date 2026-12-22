@@ -54,6 +54,7 @@ import {
 import { normalizeDisabledPlatforms } from '../../shared/channels.js'
 import type {
   ArchivedOriginalResume,
+  CalibrationTargetRef,
   CandidateDecision,
   CandidateEvidence,
   CaptureBatchView,
@@ -78,7 +79,10 @@ import {
   calibrationStatusLabel,
   computeCalibrationMetrics,
   computeJobZhiyuMetrics,
-  humanVerdictLabel
+  extractZhiyuRejectFeedbackSummary,
+  humanVerdictLabel,
+  isSinglePlatformId,
+  resolveCalibrationNoteOrigin
 } from '../lib/calibration-utils.js'
 import { AccountAttributionBadge } from './AccountAttributionBadge.js'
 import { CandidateCalibrationBar } from './CalibrationBar.js'
@@ -164,6 +168,7 @@ export interface ReviewWorkbenchProps {
       aiDecision?: CandidateDecision
       humanVerdict?: HumanCalibrationVerdict
       calibrationNote?: string
+      calibrationNoteSource?: 'hr_manual' | null
     },
     batchId?: string | null
   ) => void
@@ -176,7 +181,12 @@ export interface ReviewWorkbenchProps {
   onExitDemoMode?: () => void
   onSyncTalentPool?: () => void
   configuredJobTitles?: ReadonlySet<string>
-  onOpenJobPromptForJob?: (jobTitle: string, platform?: PlatformId, accountId?: string | null) => void
+  onOpenJobPromptForJob?: (
+    jobTitle: string,
+    platform?: PlatformId,
+    accountId?: string | null,
+    target?: CalibrationTargetRef | null
+  ) => void
   talentDetail?: TalentPoolCandidateDetail | null
   talentDetailLoading?: boolean
   talentDetailError?: string | null
@@ -203,7 +213,12 @@ export interface ReviewWorkbenchProps {
   activeRoundScope?: string
   onChangeRoundScope?: (scope: string) => void
   configuredPromptCount?: number
-  onOpenJobPrompts?: (jobTitle?: string | null, platform?: PlatformId, accountId?: string | null) => void
+  onOpenJobPrompts?: (
+    jobTitle?: string | null,
+    platform?: PlatformId,
+    accountId?: string | null,
+    target?: CalibrationTargetRef | null
+  ) => void
   jobPromptItems?: readonly JobPromptRecord[]
   activeJobTitles?: ReadonlySet<string>
   offlineJobTitles?: ReadonlySet<string>
@@ -213,8 +228,14 @@ export interface ReviewWorkbenchProps {
   zhiyuDegradedError?: ZhiyuSyncDegradedError | null
   onSyncZhiyuResults?: (options?: { jobTitle?: string | null; batchIds?: string[] }) => void
   onOpenZhiyuAuth?: () => void
-  onOpenBusinessFeedbackDiff?: (jobTitle: string | null) => void
-  onOpenCalibrationDiff?: (jobTitle?: string | null) => void
+  onOpenBusinessFeedbackDiff?: (
+    jobTitle: string | null,
+    target?: CalibrationTargetRef | null
+  ) => void
+  onOpenCalibrationDiff?: (
+    jobTitle?: string | null,
+    target?: CalibrationTargetRef | null
+  ) => void
   onHandoffToBot?: (jobTitle?: string | null, record?: JobPromptRecord | null) => void
   syncing?: boolean
   syncMessage?: string | null
@@ -1010,7 +1031,11 @@ export function ReviewWorkbench({
       setFullscreenPdfOpen(false)
       setRailDrawerOpen(false)
       setQuickCalPopoverOpen(false)
-      setQuickCalNote(candidate.calibrationNote ?? '')
+      setQuickCalNote(
+        resolveCalibrationNoteOrigin(candidate) === 'hr_manual'
+          ? (candidate.calibrationNote ?? '')
+          : ''
+      )
       setLocalActiveBatchId(batchId)
       setBatchExpandOverrides((prev) => (prev[batchId] === true ? prev : { ...prev, [batchId]: true }))
       if (onSelectCandidateEntry) {
@@ -1075,15 +1100,20 @@ export function ReviewWorkbench({
   )
 
   const openJobPromptsForTarget = useCallback(
-    (jobTitle?: string | null, platform?: PlatformId, accountId?: string | null) => {
+    (
+      jobTitle?: string | null,
+      platform?: PlatformId,
+      accountId?: string | null,
+      target?: CalibrationTargetRef | null
+    ) => {
       lastFocusTriggerRef.current =
         document.activeElement instanceof HTMLElement ? document.activeElement : null
       if (onOpenJobPrompts) {
-        onOpenJobPrompts(jobTitle ?? null, platform, accountId)
+        onOpenJobPrompts(jobTitle ?? null, platform, accountId, target)
         return
       }
       if (jobTitle && onOpenJobPromptForJob) {
-        onOpenJobPromptForJob(jobTitle, platform, accountId)
+        onOpenJobPromptForJob(jobTitle, platform, accountId, target)
       }
     },
     [onOpenJobPrompts, onOpenJobPromptForJob]
@@ -1255,10 +1285,14 @@ export function ReviewWorkbench({
       if (lower === 'p') {
         e.preventDefault()
         if (activeCandidate) {
-          openJobPromptsForTarget(
-            activeCandidate.jobTitle ?? null,
-            activeCandidate.platform ?? fallbackPlatform
-          )
+          const candPlatform = activeCandidate.platform ?? activeBatch?.platform ?? fallbackPlatform
+          const candAccountId = activeCandidate.accountId ?? activeBatch?.accountId ?? null
+          openJobPromptsForTarget(activeCandidate.jobTitle ?? null, candPlatform, candAccountId, {
+            jobTitle: activeCandidate.jobTitle ?? null,
+            jobKey: activeCandidate.jobKey ?? null,
+            platform: candPlatform,
+            accountId: candAccountId
+          })
         } else {
           openJobPromptsForTarget(null, fallbackPlatform)
         }
@@ -1278,6 +1312,7 @@ export function ReviewWorkbench({
     filteredEntries,
     activeEntryKey,
     activeCandidate,
+    activeBatch,
     selectCandidateEntry,
     openJobPromptsForTarget,
     fallbackPlatform
@@ -1449,9 +1484,24 @@ export function ReviewWorkbench({
       : null
 
   const focusJobTitle = activeCandidate?.jobTitle ?? selectedJobFilterTitle ?? null
-  const focusPlatform = activeCandidate?.platform ?? parsedSelectedJob?.platform ?? null
+  const filterExplicitAccountId =
+    filters.accountId && filters.accountId !== 'all'
+      ? (filters.accountId.includes(':')
+          ? filters.accountId.split(':').slice(1).join(':')
+          : filters.accountId)
+      : null
+  const focusPlatform =
+    activeCandidate?.platform ??
+    activeBatch?.platform ??
+    parsedSelectedJob?.platform ??
+    (filters.platform !== 'all' ? filters.platform : null) ??
+    null
   const focusAccountId =
-    activeCandidate?.accountId ?? parsedSelectedJob?.accountId ?? null
+    activeCandidate?.accountId ??
+    activeBatch?.accountId ??
+    parsedSelectedJob?.accountId ??
+    filterExplicitAccountId ??
+    null
   const normFocusJob = focusJobTitle?.trim().replace(/\s+/g, ' ').toLowerCase() ?? ''
   const scopedForCalibration = normFocusJob
     ? allUniqueCandidates.filter((c) => {
@@ -1488,6 +1538,35 @@ export function ReviewWorkbench({
           (p) => p.jobTitle.trim().replace(/\s+/g, ' ').toLowerCase() === normFocusJob
         )
       : jobPromptItems.find((p) => p.platform === 'all') ?? jobPromptItems[0]) ?? null
+
+  // Item #573 P0-4: Canonical structured target identity shared across ALL review-workbench entries
+  const isUnifiedMatchedPrompt = Boolean(matchedPromptRecord && matchedPromptRecord.platform === 'all')
+  const hasExplicitAccountFilter = Boolean(filterExplicitAccountId || parsedSelectedJob?.accountId)
+  const focusTargetRef: CalibrationTargetRef = {
+    jobTitle: focusJobTitle,
+    jobKey: matchedPromptRecord?.jobKey ?? activeCandidate?.jobKey ?? null,
+    ...(isUnifiedMatchedPrompt && !hasExplicitAccountFilter
+      ? {
+          entryKey: normFocusJob || null,
+          platform: filters.platform !== 'all' ? filters.platform : 'all',
+          accountId: null
+        }
+      : {
+          platform:
+            matchedPromptRecord && isSinglePlatformId(matchedPromptRecord.platform)
+              ? matchedPromptRecord.platform
+              : focusPlatform,
+          accountId:
+            matchedPromptRecord && isSinglePlatformId(matchedPromptRecord.platform)
+              ? (matchedPromptRecord.accountId ?? focusAccountId)
+              : focusAccountId
+        })
+  }
+  const focusPromptPlatformArg: PlatformId | undefined =
+    focusTargetRef.platform && isSinglePlatformId(focusTargetRef.platform)
+      ? focusTargetRef.platform
+      : (focusPlatform ?? fallbackPlatform)
+  const focusPromptAccountArg: string | null = focusTargetRef.accountId ?? null
   const calStatus =
     matchedPromptRecord?.calibrationStatus ??
     (matchedPromptRecord?.prompt?.trim() ? 'calibrating' : 'draft')
@@ -1735,10 +1814,12 @@ export function ReviewWorkbench({
                     data-testid="strip-open-diff-btn"
                     onClick={() =>
                       calMetrics.calibratedCount > 0
-                        ? onOpenCalibrationDiff(focusJobTitle)
+                        ? onOpenCalibrationDiff(focusJobTitle, focusTargetRef)
                         : openJobPromptsForTarget(
                             focusJobTitle,
-                            activeCandidate?.platform ?? fallbackPlatform
+                            focusPromptPlatformArg,
+                            focusPromptAccountArg,
+                            focusTargetRef
                           )
                     }
                     title={
@@ -1783,7 +1864,9 @@ export function ReviewWorkbench({
                   onClick={() =>
                     openJobPromptsForTarget(
                       activeCandidate?.jobTitle ?? selectedJobFilterTitle ?? null,
-                      activeCandidate?.platform ?? fallbackPlatform
+                      focusPromptPlatformArg,
+                      focusPromptAccountArg,
+                      focusTargetRef
                     )
                   }
                   title="编辑岗位筛选提示词 (快捷键 P)"
@@ -1886,14 +1969,40 @@ export function ReviewWorkbench({
 
         {/* Compact (~38px) Job-Level Zhiyu Screening Conversion Strip */}
         {(() => {
-          const serverSummary = normFocusJob
+          const rawServerSummary = normFocusJob
             ? zhiyuJobSummaries.find((s) => s.normJobTitle === normFocusJob) ?? null
             : null
+          const scopedServerSummary =
+            rawServerSummary && focusTargetRef.accountId
+              ? (() => {
+                  const scopedRejects = extractZhiyuRejectFeedbackSummary({
+                    candidates: allUniqueCandidates,
+                    jobTitle: focusJobTitle,
+                    platform: focusTargetRef.platform,
+                    accountId: focusTargetRef.accountId,
+                    jobKey: focusTargetRef.jobKey,
+                    summarySamples: rawServerSummary.rejectFeedbackSamples
+                  })
+                  const allowedKeys = new Set(
+                    scopedRejects.items.map(
+                      (i) => `${i.platform ?? ''}:${normalizeAccountId(i.accountId)}:${i.uid}`
+                    )
+                  )
+                  const filteredSamples = rawServerSummary.rejectFeedbackSamples.filter((s) => {
+                    const key = `${s.platform}:${normalizeAccountId(s.accountId)}:${s.uid}`
+                    return allowedKeys.has(key) || scopedRejects.items.some((i) => i.uid === s.uid && i.platform === s.platform)
+                  })
+                  return {
+                    ...rawServerSummary,
+                    rejectFeedbackSamples: filteredSamples
+                  }
+                })()
+              : rawServerSummary
           const fallbackSummary = computeJobZhiyuMetrics(
             scopedUniqueCandidates,
             normFocusJob ? focusJobTitle : null
           )
-          const effectiveSummary = serverSummary ?? fallbackSummary
+          const effectiveSummary = scopedServerSummary ?? fallbackSummary
           return (
             <ZhiyuAccuracyStrip
               jobTitle={normFocusJob ? focusJobTitle : null}
@@ -1909,7 +2018,7 @@ export function ReviewWorkbench({
               onOpenZhiyuAuth={onOpenZhiyuAuth}
               onOptimizeWithBusinessRejects={
                 onOpenBusinessFeedbackDiff
-                  ? () => onOpenBusinessFeedbackDiff(focusJobTitle)
+                  ? () => onOpenBusinessFeedbackDiff(focusJobTitle, focusTargetRef)
                   : undefined
               }
             />
@@ -3145,14 +3254,18 @@ export function ReviewWorkbench({
                           : aiOrigin
                         const isAiRejectedEffective = !isUnratedActive && effectiveAiOrigin === 'reject'
 
+                        const editableManualNote =
+                          resolveCalibrationNoteOrigin(activeCandidate) === 'hr_manual'
+                            ? (activeCandidate.calibrationNote ?? '')
+                            : ''
+
                         const applyQuickVerdict = (
                           verdict: Exclude<HumanCalibrationVerdict, 'unreviewed'>,
-                          noteOverride?: string
+                          noteOverride?: string,
+                          isExplicitManualInput?: boolean
                         ) => {
                           const nextNote = (
-                            noteOverride !== undefined
-                              ? noteOverride
-                              : activeCandidate.calibrationNote ?? ''
+                            noteOverride !== undefined ? noteOverride : editableManualNote
                           ).trim()
                           const nextDecision: CandidateDecision =
                             verdict === 'false_positive'
@@ -3162,13 +3275,20 @@ export function ReviewWorkbench({
                                 : isUnratedActive
                                   ? 'recommend'
                                   : effectiveAiOrigin
+                          const noteSource: 'hr_manual' | null =
+                            nextNote.length > 0 &&
+                            (isExplicitManualInput ||
+                              resolveCalibrationNoteOrigin(activeCandidate) === 'hr_manual')
+                              ? 'hr_manual'
+                              : null
                           onUpdateCandidate(
                             activeCandidate.uid,
                             {
                               aiDecision: effectiveAiOrigin,
                               humanVerdict: verdict,
                               decision: nextDecision,
-                              calibrationNote: nextNote
+                              calibrationNote: nextNote,
+                              calibrationNoteSource: noteSource
                             },
                             activeBatchTarget
                           )
@@ -3203,7 +3323,7 @@ export function ReviewWorkbench({
                                 data-testid="quick-cal-mismatch-btn"
                                 aria-expanded={quickCalPopoverOpen}
                                 onClick={() => {
-                                  const existingNote = activeCandidate.calibrationNote ?? ''
+                                  const existingNote = editableManualNote
                                   setQuickCalNote(existingNote)
                                   applyQuickVerdict(
                                     isAiRejectedEffective ? 'false_negative' : 'false_positive',
@@ -3272,7 +3392,7 @@ export function ReviewWorkbench({
                                             ? `${cur}；${reason}`
                                             : reason
                                         setQuickCalNote(next)
-                                        applyQuickVerdict(mismatchVerdict, next)
+                                        applyQuickVerdict(mismatchVerdict, next, true)
                                       }}
                                       className={`er-quick-cal-chip ${quickCalNote.includes(reason) ? 'is-selected' : ''}`}
                                     >
@@ -3288,7 +3408,7 @@ export function ReviewWorkbench({
                                     onKeyDown={(e) => {
                                       if (e.key === 'Enter') {
                                         e.preventDefault()
-                                        applyQuickVerdict(mismatchVerdict, quickCalNote)
+                                        applyQuickVerdict(mismatchVerdict, quickCalNote, true)
                                         setQuickCalPopoverOpen(false)
                                       }
                                     }}
@@ -3298,7 +3418,7 @@ export function ReviewWorkbench({
                                   <button
                                     type="button"
                                     onClick={() => {
-                                      applyQuickVerdict(mismatchVerdict, quickCalNote)
+                                      applyQuickVerdict(mismatchVerdict, quickCalNote, true)
                                       setQuickCalPopoverOpen(false)
                                     }}
                                     className="er-btn er-btn-sm er-btn-outline"
@@ -3311,9 +3431,13 @@ export function ReviewWorkbench({
                                     type="button"
                                     data-testid="quick-cal-open-diff-btn"
                                     onClick={() => {
-                                      applyQuickVerdict(mismatchVerdict, quickCalNote)
+                                      applyQuickVerdict(
+                                        mismatchVerdict,
+                                        quickCalNote,
+                                        quickCalNote.trim().length > 0
+                                      )
                                       setQuickCalPopoverOpen(false)
-                                      onOpenCalibrationDiff(focusJobTitle)
+                                      onOpenCalibrationDiff(focusJobTitle, focusTargetRef)
                                     }}
                                     className="er-btn er-btn-sm er-btn-primary w-full justify-center"
                                   >
@@ -3588,7 +3712,8 @@ export function ReviewWorkbench({
                         openJobPromptsForTarget(
                           activeCandidate.jobTitle ?? null,
                           activePlatform,
-                          activeCandidate.accountId ?? activeBatch?.accountId ?? null
+                          activeCandidate.accountId ?? activeBatch?.accountId ?? null,
+                          focusTargetRef
                         )
                       }
                     />
@@ -4052,7 +4177,7 @@ export function ReviewWorkbench({
                     mismatchCount={calMetrics.mismatchCount}
                     onOpenCalibrationDiff={
                       onOpenCalibrationDiff
-                        ? () => onOpenCalibrationDiff(focusJobTitle)
+                        ? () => onOpenCalibrationDiff(focusJobTitle, focusTargetRef)
                         : undefined
                     }
                     onCalibrate={(patch) =>
@@ -4200,6 +4325,7 @@ interface AiCompanionStripProps {
     aiDecision?: CandidateDecision
     humanVerdict?: HumanCalibrationVerdict
     calibrationNote?: string
+    calibrationNoteSource?: 'hr_manual' | null
   }) => void
   onClickCitation: (citeIndex: number) => void
   onOpenJobPrompts: () => void

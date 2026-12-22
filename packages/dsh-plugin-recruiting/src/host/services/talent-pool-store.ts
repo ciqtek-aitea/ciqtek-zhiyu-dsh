@@ -1827,6 +1827,8 @@ function buildIndexEntryFromProfile(
     latestAiDecision,
     latestHumanVerdict,
     latestCalibrationNote: latestEval?.calibrationNote ?? profile.latestCalibrationNote ?? null,
+    latestCalibrationNoteSource:
+      latestEval?.calibrationNoteSource ?? profile.latestCalibrationNoteSource ?? null,
     ...(safeConfirmations.length > 0
       ? {
           communicationConfirmationCount: safeConfirmations.length,
@@ -4144,6 +4146,11 @@ export class TalentPoolStore {
         canonical.latestCalibrationNote ??
         stub.latestCalibrationNote ??
         null,
+      latestCalibrationNoteSource:
+        latestEval?.calibrationNoteSource ??
+        canonical.latestCalibrationNoteSource ??
+        stub.latestCalibrationNoteSource ??
+        null,
       ...(mergedConfirmations.length > 0
         ? { communicationConfirmations: mergedConfirmations }
         : {}),
@@ -4728,6 +4735,9 @@ export class TalentPoolStore {
         ...(candidate.calibrationNote !== undefined
           ? { calibrationNote: candidate.calibrationNote }
           : {}),
+        ...(candidate.calibrationNoteSource !== undefined
+          ? { calibrationNoteSource: candidate.calibrationNoteSource }
+          : {}),
         ...(mergedEvalConfirmations.length > 0
           ? { communicationConfirmations: mergedEvalConfirmations }
           : {}),
@@ -4812,6 +4822,10 @@ export class TalentPoolStore {
           latestEval.calibrationNote !== undefined
             ? latestEval.calibrationNote
             : existingProfile?.latestCalibrationNote ?? null,
+        latestCalibrationNoteSource:
+          latestEval.calibrationNoteSource !== undefined
+            ? latestEval.calibrationNoteSource
+            : existingProfile?.latestCalibrationNoteSource ?? null,
         ...(mergedProfileConfirmations.length > 0
           ? { communicationConfirmations: mergedProfileConfirmations }
           : {}),
@@ -4932,6 +4946,7 @@ export class TalentPoolStore {
       aiDecision?: CandidateDecision
       humanVerdict?: HumanCalibrationVerdict
       calibrationNote?: string
+      calibrationNoteSource?: 'hr_manual' | null
       communicationConfirmations?: CommunicationConfirmation[]
       handoffProfile?: CandidateHandoffProfile
     }
@@ -4994,6 +5009,11 @@ export class TalentPoolStore {
           ...(patch.draftReason !== undefined ? { draftReason: patch.draftReason } : {}),
           ...(patch.humanVerdict !== undefined ? { humanVerdict: patch.humanVerdict } : {}),
           ...(patch.calibrationNote !== undefined ? { calibrationNote: patch.calibrationNote } : {}),
+          ...(patch.calibrationNoteSource !== undefined
+            ? { calibrationNoteSource: patch.calibrationNoteSource }
+            : patch.calibrationNote !== undefined && !patch.calibrationNote.trim()
+              ? { calibrationNoteSource: null }
+              : {}),
           ...(mergedEvConfirmations && mergedEvConfirmations.length > 0
             ? { communicationConfirmations: mergedEvConfirmations }
             : {})
@@ -5029,6 +5049,12 @@ export class TalentPoolStore {
           patch.calibrationNote !== undefined
             ? patch.calibrationNote
             : existingProfile.latestCalibrationNote ?? null,
+        latestCalibrationNoteSource:
+          patch.calibrationNoteSource !== undefined
+            ? patch.calibrationNoteSource
+            : patch.calibrationNote !== undefined && !patch.calibrationNote.trim()
+              ? null
+              : existingProfile.latestCalibrationNoteSource ?? null,
         ...(mergedConfirmations.length > 0
           ? { communicationConfirmations: mergedConfirmations }
           : {}),

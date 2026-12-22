@@ -21,6 +21,7 @@ import {
   normalizeSourcingChannel
 } from '../../shared/schemas.js'
 import type {
+  CalibrationNoteSource,
   CandidateAttachment,
   CandidateDecision,
   CandidateHandoffProfile,
@@ -117,6 +118,7 @@ export interface UpdateBatchMemberReviewInput {
   aiDecision?: CandidateDecision
   humanVerdict?: HumanCalibrationVerdict
   calibrationNote?: string
+  calibrationNoteSource?: CalibrationNoteSource | null
   communicationConfirmations?: CommunicationConfirmation[]
   handoffProfile?: CandidateHandoffProfile
 }
@@ -494,6 +496,7 @@ interface CanonicalCandidateData {
   latestAiDecision?: CandidateDecision | null
   latestHumanVerdict?: HumanCalibrationVerdict | null
   latestCalibrationNote?: string | null
+  latestCalibrationNoteSource?: CalibrationNoteSource | null
   communicationConfirmations?: CommunicationConfirmation[]
   handoffProfile?: CandidateHandoffProfile
   sourcingChannel?: SourcingChannel | null
@@ -1587,8 +1590,22 @@ export class CaptureBatchStore {
       for (const cand of input.candidates) {
         const uid = cand.uid.trim()
         const candRoundId = normalizeOptionalString(cand.roundId) ?? roundId
-        const candJobKey = normalizeOptionalString(cand.jobKey) ?? jobKey
-        const candJobTitle = normalizeOptionalString(cand.jobTitle) ?? jobTitle
+        const hasOwnJobTitleField = Object.prototype.hasOwnProperty.call(cand, 'jobTitle')
+        const hasOwnJobKeyField = Object.prototype.hasOwnProperty.call(cand, 'jobKey')
+        const candJobTitle =
+          cand.jobTitleSource === 'batch_inferred'
+            ? null
+            : hasOwnJobTitleField
+              ? normalizeOptionalString(cand.jobTitle)
+              : jobTitle
+        const candJobKey =
+          cand.jobTitleSource === 'batch_inferred'
+            ? null
+            : hasOwnJobKeyField
+              ? normalizeOptionalString(cand.jobKey)
+              : candJobTitle
+                ? jobKey
+                : null
         const verifiedAtt =
           cand.attachment.kind === 'original_attachment' && cand.attachment.verified === true
         const hasResume = Boolean(cand.hasArchivedOriginalResume)
@@ -1627,6 +1644,9 @@ export class CaptureBatchStore {
           ...(cand.aiDecision ? { aiDecision: cand.aiDecision } : {}),
           ...(cand.humanVerdict ? { humanVerdict: cand.humanVerdict } : {}),
           ...(cand.calibrationNote !== undefined ? { calibrationNote: cand.calibrationNote } : {}),
+          ...(cand.calibrationNoteSource !== undefined
+            ? { calibrationNoteSource: cand.calibrationNoteSource }
+            : {}),
           ...(mergedMemberConfirmations.length > 0
             ? { communicationConfirmations: mergedMemberConfirmations }
             : {}),
@@ -1743,6 +1763,12 @@ export class CaptureBatchStore {
       }
       if (input.calibrationNote !== undefined) {
         member.calibrationNote = input.calibrationNote
+        if (!input.calibrationNote.trim() && input.calibrationNoteSource === undefined) {
+          member.calibrationNoteSource = null
+        }
+      }
+      if (input.calibrationNoteSource !== undefined) {
+        member.calibrationNoteSource = input.calibrationNoteSource
       }
       if (input.communicationConfirmations !== undefined) {
         const mergedConfirmations = mergeCommunicationConfirmations(
@@ -1894,6 +1920,7 @@ export class CaptureBatchStore {
         latestAiDecision: entry.latestAiDecision ?? null,
         latestHumanVerdict: entry.latestHumanVerdict ?? null,
         latestCalibrationNote: entry.latestCalibrationNote ?? null,
+        latestCalibrationNoteSource: entry.latestCalibrationNoteSource ?? null,
         ...(entry.communicationConfirmations?.length
           ? {
               communicationConfirmations: entry.communicationConfirmations.map((c) => ({ ...c }))
@@ -2251,8 +2278,9 @@ export class CaptureBatchStore {
           uid: item.uid,
           capturedAt: item.fallbackCapturedAt,
           roundId: roundId,
-          jobKey: item.latestJobKey ?? topJobKey,
-          jobTitle: item.latestJobTitle ?? topJobTitle,
+          // Item #573 P0-7: NEVER backfill bucket-majority topJobTitle/topJobKey onto members missing own attribution
+          jobKey: normalizeOptionalString(item.latestJobKey),
+          jobTitle: normalizeOptionalString(item.latestJobTitle),
           decision: item.latestDecision,
           score: item.latestScore,
           summary: item.latestSummary,
@@ -2263,6 +2291,9 @@ export class CaptureBatchStore {
           ...(item.latestHumanVerdict ? { humanVerdict: item.latestHumanVerdict } : {}),
           ...(item.latestCalibrationNote != null
             ? { calibrationNote: item.latestCalibrationNote }
+            : {}),
+          ...(item.latestCalibrationNoteSource != null
+            ? { calibrationNoteSource: item.latestCalibrationNoteSource }
             : {}),
           ...(item.communicationConfirmations?.length
             ? {
@@ -2568,6 +2599,15 @@ export class CaptureBatchStore {
           member.greetedAt ?? prov?.greetedAt ?? canonical?.greetedAt ?? null
         const resolvedCalibrationNote =
           member.calibrationNote ?? prov?.calibrationNote ?? canonical?.latestCalibrationNote
+        const resolvedCalibrationNoteSource =
+          member.calibrationNoteSource ?? canonical?.latestCalibrationNoteSource ?? null
+        const ownMemberJobTitle =
+          normalizeOptionalString(member.jobTitle) ??
+          normalizeOptionalString(canonical?.latestJobTitle)
+        const ownMemberJobKey =
+          normalizeOptionalString(member.jobKey) ??
+          normalizeOptionalString(canonical?.latestJobKey)
+        const batchDisplayJobTitle = normalizeOptionalString(batch.jobTitle)
         const resolvedConfirmations = mergeCommunicationConfirmations(
           mergeCommunicationConfirmations(
             canonical?.communicationConfirmations,
@@ -2603,6 +2643,9 @@ export class CaptureBatchStore {
           ...(resolvedCalibrationNote != null
             ? { calibrationNote: resolvedCalibrationNote ?? '' }
             : {}),
+          ...(resolvedCalibrationNoteSource != null
+            ? { calibrationNoteSource: resolvedCalibrationNoteSource }
+            : {}),
           ...(resolvedConfirmations.length > 0
             ? { communicationConfirmations: resolvedConfirmations }
             : {}),
@@ -2636,8 +2679,13 @@ export class CaptureBatchStore {
             member.roundId ??
             batch.roundId ??
             (inheritCanonicalReview ? canonical?.latestRoundId ?? null : null),
-          jobKey: member.jobKey ?? batch.jobKey ?? canonical?.latestJobKey ?? null,
-          jobTitle: member.jobTitle ?? batch.jobTitle ?? canonical?.latestJobTitle ?? null,
+          jobKey: ownMemberJobKey,
+          jobTitle: ownMemberJobTitle,
+          ...(ownMemberJobTitle
+            ? { jobTitleSource: 'candidate' as const }
+            : batchDisplayJobTitle
+              ? { batchDisplayJobTitle, jobTitleSource: 'batch_inferred' as const }
+              : {}),
           platform: batch.platform,
           ...((member.accountId ?? canonical?.accountId ?? batch.accountId)
             ? { accountId: member.accountId ?? canonical?.accountId ?? batch.accountId ?? null }

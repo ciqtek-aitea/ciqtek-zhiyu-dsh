@@ -23,6 +23,7 @@ import type {
   ZhiyuSyncResultsRequest,
   ZhiyuSyncResultsResponse
 } from '../../shared/types.js'
+import { normalizeAccountScopeId } from '../../shared/calibration-scope.js'
 import type { ConfigStore } from './config-store.js'
 import { normalizeJobTitleForMatch } from './job-prompt-store.js'
 import type { TalentPoolStore } from './talent-pool-store.js'
@@ -1112,15 +1113,18 @@ export class ZhiyuFeedbackSyncService {
       if (filterAccount && (item.accountId ?? 'default') !== filterAccount) continue
 
       const ps = item.latestPushState
-      const key = `${item.platform}:${item.uid}`
+      const cacheKey = `${item.platform}:${item.uid}`
+      const accountScope = normalizeAccountScopeId(item.accountId)
+      const dedupeKey = `${item.platform}:${accountScope}:${item.uid}`
       const snap =
-        cache.byCandidateKey[key] ??
+        cache.byCandidateKey[cacheKey] ??
         cache.byCandidateKey[`${item.platform}:${stripPlatformPrefix(item.uid, item.platform)}`] ??
         null
       const isPushed = ps?.status === 'succeeded' || Boolean(snap)
       if (!isPushed) continue
 
-      const jobTitle = item.latestJobTitle?.trim() || '未分类岗位'
+      const rawJobTitle = item.latestJobTitle?.trim() || ''
+      const jobTitle = rawJobTitle || '未分类岗位'
       const normJobTitle = normalizeJobTitleForMatch(jobTitle)
       if (filterNormJob && normJobTitle !== filterNormJob) continue
 
@@ -1139,8 +1143,8 @@ export class ZhiyuFeedbackSyncService {
         }
         buckets.set(normJobTitle, bucket)
       }
-      if (bucket.seenKeys.has(key)) continue
-      bucket.seenKeys.add(key)
+      if (bucket.seenKeys.has(dedupeKey)) continue
+      bucket.seenKeys.add(dedupeKey)
 
       const status: ZhiyuScreeningStatus = snap?.aggregatedStatus ?? 'pending'
       if (status === 'interview') bucket.interviewCount += 1
@@ -1159,6 +1163,9 @@ export class ZhiyuFeedbackSyncService {
         bucket.rejectFeedbackSamples.push({
           uid: item.uid,
           platform: item.platform,
+          accountId: accountScope,
+          jobKey: item.latestJobKey ?? null,
+          ...(rawJobTitle ? { jobTitle: rawJobTitle } : {}),
           name: item.name,
           currentTitle: item.currentTitle ?? undefined,
           company: item.company ?? undefined,

@@ -807,6 +807,7 @@ describe('Item #358 Golden Evals E-358-01..E-358-06 (Host Core)', () => {
         {
           uid: 'cand-2',
           name: '李明',
+          jobTitle: '嵌入式软件工程师',
           aiDecision: 'recommend',
           humanVerdict: 'false_positive',
           calibrationNote: '缺量产驱动经验；偏纯应用层开发',

@@ -658,7 +658,13 @@ export class ConfigStore {
     patch: Partial<
       Pick<
         ReviewCandidate,
-        'decision' | 'draftReason' | 'pushState' | 'aiDecision' | 'humanVerdict' | 'calibrationNote'
+        | 'decision'
+        | 'draftReason'
+        | 'pushState'
+        | 'aiDecision'
+        | 'humanVerdict'
+        | 'calibrationNote'
+        | 'calibrationNoteSource'
       >
     >
   ): Promise<ReviewRoundFile> {
@@ -681,6 +687,11 @@ export class ConfigStore {
       ...(patch.draftReason !== undefined ? { draftReason: patch.draftReason } : {}),
       ...(patch.humanVerdict !== undefined ? { humanVerdict: patch.humanVerdict } : {}),
       ...(patch.calibrationNote !== undefined ? { calibrationNote: patch.calibrationNote } : {}),
+      ...(patch.calibrationNoteSource !== undefined
+        ? { calibrationNoteSource: patch.calibrationNoteSource }
+        : patch.calibrationNote !== undefined && !patch.calibrationNote.trim()
+          ? { calibrationNoteSource: null }
+          : {}),
       ...(patch.pushState !== undefined ? { pushState: patch.pushState } : {})
     }
     const nextRound: ReviewRoundFile = {

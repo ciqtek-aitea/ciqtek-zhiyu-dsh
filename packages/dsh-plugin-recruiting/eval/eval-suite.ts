@@ -1217,12 +1217,14 @@ async function runE09(): Promise<EvalCaseResult> {
   return withTempWorkspace(async (dir) => {
     const configStore = new ConfigStore({ hrWorkspace: dir })
     const jobPromptStore = new JobPromptStore({ configStore })
-    const secretStore = new SecretStore({ configStore })
+    const secretStore = new SecretStore({ filePath: path.join(dir, 'secrets.json') })
     const coordinator = new ChannelSessionCoordinator({
+      liepinSessionPath: path.join(dir, 'liepin-session.json'),
       platformStateRoot: path.join(dir, 'state'),
       sleep: async () => undefined,
-      configStore
+      hrWorkspace: dir
     })
+    const cliRunner = new NodeCliRunner({ recruitingSkillsPath: dir, hrWorkspace: dir })
     const zhiyuClient = new ZhiyuClient({ configStore, secretStore, origin: 'https://zhiyu.example.com' })
 
     const v1 = await jobPromptStore.upsert({
@@ -1250,6 +1252,7 @@ async function runE09(): Promise<EvalCaseResult> {
       feedbackItems: [
         {
           uid: 'eval-u1',
+          jobTitle: v1.jobTitle,
           aiDecision: 'recommend',
           humanVerdict: 'false_positive',
           calibrationNote: '纯应用层软件外包，无硬件经验'
@@ -1276,6 +1279,7 @@ async function runE09(): Promise<EvalCaseResult> {
     assert(v2.version === 2 && v2.calibrationStatus === 'calibrated', 'Must bump version and mark calibrated')
 
     const registry = createRecruitingToolRegistry({
+      cliRunner,
       configStore,
       jobPromptStore,
       coordinator,
