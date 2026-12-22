@@ -1020,7 +1020,7 @@ index d763e90f..c6af7649 100644
    fileDragPrepare: 'dsh-desktop:file-drag-prepare',
    fileDragCancel: 'dsh-desktop:file-drag-cancel',
 diff --git a/apps/desktop/src/main.ts b/apps/desktop/src/main.ts
-index 8453e33d..ed79efa7 100644
+index 8453e33d..92e42826 100644
 --- a/apps/desktop/src/main.ts
 +++ b/apps/desktop/src/main.ts
 @@ -7,8 +7,9 @@ import { DesktopUpdateSettings, type DesktopUpdateConfigVersion } from './update
@@ -1034,14 +1034,18 @@ index 8453e33d..ed79efa7 100644
  import { fileURLToPath } from 'node:url'
  import {
    app,
-@@ -675,3 +676,6 @@ async function main(): Promise<void> {
+@@ -679,7 +680,10 @@ async function main(): Promise<void> {
+       updateStoppedHost = false
        if (restoreHost) {
+         // Only confirmed process exit permits replacement before another installation confirmation.
 -        const hostReady = backend.start(prepareHostEnvironment)
 +        const hostReady = backend.start(async () => {
 +          await prepareHostEnvironment()
 +          await seedBundledRecruitingSuiteIfPresent()
 +        })
          startup = hostReady
+         const recovery = hostReady.then(async () => {
+           if (quitting) return
 @@ -709,11 +713,73 @@ async function main(): Promise<void> {
      finally { await Promise.all([operationJournal?.drain(500), reports]) }
    }
