@@ -87,7 +87,8 @@ import { LocalLedgerAggregator } from './services/local-ledger-aggregator.js'
 import {
   autoHealZhilianFreeGreetFalseAlarmStop,
   inspectSlotLocksAndIntents,
-  inspectSlotRiskHold
+  inspectSlotRiskHold,
+  mergeSlotLockInspections
 } from './services/lock-inspector.js'
 import type { SpecialistBlockerWatcher } from './services/specialist-blocker-watcher.js'
 import { ZhiyuQueryService } from './services/zhiyu-query-service.js'
@@ -7614,25 +7615,28 @@ export function createRecruitingToolRegistry(
         isWriteAction: true
       })
       const { result } = await (async () => {
-        // Item #558 P1-4: Unresolved attachment requests (`request-attachment:unknown` / `submitted_or_unknown`
-        // or unresolved write locks) MUST NOT be re-queued or re-dispatched before verifying the original request!
+        // Item #558 P1-4 & R1 Sec 4: Unified pre-write gate consistent with Mobile Bridge configuredAccounts
         if (input.execute === true) {
-          const slotStateDir = coordinator.getSlotStateDir(resolved.slotKey)
-          const lockState = await inspectSlotLocksAndIntents(slotStateDir, {
-            platform: input.platform,
-            workspaceDir: resolved.slot.workspaceDir
-          }).catch(() => null)
-          const unresolvedRequestAttach = lockState?.unresolvedIntents.find((intent) =>
-            /request[-_]?attachment/i.test(intent.operation ?? '')
-          )
-          const unresolvedWriteLock = lockState?.staleLocks.find(
-            (l) => l.requiresManualReview || l.phase === 'write'
-          )
-          if (unresolvedRequestAttach || unresolvedWriteLock) {
-            const reqId = unresolvedRequestAttach?.requestId ?? unresolvedWriteLock?.requestId ?? null
-            const blockMsg = unresolvedRequestAttach
-              ? `存在未决索要附件请求（requestId=${reqId ?? '未知'}，状态=${unresolvedRequestAttach.status ?? 'unknown'}），严禁重复排队或重发索件；请先只读核对原请求结果。`
-              : `当前账号槽位存在未决写锁（requestId=${reqId ?? '未知'}），严禁继续下发索要附件请求；请先核对原写入状态。`
+          const resolvedDirs = coordinator.resolveEffectiveSlotStateDirs
+            ? await coordinator.resolveEffectiveSlotStateDirs(resolved.slotKey)
+            : {
+                primaryDir: coordinator.getSlotStateDir(resolved.slotKey),
+                allDirs: [coordinator.getSlotStateDir(resolved.slotKey)],
+                bindingError: null
+              }
+          let lockState = null
+          try {
+            const results = await Promise.all(
+              resolvedDirs.allDirs.map((dirPath) =>
+                inspectSlotLocksAndIntents(dirPath, {
+                  platform: input.platform,
+                  workspaceDir: resolved.slot.workspaceDir
+                })
+              )
+            )
+            lockState = results.length === 1 ? results[0]! : mergeSlotLockInspections(results)
+          } catch (err) {
+            const msg = `只读核查账号写阻塞状态失败（${err instanceof Error ? err.message : String(err)}），已保守拦截索要附件请求。`
             return {
               result: {
                 ok: false,
@@ -7641,10 +7645,75 @@ export function createRecruitingToolRegistry(
                 data: {
                   ok: false,
                   errorCode: 'UNRESOLVED_ATTACHMENT_REQUEST_BLOCKED',
-                  unresolvedRequestId: reqId,
-                  operation: unresolvedRequestAttach?.operation ?? unresolvedWriteLock?.operation ?? 'request-attachment'
+                  operation: 'request-attachment'
                 },
                 errorCode: 'UNRESOLVED_ATTACHMENT_REQUEST_BLOCKED',
+                errorMessage: msg,
+                rawStdout: '',
+                rawStderr: msg,
+                signal: {
+                  exitCode: 1,
+                  category: 'business_error' as const,
+                  kind: 'business_error' as const,
+                  isRiskBlocked: false,
+                  isAuthLost: false,
+                  retryable: false,
+                  code: 'UNRESOLVED_ATTACHMENT_REQUEST_BLOCKED',
+                  chineseReason: msg
+                },
+                durationMs: 0
+              }
+            }
+          }
+          const activeLock = lockState.activePidLocks[0] ?? null
+          const unresolvedRequestAttach =
+            lockState.unresolvedIntents.find((intent) =>
+              /request[-_]?attachment/i.test(intent.operation ?? '')
+            ) ?? lockState.unresolvedIntents[0] ?? null
+          const unresolvedWriteLock =
+            lockState.staleLocks.find((l) => l.requiresManualReview || l.phase === 'write') ??
+            lockState.locks.find(
+              (l) =>
+                l.requiresManualReview &&
+                l.pidAlive !== true &&
+                !l.suppressedSelfHealing &&
+                !l.suppressedIdempotentMarkRead
+            ) ??
+            null
+          const sqliteErr = resolvedDirs.bindingError ?? lockState.sqliteInspectionError ?? null
+          if (activeLock || unresolvedRequestAttach || unresolvedWriteLock || sqliteErr) {
+            const errorCode = activeLock
+              ? 'ACCOUNT_LOCK_ACTIVE_PID'
+              : 'UNRESOLVED_ATTACHMENT_REQUEST_BLOCKED'
+            const reqId =
+              activeLock?.requestId ??
+              unresolvedRequestAttach?.requestId ??
+              unresolvedWriteLock?.requestId ??
+              null
+            const blockMsg = activeLock
+              ? `当前账号槽位有活跃写进程锁（PID=${activeLock.pid ?? '未知'}），严禁并发下发索要附件请求。`
+              : sqliteErr && sqliteErr.code !== 'SQLITE_LEDGER_MISSING'
+                ? sqliteErr.message
+                : unresolvedRequestAttach
+                  ? `存在未决外部写入请求（${unresolvedRequestAttach.operation ?? 'request-attachment'}，requestId=${reqId ?? '未知'}，状态=${unresolvedRequestAttach.status ?? 'unknown'}），严禁重复排队或重发索件；请先只读核对原请求结果。`
+                  : unresolvedWriteLock
+                    ? `当前账号槽位存在未决写锁（requestId=${reqId ?? '未知'}），严禁继续下发索要附件请求；请先核对原写入状态。`
+                    : sqliteErr!.message
+            return {
+              result: {
+                ok: false,
+                exitCode: 1,
+                category: 'business_error' as const,
+                data: {
+                  ok: false,
+                  errorCode,
+                  unresolvedRequestId: reqId,
+                  operation:
+                    unresolvedRequestAttach?.operation ??
+                    unresolvedWriteLock?.operation ??
+                    'request-attachment'
+                },
+                errorCode,
                 errorMessage: blockMsg,
                 rawStdout: '',
                 rawStderr: blockMsg,
@@ -7655,7 +7724,7 @@ export function createRecruitingToolRegistry(
                   isRiskBlocked: false,
                   isAuthLost: false,
                   retryable: false,
-                  code: 'UNRESOLVED_ATTACHMENT_REQUEST_BLOCKED',
+                  code: errorCode,
                   chineseReason: blockMsg
                 },
                 durationMs: 0
@@ -7764,18 +7833,131 @@ export function createRecruitingToolRegistry(
         candidateHints: extractWriteCandidateHints(effectiveInput),
         isWriteAction: true
       })
-      const { result } = await runForResolvedAccount(
-        'recruit_channel_send',
-        { ...(input as unknown as Record<string, unknown>), input: effectiveInput },
-        resolved,
-        () =>
-          cliRunner.channelSend(input.platform, {
-            input: effectiveInput,
-            execute: input.execute,
-            preflight: input.preflight,
-            requestId: input.requestId
-          })
-      )
+      const { result } = await (async () => {
+        // Item #558 R1 Sec 4: Unified pre-write gate on `recruit_channel_send` consistent with Bridge & `request-attachment`
+        if (input.execute === true) {
+          const resolvedDirs = coordinator.resolveEffectiveSlotStateDirs
+            ? await coordinator.resolveEffectiveSlotStateDirs(resolved.slotKey)
+            : {
+                primaryDir: coordinator.getSlotStateDir(resolved.slotKey),
+                allDirs: [coordinator.getSlotStateDir(resolved.slotKey)],
+                bindingError: null
+              }
+          let lockState = null
+          try {
+            const results = await Promise.all(
+              resolvedDirs.allDirs.map((dirPath) =>
+                inspectSlotLocksAndIntents(dirPath, {
+                  platform: input.platform,
+                  workspaceDir: resolved.slot.workspaceDir
+                })
+              )
+            )
+            lockState = results.length === 1 ? results[0]! : mergeSlotLockInspections(results)
+          } catch (err) {
+            const msg = `只读核查账号写阻塞状态失败（${err instanceof Error ? err.message : String(err)}），已保守拦截发送消息。`
+            return {
+              result: {
+                ok: false,
+                exitCode: 1,
+                category: 'business_error' as const,
+                data: { ok: false, errorCode: 'WRITE_GUARD_INSPECTION_FAILED', operation: 'send' },
+                errorCode: 'WRITE_GUARD_INSPECTION_FAILED',
+                errorMessage: msg,
+                rawStdout: '',
+                rawStderr: msg,
+                signal: {
+                  exitCode: 1,
+                  category: 'business_error' as const,
+                  kind: 'business_error' as const,
+                  isRiskBlocked: false,
+                  isAuthLost: false,
+                  retryable: false,
+                  code: 'WRITE_GUARD_INSPECTION_FAILED',
+                  chineseReason: msg
+                },
+                durationMs: 0
+              }
+            }
+          }
+          const activeLock = lockState.activePidLocks[0] ?? null
+          const blockingWriteLock =
+            lockState.staleLocks.find((l) => l.requiresManualReview || l.phase === 'write') ??
+            lockState.locks.find(
+              (l) =>
+                l.requiresManualReview &&
+                l.pidAlive !== true &&
+                !l.suppressedSelfHealing &&
+                !l.suppressedIdempotentMarkRead
+            ) ??
+            null
+          const unresolvedWrite = lockState.unresolvedIntents[0] ?? null
+          const sqliteErr = resolvedDirs.bindingError ?? lockState.sqliteInspectionError ?? null
+          if (activeLock || blockingWriteLock || unresolvedWrite || sqliteErr) {
+            const errorCode = activeLock
+              ? 'ACCOUNT_LOCK_ACTIVE_PID'
+              : sqliteErr && sqliteErr.code !== 'SQLITE_LEDGER_MISSING'
+                ? sqliteErr.code
+                : unresolvedWrite || blockingWriteLock
+                  ? 'UNRESOLVED_WRITE_REQUEST_BLOCKED'
+                  : sqliteErr!.code
+            const reqId =
+              activeLock?.requestId ??
+              unresolvedWrite?.requestId ??
+              blockingWriteLock?.requestId ??
+              null
+            const blockMsg = activeLock
+              ? `当前账号槽位有活跃写进程锁（PID=${activeLock.pid ?? '未知'}），严禁并发发送消息。`
+              : sqliteErr && sqliteErr.code !== 'SQLITE_LEDGER_MISSING'
+                ? sqliteErr.message
+                : unresolvedWrite
+                  ? `存在未决外部写入（${unresolvedWrite.operation ?? 'send'}，requestId=${reqId ?? '未知'}，状态=${unresolvedWrite.status ?? 'unknown'}），结果未知前严禁继续发送或重发。`
+                  : blockingWriteLock
+                    ? `当前账号槽位存在未决写锁（requestId=${reqId ?? '未知'}），严禁继续发送消息。`
+                    : sqliteErr!.message
+            return {
+              result: {
+                ok: false,
+                exitCode: 1,
+                category: 'business_error' as const,
+                data: {
+                  ok: false,
+                  errorCode,
+                  unresolvedRequestId: reqId,
+                  operation: unresolvedWrite?.operation ?? blockingWriteLock?.operation ?? 'send'
+                },
+                errorCode,
+                errorMessage: blockMsg,
+                rawStdout: '',
+                rawStderr: blockMsg,
+                signal: {
+                  exitCode: 1,
+                  category: 'business_error' as const,
+                  kind: 'business_error' as const,
+                  isRiskBlocked: false,
+                  isAuthLost: false,
+                  retryable: false,
+                  code: errorCode,
+                  chineseReason: blockMsg
+                },
+                durationMs: 0
+              }
+            }
+          }
+        }
+        return runForResolvedAccount(
+          'recruit_channel_send',
+          { ...(input as unknown as Record<string, unknown>), input: effectiveInput },
+          resolved,
+          () =>
+            cliRunner.channelSend(input.platform, {
+              input: effectiveInput,
+              execute: input.execute,
+              preflight: input.preflight,
+              requestId: input.requestId
+            })
+        )
+      })()
       if (result.ok && input.execute === true) {
         recordRoundEvent(input.platform, resolved.accountId, { kind: 'reply_handled' })
         const sendTarget = extractWriteCandidateHints(effectiveInput)[0]

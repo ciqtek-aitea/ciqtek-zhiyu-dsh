@@ -250,6 +250,9 @@ export interface CompactInboxProjectionResult {
   reportPath?: string
   verifySessionUids?: string[]
   verifyAttachmentUids?: string[]
+  /** Item #558 Round 2 Sec 3: Candidates requiring original request verification EVEN when succeeded/partial=false! */
+  verifyOriginalRequestUids?: string[]
+  requiresOriginalRequestReview?: boolean
   pendingEvidenceCount?: number
   pendingEvidence?: readonly Record<string, unknown>[]
   nativeUnreadFallbackReason?: string
@@ -2513,6 +2516,18 @@ export async function projectCompactInboxOutputDetailed(
       ? {
           verifyAttachmentUids: allItems
             .filter((it) => it.reviewAction === 'VERIFY_ATTACHMENT')
+            .map((it) => it.uid ?? it.candidateRef)
+            .filter((x): x is string => Boolean(x))
+            .slice(0, 50)
+        }
+      : {}),
+    ...(allItems.some((it) => it.reviewAction === 'VERIFY_ORIGINAL_REQUEST') ||
+    rawData.reviewAction === 'VERIFY_ORIGINAL_REQUEST' ||
+    rawData.nextAction === 'VERIFY_ORIGINAL_REQUEST'
+      ? {
+          requiresOriginalRequestReview: true,
+          verifyOriginalRequestUids: allItems
+            .filter((it) => it.reviewAction === 'VERIFY_ORIGINAL_REQUEST')
             .map((it) => it.uid ?? it.candidateRef)
             .filter((x): x is string => Boolean(x))
             .slice(0, 50)

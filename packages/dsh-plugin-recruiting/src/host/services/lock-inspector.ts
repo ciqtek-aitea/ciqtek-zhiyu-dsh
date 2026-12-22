@@ -21,6 +21,35 @@ export const IDEMPOTENT_READ_STATE_OPERATIONS = new Set([
   'communication-mark-read'
 ])
 
+const SETTLED_TERMINAL_REQUEST_STATUSES = new Set([
+  'confirmed',
+  'failed',
+  'definitive_no_effect',
+  'cancelled',
+  'aborted',
+  'completed',
+  'succeeded',
+  'rejected',
+  'superseded',
+  'resolved'
+])
+
+function isDownloadOnlyRetryOperation(
+  operation: string | null | undefined,
+  kind: string | null | undefined
+): boolean {
+  const k = (kind ?? '').trim().toUpperCase()
+  if (k === 'ATTACHMENT_DOWNLOAD_FAILED' || k === 'ONLINE_RESUME_EXPORT_FAILED') return true
+  const op = (operation ?? '').trim().toLowerCase()
+  return (
+    op === 'download' ||
+    op === 'download-attachment' ||
+    op === 'attachment-download' ||
+    op === 'attachment_download_failed' ||
+    op === 'online-resume-export'
+  )
+}
+
 export const WRITE_LOCK_ERROR_CODES = new Set([
   'WRITE_LOCK_PRESENT',
   'UNRESOLVED_REQUESTS',
@@ -72,6 +101,13 @@ export interface InspectedLockRecord {
   suppressedSelfHealing: boolean
 }
 
+export type UnresolvedIntentArtifactKind =
+  | 'zhilian_request_json'
+  | 'boss_journal_intent_json'
+  | 'account_session_state'
+  | 'sqlite_action_event'
+  | 'unfinished_contact_json'
+
 export interface InspectedUnresolvedIntent {
   sourcePath: string
   displayPath: string
@@ -88,11 +124,54 @@ export interface InspectedUnresolvedIntent {
   receiptState: string | null
   unreadable: boolean
   provenPreSubmission: boolean
+  /** Item #558 P0: Explicit storage class distinguishing read-only DB/collection evidence from mutable single-request JSON artifacts. */
+  artifactKind?: UnresolvedIntentArtifactKind
+  /** Item #558 P0: When true, `sourcePath` is strictly read-only evidence (e.g. SQLite ledger or multi-record collection) and MUST NEVER be overwritten, deleted, replaced, or moved as JSON. */
+  readOnlyEvidence?: boolean
   /** Item #558 Round 2: Original unresolved request identity (NEVER mutated or substituted). */
   accountId?: string | null
   uid?: string | null
   jobNumber?: string | null
   roleKey?: string | null
+}
+
+export function isReadOnlyUnresolvedEvidence(
+  intent: Pick<InspectedUnresolvedIntent, 'artifactKind' | 'readOnlyEvidence' | 'receiptState'> | null | undefined
+): boolean {
+  if (!intent) return false
+  if (intent.readOnlyEvidence === true) return true
+  if (
+    intent.artifactKind === 'sqlite_action_event' ||
+    intent.artifactKind === 'unfinished_contact_json'
+  ) {
+    return true
+  }
+  return (
+    intent.receiptState === 'sqlite-action-event-unknown' ||
+    intent.receiptState === 'unfinished-contact-unresolved'
+  )
+}
+
+export interface SlotSqliteInspectionError {
+  code:
+    | 'SQLITE_WAL_UNREADABLE'
+    | 'SQLITE_READ_ERROR'
+    | 'SQLITE_LEDGER_MISSING'
+    | 'CORRUPT_INTENT_JSON'
+    | 'INVALID_ACCOUNT_STATE_BINDING'
+  path: string
+  message: string
+}
+
+export interface InspectedDownloadFailure {
+  sourcePath: string
+  requestId: string | null
+  operation: string | null
+  kind: string | null
+  accountId?: string | null
+  uid?: string | null
+  jobNumber?: string | null
+  recordedAt: string | null
 }
 
 export interface SlotLockInspectionResult {
@@ -109,6 +188,12 @@ export interface SlotLockInspectionResult {
   unresolvedIntents: InspectedUnresolvedIntent[]
   /** All unresolved intents on disk (including legacy mark-read). */
   allUnresolvedIntents: InspectedUnresolvedIntent[]
+  /** Item #558 Pillar 4: SQLite unresolved requestIds proven settled by exact matching requests/*.json or resolved/*.zp-dead-lock-settled-*.json (without modifying SQLite). */
+  reconciledSqliteRequestIds: string[]
+  /** Item #558 Round 2 Sec 3: Read-only download failures (e.g. ATTACHMENT_DOWNLOAD_FAILED) separated strictly from non-repeatable outbound writes. */
+  pendingDownloadFailures: InspectedDownloadFailure[]
+  /** Item #558 Pillar 4: Fail-closed error when active WAL or SQLite ledger cannot be safely read (NEVER mistaken for 0 unresolved rows!). */
+  sqliteInspectionError: SlotSqliteInspectionError | null
   /** Number of foreign BOSS `<64-hex>` journal subdirs ignored because they belong to a different account than the active `expectedUserId`. */
   ignoredForeignJournalDirs: number
   /** Number of foreign `account-sessions/<64-hex>.*` or `requests/*.json` entries ignored because they belong to a different account than the active `expectedUserId`. */
@@ -119,6 +204,232 @@ function expandHomeDirLocal(rawPath: string): string {
   if (rawPath === '~') return os.homedir()
   if (rawPath.startsWith('~/')) return path.join(os.homedir(), rawPath.slice(2))
   return rawPath
+}
+
+const SQLITE_DB_HEADER_MAGIC = Buffer.from('SQLite format 3\0', 'ascii')
+const SQLITE_JOURNAL_HEADER_MAGIC = Buffer.from([0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7])
+const SQLITE_WAL_MAGIC_LE = 0x377f0682
+const SQLITE_WAL_MAGIC_BE = 0x377f0683
+
+const DATABASE_OR_SIDECAR_FILENAME_RE =
+  /(?:\.(?:sqlite|sqlite3|db|db3|sdb|s3db|sl3)(?:-(?:wal|shm|journal))?|-(?:wal|shm|journal)|(?:^|[-_.])ledger(?:[-_.]|$))/i
+
+const PROTECTED_NON_INTENT_BASENAMES = new Set([
+  'platform-stop.json',
+  'session.json',
+  '当前配置.json',
+  'chat-coexistence-verification.json',
+  'account-diagnostics.json',
+  'unfinished-contacts.json',
+  'unfinished-contacts'
+])
+
+export function isDatabaseOrProtectedArtifactPath(filePath: string): boolean {
+  const base = path.basename(filePath).trim().toLowerCase()
+  if (!base) return true
+  if (PROTECTED_NON_INTENT_BASENAMES.has(base)) return true
+  if (DATABASE_OR_SIDECAR_FILENAME_RE.test(base)) return true
+  return false
+}
+
+function bufferLooksLikeDatabaseOrBinary(buf: Buffer): string | null {
+  if (buf.length >= SQLITE_DB_HEADER_MAGIC.length) {
+    if (buf.subarray(0, SQLITE_DB_HEADER_MAGIC.length).equals(SQLITE_DB_HEADER_MAGIC)) {
+      return 'sqlite3_magic'
+    }
+  }
+  if (buf.length >= 4) {
+    const u32 = buf.readUInt32BE(0)
+    if (u32 === SQLITE_WAL_MAGIC_LE || u32 === SQLITE_WAL_MAGIC_BE) {
+      return 'sqlite_wal_magic'
+    }
+  }
+  if (buf.length >= SQLITE_JOURNAL_HEADER_MAGIC.length) {
+    if (buf.subarray(0, SQLITE_JOURNAL_HEADER_MAGIC.length).equals(SQLITE_JOURNAL_HEADER_MAGIC)) {
+      return 'sqlite_journal_magic'
+    }
+  }
+  // Valid UTF-8 JSON never contains NUL bytes (catches SQLite -shm and arbitrary binary DBs regardless of extension)
+  if (buf.includes(0x00)) {
+    return 'binary_nul_bytes'
+  }
+  return null
+}
+
+/**
+ * Item #558 P0: Hard filesystem guardrail preventing ANY database or sidecar file (identified by
+ * content magic, binary NUL bytes, sibling `-wal`/`-shm`/`-journal` files, symlink status, OR name —
+ * NEVER trusting filename extension alone!) from EVER being overwritten, deleted, replaced, or moved
+ * via JSON/lock archival utilities.
+ */
+export async function assertNotDatabaseOrSidecarOnDisk(filePath: string): Promise<void> {
+  const resolved = path.resolve(expandHomeDirLocal(filePath))
+  if (isDatabaseOrProtectedArtifactPath(resolved)) {
+    const err = new Error(
+      `DATABASE_ARTIFACT_MUTATION_FORBIDDEN: 拒绝将数据库或受保护文件（${path.basename(resolved)}）作为 JSON/锁文件写入、替换、删除或移动。`
+    ) as Error & { code?: string }
+    err.code = 'DATABASE_ARTIFACT_MUTATION_FORBIDDEN'
+    throw err
+  }
+  for (const suffix of ['-wal', '-shm', '-journal'] as const) {
+    try {
+      await fs.lstat(`${resolved}${suffix}`)
+      const err = new Error(
+        `DATABASE_ARTIFACT_MUTATION_FORBIDDEN: 检测到目标存在 SQLite 附属文件（${path.basename(resolved)}${suffix}），拒绝按 JSON/锁文件处置。`
+      ) as Error & { code?: string }
+      err.code = 'DATABASE_ARTIFACT_MUTATION_FORBIDDEN'
+      throw err
+    } catch (statErr) {
+      if ((statErr as NodeJS.ErrnoException)?.code === 'DATABASE_ARTIFACT_MUTATION_FORBIDDEN') {
+        throw statErr
+      }
+    }
+  }
+  let stat: fsSync.Stats
+  try {
+    stat = await fs.lstat(resolved)
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+      return
+    }
+    throw err
+  }
+  if (stat.isSymbolicLink() || !stat.isFile()) {
+    const err = new Error(
+      `DATABASE_ARTIFACT_MUTATION_FORBIDDEN: 目标路径为软链或非常规文件（${path.basename(resolved)}），拒绝处置。`
+    ) as Error & { code?: string }
+    err.code = 'DATABASE_ARTIFACT_MUTATION_FORBIDDEN'
+    throw err
+  }
+  if (stat.size > 0) {
+    const sampleSize = Math.min(stat.size, 256)
+    const fh = await fs.open(resolved, 'r')
+    try {
+      const buf = Buffer.alloc(sampleSize)
+      const { bytesRead } = await fh.read(buf, 0, sampleSize, 0)
+      const magicReason = bufferLooksLikeDatabaseOrBinary(buf.subarray(0, bytesRead))
+      if (magicReason) {
+        const err = new Error(
+          `DATABASE_ARTIFACT_MUTATION_FORBIDDEN: 文件内容命中数据库/二进制魔数（${magicReason}，${path.basename(resolved)}），严禁走 JSON 写入、替换、删除或移动。`
+        ) as Error & { code?: string }
+        err.code = 'DATABASE_ARTIFACT_MUTATION_FORBIDDEN'
+        throw err
+      }
+    } finally {
+      await fh.close()
+    }
+  }
+}
+
+async function assertSafeContainedMutablePath(
+  filePath: string,
+  options: {
+    allowedDir: string
+    allowNestedSubdir?: boolean
+    expectedSuffix?: string
+  }
+): Promise<string> {
+  const resolved = path.resolve(expandHomeDirLocal(filePath))
+  const resolvedAllowed = path.resolve(expandHomeDirLocal(options.allowedDir))
+  const rel = path.relative(resolvedAllowed, resolved)
+  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+    const err = new Error(
+      `UNSAFE_ARTIFACT_PATH_OUTSIDE_SLOT: 目标路径越出允许目录范围（${path.basename(resolved)}）。`
+    ) as Error & { code?: string }
+    err.code = 'UNSAFE_ARTIFACT_PATH_OUTSIDE_SLOT'
+    throw err
+  }
+  if (!options.allowNestedSubdir && path.dirname(resolved) !== resolvedAllowed) {
+    const err = new Error(
+      `UNSAFE_ARTIFACT_PATH_OUTSIDE_SLOT: 目标文件未直接位于允许目录（${path.basename(resolved)}）。`
+    ) as Error & { code?: string }
+    err.code = 'UNSAFE_ARTIFACT_PATH_OUTSIDE_SLOT'
+    throw err
+  }
+  if (options.expectedSuffix && !resolved.toLowerCase().endsWith(options.expectedSuffix.toLowerCase())) {
+    const err = new Error(
+      `UNSAFE_ARTIFACT_PATH_OUTSIDE_SLOT: 目标文件后缀不符合预期（${path.basename(resolved)}）。`
+    ) as Error & { code?: string }
+    err.code = 'UNSAFE_ARTIFACT_PATH_OUTSIDE_SLOT'
+    throw err
+  }
+  const parentStat = await fs.lstat(path.dirname(resolved))
+  if (parentStat.isSymbolicLink() || !parentStat.isDirectory()) {
+    const err = new Error(
+      `UNSAFE_ARTIFACT_PATH_OUTSIDE_SLOT: 目标父目录为软链或无效目录。`
+    ) as Error & { code?: string }
+    err.code = 'UNSAFE_ARTIFACT_PATH_OUTSIDE_SLOT'
+    throw err
+  }
+  const realAllowed = await fs.realpath(resolvedAllowed)
+  const realParent = await fs.realpath(path.dirname(resolved))
+  const realRel = path.relative(realAllowed, realParent)
+  if (realRel.startsWith('..') || path.isAbsolute(realRel)) {
+    const err = new Error(
+      `UNSAFE_ARTIFACT_PATH_OUTSIDE_SLOT: 目标目录真实路径越界。`
+    ) as Error & { code?: string }
+    err.code = 'UNSAFE_ARTIFACT_PATH_OUTSIDE_SLOT'
+    throw err
+  }
+  if (!options.allowNestedSubdir && realParent !== realAllowed) {
+    const err = new Error(
+      `UNSAFE_ARTIFACT_PATH_OUTSIDE_SLOT: 目标父目录真实路径与允许目录不一致。`
+    ) as Error & { code?: string }
+    err.code = 'UNSAFE_ARTIFACT_PATH_OUTSIDE_SLOT'
+    throw err
+  }
+  await assertNotDatabaseOrSidecarOnDisk(resolved)
+  return resolved
+}
+
+/** Read-only SQLite `PRAGMA integrity_check` helper respecting active `-wal` without modifying the DB. */
+export async function verifySqliteIntegrityReadOnly(
+  dbPath: string
+): Promise<{ ok: boolean; error: string | null }> {
+  const resolved = path.resolve(expandHomeDirLocal(dbPath))
+  let dbStat: fsSync.Stats
+  try {
+    dbStat = await fs.lstat(resolved)
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+      return { ok: true, error: null }
+    }
+    return { ok: false, error: err instanceof Error ? err.message : String(err) }
+  }
+  if (dbStat.isSymbolicLink() || !dbStat.isFile()) {
+    return { ok: false, error: 'SQLITE_NOT_REGULAR_FILE' }
+  }
+  let hasActiveWal = false
+  try {
+    const walStat = await fs.lstat(`${resolved}-wal`)
+    hasActiveWal = Boolean(!walStat.isSymbolicLink() && walStat.isFile() && walStat.size > 0)
+  } catch {
+    hasActiveWal = false
+  }
+  const encodedPath = resolved.split(path.sep).map(encodeURIComponent).join('/')
+  let db: DatabaseSync | null = null
+  try {
+    try {
+      db = new DatabaseSync(`file:${encodedPath}?mode=ro`, { readOnly: true })
+    } catch (roErr) {
+      if (hasActiveWal) {
+        return { ok: false, error: roErr instanceof Error ? roErr.message : String(roErr) }
+      }
+      db = new DatabaseSync(`file:${encodedPath}?mode=ro&immutable=1`, { readOnly: true })
+    }
+    const rows = db.prepare('PRAGMA integrity_check').all() as Array<{ integrity_check?: string }>
+    const ok =
+      rows.length === 1 && String(rows[0]?.integrity_check ?? '').trim().toLowerCase() === 'ok'
+    return { ok, error: ok ? null : String(rows[0]?.integrity_check ?? 'integrity_check failed') }
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) }
+  } finally {
+    try {
+      db?.close()
+    } catch {
+      // ignore close failure
+    }
+  }
 }
 
 function hasControlOrWhitespace(value: string): boolean {
@@ -620,18 +931,21 @@ export async function inspectSlotLocksAndIntents(
     activePidLocks: [],
     unresolvedIntents: [],
     allUnresolvedIntents: [],
+    reconciledSqliteRequestIds: [],
+    pendingDownloadFailures: [],
+    sqliteInspectionError: null,
     ignoredForeignJournalDirs: 0,
     ignoredForeignAccountFiles: 0
   }
 
-  let rootStat: fsSync.Stats
+  let stateDirAccessible = false
   try {
-    rootStat = await fs.lstat(dir)
+    const rootStat = await fs.lstat(dir)
+    if (!rootStat.isSymbolicLink() && rootStat.isDirectory()) {
+      stateDirAccessible = true
+    }
   } catch {
-    return empty
-  }
-  if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
-    return empty
+    stateDirAccessible = false
   }
 
   const nowMs = (options.now ?? Date.now)()
@@ -702,11 +1016,13 @@ export async function inspectSlotLocksAndIntents(
     })
   }
 
-  let entries: fsSync.Dirent[]
-  try {
-    entries = await fs.readdir(dir, { withFileTypes: true })
-  } catch {
-    return empty
+  let entries: fsSync.Dirent[] = []
+  if (stateDirAccessible) {
+    try {
+      entries = await fs.readdir(dir, { withFileTypes: true })
+    } catch {
+      entries = []
+    }
   }
 
   for (const entry of entries) {
@@ -775,6 +1091,20 @@ export async function inspectSlotLocksAndIntents(
   }
 
   const locks: InspectedLockRecord[] = []
+  const settledOriginalRequests: Array<{
+    requestId: string
+    numericAccountId: string | null
+    operation: string | null
+    uid: string | null
+    jobNumber: string | null
+    recordedAt: string | null
+    status: string
+    source: string
+    fromRequestJson?: boolean
+  }> = []
+  const reconciledSqliteRequestIds: string[] = []
+  const pendingDownloadFailures: InspectedDownloadFailure[] = []
+  let sqliteInspectionError: SlotSqliteInspectionError | null = null
 
   for (const target of discoveredLocks) {
     try {
@@ -938,17 +1268,20 @@ export async function inspectSlotLocksAndIntents(
         pidAlive === false &&
         parsedLock.phase !== 'write' &&
         isIdempotentReadStateOperation(operation)
-      // Item #558 P1-4: Mirror upstream zhilian doctor.mjs — a promoted write lock (`phase === 'write'`)
-      // MUST require manual review even when `requestId` is lost!
+      // Item #558 P1-4 + R1 Sec 4: Mirror upstream zhilian doctor.mjs — a promoted write lock (`phase === 'write'`)
+      // MUST require manual review even when `requestId` is lost OR when PID is missing (fresh PID-less write lock)!
       const requiresManualReview = Boolean(
         !isPacingMutex &&
           !isReconcileMutex &&
-          stale &&
           !suppressedIdempotentMarkRead &&
-          (parsedLock.phase === 'write' || Boolean(requestId) || unreadable)
+          ((stale && (parsedLock.phase === 'write' || Boolean(requestId) || unreadable)) ||
+            (pid === null && (parsedLock.phase === 'write' || unreadable)))
       )
 
       const lowerIntentStatus = intentStatus?.toLowerCase() ?? ''
+      // Item #558 R1 Sec 4: A missing request JSON file (`!intentPresent`) for a write lock with `requestId`
+      // NEVER proves pre-submission! Only an explicit readable intent file proving `prepared` / `definitiveNoEffect`
+      // with `hasSubmission === false` and `!receiptPresent` qualifies as `provenPreSubmission`.
       const provenPreSubmission = Boolean(
         !isPacingMutex &&
           !isReconcileMutex &&
@@ -956,15 +1289,10 @@ export async function inspectSlotLocksAndIntents(
           pidAlive === false &&
           hasSubmission === false &&
           !receiptPresent &&
+          intentPresent &&
           (definitiveNoEffect === true ||
             lowerIntentStatus === 'prepared' ||
-            (target.sourceArea === 'hex_journal' &&
-              intentPresent &&
-              receiptState === 'missing-receipt') ||
-            (options.platform === 'zhilian' &&
-              target.sourceArea === 'root' &&
-              Boolean(requestId) &&
-              receiptState === 'missing-receipt'))
+            (target.sourceArea === 'hex_journal' && receiptState === 'missing-receipt'))
       )
 
       locks.push({
@@ -1059,7 +1387,9 @@ export async function inspectSlotLocksAndIntents(
             receiptState,
             unreadable: false,
             provenPreSubmission:
-              !hasSubmission && (lowerStatus === 'prepared' || definitiveNoEffect)
+              !hasSubmission && (lowerStatus === 'prepared' || definitiveNoEffect),
+            artifactKind: 'account_session_state',
+            readOnlyEvidence: false
           })
         }
       }
@@ -1084,7 +1414,38 @@ export async function inspectSlotLocksAndIntents(
         }
         const reqPath = path.join(requestsDir, entry.name)
         const intent = await readJsonSafe(reqPath)
-        if (!intent) continue
+        if (!intent) {
+          // Item #558 R1 Sec 4: Corrupt or unreadable request JSON MUST fail closed (NEVER silently ignored as healthy!)
+          sqliteInspectionError ??= {
+            code: 'CORRUPT_INTENT_JSON',
+            path: reqPath,
+            message: `请求意图文件（requests/${entry.name}）损坏或无法解析，保守阻断外发写操作。`
+          }
+          const corruptReqId = sanitizeSafeToken(entry.name.replace(/\.json$/i, '')) ?? entry.name
+          if (!seenIntentIds.has(corruptReqId)) {
+            seenIntentIds.add(corruptReqId)
+            allUnresolvedIntents.push({
+              sourcePath: reqPath,
+              displayPath: `requests/${entry.name}`,
+              lockDir: dir,
+              requestId: corruptReqId,
+              operation: null,
+              status: 'unreadable_json',
+              startedAt: null,
+              finishedAt: null,
+              hasSubmission: true,
+              definitiveNoEffect: false,
+              idempotentMarkRead: false,
+              receiptPresent: false,
+              receiptState: 'unreadable-json',
+              unreadable: true,
+              provenPreSubmission: false,
+              artifactKind: 'zhilian_request_json',
+              readOnlyEvidence: false
+            })
+          }
+          continue
+        }
         const intentAccount = normalizeExpectedUserId(intent.accountId ?? intent.account)
         if (
           options.platform === 'zhilian' &&
@@ -1096,14 +1457,52 @@ export async function inspectSlotLocksAndIntents(
           continue
         }
         const status = sanitizeSafeToken(intent.status)
-        if (!status || !UNRESOLVED_INTENT_STATUSES.has(status.toLowerCase())) continue
         const fallbackId = entry.name.replace(/\.json$/i, '')
         const requestId = sanitizeSafeToken(intent.requestId ?? fallbackId)
+        const operation = sanitizeSafeToken(intent.action ?? intent.operation ?? intent.kind)
+        const intentUid = sanitizeSafeToken(intent.uid)
+        const intentJobNumber = sanitizeSafeToken(intent.jobNumber ?? intent.jobId)
+        const intentRecordedAt = sanitizeIsoTimestamp(
+          intent.reconciledAt ?? intent.finishedAt ?? intent.updatedAt ?? intent.startedAt ?? intent.at
+        )
+        const lowerStatus = (status ?? '').toLowerCase()
+        if (
+          requestId &&
+          lowerStatus &&
+          SETTLED_TERMINAL_REQUEST_STATUSES.has(lowerStatus) &&
+          (intent.reconciled === true ||
+            intent.noRetryConfirmed === true ||
+            Boolean(intentAccount) ||
+            lowerStatus === 'confirmed' ||
+            lowerStatus === 'definitive_no_effect')
+        ) {
+          settledOriginalRequests.push({
+            requestId,
+            numericAccountId: intentAccount && /^\d+$/.test(intentAccount) ? intentAccount : null,
+            operation,
+            uid: intentUid,
+            jobNumber: intentJobNumber,
+            recordedAt: intentRecordedAt,
+            status: lowerStatus,
+            source: `requests/${entry.name}`,
+            fromRequestJson: true
+          })
+        }
+        if (!status || !UNRESOLVED_INTENT_STATUSES.has(lowerStatus)) continue
+        if (isDownloadOnlyRetryOperation(operation, sanitizeSafeToken(intent.kind))) {
+          pendingDownloadFailures.push({
+            sourcePath: reqPath,
+            requestId,
+            operation,
+            kind: sanitizeSafeToken(intent.kind),
+            ...(intentAccount ? { accountId: intentAccount } : {}),
+            recordedAt: sanitizeIsoTimestamp(intent.updatedAt ?? intent.startedAt ?? intent.at)
+          })
+          continue
+        }
         if (!requestId || seenIntentIds.has(requestId)) continue
         seenIntentIds.add(requestId)
-        const operation = sanitizeSafeToken(intent.action ?? intent.operation ?? intent.kind)
         const idempotentMarkRead = isIdempotentReadStateOperation(operation)
-        const lowerStatus = status.toLowerCase()
         const definitiveNoEffect = intent.definitiveNoEffect === true
         const hasSubmission =
           intent.hasSubmission === true ||
@@ -1126,7 +1525,9 @@ export async function inspectSlotLocksAndIntents(
           receiptState,
           unreadable: false,
           provenPreSubmission:
-            !hasSubmission && (lowerStatus === 'prepared' || definitiveNoEffect)
+            !hasSubmission && (lowerStatus === 'prepared' || definitiveNoEffect),
+          artifactKind: 'zhilian_request_json',
+          readOnlyEvidence: false
         })
       }
     }
@@ -1199,7 +1600,9 @@ export async function inspectSlotLocksAndIntents(
               !hasSubmission &&
               ((!receiptInfo.present && classification.state === 'missing-receipt') ||
                 definitiveNoEffect)
-          )
+          ),
+          artifactKind: 'boss_journal_intent_json',
+          readOnlyEvidence: false
         })
       }
     } catch {
@@ -1207,58 +1610,298 @@ export async function inspectSlotLocksAndIntents(
     }
   }
 
-  // 4. Item #558 P1-4: Merge per-account unresolved writes from Zhilian SQLite `action_events`
-  // strictly read-only (`?mode=ro&immutable=1`), filtered by `account_id = resolvedExpectedUserId`
-  // so Mobile Bridge `configuredAccounts` and `recruit_channel_request_attachment` NEVER miss an
-  // unresolved write (`send-message:unknown` / `request-attachment:unknown`) even when `account.lock`
-  // and `requests/*.json` are absent! Unbound terminal request files without `accountId` NEVER hide it.
+  // 3b. Item #558 Pillar 4: Collect canonical offline dead-lock settlement records from
+  // `<slotDir>/resolved/*.zp-dead-lock-settled-*.json` so read-only SQLite aggregation recognizes
+  // exact already-confirmed original requests WITHOUT modifying production SQLite!
+  if (options.platform === 'zhilian') {
+    const resolvedDir = path.join(dir, 'resolved')
+    try {
+      const resolvedEntries = await fs.readdir(resolvedDir, { withFileTypes: true })
+      for (const entry of resolvedEntries) {
+        if (
+          entry.isSymbolicLink() ||
+          !entry.isFile() ||
+          !entry.name.endsWith('.json') ||
+          !entry.name.includes('.zp-dead-lock-settled-')
+        ) {
+          continue
+        }
+        const auditPath = path.join(resolvedDir, entry.name)
+        const audit = await readJsonSafe(auditPath)
+        if (!audit) continue
+        const disp = sanitizeSafeToken(audit.disposition)?.toLowerCase()
+        if (disp !== 'confirmed' && disp !== 'definitive_no_effect') continue
+        if (audit.noRetryConfirmed !== true) continue
+        const reqId = sanitizeSafeToken(audit.requestId)
+        if (!reqId) continue
+        const rawAcc = sanitizeSafeToken(audit.accountId)
+        const numericAcc = rawAcc && /^\d+$/.test(rawAcc) ? rawAcc : null
+        if (resolvedExpectedUserId && numericAcc && numericAcc !== resolvedExpectedUserId) {
+          continue
+        }
+        const op = sanitizeSafeToken(audit.operation ?? audit.action)
+        settledOriginalRequests.push({
+          requestId: reqId,
+          numericAccountId: numericAcc,
+          operation: op,
+          uid: sanitizeSafeToken(audit.uid),
+          jobNumber: sanitizeSafeToken(audit.jobNumber ?? audit.jobId),
+          recordedAt: sanitizeIsoTimestamp(audit.settledAt ?? audit.archivedAt),
+          status: disp,
+          source: `resolved/${entry.name}`,
+          fromRequestJson: false
+        })
+      }
+    } catch {
+      // Absent resolved/ directory is normal
+    }
+  }
+
+  // 4. Item #558 P1-4, Pillar 4 & R1 Sec 4: Merge per-account unresolved writes from Zhilian SQLite `action_events`
+  // strictly read-only, WITHOUT modifying SQLite or forcing checkpoints:
+  // - Honors `paths.dataRoot` from `当前配置.json` via `resolvePlatformLedgerSqlitePath`.
+  // - Opens with `?mode=ro` FIRST so live uncheckpointed `-wal` transactions ARE read accurately!
+  // - Falls back to `?mode=ro&immutable=1` ONLY when `-wal` is absent/empty (`walSize === 0`).
+  // - Fails closed (`sqliteInspectionError`) if an active `-wal` is unreadable, DB is corrupt, OR a
+  //   bound Zhilian workspace is missing its ledger DB (`SQLITE_LEDGER_MISSING`).
+  // - Matches terminal rows and `requests/*.json` strictly by `(accountId, requestId, action, uid, jobNumber, timestamp)`
+  //   with NO arbitrary `LIMIT 100` truncation!
+  const matchesOriginalWriteEvidence = (
+    unknownRec: {
+      accountId?: string | null
+      requestId: string
+      operation?: string | null
+      uid?: string | null
+      jobNumber?: string | null
+      recordedAt?: string | null
+    },
+    terminalRec: {
+      numericAccountId?: string | null
+      accountId?: string | null
+      requestId: string
+      operation?: string | null
+      uid?: string | null
+      jobNumber?: string | null
+      recordedAt?: string | null
+    },
+    optionsMatch: { requireTimestampOrder?: boolean } = {}
+  ): boolean => {
+    if (terminalRec.requestId !== unknownRec.requestId) return false
+    const uAcc = unknownRec.accountId ?? null
+    const tAcc = terminalRec.numericAccountId ?? terminalRec.accountId ?? null
+    if (uAcc && tAcc && uAcc !== tAcc) return false
+    // Action MUST match when present on either side (a `send-message` confirmed row NEVER resolves a `request-attachment` unknown!)
+    const uOp = unknownRec.operation?.trim().toLowerCase() ?? null
+    const tOp = terminalRec.operation?.trim().toLowerCase() ?? null
+    if (uOp && tOp && uOp !== tOp) return false
+    if (uOp && !tOp) return false
+    // Candidate uid and jobNumber MUST match when present on both sides (wrong person / wrong job NEVER resolves!)
+    if (unknownRec.uid && terminalRec.uid && unknownRec.uid !== terminalRec.uid) return false
+    if (unknownRec.jobNumber && terminalRec.jobNumber && unknownRec.jobNumber !== terminalRec.jobNumber) {
+      return false
+    }
+    if (optionsMatch.requireTimestampOrder && unknownRec.recordedAt && terminalRec.recordedAt) {
+      const uMs = Date.parse(unknownRec.recordedAt)
+      const tMs = Date.parse(terminalRec.recordedAt)
+      if (Number.isFinite(uMs) && Number.isFinite(tMs) && tMs < uMs) {
+        return false
+      }
+    }
+    return true
+  }
+
+  const sqliteTerminalEvents: Array<{
+    accountId: string
+    requestId: string
+    operation: string | null
+    uid: string | null
+    jobNumber: string | null
+    recordedAt: string | null
+    status: string
+  }> = []
+  let zhilianActionEventsDbChecked = false
+  let zhilianActionEventsTablePresent = false
+
   if (options.platform === 'zhilian' && options.workspaceDir?.trim() && resolvedExpectedUserId) {
+    const resolvedLedgerPath = await resolvePlatformLedgerSqlitePath('zhilian', options.workspaceDir)
+    const wsExpanded = path.resolve(expandHomeDirLocal(options.workspaceDir.trim()))
     const dbCandidates = [
-      path.resolve(expandHomeDirLocal(options.workspaceDir.trim()), '招聘档案', 'zhilian', 'zhilian-ledger.sqlite'),
-      path.resolve(expandHomeDirLocal(options.workspaceDir.trim()), 'zhilian-ledger.sqlite')
-    ]
+      ...(resolvedLedgerPath ? [resolvedLedgerPath] : []),
+      path.resolve(wsExpanded, '招聘档案', 'zhilian', 'zhilian-ledger.sqlite'),
+      path.resolve(wsExpanded, 'zhilian-ledger.sqlite')
+    ].filter((p, idx, arr) => arr.indexOf(p) === idx)
+
+    let foundLedgerFile = false
     for (const dbPath of dbCandidates) {
+      let dbStat: fsSync.Stats | null = null
+      try {
+        dbStat = await fs.lstat(dbPath)
+      } catch {
+        continue
+      }
+      if (!dbStat || dbStat.isSymbolicLink() || !dbStat.isFile()) continue
+      foundLedgerFile = true
+      zhilianActionEventsDbChecked = true
+
+      let hasActiveWal = false
+      try {
+        const walStat = await fs.lstat(`${dbPath}-wal`)
+        hasActiveWal = Boolean(!walStat.isSymbolicLink() && walStat.isFile() && walStat.size > 0)
+      } catch {
+        hasActiveWal = false
+      }
+
+      const encodedPath = dbPath.split(path.sep).map(encodeURIComponent).join('/')
+      const roUri = `file:${encodedPath}?mode=ro`
+      const immUri = `file:${encodedPath}?mode=ro&immutable=1`
+
       let db: DatabaseSync | null = null
       try {
-        const dbStat = await fs.lstat(dbPath)
-        if (dbStat.isSymbolicLink() || !dbStat.isFile()) continue
-        const uri = `file:${dbPath.split(path.sep).map(encodeURIComponent).join('/')}?mode=ro&immutable=1`
-        db = new DatabaseSync(uri, { readOnly: true })
-        const rows = db
+        try {
+          db = new DatabaseSync(roUri, { readOnly: true })
+        } catch (roErr) {
+          if (hasActiveWal) {
+            sqliteInspectionError = {
+              code: 'SQLITE_WAL_UNREADABLE',
+              path: dbPath,
+              message: `智联账本存在活跃 WAL 日志但只读打开失败（${roErr instanceof Error ? roErr.message : String(roErr)}），拒绝降级 immutable 忽略未落盘写入；须人工核查后方可调度。`
+            }
+            break
+          }
+          db = new DatabaseSync(immUri, { readOnly: true })
+        }
+
+        const hasActionEventsTable = Boolean(
+          db
+            .prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'action_events' LIMIT 1`)
+            .get()
+        )
+        if (!hasActionEventsTable) {
+          break
+        }
+        zhilianActionEventsTablePresent = true
+
+        const colRows = db.prepare('PRAGMA table_info(action_events)').all() as Array<{ name?: string }>
+        const colNames = new Set(colRows.map((c) => String(c.name ?? '').toLowerCase()))
+        const selectFields = [
+          'request_id',
+          'status',
+          'action',
+          'recorded_at',
+          colNames.has('uid') ? 'uid' : 'NULL AS uid',
+          colNames.has('job_number')
+            ? 'job_number'
+            : colNames.has('job_id')
+              ? 'job_id AS job_number'
+              : 'NULL AS job_number',
+          colNames.has('role_key') ? 'role_key' : 'NULL AS role_key'
+        ].join(', ')
+
+        // Read ALL rows for this account without arbitrary LIMIT 100 truncation!
+        const allAccountRows = db
           .prepare(
-            `SELECT a.request_id, a.status, a.action, a.recorded_at
-             FROM action_events a
-             WHERE a.account_id = ?
-               AND a.status IN ('submitted_or_unknown', 'unknown')
-               AND NOT EXISTS (
-                 SELECT 1 FROM action_events t
-                 WHERE t.account_id = a.account_id
-                   AND t.request_id = a.request_id
-                   AND t.status IN ('confirmed', 'failed', 'definitive_no_effect', 'cancelled', 'aborted', 'completed', 'succeeded', 'rejected', 'superseded')
-               )
-             ORDER BY a.recorded_at DESC
-             LIMIT 100`
+            `SELECT ${selectFields}
+             FROM action_events
+             WHERE account_id = ?
+             ORDER BY recorded_at DESC`
           )
           .all(resolvedExpectedUserId) as Array<{
           request_id?: unknown
           status?: unknown
           action?: unknown
           recorded_at?: unknown
+          uid?: unknown
+          job_number?: unknown
+          role_key?: unknown
         }>
-        for (const row of rows) {
+
+        const unknownRows: Array<{
+          requestId: string
+          status: string
+          operation: string | null
+          recordedAt: string | null
+          uid: string | null
+          jobNumber: string | null
+          roleKey: string | null
+        }> = []
+
+        for (const row of allAccountRows) {
           const reqId = sanitizeSafeToken(row.request_id)
-          if (!reqId || seenIntentIds.has(reqId)) continue
-          const op = sanitizeSafeToken(row.action)
-          const idempotentMarkRead = isIdempotentReadStateOperation(op)
-          seenIntentIds.add(reqId)
+          const rawStatus = sanitizeSafeToken(row.status)
+          if (!reqId || !rawStatus) continue
+          const lowerSt = rawStatus.toLowerCase()
+          const parsedRow = {
+            requestId: reqId,
+            status: rawStatus,
+            operation: sanitizeSafeToken(row.action),
+            recordedAt: sanitizeIsoTimestamp(row.recorded_at),
+            uid: sanitizeSafeToken(row.uid),
+            jobNumber: sanitizeSafeToken(row.job_number),
+            roleKey: sanitizeSafeToken(row.role_key)
+          }
+          if (lowerSt === 'unknown' || lowerSt === 'submitted_or_unknown') {
+            unknownRows.push(parsedRow)
+          } else if (SETTLED_TERMINAL_REQUEST_STATUSES.has(lowerSt)) {
+            sqliteTerminalEvents.push({
+              accountId: resolvedExpectedUserId,
+              requestId: reqId,
+              operation: parsedRow.operation,
+              uid: parsedRow.uid,
+              jobNumber: parsedRow.jobNumber,
+              recordedAt: parsedRow.recordedAt,
+              status: lowerSt
+            })
+          }
+        }
+
+        for (const row of unknownRows) {
+          if (isDownloadOnlyRetryOperation(row.operation, null)) {
+            pendingDownloadFailures.push({
+              sourcePath: dbPath,
+              requestId: row.requestId,
+              operation: row.operation,
+              kind: 'ATTACHMENT_DOWNLOAD_FAILED',
+              accountId: resolvedExpectedUserId,
+              ...(row.uid ? { uid: row.uid } : {}),
+              ...(row.jobNumber ? { jobNumber: row.jobNumber } : {}),
+              recordedAt: row.recordedAt
+            })
+            continue
+          }
+          // 1. Check same-table terminal event with strict (accountId, requestId, action, uid, jobNumber, recordedAt >= unknownAt)
+          const matchedSqliteTerminal = sqliteTerminalEvents.some((t) =>
+            matchesOriginalWriteEvidence(
+              { accountId: resolvedExpectedUserId, ...row },
+              t,
+              { requireTimestampOrder: true }
+            )
+          )
+          if (matchedSqliteTerminal) {
+            continue
+          }
+          // 2. Check exact matching settled request JSON / audit record without modifying SQLite
+          const matchedSettlement = settledOriginalRequests.find((s) =>
+            matchesOriginalWriteEvidence({ accountId: resolvedExpectedUserId, ...row }, s, {
+              requireTimestampOrder: false
+            })
+          )
+          if (matchedSettlement) {
+            if (!reconciledSqliteRequestIds.includes(row.requestId)) {
+              reconciledSqliteRequestIds.push(row.requestId)
+            }
+            continue
+          }
+          if (seenIntentIds.has(row.requestId)) continue
+          const idempotentMarkRead = isIdempotentReadStateOperation(row.operation)
+          seenIntentIds.add(row.requestId)
           allUnresolvedIntents.push({
             sourcePath: dbPath,
             displayPath: 'zhilian-ledger.sqlite#action_events',
             lockDir: dir,
-            requestId: reqId,
-            operation: op,
-            status: sanitizeSafeToken(row.status) ?? 'unknown',
-            startedAt: sanitizeIsoTimestamp(row.recorded_at),
+            requestId: row.requestId,
+            operation: row.operation,
+            status: row.status,
+            startedAt: row.recordedAt,
             finishedAt: null,
             hasSubmission: true,
             definitiveNoEffect: false,
@@ -1267,12 +1910,22 @@ export async function inspectSlotLocksAndIntents(
             receiptState: 'sqlite-action-event-unknown',
             unreadable: false,
             provenPreSubmission: false,
-            accountId: resolvedExpectedUserId
+            artifactKind: 'sqlite_action_event',
+            readOnlyEvidence: true,
+            accountId: resolvedExpectedUserId,
+            ...(row.uid ? { uid: row.uid } : {}),
+            ...(row.jobNumber ? { jobNumber: row.jobNumber } : {}),
+            ...(row.roleKey ? { roleKey: row.roleKey } : {})
           })
         }
         break
-      } catch {
-        // Absent db or table without action_events -> non-fatal
+      } catch (err) {
+        sqliteInspectionError = {
+          code: hasActiveWal ? 'SQLITE_WAL_UNREADABLE' : 'SQLITE_READ_ERROR',
+          path: dbPath,
+          message: `只读核查智联账本失败（${err instanceof Error ? err.message : String(err)}），不能按无未决写入放行，请人工核验本地账本状态。`
+        }
+        break
       } finally {
         try {
           db?.close()
@@ -1281,15 +1934,24 @@ export async function inspectSlotLocksAndIntents(
         }
       }
     }
+
+    if (!foundLedgerFile) {
+      sqliteInspectionError ??= {
+        code: 'SQLITE_LEDGER_MISSING',
+        path: dbCandidates[0]!,
+        message: '已绑定智联账号工作区缺少本地账本（zhilian-ledger.sqlite），无法核验历史未决写入，已保守阻断外发写操作。'
+      }
+    }
   }
 
-  // 5. Item #558 Round 2: Read-only inspection of per-slot `unfinished-contacts` records
-  // preserving original `accountId/uid/jobNumber/roleKey/requestId/action` so cross-command guards
-  // and Mobile Bridge `configuredAccounts` NEVER drop unresolved writes reported outside lock files.
+  // 5. Item #558 Round 2 & R1 Sec 4: Read-only inspection of per-slot `unfinished-contacts` records
+  // preserving original `accountId/uid/jobNumber/roleKey/requestId/action` with NO `.slice(0, 200)` truncation,
+  // failing closed on corrupt JSON, and jointly honoring exact multi-source terminal confirmation!
   if (options.platform === 'zhilian') {
     const unfinishedCandidates = [
-      path.join(dir, 'unfinished-contacts'),
-      path.join(dir, 'unfinished-contacts.json'),
+      ...(stateDirAccessible
+        ? [path.join(dir, 'unfinished-contacts'), path.join(dir, 'unfinished-contacts.json')]
+        : []),
       ...(options.workspaceDir?.trim()
         ? [
             path.resolve(expandHomeDirLocal(options.workspaceDir.trim()), '招聘档案', 'zhilian', 'unfinished-contacts'),
@@ -1318,9 +1980,61 @@ export async function inspectSlotLocksAndIntents(
       }
       const status = sanitizeSafeToken(rec.status ?? rec.state) ?? 'unknown'
       if (TERMINAL_UNFINISHED_STATES.has(status.toLowerCase())) return
-      const reqId = sanitizeSafeToken(rec.requestId ?? rec.originalRequestId ?? rec.request_id)
-      if (!reqId || seenIntentIds.has(reqId)) return
       const op = sanitizeSafeToken(rec.action ?? rec.operation)
+      const entryKind = sanitizeSafeToken(rec.kind)
+      const reqId = sanitizeSafeToken(rec.requestId ?? rec.originalRequestId ?? rec.request_id)
+      const entryUid = sanitizeSafeToken(rec.uid)
+      const entryJob = sanitizeSafeToken(rec.jobNumber ?? rec.jobId)
+      const entryRoleKey = sanitizeSafeToken(rec.roleKey)
+      const entryStartedAt = sanitizeIsoTimestamp(
+        rec.startedAt ?? rec.recordedAt ?? rec.updatedAt ?? rec.at
+      )
+      // Item #558 Round 2 Sec 3: Download failure (`ATTACHMENT_DOWNLOAD_FAILED` / `download`)
+      // is strictly separated from non-repeatable unknown outbound writes!
+      if (isDownloadOnlyRetryOperation(op, entryKind)) {
+        pendingDownloadFailures.push({
+          sourcePath: sourceFile,
+          requestId: reqId,
+          operation: op,
+          kind: entryKind,
+          ...(entryAccountId ? { accountId: entryAccountId } : {}),
+          ...(entryUid ? { uid: entryUid } : {}),
+          ...(entryJob ? { jobNumber: entryJob } : {}),
+          recordedAt: entryStartedAt
+        })
+        return
+      }
+      if (!reqId) return
+      // Joint multi-source terminal check: if BOTH SQLite `action_events` (when present) AND `requests/<reqId>.json`
+      // confirm exact same `(accountId, requestId, action, uid, jobNumber)` with ZERO unresolved conflict, recognize as settled!
+      const alreadyUnresolved = allUnresolvedIntents.find((i) => i.requestId === reqId)
+      if (!alreadyUnresolved) {
+        const probeRec = {
+          accountId: entryAccountId ?? resolvedExpectedUserId,
+          requestId: reqId,
+          operation: op,
+          uid: entryUid,
+          jobNumber: entryJob,
+          recordedAt: entryStartedAt
+        }
+        const confirmedInJson = settledOriginalRequests.some(
+          (s) => s.fromRequestJson === true && matchesOriginalWriteEvidence(probeRec, s)
+        )
+        const confirmedInSqlite =
+          !zhilianActionEventsDbChecked ||
+          !zhilianActionEventsTablePresent ||
+          sqliteTerminalEvents.some((t) => matchesOriginalWriteEvidence(probeRec, t))
+        if (confirmedInJson && confirmedInSqlite) {
+          return
+        }
+      } else {
+        // Enrich existing SQLite intent with business dimensions from unfinished-contacts instead of discarding!
+        if (entryUid && !alreadyUnresolved.uid) alreadyUnresolved.uid = entryUid
+        if (entryJob && !alreadyUnresolved.jobNumber) alreadyUnresolved.jobNumber = entryJob
+        if (entryRoleKey && !alreadyUnresolved.roleKey) alreadyUnresolved.roleKey = entryRoleKey
+        return
+      }
+      if (seenIntentIds.has(reqId)) return
       const idempotentMarkRead = isIdempotentReadStateOperation(op)
       seenIntentIds.add(reqId)
       allUnresolvedIntents.push({
@@ -1330,7 +2044,7 @@ export async function inspectSlotLocksAndIntents(
         requestId: reqId,
         operation: op,
         status,
-        startedAt: sanitizeIsoTimestamp(rec.startedAt ?? rec.recordedAt ?? rec.updatedAt ?? rec.at),
+        startedAt: entryStartedAt,
         finishedAt: null,
         hasSubmission: true,
         definitiveNoEffect: false,
@@ -1339,19 +2053,24 @@ export async function inspectSlotLocksAndIntents(
         receiptState: 'unfinished-contact-unresolved',
         unreadable: false,
         provenPreSubmission: false,
+        artifactKind: 'unfinished_contact_json',
+        readOnlyEvidence: true,
         ...(entryAccountId ? { accountId: entryAccountId } : {}),
-        ...(sanitizeSafeToken(rec.uid) ? { uid: sanitizeSafeToken(rec.uid) } : {}),
-        ...(sanitizeSafeToken(rec.jobNumber ?? rec.jobId)
-          ? { jobNumber: sanitizeSafeToken(rec.jobNumber ?? rec.jobId) }
-          : {}),
-        ...(sanitizeSafeToken(rec.roleKey) ? { roleKey: sanitizeSafeToken(rec.roleKey) } : {})
+        ...(entryUid ? { uid: entryUid } : {}),
+        ...(entryJob ? { jobNumber: entryJob } : {}),
+        ...(entryRoleKey ? { roleKey: entryRoleKey } : {})
       })
     }
     for (const candidatePath of unfinishedCandidates) {
+      let st: fsSync.Stats
       try {
-        const st = await fs.lstat(candidatePath)
-        if (st.isSymbolicLink()) continue
-        if (st.isFile()) {
+        st = await fs.lstat(candidatePath)
+      } catch {
+        continue
+      }
+      if (st.isSymbolicLink()) continue
+      if (st.isFile()) {
+        try {
           const parsed = JSON.parse(await fs.readFile(candidatePath, 'utf8')) as unknown
           if (Array.isArray(parsed)) {
             for (const item of parsed) ingestUnfinishedEntry(candidatePath, item)
@@ -1367,27 +2086,40 @@ export async function inspectSlotLocksAndIntents(
               for (const val of Object.values(obj)) ingestUnfinishedEntry(candidatePath, val)
             }
           }
-        } else if (st.isDirectory()) {
-          const files = await fs.readdir(candidatePath)
-          for (const fname of files.slice(0, 200)) {
-            if (!fname.endsWith('.json')) continue
-            const fp = path.join(candidatePath, fname)
-            try {
-              const fst = await fs.lstat(fp)
-              if (fst.isSymbolicLink() || !fst.isFile()) continue
-              const parsed = JSON.parse(await fs.readFile(fp, 'utf8')) as unknown
-              if (Array.isArray(parsed)) {
-                for (const item of parsed) ingestUnfinishedEntry(fp, item)
-              } else {
-                ingestUnfinishedEntry(fp, parsed)
-              }
-            } catch {
-              // Ignore malformed individual file
+        } catch {
+          sqliteInspectionError ??= {
+            code: 'CORRUPT_INTENT_JSON',
+            path: candidatePath,
+            message: `未完成沟通文件（${path.basename(candidatePath)}）损坏或无法解析，保守阻断外发写操作。`
+          }
+        }
+      } else if (st.isDirectory()) {
+        let files: string[] = []
+        try {
+          files = await fs.readdir(candidatePath)
+        } catch {
+          continue
+        }
+        for (const fname of files) {
+          if (!fname.endsWith('.json')) continue
+          const fp = path.join(candidatePath, fname)
+          try {
+            const fst = await fs.lstat(fp)
+            if (fst.isSymbolicLink() || !fst.isFile()) continue
+            const parsed = JSON.parse(await fs.readFile(fp, 'utf8')) as unknown
+            if (Array.isArray(parsed)) {
+              for (const item of parsed) ingestUnfinishedEntry(fp, item)
+            } else {
+              ingestUnfinishedEntry(fp, parsed)
+            }
+          } catch {
+            sqliteInspectionError ??= {
+              code: 'CORRUPT_INTENT_JSON',
+              path: fp,
+              message: `未完成沟通文件（unfinished-contacts/${fname}）损坏或无法解析，保守阻断外发写操作。`
             }
           }
         }
-      } catch {
-        // Absent unfinished-contacts path -> non-fatal
       }
     }
   }
@@ -1474,6 +2206,79 @@ export async function inspectSlotLocksAndIntents(
     activePidLocks,
     unresolvedIntents,
     allUnresolvedIntents,
+    reconciledSqliteRequestIds,
+    pendingDownloadFailures,
+    sqliteInspectionError,
+    ignoredForeignJournalDirs,
+    ignoredForeignAccountFiles
+  }
+}
+
+export function mergeSlotLockInspections(
+  results: ReadonlyArray<SlotLockInspectionResult>
+): SlotLockInspectionResult {
+  const seenLock = new Set<string>()
+  const seenIntent = new Set<string>()
+  const locks: InspectedLockRecord[] = []
+  const staleLocks: InspectedLockRecord[] = []
+  const suppressedMarkReadLocks: InspectedLockRecord[] = []
+  const selfHealingLocks: InspectedLockRecord[] = []
+  const activePidLocks: InspectedLockRecord[] = []
+  const allUnresolvedIntents: InspectedUnresolvedIntent[] = []
+  const reconciledSqliteRequestIds: string[] = []
+  const pendingDownloadFailures: InspectedDownloadFailure[] = []
+  let sqliteInspectionError: SlotSqliteInspectionError | null = null
+  let ignoredForeignJournalDirs = 0
+  let ignoredForeignAccountFiles = 0
+
+  for (const res of results) {
+    ignoredForeignJournalDirs += res.ignoredForeignJournalDirs
+    ignoredForeignAccountFiles += res.ignoredForeignAccountFiles
+    if (res.sqliteInspectionError) {
+      if (
+        !sqliteInspectionError ||
+        (sqliteInspectionError.code === 'SQLITE_LEDGER_MISSING' &&
+          res.sqliteInspectionError.code !== 'SQLITE_LEDGER_MISSING')
+      ) {
+        sqliteInspectionError = res.sqliteInspectionError
+      }
+    }
+    for (const rId of res.reconciledSqliteRequestIds) {
+      if (!reconciledSqliteRequestIds.includes(rId)) reconciledSqliteRequestIds.push(rId)
+    }
+    for (const d of res.pendingDownloadFailures) {
+      pendingDownloadFailures.push(d)
+    }
+    for (const l of res.locks) {
+      if (seenLock.has(l.lockPath)) continue
+      seenLock.add(l.lockPath)
+      locks.push(l)
+    }
+    for (const i of res.allUnresolvedIntents) {
+      const key = `${i.requestId}|${i.sourcePath}`
+      if (seenIntent.has(key)) continue
+      seenIntent.add(key)
+      allUnresolvedIntents.push(i)
+    }
+  }
+  for (const l of locks) {
+    if (l.suppressedSelfHealing) selfHealingLocks.push(l)
+    if (l.stale && !l.suppressedIdempotentMarkRead && !l.suppressedSelfHealing) staleLocks.push(l)
+    if (l.suppressedIdempotentMarkRead && !l.suppressedSelfHealing) suppressedMarkReadLocks.push(l)
+    if (l.pidAlive === true && l.lockKind !== 'pacing_mutex') activePidLocks.push(l)
+  }
+  const unresolvedIntents = allUnresolvedIntents.filter((i) => !i.idempotentMarkRead)
+  return {
+    locks,
+    staleLocks,
+    suppressedMarkReadLocks,
+    selfHealingLocks,
+    activePidLocks,
+    unresolvedIntents,
+    allUnresolvedIntents,
+    reconciledSqliteRequestIds,
+    pendingDownloadFailures,
+    sqliteInspectionError,
     ignoredForeignJournalDirs,
     ignoredForeignAccountFiles
   }
@@ -1562,8 +2367,15 @@ export async function archiveLockFileToResolved(
   }
 ): Promise<string | null> {
   try {
+    const baseName = path.basename(lockPath)
+    if (!isValidLockFilename(baseName) || isDatabaseOrProtectedArtifactPath(lockPath)) {
+      return null
+    }
     const stat = await fs.lstat(lockPath)
     if (stat.isSymbolicLink()) return null
+    if (stat.isFile()) {
+      await assertNotDatabaseOrSidecarOnDisk(lockPath)
+    }
     const lockDir = path.dirname(lockPath)
     const resolvedDir = path.join(lockDir, 'resolved')
     await fs.mkdir(resolvedDir, { recursive: true, mode: 0o700 })
@@ -1625,11 +2437,20 @@ export async function settlePreSubmissionIntentOfflineOnDisk(
   }
 ): Promise<boolean> {
   if (platform === 'boss') return false
+  if (isReadOnlyUnresolvedEvidence(intent)) return false
   if (!intent.provenPreSubmission || intent.hasSubmission || intent.unreadable) {
     return false
   }
   const sourcePath = intent.sourcePath
   try {
+    const allowedParentDir =
+      platform === 'zhilian'
+        ? path.join(intent.lockDir, 'requests')
+        : intent.lockDir
+    await assertSafeContainedMutablePath(sourcePath, {
+      allowedDir: allowedParentDir,
+      expectedSuffix: platform === 'zhilian' ? '.json' : '.state.json'
+    })
     const stat = await fs.lstat(sourcePath)
     if (stat.isSymbolicLink() || !stat.isFile()) return false
     const raw = await fs.readFile(sourcePath, 'utf8')
@@ -3096,6 +3917,7 @@ export async function backupDeadLockArtifacts(
 }
 
 async function atomicWritePrivateJson(filePath: string, payload: Record<string, unknown>): Promise<void> {
+  await assertNotDatabaseOrSidecarOnDisk(filePath)
   const tmpPath = `${filePath}.tmp-${process.pid}-${randomUUID().slice(0, 8)}`
   await fs.writeFile(tmpPath, `${JSON.stringify(payload, null, 2)}\n`, {
     encoding: 'utf8',
@@ -3133,6 +3955,16 @@ export async function settleDeadWriteLockOfflineOnDisk(params: {
   const checkPidAlive = params.isPidAlive ?? defaultIsPidAlive
   const nowIso = new Date((params.now ?? Date.now)()).toISOString()
   const stamp = nowIso.replace(/[:.]/g, '-')
+
+  // Item #558 P0: NEVER allow read-only database/collection evidence (`zhilian-ledger.sqlite#action_events`,
+  // `unfinished-contacts`) to be settled via JSON overwrite, rename, delete, or move!
+  if (params.targetIntent && isReadOnlyUnresolvedEvidence(params.targetIntent)) {
+    const err = new Error(
+      `READONLY_DATABASE_EVIDENCE_NOT_SETTLABLE_AS_JSON: 目标未决记录（${params.targetIntent.displayPath}）属于只读数据库/聚合证据，严禁按 JSON 文件覆写或归档。`
+    ) as Error & { code?: string }
+    err.code = 'READONLY_DATABASE_EVIDENCE_NOT_SETTLABLE_AS_JSON'
+    throw err
+  }
 
   // Re-verify lock PID liveness right before mutating disk (TOCTOU guard)
   if (params.targetLock) {
@@ -3173,8 +4005,45 @@ export async function settleDeadWriteLockOfflineOnDisk(params: {
           : 'not-sent-user-confirmed-no-retry'
 
     if (params.requestId) {
-      const intentPath = params.targetIntent?.sourcePath ?? path.join(reqDir, `${params.requestId}.json`)
-      const existing = (await readJsonSafe(intentPath)) ?? {}
+      const safeReqSegment = params.requestId.trim()
+      if (
+        !safeReqSegment ||
+        safeReqSegment.includes('/') ||
+        safeReqSegment.includes('\\') ||
+        safeReqSegment.includes('..')
+      ) {
+        const err = new Error(
+          `INVALID_REQUEST_ID_FOR_JSON_SETTLE: 非法 requestId，拒绝写入本地 JSON。`
+        ) as Error & { code?: string }
+        err.code = 'INVALID_REQUEST_ID_FOR_JSON_SETTLE'
+        throw err
+      }
+      const canonicalIntentPath = path.join(reqDir, `${safeReqSegment}.json`)
+      const intentPath = params.targetIntent?.sourcePath
+        ? await assertSafeContainedMutablePath(params.targetIntent.sourcePath, {
+            allowedDir: reqDir,
+            expectedSuffix: '.json'
+          })
+        : await assertSafeContainedMutablePath(canonicalIntentPath, {
+            allowedDir: reqDir,
+            expectedSuffix: '.json'
+          })
+      const existingStat = await fs.lstat(intentPath).catch((err: NodeJS.ErrnoException) => {
+        if (err.code === 'ENOENT') return null
+        throw err
+      })
+      let existing: Record<string, unknown> = {}
+      if (existingStat) {
+        const parsedExisting = await readJsonSafe(intentPath)
+        if (!parsedExisting) {
+          const err = new Error(
+            `INTENT_FILE_UNREADABLE_OR_NOT_JSON: 既有请求文件（${path.basename(intentPath)}）不是有效 JSON 对象，拒绝按空对象覆写。`
+          ) as Error & { code?: string }
+          err.code = 'INTENT_FILE_UNREADABLE_OR_NOT_JSON'
+          throw err
+        }
+        existing = parsedExisting
+      }
       const updatedIntent: Record<string, unknown> = {
         ...existing,
         requestId: params.requestId,
@@ -3228,7 +4097,10 @@ export async function settleDeadWriteLockOfflineOnDisk(params: {
           : 'abandoned_no_retry'
 
     if (params.targetIntent && params.requestId) {
-      const statePath = params.targetIntent.sourcePath
+      const statePath = await assertSafeContainedMutablePath(params.targetIntent.sourcePath, {
+        allowedDir: path.join(params.slotDir, 'account-sessions'),
+        expectedSuffix: '.state.json'
+      })
       const stat = await fs.lstat(statePath)
       if (!stat.isSymbolicLink() && stat.isFile()) {
         const doc = await readJsonSafe(statePath)
@@ -3292,8 +4164,43 @@ export async function settleDeadWriteLockOfflineOnDisk(params: {
     // BOSS host-side fallback matching `recruiting-skills/packages/boss/scripts/journal-reconcile.mjs` 1:1
     const lockDir = params.targetLock?.lockDir ?? params.targetIntent?.lockDir ?? params.slotDir
     if (params.requestId && (params.targetIntent || params.targetLock?.intentPresent)) {
-      const receiptPath = path.join(lockDir, `${params.requestId}.receipt.json`)
-      const prevReceipt = (await readJsonSafe(receiptPath)) ?? { requestId: params.requestId }
+      const safeReqSegment = params.requestId.trim()
+      if (
+        !safeReqSegment ||
+        safeReqSegment.includes('/') ||
+        safeReqSegment.includes('\\') ||
+        safeReqSegment.includes('..')
+      ) {
+        const err = new Error(
+          `INVALID_REQUEST_ID_FOR_JSON_SETTLE: 非法 requestId，拒绝写入 BOSS 回执文件。`
+        ) as Error & { code?: string }
+        err.code = 'INVALID_REQUEST_ID_FOR_JSON_SETTLE'
+        throw err
+      }
+      const receiptPath = await assertSafeContainedMutablePath(
+        path.join(lockDir, `${safeReqSegment}.receipt.json`),
+        {
+          allowedDir: params.slotDir,
+          allowNestedSubdir: true,
+          expectedSuffix: '.receipt.json'
+        }
+      )
+      const prevStat = await fs.lstat(receiptPath).catch((err: NodeJS.ErrnoException) => {
+        if (err.code === 'ENOENT') return null
+        throw err
+      })
+      let prevReceipt: Record<string, unknown> = { requestId: params.requestId }
+      if (prevStat) {
+        const parsedReceipt = await readJsonSafe(receiptPath)
+        if (!parsedReceipt) {
+          const err = new Error(
+            `INTENT_FILE_UNREADABLE_OR_NOT_JSON: 既有 BOSS 回执文件（${path.basename(receiptPath)}）损坏或非 JSON，拒绝覆写。`
+          ) as Error & { code?: string }
+          err.code = 'INTENT_FILE_UNREADABLE_OR_NOT_JSON'
+          throw err
+        }
+        prevReceipt = parsedReceipt
+      }
       const settledFields =
         params.disposition === 'confirmed_sent'
           ? {
@@ -3419,6 +4326,8 @@ export interface SlotSqliteActionsInspectionResult {
   exists: boolean
   hasActionsTable: boolean
   unresolvedActions: InspectedSqliteUnresolvedAction[]
+  /** Item #558 P0/Pillar 4: Fail-closed error when active WAL or SQLite DB cannot be safely inspected. */
+  inspectionError: SlotSqliteInspectionError | null
 }
 
 /**
@@ -3491,7 +4400,8 @@ export async function inspectPlatformSqliteUnresolvedActions(
     ledgerPath: null,
     exists: false,
     hasActionsTable: false,
-    unresolvedActions: []
+    unresolvedActions: [],
+    inspectionError: null
   }
   const ledgerPath = await resolvePlatformLedgerSqlitePath(platform, workspaceDir)
   if (!ledgerPath) return empty
@@ -3500,22 +4410,75 @@ export async function inspectPlatformSqliteUnresolvedActions(
   const resolvedExpected =
     explicitExpected ??
     (workspaceDir ? await resolvePlatformExpectedUserIdFromWorkspace(platform, workspaceDir) : null)
+  let resolvedAccountLabel: string | null = null
+  if (workspaceDir?.trim()) {
+    const cfg = await readJsonSafe(
+      path.join(path.resolve(expandHomeDirLocal(workspaceDir.trim())), '招聘配置', platform, '当前配置.json')
+    )
+    const acc =
+      cfg?.account && typeof cfg.account === 'object' && !Array.isArray(cfg.account)
+        ? (cfg.account as Record<string, unknown>)
+        : null
+    if (typeof acc?.label === 'string' && acc.label.trim()) {
+      resolvedAccountLabel = acc.label.trim()
+    }
+  }
   const requestedId = options.requestId?.trim() || null
+
+  let hasActiveWal = false
+  try {
+    const walStat = await fs.lstat(`${ledgerPath}-wal`)
+    hasActiveWal = Boolean(!walStat.isSymbolicLink() && walStat.isFile() && walStat.size > 0)
+  } catch {
+    hasActiveWal = false
+  }
+  const encodedPath = ledgerPath.split(path.sep).map(encodeURIComponent).join('/')
+  const roUri = `file:${encodedPath}?mode=ro`
+  const immUri = `file:${encodedPath}?mode=ro&immutable=1`
 
   let db: DatabaseSync | null = null
   try {
-    db = new DatabaseSync(ledgerPath, { readOnly: true })
+    try {
+      db = new DatabaseSync(roUri, { readOnly: true })
+    } catch (roErr) {
+      if (hasActiveWal) {
+        return {
+          ledgerPath,
+          exists: true,
+          hasActionsTable: false,
+          unresolvedActions: [],
+          inspectionError: {
+            code: 'SQLITE_WAL_UNREADABLE',
+            path: ledgerPath,
+            message: `SQLite 账本存在活跃 WAL 但只读打开失败（${roErr instanceof Error ? roErr.message : String(roErr)}），拒绝按无未决行放行。`
+          }
+        }
+      }
+      db = new DatabaseSync(immUri, { readOnly: true })
+    }
     const tableRow = db
       .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'actions'")
       .get() as { name?: string } | undefined
     if (!tableRow?.name) {
-      return { ledgerPath, exists: true, hasActionsTable: false, unresolvedActions: [] }
+      return {
+        ledgerPath,
+        exists: true,
+        hasActionsTable: false,
+        unresolvedActions: [],
+        inspectionError: null
+      }
     }
 
     const colRows = db.prepare('PRAGMA table_info(actions)').all() as Array<{ name?: string }>
     const cols = new Set(colRows.map((c) => String(c.name ?? '').toLowerCase()))
     if (!cols.has('request_id') || !cols.has('status')) {
-      return { ledgerPath, exists: true, hasActionsTable: true, unresolvedActions: [] }
+      return {
+        ledgerPath,
+        exists: true,
+        hasActionsTable: true,
+        unresolvedActions: [],
+        inspectionError: null
+      }
     }
 
     const selectCols = [
@@ -3566,24 +4529,34 @@ export async function inspectPlatformSqliteUnresolvedActions(
       })
     }
 
-    // If a shared ledger contains rows for multiple distinct accounts AND one matches `resolvedExpected`,
-    // scope the sweep to `resolvedExpected` so foreign accounts stay untouched.
+    // Strict multi-account ownership scoping: when `resolvedExpected` is known, NEVER match or
+    // settle rows belonging to a DIFFERENT non-empty account in a shared ledger!
     let scoped = mapped
-    if (!requestedId && resolvedExpected && mapped.length > 0) {
-      const distinctAccounts = new Set(mapped.map((r) => r.account).filter(Boolean))
-      if (distinctAccounts.size > 1 && distinctAccounts.has(resolvedExpected)) {
-        scoped = mapped.filter((r) => !r.account || r.account === resolvedExpected)
-      }
+    if (resolvedExpected && mapped.length > 0) {
+      const allowedAccounts = new Set<string>([resolvedExpected])
+      if (resolvedAccountLabel) allowedAccounts.add(resolvedAccountLabel)
+      scoped = mapped.filter((r) => !r.account || allowedAccounts.has(r.account))
     }
 
     return {
       ledgerPath,
       exists: true,
       hasActionsTable: true,
-      unresolvedActions: scoped
+      unresolvedActions: scoped,
+      inspectionError: null
     }
-  } catch {
-    return { ledgerPath, exists: true, hasActionsTable: false, unresolvedActions: [] }
+  } catch (err) {
+    return {
+      ledgerPath,
+      exists: true,
+      hasActionsTable: false,
+      unresolvedActions: [],
+      inspectionError: {
+        code: hasActiveWal ? 'SQLITE_WAL_UNREADABLE' : 'SQLITE_READ_ERROR',
+        path: ledgerPath,
+        message: `只读核查 SQLite actions 失败（${err instanceof Error ? err.message : String(err)}），保守阻断。`
+      }
+    }
   } finally {
     try {
       db?.close()
@@ -3626,6 +4599,11 @@ export async function settlePlatformSqliteUnresolvedActionsOffline(params: {
     params.workspaceDir,
     { expectedUserId: params.expectedUserId }
   )
+  if (inspected.inspectionError) {
+    const err = new Error(inspected.inspectionError.message) as Error & { code?: string }
+    err.code = inspected.inspectionError.code
+    throw err
+  }
   if (!inspected.ledgerPath || !inspected.hasActionsTable) {
     return {
       ledgerPath: inspected.ledgerPath,
@@ -3694,23 +4672,35 @@ export async function settlePlatformSqliteUnresolvedActionsOffline(params: {
     const colRows = db.prepare('PRAGMA table_info(actions)').all() as Array<{ name?: string }>
     const cols = new Set(colRows.map((c) => String(c.name ?? '').toLowerCase()))
     const hasUpdatedAt = cols.has('updated_at')
+    const hasAccountCol = cols.has('account')
 
     const statusFilterSql =
       params.onlyPrepared === true
         ? "lower(status) = 'prepared'"
         : "lower(status) IN ('prepared','dispatching','submitted','pending','unknown','submitted_or_unknown')"
-    const updateStmt = hasUpdatedAt
+    const updateByReqOnlyStmt = hasUpdatedAt
       ? db.prepare(`UPDATE actions SET status = ?, updated_at = ? WHERE request_id = ? AND ${statusFilterSql}`)
       : db.prepare(`UPDATE actions SET status = ? WHERE request_id = ? AND ${statusFilterSql}`)
+    const updateByReqAndAccountStmt =
+      hasAccountCol && hasUpdatedAt
+        ? db.prepare(`UPDATE actions SET status = ?, updated_at = ? WHERE request_id = ? AND account = ? AND ${statusFilterSql}`)
+        : hasAccountCol
+          ? db.prepare(`UPDATE actions SET status = ? WHERE request_id = ? AND account = ? AND ${statusFilterSql}`)
+          : null
 
     db.exec('BEGIN IMMEDIATE')
     try {
       for (const row of targets) {
         const rowDisp = params.dispositionByRequestId?.get(row.requestId) ?? params.disposition
         const targetStatus = mapDispositionToSqliteActionStatus(rowDisp)
-        const changeRes = hasUpdatedAt
-          ? updateStmt.run(targetStatus, nowIso, row.requestId)
-          : updateStmt.run(targetStatus, row.requestId)
+        const changeRes =
+          row.account && updateByReqAndAccountStmt
+            ? hasUpdatedAt
+              ? updateByReqAndAccountStmt.run(targetStatus, nowIso, row.requestId, row.account)
+              : updateByReqAndAccountStmt.run(targetStatus, row.requestId, row.account)
+            : hasUpdatedAt
+              ? updateByReqOnlyStmt.run(targetStatus, nowIso, row.requestId)
+              : updateByReqOnlyStmt.run(targetStatus, row.requestId)
         if (Number(changeRes?.changes ?? 0) > 0) {
           settledRequestIds.push(row.requestId)
         }
@@ -4438,6 +5428,8 @@ export async function autoHealZeroSideEffectSlotLocks(
       lock.pidAlive === false &&
       !lock.unreadable &&
       lock.hasSubmission === false &&
+      lock.phase !== 'write' &&
+      !lock.requiresManualReview &&
       isIdempotentReadStateOperation(lock.operation)
     ) {
       healReason = 'Layer-1 silent self-heal: dead-PID idempotent mark-read lock (0 side effects)'
@@ -4446,6 +5438,7 @@ export async function autoHealZeroSideEffectSlotLocks(
       !options.nonWriteJunkOnly &&
       lock.pidAlive === false &&
       !lock.unreadable &&
+      lock.intentPresent === true &&
       lock.provenPreSubmission === true &&
       lock.hasSubmission === false &&
       !lock.receiptPresent &&

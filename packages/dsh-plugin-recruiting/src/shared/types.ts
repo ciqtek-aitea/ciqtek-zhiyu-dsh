@@ -530,6 +530,7 @@ export type ConfiguredAccountWriteBlockKind =
   | 'stale_lock'
   | 'active_lock'
   | 'unresolved_intent'
+  | 'unknown_read_error'
   | 'risk_hold'
   | 'none'
 export type ConfiguredAccountHealthStatus =
