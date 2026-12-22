@@ -105,6 +105,25 @@ function isRiskHoldBannerStatus(status?: ChannelSessionStatus): boolean {
   return false
 }
 
+function sanitizeHrInterventionReason(
+  platformLabel: string,
+  slotDisplayName: string,
+  rawReason?: string | null,
+  isAuthExpiry = false
+): string {
+  const trimmed = typeof rawReason === 'string' ? rawReason.trim() : ''
+  const containsCliJargon =
+    /recruit-(?:boss|zhilian|liepin|51job)|platform-stop\.json|--workspace|--probe-session-stop/i.test(
+      trimmed
+    )
+  if (!trimmed || containsCliJargon) {
+    return isAuthExpiry
+      ? `${platformLabel}（${slotDisplayName}）登录状态已失效，请确认已在下方官方页面扫码登录当前绑定账号，完成后点击「已登录，重新核验」。`
+      : `检测到${platformLabel}（${slotDisplayName}）安全暂停或登录态失效，请在下方常驻页面处理完成后点击继续。`
+  }
+  return trimmed
+}
+
 function formatUpstreamDiagnosticChips(
   details?: ChannelUpstreamErrorDetails | null
 ): Array<{ label: string; value: string }> {
@@ -783,6 +802,7 @@ export function ChannelBrowserTab({
   const leasesRef = useRef<Partial<Record<ChannelSlotKey, string>>>({})
   const paneActionsRef = useRef<Partial<Record<ChannelSlotKey, ChannelPaneActions>>>({})
   const syncingSetRef = useRef<Set<ChannelSlotKey>>(new Set())
+  const resumeInFlightBySlotRef = useRef<Set<ChannelSlotKey>>(new Set())
   const slotStatusMapRef = useRef<Partial<Record<ChannelSlotKey, ChannelSessionStatus>>>({})
   const isActiveRef = useRef(isActive)
   const wasActiveRef = useRef(isActive)
@@ -1203,6 +1223,7 @@ export function ChannelBrowserTab({
       const st = slotStatusMapRef.current[slotKey]
       if (
         syncingSetRef.current.has(slotKey) ||
+        resumeInFlightBySlotRef.current.has(slotKey) ||
         isChannelLockedStatus(st) ||
         !shouldTriggerAutoSync(st)
       ) {
@@ -1955,14 +1976,17 @@ export function ChannelBrowserTab({
   }
 
   const handleResumeAfterIntervention = async () => {
-    if (modeSwitching) return
     const targetPlatform = activePlatform
     const targetSlotKey = activeSlotKey
     const targetAccountId = activeAccountId
     const targetPartition = activeSlot.partition
     const targetAllowedDomains = activeDescriptor.allowedDomains
+    const targetLabel = activeDescriptor.label
+    if (modeSwitching || resumeInFlightBySlotRef.current.has(targetSlotKey)) return
     const isRiskIntervention =
       isRiskHoldBannerStatus(activeStatus) && !isAuthExpiredChannelStatus(activeStatus)
+    const isAuthExpiryIntervention =
+      isAuthExpiredChannelStatus(activeStatus) && !isRiskIntervention
     if (isRiskIntervention && !riskUnlockConfirmedBySlot[targetSlotKey]) {
       setSlotActionError(
         targetSlotKey,
@@ -1970,6 +1994,8 @@ export function ChannelBrowserTab({
       )
       return
     }
+    resumeInFlightBySlotRef.current.add(targetSlotKey)
+    syncingSetRef.current.add(targetSlotKey)
     setModeSwitching(true)
     setSlotActionError(targetSlotKey, null)
     try {
@@ -1992,6 +2018,61 @@ export function ChannelBrowserTab({
         })
         applyIncomingSlotStatuses([[targetSlotKey, cleared.status]], { notify: true })
         setRiskUnlockConfirmedBySlot((prev) => ({ ...prev, [targetSlotKey]: false }))
+        await refreshChannels().catch(() => undefined)
+        return
+      }
+      // Item #558 e6457: For auth-expiry recovery (BOSS_SESSION_INVALID / ZHILIAN_SESSION_INVALID /
+      // SESSION_EXPIRED), perform ONE single authoritative verification via `syncChannelSnapshot`
+      // using ONLY a freshly-read snapshot from this slot's partition — NEVER fall back to stale cache,
+      // NEVER unconditionally fire a second `switchChannelMode('resume_after_intervention')`, and ALWAYS
+      // inspect the returned business state instead of assuming HTTP 200 means recovered!
+      if (isAuthExpiryIntervention) {
+        if (!snapshot) {
+          setSlotActionError(
+            targetSlotKey,
+            `未能读取当前${targetLabel}页面登录状态，请先确认已在下方官方页面扫码登录当前绑定账号，再点击核验。`
+          )
+          return
+        }
+        const nextStatus =
+          targetAccountId !== DEFAULT_ACCOUNT_SLOT_ID
+            ? await apiClient.syncChannelSnapshot(targetPlatform, snapshot, targetAccountId)
+            : await apiClient.syncChannelSnapshot(targetPlatform, snapshot)
+        applyIncomingSlotStatuses([[targetSlotKey, nextStatus]], { notify: true })
+        await refreshChannels().catch(() => undefined)
+        if (nextStatus.state === 'intervention_required') {
+          const code = nextStatus.interventionCode || ''
+          const hrMsg =
+            code === 'RECOVERY_PROBE_UNSUPPORTED'
+              ? `${targetLabel}当前运行组件尚不支持在线重新核验登录状态，已保留暂停保护；请勿重复点击，请联系管理员升级组件。`
+              : isRiskHoldBannerStatus(nextStatus)
+                ? sanitizeHrInterventionReason(
+                    targetLabel,
+                    activeSlotDisplayName,
+                    nextStatus.interventionReason,
+                    false
+                  )
+                : sanitizeHrInterventionReason(
+                    targetLabel,
+                    activeSlotDisplayName,
+                    nextStatus.interventionReason,
+                    true
+                  )
+          setSlotActionError(targetSlotKey, hrMsg)
+        } else if (nextStatus.state === 'logged_out') {
+          setSlotActionError(
+            targetSlotKey,
+            sanitizeHrInterventionReason(
+              targetLabel,
+              activeSlotDisplayName,
+              nextStatus.workspaceWarning?.message,
+              true
+            )
+          )
+        } else {
+          setAutoSyncHints((prev) => ({ ...prev, [targetSlotKey]: null }))
+          setSlotActionError(targetSlotKey, null)
+        }
         return
       }
       const isStopPause =
@@ -2006,10 +2087,23 @@ export function ChannelBrowserTab({
           ...(targetAccountId !== DEFAULT_ACCOUNT_SLOT_ID ? { accountId: targetAccountId } : {})
         })
       } else if (snapshot) {
-        if (targetAccountId !== DEFAULT_ACCOUNT_SLOT_ID) {
-          await apiClient.syncChannelSnapshot(targetPlatform, snapshot, targetAccountId)
-        } else {
-          await apiClient.syncChannelSnapshot(targetPlatform, snapshot)
+        const syncedStatus =
+          targetAccountId !== DEFAULT_ACCOUNT_SLOT_ID
+            ? await apiClient.syncChannelSnapshot(targetPlatform, snapshot, targetAccountId)
+            : await apiClient.syncChannelSnapshot(targetPlatform, snapshot)
+        applyIncomingSlotStatuses([[targetSlotKey, syncedStatus]], { notify: true })
+        if (syncedStatus.state === 'intervention_required' || syncedStatus.state === 'logged_out') {
+          setSlotActionError(
+            targetSlotKey,
+            sanitizeHrInterventionReason(
+              targetLabel,
+              activeSlotDisplayName,
+              syncedStatus.interventionReason || syncedStatus.workspaceWarning?.message,
+              isAuthExpiredChannelStatus(syncedStatus)
+            )
+          )
+          await refreshChannels().catch(() => undefined)
+          return
         }
       }
       const nextStatus =
@@ -2022,12 +2116,20 @@ export function ChannelBrowserTab({
             )
           : await apiClient.switchChannelMode(targetPlatform, 'resume_after_intervention')
       applyIncomingSlotStatuses([[targetSlotKey, nextStatus]], { notify: true })
+      await refreshChannels().catch(() => undefined)
     } catch (err) {
       setSlotActionError(
         targetSlotKey,
-        (err as Error).message || '恢复 AI 托管失败，请确认已完成安全验证或重登'
+        sanitizeHrInterventionReason(
+          targetLabel,
+          activeSlotDisplayName,
+          (err as Error).message,
+          isAuthExpiryIntervention
+        )
       )
     } finally {
+      resumeInFlightBySlotRef.current.delete(targetSlotKey)
+      syncingSetRef.current.delete(targetSlotKey)
       setModeSwitching(false)
     }
   }
@@ -2314,7 +2416,11 @@ export function ChannelBrowserTab({
                 const st = slotStatusMap[slot.slotKey] ?? slot.status
                 const displayName = resolveSlotDisplayName(slot, st)
                 const locked = isSlotLocked(st)
-                const isRiskPaused = st.state === 'intervention_required'
+                const isAuthExpiredSlot =
+                  st.state === 'intervention_required' &&
+                  isAuthExpiredChannelStatus(st) &&
+                  !isRiskHoldBannerStatus(st)
+                const isRiskPaused = st.state === 'intervention_required' && !isAuthExpiredSlot
                 const isVerifiedOnline =
                   st.state === 'human_gui' &&
                   (Boolean(st.accountName?.trim()) ||
@@ -2378,7 +2484,7 @@ export function ChannelBrowserTab({
                   )
                 }
 
-                const pillBorderStyle = isRiskPaused
+                const pillBorderStyle = isRiskPaused || isAuthExpiredSlot
                   ? {
                       borderStyle: 'solid' as const,
                       borderColor: 'var(--status-warning-border)',
@@ -2471,6 +2577,11 @@ export function ChannelBrowserTab({
                       {isRiskPaused && (
                         <span className="text-[9.5px] font-semibold text-status-warning">
                           ⚠ 风控暂停
+                        </span>
+                      )}
+                      {isAuthExpiredSlot && (
+                        <span className="text-[9.5px] font-semibold text-status-warning">
+                          ⚠ 登录失效
                         </span>
                       )}
                     </button>
@@ -2936,6 +3047,8 @@ export function ChannelBrowserTab({
       {activeStatus?.state === 'intervention_required' && (() => {
         const isRiskIntervention =
           isRiskHoldBannerStatus(activeStatus) && !isAuthExpiredChannelStatus(activeStatus)
+        const isAuthExpiryIntervention =
+          isAuthExpiredChannelStatus(activeStatus) && !isRiskIntervention
         const upstreamChips = formatUpstreamDiagnosticChips(activeStatus.interventionDetails)
         const riskConfirmed = Boolean(riskUnlockConfirmedBySlot[activeSlotKey])
         return (
@@ -2944,17 +3057,25 @@ export function ChannelBrowserTab({
               <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0" />
               <div className="min-w-0">
                 <div className="font-semibold">
-                  {hasMultipleSlotsOnActivePlatform
-                    ? `仅暂停 ${activeSlotDisplayName}${
-                        activePlatformSlots.find((s) => s.accountId === activeAccountId)?.bot?.handle
-                          ? ` (@${activePlatformSlots.find((s) => s.accountId === activeAccountId)?.bot?.handle})`
-                          : ''
-                      } 工具调用 · 请人工完成验证或重登（同平台兄弟专属 Bot 保持独立并行运行、不受连坐）`
-                    : `AI 协议工具已自动暂停并解锁${activeDescriptor.label}页 · 请人工完成验证或重登`}
+                  {isAuthExpiryIntervention
+                    ? hasMultipleSlotsOnActivePlatform
+                      ? `登录状态已失效（${activeSlotDisplayName}）· 请确认下方官方页面已登录本账号`
+                      : `登录状态已失效 · 请确认下方${activeDescriptor.label}官方页面已登录当前账号`
+                    : hasMultipleSlotsOnActivePlatform
+                      ? `仅暂停 ${activeSlotDisplayName}${
+                          activePlatformSlots.find((s) => s.accountId === activeAccountId)?.bot?.handle
+                            ? ` (@${activePlatformSlots.find((s) => s.accountId === activeAccountId)?.bot?.handle})`
+                            : ''
+                        } 工具调用 · 请人工完成验证或重登（同平台兄弟专属 Bot 保持独立并行运行、不受连坐）`
+                      : `AI 协议工具已自动暂停并解锁${activeDescriptor.label}页 · 请人工完成验证或重登`}
                 </div>
                 <div className="mt-0.5 opacity-95">
-                  {activeStatus.interventionReason ||
-                    `检测到${activeDescriptor.label}（${activeSlotDisplayName}）风控拦截或登录态失效，请在下方常驻页面处理完成后点击继续。`}
+                  {sanitizeHrInterventionReason(
+                    activeDescriptor.label,
+                    activeSlotDisplayName,
+                    activeStatus.interventionReason,
+                    isAuthExpiryIntervention
+                  )}
                 </div>
                 {upstreamChips.length > 0 && (
                   <div
@@ -3060,7 +3181,13 @@ export function ChannelBrowserTab({
               >
                 <Sparkles className="h-3 w-3" />
                 <span>
-                  {isRiskIntervention ? '已独立核验并等待冷却，确认解除暂停' : '处理完成，继续 AI'}
+                  {isRiskIntervention
+                    ? '已独立核验并等待冷却，确认解除暂停'
+                    : isAuthExpiryIntervention
+                      ? modeSwitching
+                        ? '正在核验登录态…'
+                        : '已登录，重新核验'
+                      : '处理完成，继续 AI'}
                 </span>
               </button>
             </div>

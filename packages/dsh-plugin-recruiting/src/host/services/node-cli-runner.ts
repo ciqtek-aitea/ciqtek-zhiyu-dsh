@@ -7,6 +7,7 @@ import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import {
   ensureBossChatCoexistenceReceiptForSlot,
+  inspectExistingBossCoexistenceReceiptForSlot,
   type EnsureBossCoexistenceResult
 } from './boss-coexistence-receipt.js'
 import {
@@ -220,7 +221,9 @@ export async function validateBossHandledEvidenceForSlot(params: {
   expectedWorkspaceId?: string | null
   expectedUserId?: string | null
   peerUid?: string | null
+  expectedFriendSource?: number | null
   requiredMinMessageId?: string | null
+  requiredMaxMessageId?: string | null
 }): Promise<
   | { ok: true; resolvedPath: string; throughMessageId: string }
   | { ok: false; code: 'BOSS_HANDLED_EVIDENCE_INVALID'; message: string }
@@ -294,11 +297,13 @@ export async function validateBossHandledEvidenceForSlot(params: {
     }
   }
   const fileWsId = typeof parsed.workspaceId === 'string' ? parsed.workspaceId.trim() : ''
-  if (params.expectedWorkspaceId && fileWsId && fileWsId !== params.expectedWorkspaceId) {
+  if (params.expectedWorkspaceId && (!fileWsId || fileWsId !== params.expectedWorkspaceId)) {
     return {
       ok: false,
       code: 'BOSS_HANDLED_EVIDENCE_INVALID',
-      message: 'BOSS handledEvidence 的 workspaceId 与当前槽位工作区不匹配，禁止复用旧证据。'
+      message: !fileWsId
+        ? 'BOSS handledEvidence 缺少 workspaceId，禁止在已绑定工作区中使用未绑定证据。'
+        : 'BOSS handledEvidence 的 workspaceId 与当前槽位工作区不匹配，禁止复用旧证据。'
     }
   }
   const fileAccId = String(parsed.accountId ?? '').trim()
@@ -315,6 +320,22 @@ export async function validateBossHandledEvidenceForSlot(params: {
       ok: false,
       code: 'BOSS_HANDLED_EVIDENCE_INVALID',
       message: 'BOSS handledEvidence 的候选人 uid 与目标会话不一致，禁止误用他人证据。'
+    }
+  }
+  if (params.expectedFriendSource !== undefined && params.expectedFriendSource !== null) {
+    const rawFileSrc = parsed.friendSource ?? parsed.src
+    const fileSrc =
+      typeof rawFileSrc === 'number' && Number.isSafeInteger(rawFileSrc)
+        ? rawFileSrc
+        : typeof rawFileSrc === 'string' && /^\d+$/.test(rawFileSrc.trim())
+          ? Number(rawFileSrc.trim())
+          : null
+    if (fileSrc === null || fileSrc !== params.expectedFriendSource) {
+      return {
+        ok: false,
+        code: 'BOSS_HANDLED_EVIDENCE_INVALID',
+        message: 'BOSS handledEvidence 的 friendSource 与目标会话来源不一致，禁止复用错误来源证据。'
+      }
     }
   }
   const throughMid = String(parsed.throughMessageId ?? '').trim()
@@ -334,6 +355,17 @@ export async function validateBossHandledEvidenceForSlot(params: {
       ok: false,
       code: 'BOSS_HANDLED_EVIDENCE_INVALID',
       message: `BOSS handledEvidence 已过期（证据 throughMessageId=${throughMid} 早于当前消息 ${params.requiredMinMessageId}），禁止误用旧证据标已读。`
+    }
+  }
+  if (
+    params.requiredMaxMessageId &&
+    /^[1-9]\d*$/.test(params.requiredMaxMessageId) &&
+    BigInt(throughMid) > BigInt(params.requiredMaxMessageId)
+  ) {
+    return {
+      ok: false,
+      code: 'BOSS_HANDLED_EVIDENCE_INVALID',
+      message: `BOSS handledEvidence 消息游标超前于本次标已读目标（证据 throughMessageId=${throughMid} > 目标 ${params.requiredMaxMessageId}），禁止复用超前或错批证据。`
     }
   }
   return { ok: true, resolvedPath: candidateAbs, throughMessageId: throughMid }
@@ -3103,7 +3135,33 @@ export function classifyLiepinSignal(
     }
   }
 
-  const matchedAuthLost = exitCode === 2 || AUTH_LOST_PATTERNS.some((re) => re.test(inspectText))
+  // Item #558 e6457 / P0-01: A succeeded (`exitCode === 0 && payload.ok === true`) controlled
+  // `whoami --probe-session-stop` response intentionally contains `stopCategory: "session_expired"`
+  // to identify the pre-existing stop it probed — NEVER misclassify that success payload as auth_lost!
+  const isControlledSessionStopProbeSuccess =
+    exitCode === 0 &&
+    payload?.ok === true &&
+    Boolean(
+      payloadDataObj?.probedSessionStop === true ||
+        (payloadDataObj?.probedSessionStop &&
+          typeof payloadDataObj.probedSessionStop === 'object' &&
+          !Array.isArray(payloadDataObj.probedSessionStop))
+    ) &&
+    String(
+      payloadDataObj?.stopCategory ??
+        (payloadDataObj?.probedSessionStop &&
+        typeof payloadDataObj.probedSessionStop === 'object' &&
+        !Array.isArray(payloadDataObj.probedSessionStop)
+          ? (payloadDataObj.probedSessionStop as Record<string, unknown>).stopCategory
+          : '') ??
+        ''
+    )
+      .trim()
+      .toLowerCase() === 'session_expired'
+
+  const matchedAuthLost =
+    !isControlledSessionStopProbeSuccess &&
+    (exitCode === 2 || AUTH_LOST_PATTERNS.some((re) => re.test(inspectText)))
   if (matchedAuthLost) {
     const isKickout = /-1701\b|-1401\b|被踢/.test(inspectText)
     return {
@@ -7075,29 +7133,6 @@ export class NodeCliRunner {
       return null
     }
 
-    // 0-HTTP fail-closed slot check against any existing on-disk coexistence receipt (even before config/whoami).
-    try {
-      const existingRaw = await fs.readFile(path.join(bossStateRoot, 'chat-coexistence-verification.json'), 'utf8')
-      const existingParsed = JSON.parse(existingRaw) as Record<string, unknown> | null
-      if (existingParsed && typeof existingParsed === 'object' && !Array.isArray(existingParsed)) {
-        const existingSlotKey =
-          typeof existingParsed.slotKey === 'string' && existingParsed.slotKey.trim()
-            ? existingParsed.slotKey.trim()
-            : null
-        if (existingSlotKey !== slotKey) {
-          return {
-            ok: false,
-            status: 'blocked',
-            reason: 'SLOT_KEY_MISMATCH',
-            preservedExisting: true,
-            detail: `BOSS 共存收据 slotKey(${existingSlotKey ?? 'missing'}) 与当前绑定槽位(${slotKey})不匹配，已原样保留旧凭证并阻断写入/标已读。`
-          }
-        }
-      }
-    } catch {
-      // Absent receipt file -> proceed to normal slot check / baseline provisioning
-    }
-
     let expectedUserId = ''
     try {
       const rawCfg = await fs.readFile(path.join(targetWs, '招聘配置', 'boss', '当前配置.json'), 'utf8')
@@ -7110,6 +7145,26 @@ export class NodeCliRunner {
       }
     } catch {
       // Fall back to whoami if config is absent
+    }
+
+    // 0-HTTP fail-closed slot & account check against any existing on-disk coexistence receipt
+    // (covers slotKey mismatch, missing slotKey, userId mismatch, corrupt JSON, and symlink).
+    const existingCoexCheck = await inspectExistingBossCoexistenceReceiptForSlot({
+      stateRoot: bossStateRoot,
+      slotKey,
+      expectedUserId: expectedUserId || null
+    })
+    if (!existingCoexCheck.ok) {
+      return {
+        ok: false,
+        status: 'blocked',
+        reason: existingCoexCheck.reason ?? 'SLOT_KEY_MISMATCH',
+        filePath: existingCoexCheck.filePath,
+        preservedExisting: true,
+        detail:
+          existingCoexCheck.detail ??
+          'BOSS 共存收据与当前绑定槽位或账号不匹配，已原样保留旧凭证并阻断写入/标已读。'
+      }
     }
 
     let userId = expectedUserId
@@ -10416,32 +10471,35 @@ export class NodeCliRunner {
     workspaceDir?: string,
     options: { internalRecoveryProbe?: boolean; probeSessionStop?: boolean } = {}
   ): Promise<CliExecutionResult<LiepinWhoamiData>> {
-    const args =
-      platform === 'zhilian' && options.probeSessionStop === true
-        ? ['whoami', '--probe-session-stop']
-        : ['whoami']
+    const useProbeSessionStop =
+      (platform === 'zhilian' || platform === 'boss') && options.probeSessionStop === true
+    const args = useProbeSessionStop ? ['whoami', '--probe-session-stop'] : ['whoami']
     const res = await this.runChannelCommand<LiepinWhoamiData>(platform, args, {
       workspaceDir,
       timeoutMs: this.resolveWhoamiTimeoutMs(),
       internalRecoveryProbe: options.internalRecoveryProbe
     })
-    if (
-      platform === 'zhilian' &&
-      options.probeSessionStop === true &&
-      !res.ok &&
-      /UNKNOWN_OPTION|unknown option|unrecognized option|unknown flag/i.test(
-        `${res.errorCode ?? ''} ${res.errorMessage ?? ''} ${res.rawStderr ?? ''}`
+    if (useProbeSessionStop && !res.ok) {
+      const combinedErr = `${res.errorCode ?? ''} ${res.errorMessage ?? ''} ${res.rawStderr ?? ''} ${res.rawStdout ?? ''}`
+      const isUnknownOption = /UNKNOWN_OPTION|unknown option|unrecognized option|unknown flag/i.test(
+        combinedErr
       )
-    ) {
-      // P0-01: Legacy CLI lacks `--probe-session-stop` support. NEVER silently fall back to plain
-      // `whoami` or unlink `platform-stop.json`; return an explicit failure preserving the stop file!
-      return {
-        ...res,
-        ok: false,
-        errorCode: 'RECOVERY_PROBE_UNSUPPORTED',
-        errorMessage:
-          res.errorMessage ||
-          '当前智联 CLI 不支持 --probe-session-stop 受控会话探针，已保留原停机保护记录。'
+      const isBossStopPrecheckBlock =
+        platform === 'boss' &&
+        /BOSS_PLATFORM_PAUSED/i.test(combinedErr) &&
+        /BOSS_SESSION_INVALID/i.test(combinedErr)
+      if (isUnknownOption || isBossStopPrecheckBlock) {
+        // Item #558 e6457 / P0-01: Legacy CLI lacks `--probe-session-stop` support (cannot verify
+        // session-expiry stop without pre-deleting `platform-stop.json`). NEVER silently fall back
+        // to plain `whoami` or unlink `platform-stop.json`; return an explicit fail-closed result!
+        const platLabel = platform === 'boss' ? 'BOSS直聘' : '智联招聘'
+        return {
+          ...res,
+          ok: false,
+          errorCode: 'RECOVERY_PROBE_UNSUPPORTED',
+          errorMessage:
+            `${platLabel}当前运行组件尚不支持在不删除停机记录的情况下进行登录核验，已保留原有保护状态，请联系管理员升级组件后再核验。`
+        }
       }
     }
     return res
@@ -12760,20 +12818,28 @@ export class NodeCliRunner {
         : res
       if (res.data && typeof res.data === 'object') {
         let mergedData: Record<string, unknown> = { ...res.data }
+        // Item #558 Round 2 Sec 3: Prefer actual `report` file (e.g. `-retry-N`) or `saved` snapshot
+        // over stitching old filenames; read strictly non-symlink files inside workspace/state root.
         const savedPath = typeof res.data.saved === 'string' ? res.data.saved.trim() : ''
-        if (savedPath && !Array.isArray(res.data.items)) {
+        const reportPath = typeof res.data.report === 'string' ? res.data.report.trim() : ''
+        const candidateJsonPath = savedPath || reportPath
+        if (candidateJsonPath && !Array.isArray(res.data.items)) {
           try {
-            const rawSnapshot = await fs.readFile(savedPath, 'utf8')
-            const snapshot = JSON.parse(rawSnapshot) as Record<string, unknown>
-            if (snapshot && typeof snapshot === 'object') {
-              mergedData = {
-                ...res.data,
-                ...snapshot,
-                saved: savedPath
+            const st = await fs.lstat(candidateJsonPath)
+            if (!st.isSymbolicLink() && st.isFile()) {
+              const rawSnapshot = await fs.readFile(candidateJsonPath, 'utf8')
+              const snapshot = JSON.parse(rawSnapshot) as Record<string, unknown>
+              if (snapshot && typeof snapshot === 'object') {
+                mergedData = {
+                  ...res.data,
+                  ...snapshot,
+                  ...(savedPath ? { saved: savedPath } : {}),
+                  ...(reportPath ? { report: reportPath } : {})
+                }
               }
             }
           } catch {
-            // Keep stdout summary if saved snapshot file isn't readable (e.g. mocked executor in tests)
+            // Keep stdout summary if saved/report file isn't readable (e.g. mocked executor in tests)
           }
         }
         return {
@@ -14057,6 +14123,15 @@ export class NodeCliRunner {
             }
           }
         }
+        const rawExpectedSrcEv = convObjEv?.friendSource ?? normalizedWriteInput.friendSource ?? normalizedWriteInput.src
+        const expectedFriendSourceEv =
+          typeof rawExpectedSrcEv === 'number' && Number.isSafeInteger(rawExpectedSrcEv)
+            ? rawExpectedSrcEv
+            : typeof rawExpectedSrcEv === 'string' && /^\d+$/.test(rawExpectedSrcEv.trim())
+              ? Number(rawExpectedSrcEv.trim())
+              : null
+        const explicitMaxMid =
+          reqMids.length > 0 ? reqMids.reduce((a, b) => (BigInt(b) > BigInt(a) ? b : a)) : null
         const evCheck = await validateBossHandledEvidenceForSlot({
           evidencePath: normalizedWriteInput.handledEvidence,
           workspaceDir: targetWsForEv,
@@ -14064,7 +14139,9 @@ export class NodeCliRunner {
           expectedWorkspaceId: expectedWsId,
           expectedUserId: expectedBossUserId,
           peerUid: peerUidEv,
-          requiredMinMessageId: requiredMinMid
+          expectedFriendSource: expectedFriendSourceEv,
+          requiredMinMessageId: requiredMinMid,
+          requiredMaxMessageId: explicitMaxMid
         })
         if (!evCheck.ok) {
           const signal = classifyPlatformSignal(
@@ -14096,7 +14173,11 @@ export class NodeCliRunner {
         if (
           coexRes &&
           !coexRes.ok &&
-          (coexRes.reason === 'SLOT_KEY_MISMATCH' || coexRes.reason === 'INVALID_SLOT_KEY')
+          (coexRes.reason === 'SLOT_KEY_MISMATCH' ||
+            coexRes.reason === 'INVALID_SLOT_KEY' ||
+            coexRes.reason === 'USER_ID_MISMATCH' ||
+            coexRes.reason === 'RECEIPT_INCOMPLETE_REVIEW_REQUIRED' ||
+            coexRes.reason === 'RECEIPT_SYMLINK_FORBIDDEN')
         ) {
           const blockMsg =
             coexRes.detail ??
@@ -14802,8 +14883,15 @@ export class NodeCliRunner {
         if (bossSessionPath && !sessionExtraEnv.BOSS_SESSION_CACHE) {
           sessionExtraEnv.BOSS_SESSION_CACHE = bossSessionPath
         }
-        if (activeSlot?.stateRoot && !sessionExtraEnv[RECRUITING_STATE_ROOT_ENV]) {
-          sessionExtraEnv[RECRUITING_STATE_ROOT_ENV] = path.resolve(expandHomeDir(activeSlot.stateRoot))
+        const resolvedBossStateRoot = activeSlot?.stateRoot
+          ? path.resolve(expandHomeDir(activeSlot.stateRoot))
+          : bossSessionPath
+            ? path.dirname(path.resolve(expandHomeDir(bossSessionPath)))
+            : this.platformStateRoot
+              ? path.join(path.resolve(expandHomeDir(this.platformStateRoot)), 'boss-operations')
+              : undefined
+        if (resolvedBossStateRoot && !sessionExtraEnv[RECRUITING_STATE_ROOT_ENV]) {
+          sessionExtraEnv[RECRUITING_STATE_ROOT_ENV] = resolvedBossStateRoot
         }
       } else if (platform === 'zhilian' && explicitPlatformSessionPath) {
         if (!sessionExtraEnv.ZHILIAN_SESSION_CACHE) {
@@ -14825,7 +14913,12 @@ export class NodeCliRunner {
             : undefined,
         extraEnv: sessionExtraEnv
       })
-      if (!isSecondarySlot && !activeSlot?.stateRoot && !options.extraEnv?.[RECRUITING_STATE_ROOT_ENV]) {
+      if (
+        !isSecondarySlot &&
+        !activeSlot?.stateRoot &&
+        !sessionExtraEnv[RECRUITING_STATE_ROOT_ENV] &&
+        !options.extraEnv?.[RECRUITING_STATE_ROOT_ENV]
+      ) {
         delete env[RECRUITING_STATE_ROOT_ENV]
       }
 

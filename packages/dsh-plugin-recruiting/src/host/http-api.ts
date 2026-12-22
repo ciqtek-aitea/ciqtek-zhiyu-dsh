@@ -1527,7 +1527,7 @@ export function createRecruitingHttpRouter(
               accountId,
               status.lastSyncedAt
             )
-            if (recoveryIncidentId) {
+            if (recoveryIncidentId && !coordinator.hasOnPlatformRecoveredListener()) {
               deps.blockerWatcher?.markPlatformRecovered(platform, status.slotId ?? accountId, {
                 scope: 'session_stop',
                 incidentId: recoveryIncidentId
@@ -1557,7 +1557,11 @@ export function createRecruitingHttpRouter(
                 : parsed.mode === 'release_human_takeover'
                   ? await coordinator.releaseHumanTakeover(platform, accountId)
                   : await coordinator.switchMode(platform, parsed.mode, accountId)
-          if (parsed.mode === 'resume_after_intervention' || parsed.mode === 'ai_running') {
+          if (
+            (parsed.mode === 'resume_after_intervention' || parsed.mode === 'ai_running') &&
+            status.state === 'ai_running' &&
+            !status.interventionKind
+          ) {
             deps.blockerWatcher?.markPlatformRecovered(platform, status.slotId ?? accountId, {
               scope: 'stop_only'
             })
@@ -1655,6 +1659,40 @@ export function createRecruitingHttpRouter(
             accountId,
             slotKey
           })
+          return jsonOk({ ok: true, data: result })
+        }
+
+        // 4c-3. POST /api/recruiting/channels/boss/reverify-coexistence (audited archive + slot-bound re-verification)
+        if (method === 'POST' && cleanPath === '/api/recruiting/channels/boss/reverify-coexistence') {
+          const disabledRes = rejectIfPlatformDisabled('boss')
+          if (disabledRes) return disabledRes
+          const rawBody =
+            req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+              ? (req.body as Record<string, unknown>)
+              : {}
+          const bodyAccountId = typeof rawBody.accountId === 'string' ? rawBody.accountId.trim() : ''
+          const queryAccountId = query.accountId?.trim() || ''
+          if (bodyAccountId && queryAccountId && bodyAccountId !== queryAccountId) {
+            return jsonError(
+              400,
+              'SLOT_KEY_ACCOUNT_MISMATCH',
+              `请求体 accountId (${bodyAccountId}) 与查询参数 accountId (${queryAccountId}) 不一致。`
+            )
+          }
+          const targetAccountId = bodyAccountId || queryAccountId || undefined
+          const reason = typeof rawBody.reason === 'string' && rawBody.reason.trim() ? rawBody.reason.trim() : undefined
+          const result = await coordinator.reverifyBossSlotCoexistence(targetAccountId, {
+            reason,
+            actor: 'http-api-reverify'
+          })
+          if (!result.ok) {
+            return jsonError(
+              409,
+              result.reason ?? 'BOSS_COEXISTENCE_REVERIFY_BLOCKED',
+              result.detail ?? 'BOSS 槽位共存复验被安全前置门禁阻断，旧收据已原样保留。',
+              result
+            )
+          }
           return jsonOk({ ok: true, data: result })
         }
 

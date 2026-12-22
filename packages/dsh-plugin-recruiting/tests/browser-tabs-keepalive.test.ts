@@ -1939,4 +1939,211 @@ describe('EmbeddedRecruitingSuiteOverlay & 6-tab keep-alive / URL memory / Home 
     ).not.toBeNull()
     expect(mountContainer!.querySelector('[data-testid="zhilian-clear-stop-btn"]')).toBeNull()
   })
+
+  it('Item #558 e6457: real ChannelBrowserTab BOSS button click enforces single-click single-whoami, missing-snapshot fail-closed, double-click dedup, refreshChannels consistency & stale SSE immunity', async () => {
+    const fsMod = await import('node:fs/promises')
+    const osMod = await import('node:os')
+    const pathMod = await import('node:path')
+    const cryptoMod = await import('node:crypto')
+    const { createRecruitingHostPlugin } = await import('../src/host/index.js')
+
+    const tmpRoot = await fsMod.mkdtemp(pathMod.join(osMod.tmpdir(), 'e6457-dom-'))
+    const stateRoot = pathMod.join(tmpRoot, 'state')
+    const bossDir = pathMod.join(stateRoot, 'boss-operations')
+    const sessionPath = pathMod.join(bossDir, 'session.json')
+    const stopPath = pathMod.join(bossDir, 'platform-stop.json')
+    const observedAt = '2026-12-22T01:00:00.000Z'
+
+    await fsMod.mkdir(pathMod.join(tmpRoot, '招聘配置', 'boss'), { recursive: true })
+    await fsMod.mkdir(bossDir, { recursive: true })
+    await fsMod.writeFile(
+      pathMod.join(tmpRoot, '招聘配置', 'boss', '当前配置.json'),
+      JSON.stringify({ workspaceId: 'ws-e6457', account: { expectedUserId: '777771' }, runtime: { sessionCache: sessionPath } })
+    )
+    await fsMod.writeFile(
+      sessionPath,
+      JSON.stringify({ source: 'dsh-browser-oneway-sync', updatedAt: '2026-12-21T23:00:00.000Z', cookie: 'wt2=old; zp_stoken=old', userAgent: 'Mozilla/5.0' }),
+      { mode: 0o600 }
+    )
+    const stopRaw = `${JSON.stringify({ signal: 'BOSS_SESSION_INVALID', source: 'api', observedAt, reviewAfter: null, automaticResume: false, recoveryAction: 'relogin-qr-required' })}\n`
+    await fsMod.writeFile(stopPath, stopRaw, { mode: 0o600 })
+    const stopHash = cryptoMod.createHash('sha256').update(stopRaw).digest('hex')
+
+    let whoamiCount = 0
+    let switchModeCount = 0
+    let releaseProbe: (() => void) | null = null
+    const host = createRecruitingHostPlugin({
+      hrWorkspace: tmpRoot,
+      platformStateRoot: stateRoot,
+      platformSessionPaths: { boss: sessionPath },
+      recruitingSkillsPath: pathMod.join(tmpRoot, 'skills'),
+      secretStoreOptions: { mode: 'memory' },
+      skipMobileBridge: true,
+      handoverCooldownRangeMs: [0, 0],
+      isPidAlive: () => false,
+      commissionOptions: { homeDir: tmpRoot },
+      cliExecutor: async ({ args, env }) => {
+        if (args[1] === 'whoami') {
+          whoamiCount += 1
+          await new Promise<void>((resolve) => {
+            releaseProbe = resolve
+          })
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              ok: true,
+              data: {
+                identity: { userId: '777771', userName: '朱鹏测试' },
+                accountName: '朱鹏测试',
+                probedSessionStop: true,
+                platformStopPreserved: true,
+                stopCategory: 'session_expired',
+                observedStopHash: stopHash,
+                stopFileFingerprint: stopHash,
+                observedRecordedAt: observedAt,
+                slotKey: 'boss:default',
+                stateRoot: env.RECRUITING_STATE_ROOT
+              }
+            }),
+            stderr: ''
+          }
+        }
+        return { exitCode: 0, stdout: JSON.stringify({ ok: true, data: {} }), stderr: '' }
+      }
+    })
+
+    try {
+      await host.coordinator.hydrateFromExistingSession('boss')
+      const staleHydratedStatus = { ...host.coordinator.getStatus('boss') }
+
+      const wiredApiClient: RecruitingApiClient = {
+        getChannels: async () => {
+          const r = await host.httpRouter.handleRequest({ method: 'GET', path: '/api/recruiting/channels' })
+          return (r.body as { data: ReturnType<RecruitingApiClient['getChannels']> extends Promise<infer T> ? T : never }).data
+        },
+        listChannelAccounts: async () => {
+          const r = await host.httpRouter.handleRequest({ method: 'GET', path: '/api/recruiting/channels/accounts' })
+          return (r.body as { data: NonNullable<RecruitingApiClient['listChannelAccounts']> extends (...a: never[]) => Promise<infer T> ? T : never }).data
+        },
+        syncChannelSnapshot: async (platform, snapshot, accountId, opts) => {
+          const r = await host.httpRouter.handleRequest({
+            method: 'POST',
+            path: `/api/recruiting/channels/${platform}/sync-snapshot`,
+            query: opts?.mode ? { mode: opts.mode } : undefined,
+            body: { ...snapshot, ...(accountId ? { accountId } : {}) }
+          })
+          if (r.status >= 400) {
+            throw new Error((r.body as { error?: { message?: string } })?.error?.message || `HTTP ${r.status}`)
+          }
+          return (r.body as { data: ChannelSessionStatus }).data
+        },
+        switchChannelMode: async (platform, mode, reason, accountId) => {
+          switchModeCount += 1
+          const r = await host.httpRouter.handleRequest({
+            method: 'POST',
+            path: `/api/recruiting/channels/${platform}/mode`,
+            body: { mode, reason, ...(accountId ? { accountId } : {}) }
+          })
+          return (r.body as { data: ChannelSessionStatus }).data
+        },
+        getChannelEventsUrl: () => '/api/recruiting/channels/events'
+      } as unknown as RecruitingApiClient
+
+      let provideSnapshot = false
+      const { bridge } = createMockBrowserBridge()
+      bridge.readSessionSnapshot = vi.fn(async () => {
+        if (!provideSnapshot) throw new Error('snapshot unavailable')
+        return {
+          url: 'https://www.zhipin.com/web/chat/index',
+          userAgent: 'Mozilla/5.0 Chrome/134',
+          cookies: [
+            { name: 'wt2', value: 'fresh-wt2', domain: '.zhipin.com', path: '/' },
+            { name: 'zp_stoken', value: 'fresh-stoken', domain: '.zhipin.com', path: '/' }
+          ]
+        }
+      })
+
+      await act(async () => {
+        root = createRoot(mountContainer as unknown as Element)
+        root.render(
+          createElement(ChannelBrowserTab, {
+            apiClient: wiredApiClient,
+            browserBridge: bridge,
+            isActive: true,
+            singlePlatform: 'boss'
+          })
+        )
+        await flushMicrotasks()
+      })
+      const mountDeadline = Date.now() + 1000
+      while (
+        !mountContainer!.querySelector('[data-testid="boss-intervention-resume-btn"]') &&
+        Date.now() < mountDeadline
+      ) {
+        await act(async () => {
+          await new Promise((r) => setTimeout(r, 15))
+          await flushMicrotasks()
+        })
+      }
+
+      const es = FakeEventSource.instances[FakeEventSource.instances.length - 1]!
+      const btn = mountContainer!.querySelector('[data-testid="boss-intervention-resume-btn"]') as FakeElement | null
+      expect(btn).not.toBeNull()
+      expect(btn?.textContent).toContain('已登录，重新核验')
+      expect(mountContainer!.textContent).toContain('⚠ 登录失效')
+      expect(mountContainer!.textContent).not.toContain('⚠ 风控暂停')
+      expect(mountContainer!.textContent).not.toContain('recruit-boss')
+
+      // 1. Click when snapshot unavailable -> 0 whoami, 0 switchChannelMode, stays intervention_required!
+      await act(async () => {
+        btn!.dispatchEvent(new FakeEvent('click', { bubbles: true }))
+        await flushMicrotasks()
+      })
+      expect(whoamiCount).toBe(0)
+      expect(switchModeCount).toBe(0)
+      expect(host.coordinator.getStatus('boss').state).toBe('intervention_required')
+
+      // 2. Enable fresh snapshot and DOUBLE-CLICK synchronously -> ONLY 1 whoami, 0 switchChannelMode!
+      provideSnapshot = true
+      await act(async () => {
+        btn!.dispatchEvent(new FakeEvent('click', { bubbles: true }))
+        btn!.dispatchEvent(new FakeEvent('click', { bubbles: true }))
+        await flushMicrotasks()
+      })
+      const probeDeadline = Date.now() + 1000
+      while (whoamiCount === 0 && Date.now() < probeDeadline) {
+        await new Promise((r) => setTimeout(r, 15))
+      }
+      expect(whoamiCount).toBe(1)
+      expect(switchModeCount).toBe(0)
+
+      releaseProbe?.()
+      const clearDeadline = Date.now() + 1000
+      while (
+        mountContainer!.querySelector('[data-testid="boss-intervention-resume-btn"]') &&
+        Date.now() < clearDeadline
+      ) {
+        await act(async () => {
+          await new Promise((r) => setTimeout(r, 15))
+          await flushMicrotasks()
+        })
+      }
+      expect(whoamiCount).toBe(1)
+      expect(switchModeCount).toBe(0)
+      expect(host.coordinator.getStatus('boss').state).toBe('human_gui')
+      expect(mountContainer!.querySelector('[data-testid="boss-intervention-resume-btn"]')).toBeNull()
+      expect(mountContainer!.textContent).not.toContain('⚠ 登录失效')
+
+      // 3. Delayed stale SSE event (older statusVersion) MUST NOT resurrect the expired banner!
+      await act(async () => {
+        es.emit('status', staleHydratedStatus)
+        await flushMicrotasks()
+      })
+      expect(mountContainer!.querySelector('[data-testid="boss-intervention-resume-btn"]')).toBeNull()
+      expect(mountContainer!.textContent).not.toContain('⚠ 登录失效')
+    } finally {
+      host.dispose()
+      await fsMod.rm(tmpRoot, { recursive: true, force: true }).catch(() => undefined)
+    }
+  })
 })
