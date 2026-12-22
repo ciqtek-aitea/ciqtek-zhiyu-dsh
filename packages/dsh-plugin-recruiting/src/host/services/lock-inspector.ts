@@ -106,6 +106,8 @@ export type UnresolvedIntentArtifactKind =
   | 'boss_journal_intent_json'
   | 'account_session_state'
   | 'sqlite_action_event'
+  | 'sqlite_actions_row'
+  | 'sqlite_actions_unowned'
   | 'unfinished_contact_json'
 
 export interface InspectedUnresolvedIntent {
@@ -142,12 +144,16 @@ export function isReadOnlyUnresolvedEvidence(
   if (intent.readOnlyEvidence === true) return true
   if (
     intent.artifactKind === 'sqlite_action_event' ||
+    intent.artifactKind === 'sqlite_actions_row' ||
+    intent.artifactKind === 'sqlite_actions_unowned' ||
     intent.artifactKind === 'unfinished_contact_json'
   ) {
     return true
   }
   return (
     intent.receiptState === 'sqlite-action-event-unknown' ||
+    intent.receiptState === 'sqlite-actions-unknown' ||
+    intent.receiptState === 'sqlite-actions-unowned' ||
     intent.receiptState === 'unfinished-contact-unresolved'
   )
 }
@@ -1097,7 +1103,11 @@ export async function inspectSlotLocksAndIntents(
     operation: string | null
     uid: string | null
     jobNumber: string | null
+    roleKey: string | null
     recordedAt: string | null
+    completionTimestampsMs?: number[]
+    timestampInvalid?: boolean
+    fileMtimeMs?: number | null
     status: string
     source: string
     fromRequestJson?: boolean
@@ -1413,6 +1423,15 @@ export async function inspectSlotLocksAndIntents(
           continue
         }
         const reqPath = path.join(requestsDir, entry.name)
+        let reqFileMtimeMs: number | null = null
+        try {
+          const reqStat = await fs.lstat(reqPath)
+          if (!reqStat.isSymbolicLink() && reqStat.isFile() && Number.isFinite(reqStat.mtimeMs)) {
+            reqFileMtimeMs = reqStat.mtimeMs
+          }
+        } catch {
+          reqFileMtimeMs = null
+        }
         const intent = await readJsonSafe(reqPath)
         if (!intent) {
           // Item #558 R1 Sec 4: Corrupt or unreadable request JSON MUST fail closed (NEVER silently ignored as healthy!)
@@ -1462,9 +1481,32 @@ export async function inspectSlotLocksAndIntents(
         const operation = sanitizeSafeToken(intent.action ?? intent.operation ?? intent.kind)
         const intentUid = sanitizeSafeToken(intent.uid)
         const intentJobNumber = sanitizeSafeToken(intent.jobNumber ?? intent.jobId)
-        const intentRecordedAt = sanitizeIsoTimestamp(
-          intent.reconciledAt ?? intent.finishedAt ?? intent.updatedAt ?? intent.startedAt ?? intent.at
+        const intentRoleKey = sanitizeSafeToken(intent.roleKey)
+        const parseRawTsField = (rawVal: unknown): { present: boolean; ms: number | null; iso: string | null } => {
+          if (rawVal === undefined || rawVal === null) return { present: false, ms: null, iso: null }
+          if (typeof rawVal === 'string' && !rawVal.trim()) return { present: false, ms: null, iso: null }
+          const iso = sanitizeIsoTimestamp(rawVal)
+          if (!iso) return { present: true, ms: null, iso: null }
+          const ms = Date.parse(iso)
+          return Number.isFinite(ms) ? { present: true, ms, iso } : { present: true, ms: null, iso: null }
+        }
+        const tsReconciled = parseRawTsField(intent.reconciledAt)
+        const tsFinished = parseRawTsField(intent.finishedAt)
+        const tsUpdated = parseRawTsField(intent.updatedAt)
+        const tsStarted = parseRawTsField(intent.startedAt ?? intent.createdAt)
+        const tsAt = parseRawTsField(intent.at)
+        const anyRawTsInvalid = [tsReconciled, tsFinished, tsUpdated, tsStarted, tsAt].some(
+          (t) => t.present && t.ms === null
         )
+        const tsContradiction = Boolean(
+          (tsStarted.ms !== null && tsFinished.ms !== null && tsFinished.ms < tsStarted.ms) ||
+            (tsStarted.ms !== null && tsReconciled.ms !== null && tsReconciled.ms < tsStarted.ms) ||
+            (tsStarted.ms !== null && tsUpdated.ms !== null && tsUpdated.ms < tsStarted.ms)
+        )
+        const completionTimestampsMs = [tsReconciled.ms, tsFinished.ms, tsUpdated.ms, tsAt.ms].filter(
+          (v): v is number => v !== null
+        )
+        const intentRecordedAt = tsReconciled.iso ?? tsFinished.iso ?? tsUpdated.iso ?? tsAt.iso ?? null
         const lowerStatus = (status ?? '').toLowerCase()
         if (
           requestId &&
@@ -1478,11 +1520,15 @@ export async function inspectSlotLocksAndIntents(
         ) {
           settledOriginalRequests.push({
             requestId,
-            numericAccountId: intentAccount && /^\d+$/.test(intentAccount) ? intentAccount : null,
+            numericAccountId: intentAccount,
             operation,
             uid: intentUid,
             jobNumber: intentJobNumber,
+            roleKey: intentRoleKey,
             recordedAt: intentRecordedAt,
+            completionTimestampsMs,
+            timestampInvalid: anyRawTsInvalid || tsContradiction,
+            fileMtimeMs: reqFileMtimeMs,
             status: lowerStatus,
             source: `requests/${entry.name}`,
             fromRequestJson: true
@@ -1646,6 +1692,7 @@ export async function inspectSlotLocksAndIntents(
           operation: op,
           uid: sanitizeSafeToken(audit.uid),
           jobNumber: sanitizeSafeToken(audit.jobNumber ?? audit.jobId),
+          roleKey: sanitizeSafeToken(audit.roleKey),
           recordedAt: sanitizeIsoTimestamp(audit.settledAt ?? audit.archivedAt),
           status: disp,
           source: `resolved/${entry.name}`,
@@ -1673,6 +1720,7 @@ export async function inspectSlotLocksAndIntents(
       operation?: string | null
       uid?: string | null
       jobNumber?: string | null
+      roleKey?: string | null
       recordedAt?: string | null
     },
     terminalRec: {
@@ -1682,28 +1730,53 @@ export async function inspectSlotLocksAndIntents(
       operation?: string | null
       uid?: string | null
       jobNumber?: string | null
+      roleKey?: string | null
       recordedAt?: string | null
+      completionTimestampsMs?: number[]
+      timestampInvalid?: boolean
+      fileMtimeMs?: number | null
+      fromRequestJson?: boolean
     },
-    optionsMatch: { requireTimestampOrder?: boolean } = {}
+    _optionsMatch: { requireTimestampOrder?: boolean } = {}
   ): boolean => {
     if (terminalRec.requestId !== unknownRec.requestId) return false
+    // Strict account ownership: missing terminal accountId NEVER clears a known-account unresolved record!
     const uAcc = unknownRec.accountId ?? null
     const tAcc = terminalRec.numericAccountId ?? terminalRec.accountId ?? null
-    if (uAcc && tAcc && uAcc !== tAcc) return false
-    // Action MUST match when present on either side (a `send-message` confirmed row NEVER resolves a `request-attachment` unknown!)
+    if (uAcc && (!tAcc || uAcc !== tAcc)) return false
+    if (!uAcc && !tAcc) return false
+    // Action MUST be present and match exactly (a `send-message` confirmed row NEVER resolves a `request-attachment` unknown!)
     const uOp = unknownRec.operation?.trim().toLowerCase() ?? null
     const tOp = terminalRec.operation?.trim().toLowerCase() ?? null
-    if (uOp && tOp && uOp !== tOp) return false
-    if (uOp && !tOp) return false
-    // Candidate uid and jobNumber MUST match when present on both sides (wrong person / wrong job NEVER resolves!)
-    if (unknownRec.uid && terminalRec.uid && unknownRec.uid !== terminalRec.uid) return false
-    if (unknownRec.jobNumber && terminalRec.jobNumber && unknownRec.jobNumber !== terminalRec.jobNumber) {
+    if (uOp && (!tOp || uOp !== tOp)) return false
+    // Candidate uid, jobNumber, and roleKey MUST be present and match whenever known on the original unresolved record!
+    if (unknownRec.uid && (!terminalRec.uid || unknownRec.uid !== terminalRec.uid)) return false
+    if (unknownRec.jobNumber && (!terminalRec.jobNumber || unknownRec.jobNumber !== terminalRec.jobNumber)) {
       return false
     }
-    if (optionsMatch.requireTimestampOrder && unknownRec.recordedAt && terminalRec.recordedAt) {
+    if (unknownRec.roleKey && (!terminalRec.roleKey || unknownRec.roleKey !== terminalRec.roleKey)) {
+      return false
+    }
+    // Reject contradictory or unparseable terminal timestamps unconditionally
+    if (terminalRec.timestampInvalid === true) return false
+    // Enforce chronological ordering against the original unresolved timestamp across ALL sources (SQLite + JSON + audit)!
+    if (unknownRec.recordedAt) {
       const uMs = Date.parse(unknownRec.recordedAt)
-      const tMs = Date.parse(terminalRec.recordedAt)
-      if (Number.isFinite(uMs) && Number.isFinite(tMs) && tMs < uMs) {
+      if (!Number.isFinite(uMs)) return false
+      if (terminalRec.completionTimestampsMs && terminalRec.completionTimestampsMs.length > 0) {
+        if (terminalRec.completionTimestampsMs.some((tMs) => !Number.isFinite(tMs) || tMs < uMs)) {
+          return false
+        }
+      } else if (terminalRec.recordedAt) {
+        const tMs = Date.parse(terminalRec.recordedAt)
+        if (!Number.isFinite(tMs) || tMs < uMs) return false
+      } else if (
+        terminalRec.fromRequestJson === true &&
+        typeof terminalRec.fileMtimeMs === 'number' &&
+        Number.isFinite(terminalRec.fileMtimeMs)
+      ) {
+        if (terminalRec.fileMtimeMs < uMs) return false
+      } else {
         return false
       }
     }
@@ -1716,6 +1789,7 @@ export async function inspectSlotLocksAndIntents(
     operation: string | null
     uid: string | null
     jobNumber: string | null
+    roleKey: string | null
     recordedAt: string | null
     status: string
   }> = []
@@ -1848,6 +1922,7 @@ export async function inspectSlotLocksAndIntents(
               operation: parsedRow.operation,
               uid: parsedRow.uid,
               jobNumber: parsedRow.jobNumber,
+              roleKey: parsedRow.roleKey,
               recordedAt: parsedRow.recordedAt,
               status: lowerSt
             })
@@ -1882,7 +1957,7 @@ export async function inspectSlotLocksAndIntents(
           // 2. Check exact matching settled request JSON / audit record without modifying SQLite
           const matchedSettlement = settledOriginalRequests.find((s) =>
             matchesOriginalWriteEvidence({ accountId: resolvedExpectedUserId, ...row }, s, {
-              requireTimestampOrder: false
+              requireTimestampOrder: true
             })
           )
           if (matchedSettlement) {
@@ -1941,6 +2016,97 @@ export async function inspectSlotLocksAndIntents(
         path: dbCandidates[0]!,
         message: '已绑定智联账号工作区缺少本地账本（zhilian-ledger.sqlite），无法核验历史未决写入，已保守阻断外发写操作。'
       }
+    }
+  }
+
+  // 4b. Item #558 P0 Followup (Fix ②): Merge unresolved & unowned SQLite `actions` rows into the
+  // unified lock/intent inspection so Bridge, `recruit_channel_send`, `recruit_channel_request_attachment`,
+  // and `recruit_channel_clear_dead_lock` share ONE consistent source of truth!
+  if (options.platform && options.workspaceDir?.trim()) {
+    const actionsInfo = await inspectPlatformSqliteUnresolvedActions(
+      options.platform,
+      options.workspaceDir,
+      { expectedUserId: resolvedExpectedUserId }
+    ).catch((err) => ({
+      ledgerPath: null,
+      exists: false,
+      hasActionsTable: false,
+      unresolvedActions: [] as InspectedSqliteUnresolvedAction[],
+      ambiguousUnownedActions: [] as InspectedSqliteUnresolvedAction[],
+      inspectionError: {
+        code: 'SQLITE_READ_ERROR' as const,
+        path: options.workspaceDir!.trim(),
+        message: `只读核查 SQLite actions 失败（${err instanceof Error ? err.message : String(err)}），保守阻断。`
+      }
+    }))
+    if (actionsInfo.inspectionError) {
+      sqliteInspectionError ??= actionsInfo.inspectionError
+    }
+    for (const row of actionsInfo.unresolvedActions) {
+      if (isDownloadOnlyRetryOperation(row.budget, null)) {
+        pendingDownloadFailures.push({
+          sourcePath: row.ledgerPath,
+          requestId: row.requestId,
+          operation: row.budget,
+          kind: 'ATTACHMENT_DOWNLOAD_FAILED',
+          ...(row.account ? { accountId: row.account } : {}),
+          ...(row.uid ? { uid: row.uid } : {}),
+          ...(row.jobNumber ? { jobNumber: row.jobNumber } : {}),
+          recordedAt: row.updatedAt ?? row.createdAt
+        })
+        continue
+      }
+      if (seenIntentIds.has(row.requestId)) continue
+      const idempotentMarkRead = isIdempotentReadStateOperation(row.budget)
+      seenIntentIds.add(row.requestId)
+      allUnresolvedIntents.push({
+        sourcePath: row.ledgerPath,
+        displayPath: `${path.basename(row.ledgerPath)}#actions`,
+        lockDir: dir,
+        requestId: row.requestId,
+        operation: row.budget,
+        status: row.status,
+        startedAt: row.createdAt,
+        finishedAt: row.updatedAt,
+        hasSubmission: row.hasSubmission,
+        definitiveNoEffect: false,
+        idempotentMarkRead,
+        receiptPresent: false,
+        receiptState: 'sqlite-actions-unknown',
+        unreadable: false,
+        provenPreSubmission: row.provenPreSubmission,
+        artifactKind: 'sqlite_actions_row',
+        readOnlyEvidence: true,
+        ...(row.account ? { accountId: row.account } : {}),
+        ...(row.uid ? { uid: row.uid } : {}),
+        ...(row.jobNumber ? { jobNumber: row.jobNumber } : {})
+      })
+    }
+    for (const row of actionsInfo.ambiguousUnownedActions) {
+      const unownedKey = `unowned:${row.requestId}:${row.rowid ?? 'na'}`
+      if (seenIntentIds.has(row.requestId) || seenIntentIds.has(unownedKey)) continue
+      seenIntentIds.add(unownedKey)
+      allUnresolvedIntents.push({
+        sourcePath: row.ledgerPath,
+        displayPath: `${path.basename(row.ledgerPath)}#actions(unowned)`,
+        lockDir: dir,
+        requestId: row.requestId,
+        operation: row.budget,
+        status: row.status,
+        startedAt: row.createdAt,
+        finishedAt: row.updatedAt,
+        hasSubmission: true,
+        definitiveNoEffect: false,
+        idempotentMarkRead: false,
+        receiptPresent: false,
+        receiptState: 'sqlite-actions-unowned',
+        unreadable: false,
+        provenPreSubmission: false,
+        artifactKind: 'sqlite_actions_unowned',
+        readOnlyEvidence: true,
+        ...(row.uid ? { uid: row.uid } : {}),
+        ...(row.jobNumber ? { jobNumber: row.jobNumber } : {})
+      })
     }
   }
 
@@ -2015,6 +2181,7 @@ export async function inspectSlotLocksAndIntents(
           operation: op,
           uid: entryUid,
           jobNumber: entryJob,
+          roleKey: entryRoleKey,
           recordedAt: entryStartedAt
         }
         const confirmedInJson = settledOriginalRequests.some(
@@ -4310,10 +4477,13 @@ export const SQLITE_UNRESOLVED_ACTION_STATUSES = Object.freeze([
 const SQLITE_UNRESOLVED_STATUS_SET = new Set<string>(SQLITE_UNRESOLVED_ACTION_STATUSES)
 
 export interface InspectedSqliteUnresolvedAction {
+  rowid: number | null
   ledgerPath: string
   requestId: string
   account: string | null
   budget: string | null
+  uid?: string | null
+  jobNumber?: string | null
   status: string
   createdAt: string | null
   updatedAt: string | null
@@ -4326,6 +4496,8 @@ export interface SlotSqliteActionsInspectionResult {
   exists: boolean
   hasActionsTable: boolean
   unresolvedActions: InspectedSqliteUnresolvedAction[]
+  /** Item #558 P0 Followup (Fix ①): Unresolved `actions` rows with NULL/empty `account` — NEVER treated as owned by current account or settled by `request_id` alone! */
+  ambiguousUnownedActions: InspectedSqliteUnresolvedAction[]
   /** Item #558 P0/Pillar 4: Fail-closed error when active WAL or SQLite DB cannot be safely inspected. */
   inspectionError: SlotSqliteInspectionError | null
 }
@@ -4401,6 +4573,7 @@ export async function inspectPlatformSqliteUnresolvedActions(
     exists: false,
     hasActionsTable: false,
     unresolvedActions: [],
+    ambiguousUnownedActions: [],
     inspectionError: null
   }
   const ledgerPath = await resolvePlatformLedgerSqlitePath(platform, workspaceDir)
@@ -4447,6 +4620,7 @@ export async function inspectPlatformSqliteUnresolvedActions(
           exists: true,
           hasActionsTable: false,
           unresolvedActions: [],
+          ambiguousUnownedActions: [],
           inspectionError: {
             code: 'SQLITE_WAL_UNREADABLE',
             path: ledgerPath,
@@ -4465,6 +4639,7 @@ export async function inspectPlatformSqliteUnresolvedActions(
         exists: true,
         hasActionsTable: false,
         unresolvedActions: [],
+        ambiguousUnownedActions: [],
         inspectionError: null
       }
     }
@@ -4477,14 +4652,18 @@ export async function inspectPlatformSqliteUnresolvedActions(
         exists: true,
         hasActionsTable: true,
         unresolvedActions: [],
+        ambiguousUnownedActions: [],
         inspectionError: null
       }
     }
 
     const selectCols = [
+      'rowid AS _rowid',
       'request_id',
       cols.has('account') ? 'account' : 'NULL AS account',
-      cols.has('budget') ? 'budget' : 'NULL AS budget',
+      cols.has('budget') ? 'budget' : cols.has('action') ? 'action AS budget' : 'NULL AS budget',
+      cols.has('uid') ? 'uid' : 'NULL AS uid',
+      cols.has('job_number') ? 'job_number' : cols.has('job_id') ? 'job_id AS job_number' : 'NULL AS job_number',
       'status',
       cols.has('created_at') ? 'created_at' : 'NULL AS created_at',
       cols.has('updated_at') ? 'updated_at' : 'NULL AS updated_at'
@@ -4495,9 +4674,12 @@ export async function inspectPlatformSqliteUnresolvedActions(
         `SELECT ${selectCols} FROM actions WHERE lower(status) IN ('prepared','dispatching','submitted','pending','unknown','submitted_or_unknown')`
       )
       .all() as Array<{
+      _rowid?: unknown
       request_id?: unknown
       account?: unknown
       budget?: unknown
+      uid?: unknown
+      job_number?: unknown
       status?: unknown
       created_at?: unknown
       updated_at?: unknown
@@ -4514,13 +4696,26 @@ export async function inspectPlatformSqliteUnresolvedActions(
       const lowerStatus = status.toLowerCase()
       const budget = sanitizeSafeToken(row.budget)
       const account =
-        typeof row.account === 'string' && row.account.trim() ? row.account.trim() : null
+        typeof row.account === 'string' && row.account.trim()
+          ? row.account.trim()
+          : typeof row.account === 'number' && Number.isSafeInteger(row.account)
+            ? String(row.account)
+            : null
+      const rowidNum =
+        typeof row._rowid === 'number' && Number.isSafeInteger(row._rowid)
+          ? row._rowid
+          : typeof row._rowid === 'bigint'
+            ? Number(row._rowid)
+            : null
       const hasSubmission = lowerStatus !== 'prepared' && !isIdempotentReadStateOperation(budget)
       mapped.push({
+        rowid: rowidNum,
         ledgerPath,
         requestId,
         account,
         budget,
+        uid: sanitizeSafeToken(row.uid),
+        jobNumber: sanitizeSafeToken(row.job_number),
         status,
         createdAt: sanitizeIsoTimestamp(row.created_at),
         updatedAt: sanitizeIsoTimestamp(row.updated_at),
@@ -4529,13 +4724,17 @@ export async function inspectPlatformSqliteUnresolvedActions(
       })
     }
 
-    // Strict multi-account ownership scoping: when `resolvedExpected` is known, NEVER match or
-    // settle rows belonging to a DIFFERENT non-empty account in a shared ledger!
-    let scoped = mapped
-    if (resolvedExpected && mapped.length > 0) {
+    // Strict multi-account ownership scoping (Fix ①):
+    // NEVER treat `account IS NULL` (or empty) as belonging to the current account!
+    // Unowned rows go exclusively into `ambiguousUnownedActions` so offline settlement blocks without
+    // modifying ANY row (and NEVER touches foreign accounts!).
+    const ambiguousUnownedActions = mapped.filter((r) => !r.account)
+    const ownedCandidates = mapped.filter((r) => Boolean(r.account))
+    let scoped = ownedCandidates
+    if (resolvedExpected && ownedCandidates.length > 0) {
       const allowedAccounts = new Set<string>([resolvedExpected])
       if (resolvedAccountLabel) allowedAccounts.add(resolvedAccountLabel)
-      scoped = mapped.filter((r) => !r.account || allowedAccounts.has(r.account))
+      scoped = ownedCandidates.filter((r) => Boolean(r.account && allowedAccounts.has(r.account)))
     }
 
     return {
@@ -4543,6 +4742,7 @@ export async function inspectPlatformSqliteUnresolvedActions(
       exists: true,
       hasActionsTable: true,
       unresolvedActions: scoped,
+      ambiguousUnownedActions,
       inspectionError: null
     }
   } catch (err) {
@@ -4551,6 +4751,7 @@ export async function inspectPlatformSqliteUnresolvedActions(
       exists: true,
       hasActionsTable: false,
       unresolvedActions: [],
+      ambiguousUnownedActions: [],
       inspectionError: {
         code: hasActiveWal ? 'SQLITE_WAL_UNREADABLE' : 'SQLITE_READ_ERROR',
         path: ledgerPath,
@@ -4618,6 +4819,18 @@ export async function settlePlatformSqliteUnresolvedActionsOffline(params: {
     params.requestIds && params.requestIds.length > 0
       ? new Set(params.requestIds.map((id) => id.trim()).filter(Boolean))
       : null
+  const matchingUnowned = inspected.ambiguousUnownedActions.filter((row) => {
+    if (filterSet && !filterSet.has(row.requestId)) return false
+    if (params.onlyPrepared === true && row.status.toLowerCase() !== 'prepared') return false
+    return true
+  })
+  if (matchingUnowned.length > 0) {
+    const err = new Error(
+      `SQLite actions 存在 ${matchingUnowned.length} 条归属账号为空（NULL）的未决记录（如 ${matchingUnowned[0]!.requestId}），严禁按 request_id 单独更新或视作本账号结案，已零写入阻断。`
+    ) as Error & { code?: string }
+    err.code = 'AMBIGUOUS_UNOWNED_SQLITE_ACTION'
+    throw err
+  }
   const targets = inspected.unresolvedActions.filter((row) => {
     if (filterSet && !filterSet.has(row.requestId)) return false
     if (params.onlyPrepared === true && row.status.toLowerCase() !== 'prepared') return false
@@ -4673,37 +4886,76 @@ export async function settlePlatformSqliteUnresolvedActionsOffline(params: {
     const cols = new Set(colRows.map((c) => String(c.name ?? '').toLowerCase()))
     const hasUpdatedAt = cols.has('updated_at')
     const hasAccountCol = cols.has('account')
+    const hasBudgetCol = cols.has('budget')
+    const hasUidCol = cols.has('uid')
+    const hasJobNumCol = cols.has('job_number')
+    if (!hasAccountCol) {
+      const err = new Error(
+        'SQLite actions 表缺少 account 归属列，严禁仅按 request_id 单独更新，已零写入阻断。'
+      ) as Error & { code?: string }
+      err.code = 'SQLITE_ACTIONS_ACCOUNT_SCOPE_MISSING'
+      throw err
+    }
 
     const statusFilterSql =
       params.onlyPrepared === true
         ? "lower(status) = 'prepared'"
         : "lower(status) IN ('prepared','dispatching','submitted','pending','unknown','submitted_or_unknown')"
-    const updateByReqOnlyStmt = hasUpdatedAt
-      ? db.prepare(`UPDATE actions SET status = ?, updated_at = ? WHERE request_id = ? AND ${statusFilterSql}`)
-      : db.prepare(`UPDATE actions SET status = ? WHERE request_id = ? AND ${statusFilterSql}`)
-    const updateByReqAndAccountStmt =
-      hasAccountCol && hasUpdatedAt
-        ? db.prepare(`UPDATE actions SET status = ?, updated_at = ? WHERE request_id = ? AND account = ? AND ${statusFilterSql}`)
-        : hasAccountCol
-          ? db.prepare(`UPDATE actions SET status = ? WHERE request_id = ? AND account = ? AND ${statusFilterSql}`)
-          : null
 
     db.exec('BEGIN IMMEDIATE')
     try {
       for (const row of targets) {
+        if (!row.account || row.rowid === null) {
+          const err = new Error(
+            `SQLite actions 未决记录（${row.requestId}）缺少明确账号归属或行定位，已回滚拒绝更新。`
+          ) as Error & { code?: string }
+          err.code = 'AMBIGUOUS_UNOWNED_SQLITE_ACTION'
+          throw err
+        }
         const rowDisp = params.dispositionByRequestId?.get(row.requestId) ?? params.disposition
         const targetStatus = mapDispositionToSqliteActionStatus(rowDisp)
-        const changeRes =
-          row.account && updateByReqAndAccountStmt
-            ? hasUpdatedAt
-              ? updateByReqAndAccountStmt.run(targetStatus, nowIso, row.requestId, row.account)
-              : updateByReqAndAccountStmt.run(targetStatus, row.requestId, row.account)
-            : hasUpdatedAt
-              ? updateByReqOnlyStmt.run(targetStatus, nowIso, row.requestId)
-              : updateByReqOnlyStmt.run(targetStatus, row.requestId)
-        if (Number(changeRes?.changes ?? 0) > 0) {
-          settledRequestIds.push(row.requestId)
+        const whereClauses: string[] = ['request_id = ?', 'account = ?', statusFilterSql]
+        const whereParams: Array<string | number> = [row.requestId, row.account]
+        if (hasBudgetCol && row.budget) {
+          whereClauses.push('budget = ?')
+          whereParams.push(row.budget)
         }
+        if (hasUidCol && row.uid) {
+          whereClauses.push('uid = ?')
+          whereParams.push(row.uid)
+        }
+        if (hasJobNumCol && row.jobNumber) {
+          whereClauses.push('job_number = ?')
+          whereParams.push(row.jobNumber)
+        }
+        const matchedRows = db
+          .prepare(`SELECT rowid AS _rowid FROM actions WHERE ${whereClauses.join(' AND ')}`)
+          .all(...whereParams) as Array<{ _rowid?: number | bigint }>
+        if (
+          matchedRows.length !== 1 ||
+          Number(matchedRows[0]?._rowid) !== row.rowid
+        ) {
+          const err = new Error(
+            `SQLite actions 事务内行核对失败（requestId=${row.requestId}，account=${row.account}，命中 ${matchedRows.length} 行），存在歧义或并发变动，已整事务回滚。`
+          ) as Error & { code?: string }
+          err.code = 'SQLITE_ACTIONS_AMBIGUOUS_MATCH'
+          throw err
+        }
+        const updateSql = hasUpdatedAt
+          ? `UPDATE actions SET status = ?, updated_at = ? WHERE rowid = ? AND ${whereClauses.join(' AND ')}`
+          : `UPDATE actions SET status = ? WHERE rowid = ? AND ${whereClauses.join(' AND ')}`
+        const updateParams: Array<string | number> = hasUpdatedAt
+          ? [targetStatus, nowIso, row.rowid, ...whereParams]
+          : [targetStatus, row.rowid, ...whereParams]
+        const changeRes = db.prepare(updateSql).run(...updateParams)
+        if (Number(changeRes?.changes ?? 0) !== 1) {
+          const err = new Error(
+            `SQLite actions 事务更新影响行数异常（requestId=${row.requestId}，changes=${String(changeRes?.changes ?? 0)}），已整事务回滚。`
+          ) as Error & { code?: string }
+          err.code = 'SQLITE_ACTIONS_ROW_COUNT_MISMATCH'
+          throw err
+        }
+        settledRequestIds.push(row.requestId)
       }
       db.exec('COMMIT')
     } catch (err) {

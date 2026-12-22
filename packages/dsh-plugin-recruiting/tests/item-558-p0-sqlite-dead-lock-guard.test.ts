@@ -4,6 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, describe, expect, it } from 'vitest'
+import { createRecruitingHostPlugin } from '../src/host/index.js'
 import { ChannelSessionCoordinator } from '../src/host/services/channel-coordinator.js'
 import { ConfigStore } from '../src/host/services/config-store.js'
 import { buildConfiguredAccountsSnapshot } from '../src/host/services/configured-accounts-projector.js'
@@ -806,5 +807,465 @@ describe('Item #558 P0: SQLite overwrite protection & read-only dead-lock settle
     })
     expect(compact.requiresOriginalRequestReview).toBe(true)
     expect(compact.verifyOriginalRequestUids).toEqual(['u-verify-1'])
+  })
+
+  it('P0-8 (Fix ① — NULL-account actions never cross-account update; explicit same-account updates only own row)', async () => {
+    const dir = await makeTempDir('p0-null-acct-actions-')
+    const ws = path.join(dir, 'ws')
+    const stateRoot = path.join(dir, 'state')
+    const slotDir = path.join(stateRoot, 'zhilian-operations')
+    await fs.mkdir(slotDir, { recursive: true })
+    await writeZhilianWorkspaceConfig(ws, '1001', '空归属测试号')
+
+    const dbPath = path.join(ws, '招聘档案', 'zhilian', 'zhilian-ledger.sqlite')
+    await fs.mkdir(path.dirname(dbPath), { recursive: true })
+    const db = new DatabaseSync(dbPath)
+    db.exec(`
+      CREATE TABLE action_events (account_id TEXT, request_id TEXT, status TEXT, action TEXT, recorded_at TEXT);
+      CREATE TABLE actions (request_id TEXT, account TEXT, budget TEXT, status TEXT, created_at TEXT, updated_at TEXT);
+      INSERT INTO actions VALUES ('r1', NULL, 'request-attachment', 'unknown', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+      INSERT INTO actions VALUES ('r1', '9999', 'request-attachment', 'unknown', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+    `)
+    db.close()
+
+    const host = createRecruitingHostPlugin({
+      hrWorkspace: ws,
+      platformStateRoot: stateRoot,
+      recruitingSkillsPath: path.join(dir, 'dummy-skills'),
+      secretStoreOptions: { mode: 'memory' },
+      skipMobileBridge: true,
+      isPidAlive: () => false,
+      commissionOptions: { homeDir: dir },
+      cliExecutor: async () => ({ exitCode: 0, stdout: JSON.stringify({ ok: true, data: {} }), stderr: '' })
+    })
+    try {
+      const res = (await host.toolRegistry.invokeTool(
+        'recruit_channel_clear_dead_lock',
+        { platform: 'zhilian', account: 'default', requestId: 'r1', confirmedByUser: true, reason: 'sim null account' },
+        { callerBotHandle: 'zp', sessionId: 'sim', isAutomatedTurn: false }
+      )) as Record<string, unknown>
+      expect(res.ok).toBe(false)
+      expect(res.action).toBe('settle_failed')
+      expect(res.reasonCode).toBe('AMBIGUOUS_UNOWNED_SQLITE_ACTION')
+      expect(res.clearedSqliteActions).toBe(0)
+      expect(res.readyToWork).toBe(false)
+
+      // Independent fresh read-only connection: BOTH NULL and 9999 rows MUST remain unknown!
+      const ro1 = new DatabaseSync(dbPath, { readOnly: true })
+      try {
+        expect((ro1.prepare('PRAGMA integrity_check').get() as { integrity_check: string }).integrity_check).toBe('ok')
+        const rows = ro1.prepare("SELECT request_id, account, status FROM actions ORDER BY COALESCE(account, '')").all()
+        expect(rows).toEqual([
+          { request_id: 'r1', account: null, status: 'unknown' },
+          { request_id: 'r1', account: '9999', status: 'unknown' }
+        ])
+      } finally {
+        ro1.close()
+      }
+
+      // Replace NULL with explicit '1001' sharing request_id 'r1' with '9999' -> ONLY '1001' updates!
+      const rw = new DatabaseSync(dbPath)
+      rw.exec("UPDATE actions SET account = '1001' WHERE account IS NULL")
+      rw.close()
+
+      const resOwned = (await host.toolRegistry.invokeTool(
+        'recruit_channel_clear_dead_lock',
+        { platform: 'zhilian', account: 'default', requestId: 'r1', confirmedByUser: true, reason: 'sim owned 1001' },
+        { callerBotHandle: 'zp', sessionId: 'sim', isAutomatedTurn: false }
+      )) as Record<string, unknown>
+      expect(resOwned.ok).toBe(true)
+      expect(resOwned.clearedSqliteActions).toBe(1)
+      expect(resOwned.readyToWork).toBe(true)
+
+      const ro2 = new DatabaseSync(dbPath, { readOnly: true })
+      try {
+        const rows2 = ro2.prepare('SELECT request_id, account, status FROM actions ORDER BY account').all()
+        expect(rows2).toEqual([
+          { request_id: 'r1', account: '1001', status: 'abandoned_no_retry' },
+          { request_id: 'r1', account: '9999', status: 'unknown' }
+        ])
+      } finally {
+        ro2.close()
+      }
+    } finally {
+      host.dispose()
+    }
+  })
+
+  it('P0-9 (Fix ② — actions-only unresolved row after tx rollback stays blocked in Bridge, send, and request_attachment; recovers after clean settle)', async () => {
+    const dir = await makeTempDir('p0-actions-unified-gate-')
+    const stateRoot = path.join(dir, 'state')
+    const writeCalls: string[][] = []
+    const planPath = path.join(dir, 'plan.json')
+    await fs.writeFile(planPath, '{}', 'utf8')
+
+    const host = createRecruitingHostPlugin({
+      hrWorkspace: dir,
+      platformStateRoot: stateRoot,
+      recruitingSkillsPath: path.join(dir, 'dummy-skills'),
+      secretStoreOptions: { mode: 'memory' },
+      skipMobileBridge: true,
+      handoverCooldownRangeMs: [0, 0],
+      isPidAlive: () => false,
+      commissionOptions: { homeDir: dir },
+      cliExecutor: async ({ args }) => {
+        if (args.includes('--execute')) writeCalls.push(args)
+        return { exitCode: 0, stdout: JSON.stringify({ ok: true, data: {} }), stderr: '' }
+      }
+    })
+    try {
+      const slot2 = await host.configStore.addChannelAccountSlot('zhilian', { accountId: 'slot-2', label: '副号' })
+      host.coordinator.registerAccountSlot(slot2)
+      const ws2 = host.coordinator.getSlotWorkspaceDir('zhilian:slot-2')!
+      await host.coordinator.syncFromBrowserSnapshot(
+        'zhilian',
+        {
+          url: 'https://rd6.zhaopin.com/app/index',
+          userAgent: 'Mozilla/5.0 Chrome/134.0',
+          cookies: [
+            { name: 'at', value: 'fake-at-2', domain: '.zhaopin.com', path: '/' },
+            { name: 'rt', value: 'fake-rt-2', domain: '.zhaopin.com', path: '/' }
+          ]
+        },
+        'slot-2'
+      )
+      await writeZhilianWorkspaceConfig(ws2, '2002', '副号')
+
+      const dbPath = path.join(ws2, '招聘档案', 'zhilian', 'zhilian-ledger.sqlite')
+      await fs.mkdir(path.dirname(dbPath), { recursive: true })
+      const db = new DatabaseSync(dbPath)
+      db.exec(`
+        CREATE TABLE action_events (account_id TEXT, request_id TEXT, status TEXT, action TEXT, recorded_at TEXT);
+        CREATE TABLE actions (request_id TEXT, account TEXT, budget TEXT, status TEXT, created_at TEXT, updated_at TEXT);
+        INSERT INTO actions VALUES ('r1', '2002', 'request-attachment', 'unknown', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+        INSERT INTO actions VALUES ('r1', '9999', 'request-attachment', 'unknown', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+        CREATE TRIGGER block_update BEFORE UPDATE ON actions BEGIN SELECT RAISE(ABORT, 'sim_tx_fail'); END;
+      `)
+      db.close()
+
+      // 1. Trigger causes transaction rollback -> settle_failed & readyToWork=false
+      const failClear = (await host.toolRegistry.invokeTool(
+        'recruit_channel_clear_dead_lock',
+        { platform: 'zhilian', account: 'slot-2', requestId: 'r1', confirmedByUser: true, reason: 'sim rollback' },
+        { callerBotHandle: 'zp', sessionId: 'sim', isAutomatedTurn: false }
+      )) as Record<string, unknown>
+      expect(failClear.ok).toBe(false)
+      expect(failClear.action).toBe('settle_failed')
+      expect(failClear.readyToWork).toBe(false)
+
+      // 2. Immediately check Bridge, request_attachment, and send -> ALL THREE MUST stay blocked (0 CLI calls)!
+      const bridgeBefore = await buildConfiguredAccountsSnapshot({
+        configStore: host.configStore,
+        coordinator: host.coordinator,
+        isPidAlive: () => false
+      })
+      const slot2ProjBefore = bridgeBefore.zhilian?.find((s) => s.accountId === 'slot-2')
+      expect(slot2ProjBefore?.healthStatus).toBe('write_blocked')
+      expect(slot2ProjBefore?.schedulable).toBe(false)
+
+      const raBlocked = await host.toolRegistry.invokeTool('recruit_channel_request_attachment', {
+        platform: 'zhilian',
+        account: 'slot-2',
+        uid: '880000',
+        input: { plan: planPath },
+        execute: true
+      })
+      expect(raBlocked.ok).toBe(false)
+      expect(raBlocked.errorCode).toBe('UNRESOLVED_ATTACHMENT_REQUEST_BLOCKED')
+
+      const sendBlocked = await host.toolRegistry.invokeTool('recruit_channel_send', {
+        platform: 'zhilian',
+        account: 'slot-2',
+        uid: '880000',
+        message: '您好，请查收岗位信息。',
+        execute: true
+      })
+      expect(sendBlocked.ok).toBe(false)
+      expect(sendBlocked.errorCode).toBe('UNRESOLVED_WRITE_REQUEST_BLOCKED')
+      expect(writeCalls).toHaveLength(0)
+
+      // 3. Remove synthetic abort trigger -> clean settle updates ONLY 2002, preserves 9999, Bridge healthy, 1 simulated write!
+      const rw = new DatabaseSync(dbPath)
+      rw.exec('DROP TRIGGER block_update')
+      rw.close()
+
+      const okClear = (await host.toolRegistry.invokeTool(
+        'recruit_channel_clear_dead_lock',
+        { platform: 'zhilian', account: 'slot-2', requestId: 'r1', confirmedByUser: true, reason: 'sim clean settle' },
+        { callerBotHandle: 'zp', sessionId: 'sim', isAutomatedTurn: false }
+      )) as Record<string, unknown>
+      expect(okClear.ok).toBe(true)
+      expect(okClear.clearedSqliteActions).toBe(1)
+      expect(okClear.readyToWork).toBe(true)
+
+      const ro = new DatabaseSync(dbPath, { readOnly: true })
+      try {
+        expect(ro.prepare('SELECT account, status FROM actions ORDER BY account').all()).toEqual([
+          { account: '2002', status: 'abandoned_no_retry' },
+          { account: '9999', status: 'unknown' }
+        ])
+      } finally {
+        ro.close()
+      }
+
+      const bridgeAfter = await buildConfiguredAccountsSnapshot({
+        configStore: host.configStore,
+        coordinator: host.coordinator,
+        isPidAlive: () => false
+      })
+      const slot2ProjAfter = bridgeAfter.zhilian?.find((s) => s.accountId === 'slot-2')
+      expect(slot2ProjAfter?.healthStatus).toBe('healthy')
+      expect(slot2ProjAfter?.schedulable).toBe(true)
+
+      const raOk = await host.toolRegistry.invokeTool('recruit_channel_request_attachment', {
+        platform: 'zhilian',
+        account: 'slot-2',
+        uid: '880000',
+        input: { plan: planPath },
+        execute: true
+      })
+      expect(raOk.ok).toBe(true)
+      expect(writeCalls).toHaveLength(1)
+    } finally {
+      host.dispose()
+    }
+  })
+
+  it('P0-10 (Fix ③ — incomplete identity or earlier/contradictory confirmed JSON cannot clear active unknown; complete subsequent confirmed recovers)', async () => {
+    const dir = await makeTempDir('p0-incomplete-confirmed-')
+    const stateRoot = path.join(dir, 'state')
+    const writeCalls: string[][] = []
+    const planPath = path.join(dir, 'plan.json')
+    await fs.writeFile(planPath, '{}', 'utf8')
+
+    const host = createRecruitingHostPlugin({
+      hrWorkspace: dir,
+      platformStateRoot: stateRoot,
+      recruitingSkillsPath: path.join(dir, 'dummy-skills'),
+      secretStoreOptions: { mode: 'memory' },
+      skipMobileBridge: true,
+      handoverCooldownRangeMs: [0, 0],
+      isPidAlive: () => false,
+      commissionOptions: { homeDir: dir },
+      cliExecutor: async ({ args }) => {
+        if (args.includes('--execute')) writeCalls.push(args)
+        return { exitCode: 0, stdout: JSON.stringify({ ok: true, data: {} }), stderr: '' }
+      }
+    })
+    try {
+      const slot2 = await host.configStore.addChannelAccountSlot('zhilian', { accountId: 'slot-2', label: '副号' })
+      host.coordinator.registerAccountSlot(slot2)
+      const ws2 = host.coordinator.getSlotWorkspaceDir('zhilian:slot-2')!
+      const sd2 = host.coordinator.getSlotStateDir('zhilian:slot-2')
+      await host.coordinator.syncFromBrowserSnapshot(
+        'zhilian',
+        {
+          url: 'https://rd6.zhaopin.com/app/index',
+          userAgent: 'Mozilla/5.0 Chrome/134.0',
+          cookies: [
+            { name: 'at', value: 'fake-at-2', domain: '.zhaopin.com', path: '/' },
+            { name: 'rt', value: 'fake-rt-2', domain: '.zhaopin.com', path: '/' }
+          ]
+        },
+        'slot-2'
+      )
+      await writeZhilianWorkspaceConfig(ws2, '2002', '副号')
+
+      const dbPath = path.join(ws2, '招聘档案', 'zhilian', 'zhilian-ledger.sqlite')
+      await fs.mkdir(path.dirname(dbPath), { recursive: true })
+      const db = new DatabaseSync(dbPath)
+      db.exec(`
+        CREATE TABLE action_events (account_id TEXT, request_id TEXT, status TEXT, action TEXT, recorded_at TEXT, uid TEXT, job_number TEXT);
+        INSERT INTO action_events VALUES ('2002', 'r1', 'unknown', 'request-attachment', '2026-06-01T10:00:00.000Z', '880000', 'J1');
+      `)
+      db.close()
+
+      const reqFile = path.join(sd2, 'requests', 'r1.json')
+      await fs.mkdir(path.dirname(reqFile), { recursive: true })
+
+      const checkState = async () => {
+        const snap = await buildConfiguredAccountsSnapshot({
+          configStore: host.configStore,
+          coordinator: host.coordinator,
+          isPidAlive: () => false
+        })
+        const s2 = snap.zhilian?.find((s) => s.accountId === 'slot-2')
+        const ra = await host.toolRegistry.invokeTool('recruit_channel_request_attachment', {
+          platform: 'zhilian',
+          account: 'slot-2',
+          uid: '880000',
+          input: { plan: planPath },
+          execute: true
+        })
+        return { health: s2?.healthStatus, schedulable: s2?.schedulable, raOk: ra.ok }
+      }
+
+      // Case A: Missing accountId / uid / jobNumber -> MUST stay blocked!
+      await fs.writeFile(reqFile, JSON.stringify({ requestId: 'r1', action: 'request-attachment', status: 'confirmed' }), 'utf8')
+      expect(await checkState()).toEqual({ health: 'write_blocked', schedulable: false, raOk: false })
+
+      // Case B: Full identity, but finishedAt EARLIER than unknown recorded_at -> MUST stay blocked!
+      await fs.writeFile(
+        reqFile,
+        JSON.stringify({
+          requestId: 'r1',
+          accountId: '2002',
+          action: 'request-attachment',
+          uid: '880000',
+          jobNumber: 'J1',
+          status: 'confirmed',
+          finishedAt: '2026-05-31T23:59:59.000Z'
+        }),
+        'utf8'
+      )
+      expect(await checkState()).toEqual({ health: 'write_blocked', schedulable: false, raOk: false })
+
+      // Case C: Contradictory timestamps (finishedAt < startedAt) -> MUST stay blocked!
+      await fs.writeFile(
+        reqFile,
+        JSON.stringify({
+          requestId: 'r1',
+          accountId: '2002',
+          action: 'request-attachment',
+          uid: '880000',
+          jobNumber: 'J1',
+          status: 'confirmed',
+          startedAt: '2026-06-02T00:00:00.000Z',
+          finishedAt: '2026-06-01T10:05:00.000Z'
+        }),
+        'utf8'
+      )
+      expect(await checkState()).toEqual({ health: 'write_blocked', schedulable: false, raOk: false })
+      expect(writeCalls).toHaveLength(0)
+
+      // Case D: Complete matching identity + valid subsequent finishedAt -> recovers cleanly (1 CLI call)!
+      await fs.writeFile(
+        reqFile,
+        JSON.stringify({
+          requestId: 'r1',
+          accountId: '2002',
+          action: 'request-attachment',
+          uid: '880000',
+          jobNumber: 'J1',
+          status: 'confirmed',
+          startedAt: '2026-06-01T10:00:00.000Z',
+          finishedAt: '2026-06-01T10:05:00.000Z'
+        }),
+        'utf8'
+      )
+      expect(await checkState()).toEqual({ health: 'healthy', schedulable: true, raOk: true })
+      expect(writeCalls).toHaveLength(1)
+    } finally {
+      host.dispose()
+    }
+  })
+
+  it('P0-11 (Fix ④ — bound missing DB, fresh PID-less write lock, and fresh on-disk 401 while human_gui are consistent across clear_dead_lock, Bridge, send, and request_attachment)', async () => {
+    const dir = await makeTempDir('p0-state-consistency-')
+    const stateRoot = path.join(dir, 'state')
+    const writeCalls: string[][] = []
+    const planPath = path.join(dir, 'plan.json')
+    await fs.writeFile(planPath, '{}', 'utf8')
+
+    const host = createRecruitingHostPlugin({
+      hrWorkspace: dir,
+      platformStateRoot: stateRoot,
+      recruitingSkillsPath: path.join(dir, 'dummy-skills'),
+      secretStoreOptions: { mode: 'memory' },
+      skipMobileBridge: true,
+      handoverCooldownRangeMs: [0, 0],
+      isPidAlive: () => false,
+      commissionOptions: { homeDir: dir },
+      cliExecutor: async ({ args }) => {
+        if (args.includes('--execute')) writeCalls.push(args)
+        return { exitCode: 0, stdout: JSON.stringify({ ok: true, data: {} }), stderr: '' }
+      }
+    })
+    try {
+      const ws = host.coordinator.getSlotWorkspaceDir('zhilian:default')!
+      const sd = host.coordinator.getSlotStateDir('zhilian:default')
+      await host.coordinator.syncFromBrowserSnapshot('zhilian', {
+        url: 'https://rd6.zhaopin.com/app/index',
+        userAgent: 'Mozilla/5.0 Chrome/134.0',
+        cookies: [
+          { name: 'at', value: 'fake-at-1', domain: '.zhaopin.com', path: '/' },
+          { name: 'rt', value: 'fake-rt-1', domain: '.zhaopin.com', path: '/' }
+        ]
+      })
+      await writeZhilianWorkspaceConfig(ws, '1001', '一致校验号')
+
+      // Case A: Bound workspace missing SQLite DB -> clear_dead_lock (no requestId) MUST NOT return no_dead_lock / readyToWork=true / sqliteIntegrityOk=true!
+      const missClear = (await host.toolRegistry.invokeTool(
+        'recruit_channel_clear_dead_lock',
+        { platform: 'zhilian', account: 'default', confirmedByUser: true, reason: 'missing db check' },
+        { callerBotHandle: 'zp', sessionId: 'sim', isAutomatedTurn: false }
+      )) as Record<string, unknown>
+      expect(missClear.ok).toBe(false)
+      expect(missClear.action).toBe('settle_failed')
+      expect(missClear.reasonCode).toBe('SQLITE_LEDGER_MISSING')
+      expect(missClear.readyToWork).toBe(false)
+      expect(missClear.sqliteIntegrityOk).toBe(false)
+
+      // Create healthy empty DB
+      const dbPath = path.join(ws, '招聘档案', 'zhilian', 'zhilian-ledger.sqlite')
+      await fs.mkdir(path.dirname(dbPath), { recursive: true })
+      const db = new DatabaseSync(dbPath)
+      db.exec('CREATE TABLE action_events (account_id TEXT, request_id TEXT, status TEXT, action TEXT, recorded_at TEXT);')
+      db.close()
+
+      // Case B: Fresh PID-less write lock -> clear_dead_lock (no requestId) MUST NOT return no_dead_lock / readyToWork=true!
+      const lockPath = path.join(sd, 'account.lock')
+      await fs.writeFile(lockPath, JSON.stringify({ phase: 'write', action: 'send-message' }), 'utf8')
+      const pidlessClear = (await host.toolRegistry.invokeTool(
+        'recruit_channel_clear_dead_lock',
+        { platform: 'zhilian', account: 'default', confirmedByUser: true, reason: 'pidless lock check' },
+        { callerBotHandle: 'zp', sessionId: 'sim', isAutomatedTurn: false }
+      )) as Record<string, unknown>
+      expect(pidlessClear.ok).toBe(false)
+      expect(pidlessClear.action).toBe('settle_failed')
+      expect(pidlessClear.reasonCode).toBe('UNVERIFIED_PIDLESS_WRITE_LOCK_PRESENT')
+      expect(pidlessClear.readyToWork).toBe(false)
+      expect(await fs.access(lockPath).then(() => true, () => false)).toBe(true)
+      await fs.unlink(lockPath)
+
+      // Case C: Fresh on-disk 401 stop while coordinator memory is still human_gui -> Bridge logged_out AND request_attachment + send both block with 0 CLI!
+      expect(host.coordinator.getStatus('zhilian').state).toBe('human_gui')
+      const stopPath = path.join(sd, 'platform-stop.json')
+      await fs.writeFile(
+        stopPath,
+        JSON.stringify({ code: '401', summary: 'session expired', observedAt: new Date().toISOString() }),
+        'utf8'
+      )
+      const bridge401 = await buildConfiguredAccountsSnapshot({
+        configStore: host.configStore,
+        coordinator: host.coordinator,
+        isPidAlive: () => false
+      })
+      expect(bridge401.zhilian?.[0]?.healthStatus).toBe('logged_out')
+      expect(bridge401.zhilian?.[0]?.schedulable).toBe(false)
+
+      const ra401 = await host.toolRegistry.invokeTool('recruit_channel_request_attachment', {
+        platform: 'zhilian',
+        account: 'default',
+        uid: '880000',
+        input: { plan: planPath },
+        execute: true
+      })
+      expect(ra401.ok).toBe(false)
+      expect(ra401.errorCode).toBe('ZHILIAN_SESSION_INVALID')
+
+      const send401 = await host.toolRegistry.invokeTool('recruit_channel_send', {
+        platform: 'zhilian',
+        account: 'default',
+        uid: '880000',
+        message: '您好，请查收岗位说明。',
+        execute: true
+      })
+      expect(send401.ok).toBe(false)
+      expect(send401.errorCode).toBe('ZHILIAN_SESSION_INVALID')
+      expect(writeCalls).toHaveLength(0)
+    } finally {
+      host.dispose()
+    }
   })
 })

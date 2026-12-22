@@ -11784,11 +11784,7 @@ export class ChannelSessionCoordinator {
         : null)
 
     const initialSqliteErr = inspected.sqliteInspectionError ?? sqliteInfo.inspectionError
-    const hardInitialSqliteErr =
-      initialSqliteErr && initialSqliteErr.code !== 'SQLITE_LEDGER_MISSING'
-        ? initialSqliteErr
-        : null
-    if (hardInitialSqliteErr) {
+    if (initialSqliteErr) {
       return {
         ok: false,
         action: 'settle_failed',
@@ -11805,8 +11801,8 @@ export class ChannelSessionCoordinator {
         resolvedDisposition: null,
         settlementMethod: 'none',
         noRetryConfirmed: true,
-        reasonCode: hardInitialSqliteErr.code,
-        message: `${label}本地 SQLite 账本只读核验失败（${hardInitialSqliteErr.code}：${hardInitialSqliteErr.message}），已保守阻断离线清锁且未改动任何文件。`,
+        reasonCode: initialSqliteErr.code,
+        message: `${label}本地 SQLite 账本只读核验失败（${initialSqliteErr.code}：${initialSqliteErr.message}），已保守阻断离线清锁且未改动任何文件。`,
         backupDir: null,
         backedUpFiles: [],
         archivedLockPath: null,
@@ -11820,11 +11816,15 @@ export class ChannelSessionCoordinator {
         clearedSqliteActions: 0,
         remainingUnresolved: Math.max(
           1,
-          inspected.allUnresolvedIntents.length + sqliteInfo.unresolvedActions.length
+          inspected.allUnresolvedIntents.length +
+            sqliteInfo.unresolvedActions.length +
+            sqliteInfo.ambiguousUnownedActions.length
         ),
         remainingUnresolvedCount: Math.max(
           1,
-          inspected.allUnresolvedIntents.length + sqliteInfo.unresolvedActions.length
+          inspected.allUnresolvedIntents.length +
+            sqliteInfo.unresolvedActions.length +
+            sqliteInfo.ambiguousUnownedActions.length
         ),
         readyToWork: false,
         sqliteIntegrityOk: false
@@ -11857,6 +11857,18 @@ export class ChannelSessionCoordinator {
       ...inspected.suppressedMarkReadLocks,
       ...inspected.selfHealingLocks.filter((l) => l.pidAlive !== true)
     ]
+    const deadLockPathSet = new Set(allDeadLocks.map((l) => l.lockPath))
+    const unverifiedPidlessLocks = inspected.locks.filter(
+      (l) =>
+        !deadLockPathSet.has(l.lockPath) &&
+        l.pidAlive !== true &&
+        !l.suppressedSelfHealing &&
+        !l.suppressedIdempotentMarkRead &&
+        (l.requiresManualReview || l.phase === 'write' || l.pid === null || l.unreadable)
+    )
+    const targetUnverifiedPidlessLocks = requestedId
+      ? unverifiedPidlessLocks.filter((l) => !l.requestId || l.requestId === requestedId)
+      : unverifiedPidlessLocks
     const targetLocks = requestedId
       ? allDeadLocks.filter(
           (l) => l.requestId === requestedId || l.lockKind === 'reconcile_mutex'
@@ -11870,6 +11882,116 @@ export class ChannelSessionCoordinator {
     const targetSqliteActions = requestedId
       ? sqliteInfo.unresolvedActions.filter((a) => a.requestId === requestedId)
       : sqliteInfo.unresolvedActions
+    const targetAmbiguousSqliteActions = requestedId
+      ? sqliteInfo.ambiguousUnownedActions.filter((a) => a.requestId === requestedId)
+      : sqliteInfo.ambiguousUnownedActions
+
+    // Hard Gate 3b-2 (Fix ④): Fresh PID-less / unverified manual-review write locks MUST NEVER be
+    // reported as `no_dead_lock` or `readyToWork: true`!
+    if (
+      targetUnverifiedPidlessLocks.length > 0 &&
+      targetLocks.length === 0 &&
+      mutableTargetIntents.length === 0 &&
+      targetSqliteActions.length === 0
+    ) {
+      const dbIntegrity = sqliteInfo.ledgerPath
+        ? (await verifySqliteIntegrityReadOnly(sqliteInfo.ledgerPath)).ok
+        : false
+      const firstUnverified = targetUnverifiedPidlessLocks[0]!
+      return {
+        ok: false,
+        action: 'settle_failed',
+        cleared: false,
+        networkCalls: 0,
+        platform,
+        accountId,
+        slotKey,
+        accountLabel: resolvedSlotLabel,
+        accountName: resolvedAccountName,
+        requestId: requestedId ?? firstUnverified.requestId,
+        operation: firstUnverified.operation,
+        requestedDisposition,
+        resolvedDisposition: null,
+        settlementMethod: 'none',
+        noRetryConfirmed: true,
+        reasonCode: 'UNVERIFIED_PIDLESS_WRITE_LOCK_PRESENT',
+        message: `${label}检测到缺少进程号（PID）或尚未确认死亡的写锁（${firstUnverified.displayPath}），无法证明原写进程已结束，已保守阻断且未清理锁文件。`,
+        backupDir: null,
+        backedUpFiles: [],
+        archivedLockPath: null,
+        auditRecordPath: null,
+        auditProof: null,
+        riskHoldPresent,
+        riskHoldUntouched: true,
+        riskHoldDetails,
+        clearedLocks: 0,
+        clearedIntents: 0,
+        clearedSqliteActions: 0,
+        remainingUnresolved: Math.max(
+          1,
+          targetUnverifiedPidlessLocks.length +
+            readOnlyTargetIntents.length +
+            targetAmbiguousSqliteActions.length
+        ),
+        remainingUnresolvedCount: Math.max(
+          1,
+          targetUnverifiedPidlessLocks.length +
+            readOnlyTargetIntents.length +
+            targetAmbiguousSqliteActions.length
+        ),
+        readyToWork: false,
+        sqliteIntegrityOk: dbIntegrity
+      }
+    }
+
+    // Hard Gate 3b-3 (Fix ①): Unowned (account IS NULL) SQLite `actions` rows MUST NEVER be treated
+    // as owned by this account or updated by `request_id` alone — zero writes, fail closed!
+    if (targetAmbiguousSqliteActions.length > 0) {
+      const dbIntegrity = sqliteInfo.ledgerPath
+        ? (await verifySqliteIntegrityReadOnly(sqliteInfo.ledgerPath)).ok
+        : false
+      const firstUnowned = targetAmbiguousSqliteActions[0]!
+      return {
+        ok: false,
+        action: 'settle_failed',
+        cleared: false,
+        networkCalls: 0,
+        platform,
+        accountId,
+        slotKey,
+        accountLabel: resolvedSlotLabel,
+        accountName: resolvedAccountName,
+        requestId: requestedId ?? firstUnowned.requestId,
+        operation: firstUnowned.budget,
+        requestedDisposition,
+        resolvedDisposition: null,
+        settlementMethod: 'none',
+        noRetryConfirmed: true,
+        reasonCode: 'AMBIGUOUS_UNOWNED_SQLITE_ACTION',
+        message: `${label}SQLite actions 存在 ${targetAmbiguousSqliteActions.length} 条归属账号为空（NULL）的未决记录（${firstUnowned.requestId}），空归属不可视作本账号且严禁按 request_id 单独更新；已零写入阻断并保留原库。`,
+        backupDir: null,
+        backedUpFiles: [],
+        archivedLockPath: null,
+        auditRecordPath: null,
+        auditProof: null,
+        riskHoldPresent,
+        riskHoldUntouched: true,
+        riskHoldDetails,
+        clearedLocks: 0,
+        clearedIntents: 0,
+        clearedSqliteActions: 0,
+        remainingUnresolved: Math.max(
+          1,
+          targetAmbiguousSqliteActions.length + targetSqliteActions.length
+        ),
+        remainingUnresolvedCount: Math.max(
+          1,
+          targetAmbiguousSqliteActions.length + targetSqliteActions.length
+        ),
+        readyToWork: false,
+        sqliteIntegrityOk: dbIntegrity
+      }
+    }
 
     // Hard Gate 3c: If NO dead locks, NO unresolved intents, AND NO unresolved SQLite actions exist -> check risk hold!
     if (
@@ -11883,6 +12005,9 @@ export class ChannelSessionCoordinator {
           `风控安全红线：${label}当前仅存在平台风控/暂停锁（${riskHoldDetails ?? 'platform-stop.json'}），不存在可清理的死进程写锁；Bot 严禁解除风控/验证码/登录暂停锁，请 HR 在官网核实账号正常后于桌面端手动解除。`
         )
       }
+      const noDeadLockIntegrityOk = sqliteInfo.ledgerPath
+        ? (await verifySqliteIntegrityReadOnly(sqliteInfo.ledgerPath)).ok
+        : !sqliteInfo.exists
       return {
         ok: true,
         action: 'no_dead_lock',
@@ -11914,8 +12039,8 @@ export class ChannelSessionCoordinator {
         clearedSqliteActions: 0,
         remainingUnresolved: 0,
         remainingUnresolvedCount: 0,
-        readyToWork: true,
-        sqliteIntegrityOk: true
+        readyToWork: noDeadLockIntegrityOk,
+        sqliteIntegrityOk: noDeadLockIntegrityOk
       }
     }
 
@@ -12517,23 +12642,39 @@ export class ChannelSessionCoordinator {
       }
     }
 
-    const remainingFileIntents = remaining
+    const remainingIntentList = remaining
       ? remaining.unresolvedIntents.length > 0
-        ? remaining.unresolvedIntents.length
-        : remaining.allUnresolvedIntents.length
+        ? remaining.unresolvedIntents
+        : remaining.allUnresolvedIntents
+      : []
+    const remainingNonActionsIntents = remainingIntentList.filter(
+      (i) => i.artifactKind !== 'sqlite_actions_row' && i.artifactKind !== 'sqlite_actions_unowned'
+    )
+    const remainingFileIntents = remaining
+      ? remainingNonActionsIntents.length
       : postInspectFailed
         ? Math.max(1, targetIntents.length)
         : 0
     const remainingSqliteCount = remainingSqlite
-      ? remainingSqlite.unresolvedActions.length
+      ? remainingSqlite.unresolvedActions.length + remainingSqlite.ambiguousUnownedActions.length
       : postInspectFailed
         ? Math.max(1, targetSqliteActions.length)
         : 0
     const remainingUnresolved = remainingFileIntents + remainingSqliteCount
+    const hasRemainingUnverifiedWriteLock = Boolean(
+      remaining &&
+        remaining.locks.some(
+          (l) =>
+            !l.suppressedSelfHealing &&
+            !l.suppressedIdempotentMarkRead &&
+            (l.requiresManualReview || l.phase === 'write' || l.pid === null || l.unreadable)
+        )
+    )
     const hasMoreLocks = Boolean(
       postInspectFailed ||
         Boolean(sqliteSettleError) ||
         remainingUnresolved > 0 ||
+        hasRemainingUnverifiedWriteLock ||
         (remaining &&
           (remaining.activePidLocks.length > 0 ||
             remaining.staleLocks.length > 0 ||

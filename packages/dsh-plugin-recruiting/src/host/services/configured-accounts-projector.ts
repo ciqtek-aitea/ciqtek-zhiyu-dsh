@@ -111,26 +111,37 @@ export async function buildConfiguredAccountsSnapshot(deps: {
           return merged
         }
 
+        let platformStopReadError: string | null = null
         const inspectEffectiveStop = async () => {
           for (const dirPath of resolvedDirs.allDirs) {
-            const stop = await inspectPlatformStopFile(
+            try {
+              const stop = await inspectPlatformStopFile(
+                platform,
+                stateRootOverride,
+                slot.accountId,
+                dirPath,
+                {
+                  boundStateDir: dirPath !== slot.stateRoot ? dirPath : null,
+                  disableAllBindingsScan: true
+                }
+              )
+              if (stop) return stop
+            } catch (err) {
+              platformStopReadError = err instanceof Error ? err.message : String(err)
+              return null
+            }
+          }
+          try {
+            return await inspectPlatformStopFile(
               platform,
               stateRootOverride,
               slot.accountId,
-              dirPath,
-              {
-                boundStateDir: dirPath !== slot.stateRoot ? dirPath : null,
-                disableAllBindingsScan: true
-              }
-            ).catch(() => null)
-            if (stop) return stop
+              slotDir
+            )
+          } catch (err) {
+            platformStopReadError = err instanceof Error ? err.message : String(err)
+            return null
           }
-          return inspectPlatformStopFile(
-            platform,
-            stateRootOverride,
-            slot.accountId,
-            slotDir
-          ).catch(() => null)
         }
 
         const [lockInspection, platformStop] = await Promise.all([
@@ -188,7 +199,7 @@ export async function buildConfiguredAccountsSnapshot(deps: {
           lockInspection?.staleLocks[0] ??
           lockInspection?.locks.find(
             (l) =>
-              l.requiresManualReview &&
+              (l.requiresManualReview || l.phase === 'write' || l.pid === null || l.unreadable) &&
               l.pidAlive !== true &&
               !l.suppressedSelfHealing &&
               !l.suppressedIdempotentMarkRead
@@ -196,7 +207,15 @@ export async function buildConfiguredAccountsSnapshot(deps: {
           null
         const unresolvedIntent = lockInspection?.unresolvedIntents[0] ?? null
         const activeLock = lockInspection?.activePidLocks[0] ?? null
-        const sqliteReadError = lockInspection?.sqliteInspectionError ?? null
+        const sqliteReadError =
+          lockInspection?.sqliteInspectionError ??
+          (platformStopReadError
+            ? {
+                code: 'SQLITE_READ_ERROR' as const,
+                path: slotDir ?? '',
+                message: `读取平台停机保护文件失败（${platformStopReadError}），保守阻断调度。`
+              }
+            : null)
         const hardSqliteReadError =
           sqliteReadError && sqliteReadError.code !== 'SQLITE_LEDGER_MISSING'
             ? sqliteReadError
