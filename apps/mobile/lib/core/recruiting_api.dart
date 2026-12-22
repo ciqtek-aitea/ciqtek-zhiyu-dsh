@@ -325,12 +325,38 @@ class RecruitingApi {
     );
   }
 
-  /// Never fall back to a second direct Bots POST after a timeout or an uncertain result.
+  /// Negotiate before the first write. Only the read-only capability request can retry.
   Future<Map<String, Object?>> startAction(String action, Map<String, Object?> body) async {
     try {
-      return await _withOneIdRetry((headers) => api.post('$_prefix/$action', body, extraHeaders: headers));
+      final info = await health();
+      final features = info['features'];
+      if (info['ok'] != true || info['bridgeVersion'] != 1 || features is! List) {
+        return {'ok': false, 'reason': '无法确认电脑端版本，未发起任务。请刷新连接。'};
+      }
+      final guarded = features.contains('guarded_start');
+      if (!guarded && action == 'schedules/run') {
+        // Older desktops run by ID only. Require an idle, current task of the selected Bot.
+        final id = jStr(body['botId']);
+        if (id.isEmpty) return {'ok': false, 'reason': '未确认定时任务归属。'};
+        final list = jMap(await api.get('schedules?bot=${Uri.encodeQueryComponent(id)}'));
+        final rows = jList(list['items']).map(jMap).where((row) => row['id'] == body['id']).toList();
+        if (rows.length != 1 || rows.single['botId'] != id || rows.single['executionActive'] == true) {
+          return {'ok': false, 'reason': '任务归属已变化或正在运行，未重复触发。'};
+        }
+      }
+      final payload = !guarded && action == 'schedules/run' ? <String, Object?>{'id': body['id']} : body;
+      final headers = guarded ? await _authHeaders() : const <String, String>{};
+      final reply = await api.post(guarded ? '$_prefix/$action' : action, payload, extraHeaders: headers);
+      if (reply['ok'] != true && jStr(reply['reason']).isEmpty) {
+        return {'ok': false, 'reason': '电脑端未确认操作。请先查看原会话并核对桌面版本。'};
+      }
+      return reply;
     } on RecruitingApiException catch (error) {
-      return {'ok': false, 'reason': error.message};
+      return {'ok': false, 'reason': error.message.isEmpty ? '无法确认电脑端能力，未发起任务。' : error.message};
+    } on ApiException catch (error) {
+      return {'ok': false, 'reason': error.status == 404
+          ? '电脑端接口版本不匹配，请更新桌面端。未自动重试。'
+          : '未确认操作结果，请先检查原会话。'};
     }
   }
 

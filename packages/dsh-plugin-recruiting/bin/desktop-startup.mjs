@@ -9,7 +9,38 @@ import { fileURLToPath } from 'node:url'
 export const privateWorkspace = (home = os.homedir()) =>
   path.join(home, '.local', 'share', 'zhiyu-workbench', 'agent-workdir')
 
+// No system authorization database access. A user-selected retry permits a bounded check,
+// never grants permission. macOS still decides whether the child may read the selected folder.
+const privateFolders = ['Documents', 'Desktop', 'Downloads']
+function checkBeforeOpen(file, home = os.homedir(), depth = 0) {
+  if (process.platform !== 'darwin') return
+  const root = path.resolve(home)
+  const absolutePath = path.resolve(file)
+  const rel = path.relative(root, absolutePath)
+  if (rel.startsWith('..' + path.sep) || rel === '..' || !rel) return
+  const segments = rel.split(path.sep)
+  const protectedName = privateFolders.find(name => name.toLowerCase() === segments[0].toLowerCase())
+  if (protectedName && !process.env.DSH_RECRUITING_APPROVED_FOLDERS?.split(',').includes(protectedName)) {
+    throw new Error('WORKSPACE_PERMISSION_REQUIRED_' + protectedName)
+  }
+  // Inspect symlinks one component at a time. realpath() itself could enter a protected folder.
+  let parent = root
+  for (const [index, segment] of segments.entries()) {
+    parent = path.join(parent, segment)
+    try {
+      if (!fs.lstatSync(parent).isSymbolicLink()) continue
+      if (depth >= 12) throw new Error('WORKSPACE_CONFIG_UNRESOLVED')
+      const dest = path.resolve(path.dirname(parent), fs.readlinkSync(parent), ...segments.slice(index + 1))
+      return checkBeforeOpen(dest, home, depth + 1)
+    } catch (error) {
+      if (error.code === 'ENOENT') return
+      throw error
+    }
+  }
+}
+
 function optionalFile(file) {
+  checkBeforeOpen(file)
   try {
     if (!fs.statSync(file).isFile()) throw new Error('WORKSPACE_NOT_REGULAR_FILE')
     return fs.readFileSync(file, 'utf8')
@@ -55,6 +86,7 @@ function botDirectories(yaml, home) {
 }
 
 function checkDirectory(dir, allowMissing) {
+  checkBeforeOpen(dir)
   try {
     fs.readdirSync(dir)
   } catch (error) {
@@ -69,7 +101,7 @@ function inspect(options) {
   if (options.directory) {
     const directory = absolute(options.directory, home)
     checkDirectory(directory, false)
-    return { configured: true, directory }
+    if (!options.handle) return { configured: true, directory }
   }
   const profile = options.profileDir ?? path.join(home, '.dsh', 'profiles', 'desktop')
   const { configured, dirs } = botDirectories(optionalFile(path.join(profile, 'cordis.patch.yml')) ?? '', home)
@@ -101,6 +133,7 @@ function inspect(options) {
   for (const dir of new Set(selected)) checkDirectory(dir, !configured || dir === privateWorkspace(home))
   if (options.hrWorkspace) {
     const root = absolute(options.hrWorkspace, home)
+    checkBeforeOpen(root)
     const config = optionalFile(path.join(root, '.workbench', 'config.json'))
     const saved = config ? JSON.parse(config) : {}
     const roots = new Set([root])
@@ -155,7 +188,10 @@ export function inspectStartup(options = {}) {
     }, limit)
     child = spawn(process.execPath, [self, '--inspect', JSON.stringify(options)], {
       cwd: os.tmpdir(),
-      env: { HOME: os.homedir(), ELECTRON_RUN_AS_NODE: '1' },
+      env: {
+        HOME: options.home ?? os.homedir(), ELECTRON_RUN_AS_NODE: '1',
+        DSH_RECRUITING_APPROVED_FOLDERS: process.env.DSH_RECRUITING_APPROVED_FOLDERS ?? ''
+      },
       stdio: ['ignore', 'pipe', 'pipe']
     })
     child.stdout.on('data', data => { output += data })
@@ -169,7 +205,7 @@ export function inspectStartup(options = {}) {
       if (code === 0) {
         try { return resolve(JSON.parse(output)) } catch { /* fail closed */ }
       }
-      reject(new Error(/^(WORKSPACE_[A-Z_]+|EPERM|EACCES|ENOENT)$/.test(failure) ? failure : 'WORKSPACE_PROBE_FAILED'))
+      reject(new Error(/^(WORKSPACE_PERMISSION_REQUIRED_(?:Documents|Desktop|Downloads)|WORKSPACE_[A-Z_]+|EPERM|EACCES|ENOENT)$/.test(failure) ? failure : 'WORKSPACE_PROBE_FAILED'))
     })
   })
 }

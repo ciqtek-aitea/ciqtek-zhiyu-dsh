@@ -1,0 +1,41 @@
+--- a/index.js
++++ b/index.js
+@@ -676,4 +676,14 @@
+   }
+
++  // CIQTEK: check before botFolder's statSync, controller activation and roster changes.
++  async function checkRecruitingPlace(bot, projectDir) {
++    if (!/^(?:zp|(?:boss|zhilian)(?:-.+)?)$/i.test(bot?.handle ?? '')) return;
++    const { inspectStartup } = await import('../../@ciqtek/dsh-plugin-recruiting/bin/desktop-startup.mjs');
++    const configured = cfg.workdirs?.[bot.handle];
++    const directory = projectDir || (typeof configured === 'string' && configured.trim()) || workdir;
++    await inspectStartup({ directory, handle: bot.handle, profileDir: join(homeDir(), 'profiles', 'desktop') });
++    if (store.get(bot.id)?.sessionId !== bot.sessionId) throw new Error('招聘会话已变化，请刷新后重试。');
++  }
++
+   /** The folder a bot's own conversation works in: its configured one, or the shared Bots workspace. */
+   function botFolder(bot) {
+@@ -727,4 +737,5 @@
+     const archived = service(ctx, 'workspaceRegistry')?.archivedSessionIds ?? [];
+     if (bot.sessionId && !archived.includes(bot.sessionId)) {
++      await checkRecruitingPlace(bot);
+       const found = await controller.resolveAgent(bot.sessionId).catch((error) => ({ error }));
+       if (found && !('error' in found)) return bot.sessionId;
+@@ -735,4 +746,5 @@
+   /** A fresh home session for the bot (its next topic). Returns the session id. */
+   async function createSession(bot) {
++    await checkRecruitingPlace(bot);
+     const controller = service(ctx, 'sessionController');
+     if (!controller) throw new Error('bot conversations need the Web profile (no session controller here)');
+@@ -2638,4 +2650,5 @@
+     const bot = store.get(t.botId);
+     if (!bot) throw new Error('the bot of this task was removed');
++    await checkRecruitingPlace(bot, t.projectId ? projects.get(t.projectId)?.dir || workdir : undefined);
+     const wanted = t.sessionId ?? sessionIdOf(t.id);
+     const archived = service(ctx, 'workspaceRegistry')?.archivedSessionIds ?? [];
+@@ -6764,4 +6777,5 @@
+         const bot = store.get(String(body.to ?? ''));
+         if (!bot) return { ok: false, reason: 'no such bot' };
++        await checkRecruitingPlace(bot);
+         const sent = await userSend(bot, body.text, { replyTo: String(body.replyTo ?? ''), images: imageRefs(body.images), files: resolveFiles(botFolder(bot), body.files) });
+         return { ok: true, sessionId: sent.sessionId, ...(sent.message ? { message: sent.message } : {}) };

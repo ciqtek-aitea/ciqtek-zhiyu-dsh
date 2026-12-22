@@ -58,6 +58,34 @@ it('rejects a FIFO before constructing ConfigStore or hydrating a workspace, pre
   expect(guard({ name: 'recruit_channel_send' })?.info.code).toBe('WORKSPACE_START_BLOCKED')
   expect(fs.statSync(fifo).isFIFO()).toBe(true)
   expect(fs.readFileSync(config, 'utf8')).toBe('{"theme":"dark"}')
+  fs.unlinkSync(fifo)
+  write(fifo, {})
+  const recovered = await boot(dir)
+  expect(recovered.events.has('session/event')).toBe(true)
+  expect(recovered.host.configStore.getHrWorkspace()).toBe(dir)
+})
+
+it('uses the native controller only for the still-open numeric turn and waits for turn/end', async () => {
+  const cancel = vi.fn(() => ({ accepted: true }))
+  const { host, events } = await boot(workspace(), {
+    getSessionController: () => ({ cancel }),
+    getAgents: () => ({
+      list: () => [], get: (id: string) => ({ session: { id } }),
+      turnBoundaryOf: ({ id }: { id: string }) => ({
+        openTurnStartSeq: 11, lastTurn: id === 'still-open' ? 3 : 4, lastStepStartSeq: 5
+      })
+    }),
+    coldStartTurnWatchdogOptions: { preStepTimeoutMs: 60 }
+  })
+  const event = (id: string, type: string) =>
+    events.get('session/event')?.({ id }, { type, data: { turn: 3 } })
+  event('still-open', 'turn/start')
+  event('advanced', 'turn/start')
+  await sleep(100)
+  expect(cancel.mock.calls).toEqual([[{ sessionId: 'still-open' }]])
+  expect(host.coldStartTurnWatchdog.isolation.count).toBe(2)
+  event('still-open', 'turn/end')
+  expect(host.coldStartTurnWatchdog.isolation.count).toBe(1)
 })
 
 it('binds empty sessions and fences a stalled original before probing without releasing a newer delivery', async () => {
@@ -242,13 +270,15 @@ it('startup path uses the shipped installer before backend startup with no git',
     write(fakePs, '#!/bin/sh\necho "' + text + '"\n')
     fs.chmodSync(fakePs, 0o700)
   }
-  const start = () => execFileSync(process.execPath, [
+  const start = (confirmed = '') => execFileSync(process.execPath, [
     launcher, '--desktop-start', '--bundle-dir', bundle, '--dsh-home', dshHome, '--home', home
-  ], { env: { PATH: path.dirname(fakePs), HOME: home }, stdio: 'pipe', timeout: 5000 })
+  ], { env: { PATH: path.dirname(fakePs), HOME: home, DSH_RECRUITING_APPROVED_FOLDERS: confirmed }, stdio: 'pipe', timeout: 5000 })
   ps('999999 1 dsh-desktop-host --profile dsbot-trial')
   if (process.platform === 'darwin') {
     expect(start).toThrow(/DSH_PROFILE_CONTENTION_DETECTED/)
     expect(fs.existsSync(dshHome)).toBe(false)
+    ps('999998 1 node /runtime/node_modules/@deepseek-ai/dsh-desktop-host/lib/index.js /runtime /profile')
+    expect(start).toThrow(/DSH_PROFILE_CONTENTION_DETECTED/)
   }
   ps('')
   start()
@@ -270,13 +300,21 @@ it('startup path uses the shipped installer before backend startup with no git',
   write(sched, { tables: { tasks: { one: {
     status: 'active', target: { sessionId: 'old' }, record: { prompt: 'keep', cron: '0 6 * * *' }
   } } } })
-  start()
+  if (process.platform === 'darwin') {
+    expect(() => start()).toThrow(/WORKSPACE_PERMISSION_REQUIRED_Documents/)
+    expect(JSON.parse(fs.readFileSync(sched, 'utf8')).tables.tasks.one.target.sessionId).toBe('old')
+  }
+  start('Documents')
   expect(fs.readFileSync(yaml, 'utf8')).toBe(custom)
   expect(fs.readFileSync(path.join(prior, 'AGENTS.md'), 'utf8')).toBe('history')
   if (process.platform === 'darwin') expect(JSON.parse(fs.readFileSync(sched, 'utf8')).tables.tasks.one.target.sessionId).toBe('new')
   fs.unlinkSync(path.join(prior, 'AGENTS.md'))
   execFileSync('mkfifo', [path.join(prior, 'AGENTS.md')])
-  expect(start).toThrow(/WORKSPACE_NOT_REGULAR_FILE/)
+  if (process.platform === 'darwin') expect(() => start()).toThrow(/WORKSPACE_PERMISSION_REQUIRED_Documents/)
+  expect(() => start('Documents')).toThrow(/WORKSPACE_NOT_REGULAR_FILE/)
+  fs.unlinkSync(path.join(prior, 'AGENTS.md'))
+  write(path.join(prior, 'AGENTS.md'), 'history')
+  start('Documents')
   expect(fs.readFileSync(yaml, 'utf8')).toBe(custom)
 })
 
@@ -293,32 +331,50 @@ it('mobile action reaches the guarded loopback handler and refuses cross-bot or 
   } } } })
   const posted: string[] = []
   let ps = ''
-  const { host } = await boot(root, {
+  let catalogSession = 'other'
+  const { host, events } = await boot(root, {
     roundHygieneOptions: {
       botsCacheDir: bots, scheduleJsonPath, listProcesses: async () => ps,
       fetchImpl: async url => {
-        if (String(url).endsWith('/activity')) return Response.json({ bots: { b: { status: 'idle' } } })
+        if (String(url).endsWith('/activity')) return Response.json({ bots: { b: { status: 'offline' } } })
+        if (String(url).endsWith('/schedules?bot=b')) return Response.json({
+          items: [{ id: 's', botId: 'b', sessionId: catalogSession, status: 'active' }]
+        })
         posted.push(String(url).split('/__dsh_bots/')[1])
+        if (String(url).endsWith('/schedules/run')) {
+          const saved = JSON.parse(fs.readFileSync(scheduleJsonPath, 'utf8'))
+          saved.tables.tasks.s.lastDelivery = { targetSessionId: 'new', messageId: 'receipt', deliveredAt: new Date().toISOString() }
+          write(scheduleJsonPath, saved)
+          return Response.json({ ok: true })
+        }
         return Response.json({ ok: true, botId: 'b', sessionId: 'new' })
       }
     }
   })
+  const activate = events.get('schedule/resolve-agent')!
+  const next = vi.fn(async () => 'activated')
+  await expect(activate('new', next)).resolves.toBe('activated')
   const bridge = host.mobileBridge as unknown as { token: string; handleRequest(req: unknown, res: unknown): Promise<void> }
   bridge.token = 'fake-token'
   const request = async (action: string, args: object) => {
     let body = ''
     await bridge.handleRequest({
-      method: 'POST', url: '/recruiting-mobile/' + action, socket: { remoteAddress: '127.0.0.1' },
+      method: action === 'health' ? 'GET' : 'POST', url: '/recruiting-mobile/' + action, socket: { remoteAddress: '127.0.0.1' },
       headers: { 'x-recruiting-internal-token': 'fake-token', 'x-recruiting-device-id': 'sim' },
       async *[Symbol.asyncIterator]() { yield Buffer.from(JSON.stringify(args)) }
     }, { writeHead: () => {}, end: (value: string) => { body = value } })
     return JSON.parse(body)
   }
+  expect((await request('health', {})).features).toContain('guarded_start')
   expect((await request('schedules/run', { id: 's', botId: 'z' })).ok).toBe(false)
   expect((await request('topic/new', { id: 'b' })).ok).toBe(true)
   expect((await request('send', { to: 'b', text: 'synthetic' })).ok).toBe(true)
+  expect((await request('schedules/run', { id: 's', botId: 'b' })).ok).toBe(false)
+  catalogSession = 'new'
   expect((await request('schedules/run', { id: 's', botId: 'b' })).ok).toBe(true)
   ps = '12345 1 ds-bot --profile dsbot-trial'
+  await expect(activate('new', next)).rejects.toMatchObject({ code: 'DSH_PROFILE_CONTENTION_DETECTED' })
+  expect(next).toHaveBeenCalledTimes(1)
   expect((await request('send', { to: 'b', text: 'synthetic' })).ok).toBe(false)
   expect(posted).toEqual(['topic/new', 'send', 'schedules/run'])
 })

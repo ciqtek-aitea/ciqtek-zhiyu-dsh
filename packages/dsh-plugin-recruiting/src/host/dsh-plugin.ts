@@ -11584,6 +11584,11 @@ export async function apply(
     }
   })
 
+  ctx.effect(() => ctx.on('schedule/resolve-agent', async (id, next) => {
+    if (typeof id === 'string') await host.roundHygieneSupervisor.beforeScheduleActivation(id)
+    return (next as () => Promise<unknown>)()
+  }, { prepend: true }), 'recruiting.schedule.pre-activation')
+
   host.coordinator.setPlatformMutexQueuedHook((event) => {
     ctx.logger?.warn?.(event.message)
   })
@@ -12542,7 +12547,23 @@ export async function apply(
     try {
       const controller = config.getSessionController?.() ?? activeSessionController
       const abort = controller?.abortTurn ?? controller?.abort
-      if (!abort) return
+      if (!abort) {
+        // Harness 0.2.3 only exposes synchronous cancel({sessionId}). Verify the actual
+        // open turn and its step boundary in the same tick. 'accepted' is not termination.
+        const agents = (config.getAgents?.() ?? activeAgents) as {
+          get?: (id: string) => { session?: { id: string } } | undefined
+          turnBoundaryOf?: (session: { id: string }) => {
+            openTurnStartSeq: number | null; lastTurn: number; lastStepStartSeq: number | null
+          }
+        } | null
+        const session = agents?.get?.(key)?.session
+        if (session?.id !== key) return
+        const boundary = agents?.turnBoundaryOf?.(session)
+        if (boundary?.openTurnStartSeq == null || delivery !== `turn_${boundary.lastTurn}` ||
+            (boundary.lastStepStartSeq != null && boundary.lastStepStartSeq >= boundary.openTurnStartSeq)) return
+        controller?.cancel?.({ sessionId: key })
+        return
+      }
       void Promise.resolve(abort.call(controller, key, delivery)).then(reply => {
         // Session-wide booleans/counters are not proof that this particular delivery stopped.
         const result = reply as { sessionId?: string; turnId?: string; terminated?: boolean } | null

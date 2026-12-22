@@ -27,7 +27,7 @@
  *   node bootstrap-hr-desktop.mjs --bundle-dir <dir> [--dsh-home ~/.dsh] [--profile desktop] [--home <dir>] [--node <node24>]
  */
 import { execFileSync } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import fsSync from 'node:fs'
 import fs from 'node:fs/promises'
 import os from 'node:os'
@@ -839,15 +839,44 @@ exec "$NODE_BIN" "${updateCliEntry}" "$@"
   return wrapperPath
 }
 
+// Limit a Bots source update to the exact MIT 0.24.2 build reviewed with this desktop.
+// A different version, local customization or a symlink needs a separate build review.
+const ORIGINAL_BOTS = 'a81d1c75d223d47f6dd97798c80bc44bceafd4ec3f0b37948dca503190919c4e'
+const GUARDED_BOTS = 'ef17e7814f1bc02d922847cea1b15e06e526d6ed8b58873a0704e6e16865131f'
+function botsDigest(dir) {
+  const entry = path.join(dir, 'index.js')
+  if (readPackageVersion(dir) !== '0.24.2' || !fsSync.lstatSync(entry).isFile()) {
+    throw new Error('INCOMPATIBLE_BOTS_PACKAGE')
+  }
+  return createHash('sha256').update(fsSync.readFileSync(entry)).digest('hex')
+}
+
+function checkBundle(bundleDir) {
+  const bots = path.join(bundleDir, 'plugins/@kadaliao/dsh-bots')
+  const plugin = path.join(bundleDir, 'plugins/@ciqtek/dsh-plugin-recruiting')
+  if (botsDigest(bots) !== GUARDED_BOTS) throw new Error('INCOMPATIBLE_BOTS_PACKAGE')
+  for (const name of ['bin/desktop-startup.mjs', 'bin/schedule-rebind.mjs', 'dist/host/dsh-plugin.js', 'dist/client.js']) {
+    const file = fsSync.lstatSync(path.join(plugin, name))
+    if (!file.isFile() || !file.size) throw new Error('RECRUITING_SUITE_INCOMPLETE')
+  }
+}
+
 async function main() {
   const opts = parseArgs(process.argv.slice(2))
+  if (process.argv.includes('--verify-package')) {
+    const manifest = JSON.parse(await fs.readFile(path.join(opts.bundleDir, 'suite-manifest.json'), 'utf8'))
+    if (!manifest.buildId || manifest.botsStartupGuard !== 1) throw new Error('RECRUITING_SUITE_INCOMPLETE')
+    return checkBundle(opts.bundleDir)
+  }
   const profileDir = path.join(opts.dshHome, 'profiles', opts.profile)
   // The packaged shell calls this before enabling the backend, including same-build restarts.
-  const desktopStart = process.argv.includes('--desktop-start') && process.platform === 'darwin'
+  const prepareOnly = process.argv.includes('--prepare-only')
+  const desktopStart = (process.argv.includes('--desktop-start') || prepareOnly) && process.platform === 'darwin'
+  if (prepareOnly && !desktopStart) throw new Error('OFFLINE_PREPARE_MACOS_ONLY')
   const assertOffline = () => {
     const listing = execFileSync('ps', ['-axo', 'command='], { encoding: 'utf8', timeout: 2000, maxBuffer: 4194304 })
     if (listing.split(/\r?\n/).some(line =>
-      /(?:^|[\s/])(?:dsh-desktop-host|ds-bot)(?:\s|$)/i.test(line) &&
+      /(?:^|[\s/])(?:dsh-desktop-host(?:\/lib\/index\.js)?|ds-bot)(?:\s|$)/i.test(line) &&
       !/^\s*(?:grep|rg|pgrep)\b/.test(line))) {
       throw new Error('DSH_PROFILE_CONTENTION_DETECTED 请确认旧实例的任务已结束后正常退出旧实例。')
     }
@@ -861,12 +890,13 @@ async function main() {
     home: opts.homeDir, profileDir,
     hrWorkspace: path.join(opts.homeDir, '.local', 'share', 'zhiyu-workbench')
   })
-  await install(opts, profileDir, checked, privateWorkspace)
+  if (!prepareOnly) await install(opts, profileDir, checked, privateWorkspace)
   if (desktopStart) {
     const { rebindOfflineSchedules } = await import(fsSync.existsSync(guard)
       ? new URL('schedule-rebind.mjs', guard).href : '../packages/dsh-plugin-recruiting/bin/schedule-rebind.mjs')
     assertOffline()
-    rebindOfflineSchedules({ dshHome: opts.dshHome, home: opts.homeDir, assertOffline })
+    const result = rebindOfflineSchedules({ dshHome: opts.dshHome, home: opts.homeDir, assertOffline })
+    if (prepareOnly) console.log(`离线检查完成，更新 ${result.changed.length} 条会话绑定，未启动应用或执行任务。`)
   }
 }
 
@@ -876,9 +906,11 @@ async function install(opts, profileDir, checked, privateWorkspace) {
   const stampPath = path.join(profileDir, '.zhiyu-suite-bootstrap.json')
 
   let bundleStamp = 'dev'
+  let guardedBots = false
   if (fsSync.existsSync(bundleManifestPath)) {
     try {
       const m = JSON.parse(await fs.readFile(bundleManifestPath, 'utf8'))
+      guardedBots = m.botsStartupGuard === 1
       bundleStamp = `${m.suiteVersion || '0.1.0'}:${m.buildId || m.builtAt || '1'}`
     } catch {
       bundleStamp = 'dev'
@@ -890,9 +922,38 @@ async function install(opts, profileDir, checked, privateWorkspace) {
   const installedBotsDir = path.join(nodeModulesDir, '@kadaliao', 'dsh-bots')
   const installedCliDir = path.join(localPluginDir, 'vendor', 'recruiting-skills')
 
+  const srcBotsDir = path.join(opts.bundleDir, 'plugins', '@kadaliao', 'dsh-bots')
+  let updateBots = false
+  if (guardedBots) {
+    if (!process.argv.includes('--desktop-start')) throw new Error('请使用新版桌面启动入口，避免在运行中替换组件。')
+    checkBundle(opts.bundleDir)
+    if (fsSync.existsSync(installedBotsDir)) {
+      if (fsSync.realpathSync(installedBotsDir) !== path.join(fsSync.realpathSync(profileDir), 'node_modules/@kadaliao/dsh-bots')) {
+        throw new Error('INCOMPATIBLE_BOTS_PACKAGE')
+      }
+      const digest = botsDigest(installedBotsDir)
+      if (digest !== ORIGINAL_BOTS && digest !== GUARDED_BOTS) throw new Error('INCOMPATIBLE_BOTS_PACKAGE')
+      updateBots = digest === ORIGINAL_BOTS
+    }
+  }
+
+  // A matching build label does not prove that all runtime modules survived a partial copy.
+  const bundledPlugin = path.join(opts.bundleDir, 'plugins', '@ciqtek', 'dsh-plugin-recruiting')
+  const modules = ['desktop-startup.mjs', 'schedule-rebind.mjs']
+  const complete = dir => modules.every(name => {
+    const file = path.join(dir, 'bin', name)
+    return fsSync.existsSync(file) && fsSync.lstatSync(file).isFile() && fsSync.statSync(file).size > 0 &&
+      (dir === bundledPlugin || fsSync.readFileSync(file).equals(fsSync.readFileSync(path.join(bundledPlugin, 'bin', name))))
+  })
+  if (process.argv.includes('--desktop-start') && !complete(bundledPlugin)) {
+    throw new Error('RECRUITING_SUITE_INCOMPLETE')
+  }
+
   // Fast path: if already bootstrapped for this exact bundle build AND local plugin layout + manifest are up to date, skip heavy copy (< 5ms)
   if (
-    !opts.force &&
+    !opts.force && !updateBots &&
+    (!guardedBots || fsSync.existsSync(installedBotsDir)) &&
+    (!complete(bundledPlugin) || complete(localPluginDir)) &&
     fsSync.existsSync(stampPath) &&
     fsSync.existsSync(path.join(localPluginDir, 'dist', 'client.js')) &&
     fsSync.existsSync(path.join(installedCliDir, 'packages', 'liepin', 'bin', 'recruit-liepin.mjs')) &&
@@ -909,8 +970,7 @@ async function install(opts, profileDir, checked, privateWorkspace) {
     }
   }
 
-  const srcPluginDir = path.join(opts.bundleDir, 'plugins', '@ciqtek', 'dsh-plugin-recruiting')
-  const srcBotsDir = path.join(opts.bundleDir, 'plugins', '@kadaliao', 'dsh-bots')
+  const srcPluginDir = bundledPlugin
   const srcExtraDepsDir = path.join(opts.bundleDir, 'extra-node-modules')
 
   if (!fsSync.existsSync(srcPluginDir)) {
@@ -921,11 +981,25 @@ async function install(opts, profileDir, checked, privateWorkspace) {
   // resolves `<profileDir>/node_modules/*` (e.g. `zod`) naturally from realpath, then symlink
   // `node_modules/@ciqtek/dsh-plugin-recruiting` -> `<profileDir>/.local-plugins/dsh-plugin-recruiting`.
   await copyPackageClean(srcPluginDir, localPluginDir)
+  if (complete(bundledPlugin) && !complete(localPluginDir)) throw new Error('RECRUITING_SUITE_INCOMPLETE')
   await linkPackageClean(localPluginDir, installedPluginDir)
 
   // Install @kadaliao/dsh-bots if not already present (or if bundle provides it)
   if (fsSync.existsSync(srcBotsDir) && !fsSync.existsSync(path.join(installedBotsDir, 'package.json'))) {
     await copyPackageClean(srcBotsDir, installedBotsDir)
+  }
+
+  if (updateBots) {
+    const entry = path.join(installedBotsDir, 'index.js')
+    const tmp = entry + '.' + randomUUID()
+    await fs.copyFile(path.join(srcBotsDir, 'index.js'), tmp, fsSync.constants.COPYFILE_EXCL)
+    try {
+      if (botsDigest(installedBotsDir) !== ORIGINAL_BOTS) throw new Error('INCOMPATIBLE_BOTS_PACKAGE')
+      await fs.copyFile(entry, entry + '.before-558-' + randomUUID(), fsSync.constants.COPYFILE_EXCL)
+      await fs.rename(tmp, entry)
+    } finally {
+      await fs.rm(tmp, { force: true })
+    }
   }
 
   // Copy any missing top-level runtime deps (e.g. zod, lucide-react) required by the plugins
@@ -979,6 +1053,9 @@ async function install(opts, profileDir, checked, privateWorkspace) {
 }
 
 main().catch((err) => {
+  if (/WORKSPACE_PERMISSION_REQUIRED_|WORKSPACE_ACCESS_TIMEOUT|EPERM|EACCES/.test(err.message)) {
+    console.error('请在系统设置 → 隐私与安全性 → 文件与文件夹中允许当前应用访问对应目录，确认后重试。')
+  }
   console.error(`[bootstrap-hr-desktop] ${err instanceof Error ? err.message : String(err)}`)
   process.exitCode = 1
 })

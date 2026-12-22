@@ -187,6 +187,10 @@ export function rebindOfflineSchedules({ dshHome, home, assertOffline }) {
     for (const [id, task] of Object.entries(doc?.tables?.tasks ?? {})) {
       const old = task?.target?.sessionId
       if (!old || !task.record || (task.record.id && task.record.id !== id)) continue
+      // v2 interprets a legacy receipt lacking targetSessionId using the current target.
+      // Rebinding it would falsely attribute an old message to the new conversation.
+      const receipts = [task.lastDelivery, ...(task.deliveryHistory?.records ?? [])]
+      if (receipts.some(r => r?.messageId && !r.targetSessionId)) continue
       const match = matchScheduleTarget(candidates, task.target, task.record, task)
       if (!match) continue
       const owner = candidates[match.index]

@@ -1,3 +1,4 @@
+import { inspectStartup } from '../../../bin/desktop-startup.mjs'
 import { consistentTopicEvidence, matchScheduleTarget } from '../../../bin/schedule-rebind.mjs'
 import { assertSingleWriter, checkBotsReply, ScheduleBlocked, withScheduleWriter } from './schedule-dispatch.js'
 import fsSync from 'node:fs'
@@ -51,6 +52,7 @@ export interface ActiveScheduleSummary {
   scheduleId: string
   executionActive?: boolean
   lastDeliverySessionId?: string
+  lastDeliveryMessageId?: string
   title: string
   kind: string
   status: string
@@ -671,7 +673,8 @@ export class RoundHygieneSupervisor {
             : null
       out.push({
         scheduleId,
-        ...(typeof lastDelivery?.sessionId === 'string' ? { lastDeliverySessionId: lastDelivery.sessionId } : {}),
+        ...(typeof lastDelivery?.targetSessionId === 'string' ? { lastDeliverySessionId: lastDelivery.targetSessionId } : {}),
+        ...(typeof lastDelivery?.messageId === 'string' ? { lastDeliveryMessageId: lastDelivery.messageId } : {}),
         ...(entry.executionActive || record?.executionActive || entry.activeExecution || entry.running ||
           entry.pendingDelivery || /^(?:running|pending|active|queued|started|in_progress)$/i.test(String(lastDelivery?.status))
           ? { executionActive: true } : {}),
@@ -1118,7 +1121,8 @@ export class RoundHygieneSupervisor {
       const rawPrompt = typeof record?.prompt === 'string' ? record.prompt.replace(/\s+/g, ' ').trim() : ''
       out.push({
         scheduleId,
-        ...(typeof lastDelivery?.sessionId === 'string' ? { lastDeliverySessionId: lastDelivery.sessionId } : {}),
+        ...(typeof lastDelivery?.targetSessionId === 'string' ? { lastDeliverySessionId: lastDelivery.targetSessionId } : {}),
+        ...(typeof lastDelivery?.messageId === 'string' ? { lastDeliveryMessageId: lastDelivery.messageId } : {}),
         ...(entry.executionActive || record?.executionActive || entry.activeExecution || entry.running ||
           entry.pendingDelivery || /^(?:running|pending|active|queued|started|in_progress)$/i.test(String(lastDelivery?.status))
           ? { executionActive: true } : {}),
@@ -1328,6 +1332,24 @@ export class RoundHygieneSupervisor {
     }
   }
 
+  // The native ScheduleRuntime uses this waterfall for both timed and manual activation.
+  // Never wake an old topic to recover pending work after a relocation.
+  async beforeScheduleActivation(sessionId: string): Promise<void> {
+    const [bots, topics] = await Promise.all([
+      this.readBots(), readJsonSafe<StoredTopicsDoc>(path.join(this.botsCacheDir, 'topics.json'))
+    ])
+    const owners = bots.filter(bot => collectBotKnownSessionIds(
+      bot, topics?.bots?.[bot.id], this.knownHistoricalSessionsByBot.get(bot.id)
+    ).has(sessionId))
+    if (!owners.some(bot => /^(?:zp|(?:boss|zhilian)(?:-.+)?)$/i.test(bot.handle ?? ''))) return
+    const owner = this.resolveScheduleOwnerBot({}, null, { sessionId }, bots, topics)
+    if (!owner.bot || owner.activeBotSessionId !== sessionId) {
+      throw new ScheduleBlocked('SCHEDULE_BINDING_CHANGED', '定时目标已过期或归属不唯一，未打开会话。')
+    }
+    await inspectStartup({ handle: owner.bot.handle })
+    await assertSingleWriter(this.listProcesses)
+  }
+
   async runMobileAction(action: string, input: Record<string, unknown>): Promise<Record<string, unknown>> {
     const botId = action === 'send' ? input.to : action === 'topic/new' ? input.id : input.botId
     const reject = { ok: false, reason: '未能核对招聘专员与会话归属，未下发。' }
@@ -1429,11 +1451,28 @@ export class RoundHygieneSupervisor {
     try {
       await withScheduleWriter(this.scheduleJsonPath, this.listProcesses, matched.botHandle, async () => {
         const act = await this.callBotsApi<{ bots?: Record<string, { status?: string }> }>(creds, 'GET', 'activity')
-        if (!matched.botId || act.bots?.[matched.botId]?.status !== 'idle') {
+        const status = matched.botId && act.bots?.[matched.botId]?.status
+        if (matched.botId && status === 'offline' && matched.sessionId === matched.activeBotSessionId) {
+          // Bots 0.24.2 labels a cold, unattached Agent "offline". Require the actual runtime
+          // catalog to confirm that this exact Session is runnable before allowing activation.
+          const catalog = await this.callBotsApi<{ items?: Record<string, unknown>[] }>(
+            creds, 'GET', `schedules?bot=${encodeURIComponent(matched.botId)}`
+          )
+          const rows = catalog.items?.filter(row => row.id === scheduleId)
+          if (rows?.length !== 1 || rows[0].botId !== matched.botId ||
+              rows[0].sessionId !== matched.sessionId || rows[0].executionActive ||
+              rows[0].status !== matched.status || asRecord(rows[0].lastDelivery)?.messageId !== matched.lastDeliveryMessageId) {
+            throw new ScheduleBlocked('SCHEDULE_BINDING_CHANGED', '冷启动时无法确认实际调度目标，未下发。')
+          }
+        } else if (status !== 'idle') {
           throw new ScheduleBlocked('BOT_CURRENTLY_RUNNING', '无法确认目标专员空闲，未下发。')
         }
         await assertSingleWriter(this.listProcesses)
-        await this.verifyCurrentSchedule(matched)
+        const before = await this.verifyCurrentSchedule(matched)
+        if (before.lastDeliveryMessageId !== matched.lastDeliveryMessageId ||
+            before.lastDeliveredAt !== matched.lastDeliveredAt) {
+          throw new ScheduleBlocked('SCHEDULE_BINDING_CHANGED', '检测到新的投递记录，未重复触发。')
+        }
         if (!matched.sessionId || matched.sessionId !== matched.activeBotSessionId) {
           throw new ScheduleBlocked('SCHEDULE_SESSION_DRIFTED', '任务仍指向旧话题。请在空闲时正常退出再启动桌面端，重新核对绑定。未触发任务。')
         }
@@ -1444,7 +1483,10 @@ export class RoundHygieneSupervisor {
           platform: live.platform, accountId: live.accountId ?? null }
         const conflict = Object.entries(fields).some(([key, value]) => key in reply && reply[key] !== value)
         const exact = reply.botId === live.botId && reply.sessionId === live.sessionId
+        // Bots 0.24.2 returns just {ok:true}. Schedule v2 records the actual durable inbox
+        // destination under targetSessionId. A timestamp change alone cannot identify this delivery.
         const advanced = live.lastDeliverySessionId === live.sessionId &&
+          live.lastDeliveryMessageId && live.lastDeliveryMessageId !== matched.lastDeliveryMessageId &&
           live.lastDeliveredAt && live.lastDeliveredAt !== matched.lastDeliveredAt
         if (reply.ok !== true || conflict || (!exact && !advanced)) {
           throw new ScheduleBlocked('SCHEDULE_DELIVERY_UNVERIFIED', '缺少与当前会话匹配的执行回执，请先核对原任务，勿重复执行。')

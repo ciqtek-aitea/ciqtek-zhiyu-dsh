@@ -9,10 +9,15 @@ set -euo pipefail
 #   bash scripts/launch-dsh-clean.sh [--dry-run] [--app "DeepSeek Harness"]
 
 DRY_RUN=0
+PREPARE_ONLY=0
 APP_NAME="DeepSeek Harness"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --prepare-recruiting-only)
+      PREPARE_ONLY=1
+      shift
+      ;;
     --dry-run)
       DRY_RUN=1
       shift
@@ -26,7 +31,7 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     -h|--help)
-      echo "Usage: scripts/launch-dsh-clean.sh [--dry-run] [--force] [--app \"DeepSeek Harness\"]"
+      echo "Usage: scripts/launch-dsh-clean.sh [--dry-run] [--prepare-recruiting-only] [--force] [--app \"DeepSeek Harness\"]"
       exit 0
       ;;
     *)
@@ -60,13 +65,25 @@ if ! PROCESS_LIST="$(ps -axo pid=,command= 2>/dev/null)"; then
   echo "[launch-dsh-clean] Cannot confirm DSH storage ownership" >&2
   exit 2
 fi
-if printf '%s\n' "$PROCESS_LIST" | grep -E 'dsh-desktop-host|ds-bot' | grep -E -- '--profile[= ]+["'"'"']?(dsbot-trial|trial|desktop)([ "'"'"']|$)' >/dev/null; then
+if printf '%s\n' "$PROCESS_LIST" | grep -E 'dsh-desktop-host(/lib/index\.js)?([[:space:]]|$)|ds-bot[[:space:]].*--profile' >/dev/null; then
   echo "[launch-dsh-clean] DSH_PROFILE_CONTENTION_DETECTED: close the competing instance normally after checking active tasks." >&2
   if [[ "$DRY_RUN" -eq 1 ]]; then
     echo "[launch-dsh-clean] DRY_RUN TMPDIR=$TMPDIR launch blocked"
     exit 0
   fi
   exit 2
+fi
+
+# Existing desktops can run the same offline checks before a coordinated shell update.
+# This mode deliberately performs no installation and never opens the old app afterwards.
+if [[ "$PREPARE_ONLY" -eq 1 ]]; then
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    echo "[launch-dsh-clean] DRY_RUN offline checks and schedule binding only"
+    exit 0
+  fi
+  SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  NODE_BIN="${DSH_RECRUITING_NODE_BIN:-/Applications/DeepSeek Harness.app/Contents/Resources/runtime/primary-runtime/dependencies/node/bin/node}"
+  exec "$NODE_BIN" "$SCRIPT_DIR/bootstrap-hr-desktop.mjs" --prepare-only --bundle-dir "$SCRIPT_DIR"
 fi
 
 if [[ "$DRY_RUN" -eq 1 ]]; then

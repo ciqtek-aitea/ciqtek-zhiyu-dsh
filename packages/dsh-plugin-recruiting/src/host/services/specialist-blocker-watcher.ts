@@ -119,6 +119,7 @@ export interface DshWakeableAgentLike {
 }
 
 export interface DshSessionControllerLike {
+  cancel?: (request: { sessionId: string }) => { accepted: boolean }
   abortTurn?: (sessionId: string, turnId: string) => unknown
   abort?: (sessionId: string, turnId: string) => unknown
   resolveAgent?: (

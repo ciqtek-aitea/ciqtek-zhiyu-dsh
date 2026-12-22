@@ -1034,7 +1034,15 @@ index 8453e33d..ed79efa7 100644
  import { fileURLToPath } from 'node:url'
  import {
    app,
-@@ -709,11 +710,36 @@ async function main(): Promise<void> {
+@@ -675,3 +676,6 @@ async function main(): Promise<void> {
+       if (restoreHost) {
+-        const hostReady = backend.start(prepareHostEnvironment)
++        const hostReady = backend.start(async () => {
++          await prepareHostEnvironment()
++          await seedBundledRecruitingSuiteIfPresent()
++        })
+         startup = hostReady
+@@ -709,11 +713,73 @@ async function main(): Promise<void> {
      finally { await Promise.all([operationJournal?.drain(500), reports]) }
    }
  
@@ -1049,17 +1057,54 @@ index 8453e33d..ed79efa7 100644
 +    }
 +    const bundledNode = join(primaryRuntime, 'dependencies', 'node', 'bin', 'node')
 +    const dshHome = dirname(dirname(paths.profile))
-+    await new Promise<void>((resolve, reject) => {
-+      execFile(
-+        bundledNode,
-+        [bootstrapScript, '--desktop-start', '--bundle-dir', bundleDir, '--dsh-home', dshHome, '--profile', 'desktop', '--node', bundledNode],
-+        { timeout: 60_000, env: { ...hostEnvironment, DSH_PRIMARY_RUNTIME: primaryRuntime } },
-+        (error, _stdout, stderr) => {
-+          if (error) return reject(new Error('Recruiting startup blocked: ' + (stderr || error.message)))
-+          resolve()
-+        },
-+      )
-+    })
++    const approved = new Set<string>()
++    const folders: Record<string, string> = { Documents: '文稿', Desktop: '桌面', Downloads: '下载' }
++    while (!quitting) {
++      const environment = { ...hostEnvironment, DSH_RECRUITING_APPROVED_FOLDERS: [...approved].join(',') }
++      const failure = await new Promise<string | null>((resolve) => {
++        execFile(
++          bundledNode,
++          [bootstrapScript, '--desktop-start', '--bundle-dir', bundleDir, '--dsh-home', dshHome, '--profile', 'desktop', '--node', bundledNode],
++          { timeout: 60_000, env: { ...environment, DSH_PRIMARY_RUNTIME: primaryRuntime } },
++          (error, _stdout, stderr) => resolve(error ? stderr || error.message : null),
++        )
++      })
++      if (failure === null) {
++        hostEnvironment = environment
++        return
++      }
++      const folder = /WORKSPACE_PERMISSION_REQUIRED_(Documents|Desktop|Downloads)/.exec(failure)?.[1]
++      const permission = !!folder || /EPERM|EACCES|WORKSPACE_ACCESS_TIMEOUT/.test(failure)
++      const busy = failure.includes('DSH_PROFILE_CONTENTION_DETECTED')
++      const incompatible = failure.includes('INCOMPATIBLE_BOTS_PACKAGE')
++      const detail = permission
++        ? '请在「系统设置 → 隐私与安全性 → 文件与文件夹」中允许 DeepSeek Harness 访问' +
++          (folder ? '「' + folders[folder] + '」' : '招聘工作目录') +
++          '。如列表里还没有此应用，点「检查授权并重试」，在 macOS 询问时选择允许。不会移动旧文件或重放任务。'
++        : incompatible ? '当前 Bots 组件版本不同或已有本地修改，未覆盖。请联系管理员核对安装包和原组件。'
++        : busy ? '请确认其他桌面实例没有进行中的任务，正常退出旧实例后重试。'
++          : '请检查原工作目录、文件类型和安装包是否完整，修复后重试。不要删除旧会话和定时任务文件。'
++      let response: number
++      do {
++        const result = await dialog.showMessageBox({
++          type: 'warning', title: '知遇招聘启动检查',
++          message: permission ? '需要确认原工作目录的访问权限' : busy ? '其他实例正在使用工作台' : '招聘组件未能启动',
++          detail,
++          buttons: permission ? ['打开系统设置', '检查授权并重试', '退出'] : ['重新检查', '退出'],
++          defaultId: 0, cancelId: permission ? 2 : 1,
++        })
++        response = result.response
++        if (permission && response === 0) {
++          await shell.openExternal('x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders').catch(() => undefined)
++        }
++      } while (permission && response === 0 && !quitting)
++      if (response !== (permission ? 1 : 0)) break
++      if (folder) approved.add(folder)
++    }
++    // stop() sets the pending attempt's cancelled flag synchronously. Awaiting it
++    // inside the preparation callback would deadlock against the same attempt.
++    void backend.stop()
++    app.quit()
 +  }
 +
    const reconcileBackend = (): Promise<void> => {
@@ -1071,7 +1116,7 @@ index 8453e33d..ed79efa7 100644
        })
        if (backend.host !== undefined) await openInitialWindow()
        if (backend.host !== undefined) updateJournal?.action('workspace-ready')
-@@ -884,6 +910,19 @@ async function main(): Promise<void> {
+@@ -884,6 +950,19 @@ async function main(): Promise<void> {
      assertProductSender(event)
      return browserGuests.release(event.sender, lease)
    })

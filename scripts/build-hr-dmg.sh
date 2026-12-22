@@ -79,6 +79,8 @@ if [[ ! -d "$BOTS_PKG_DIR" ]]; then
   exit 1
 fi
 
+"$NODE_BIN" "$SCRIPT_DIR/verify-hr-shell.mjs" "$SOURCE_APP"
+
 echo "[build-hr-dmg] 1/4 Building @ciqtek/dsh-plugin-recruiting..."
 npm --prefix "$PLUGIN_DIR" run build
 
@@ -124,7 +126,24 @@ fi
 chmod +x "$SUITE_DIR/plugins/@ciqtek/dsh-plugin-recruiting/bin/zhiyu-update-cli.mjs"
 
 # Copy @kadaliao/dsh-bots + runtime zod
-cp -R "$BOTS_PKG_DIR/." "$SUITE_DIR/plugins/@kadaliao/dsh-bots/"
+STAGED_BOTS="$SUITE_DIR/plugins/@kadaliao/dsh-bots"
+cp -R "$BOTS_PKG_DIR/." "$STAGED_BOTS/"
+# Only patch this build's disposable source copy, never a user's app or profile.
+if [[ -L "$STAGED_BOTS/index.js" ]]; then exit 1; fi
+(
+  cd "$STAGED_BOTS"
+  PATCH="$REPO_ROOT/patches/dsh-bots-0.24.2-startup.patch"
+  if ! git apply --reverse --check "$PATCH" 2>/dev/null; then
+    git apply --check "$PATCH"
+    git apply "$PATCH"
+  fi
+)
+for required in bin/desktop-startup.mjs bin/schedule-rebind.mjs dist/host/dsh-plugin.js dist/client.js; do
+  if [[ ! -s "$SUITE_DIR/plugins/@ciqtek/dsh-plugin-recruiting/$required" ]]; then
+    echo "[build-hr-dmg] Missing $required" >&2
+    exit 1
+  fi
+done
 if [[ -d "$ZOD_PKG_DIR" ]]; then
   cp -R "$ZOD_PKG_DIR" "$SUITE_DIR/extra-node-modules/zod"
 fi
@@ -164,11 +183,14 @@ cat > "$SUITE_DIR/suite-manifest.json" <<EOF
   "schemaVersion": 1,
   "suiteVersion": "0.1.0",
   "buildId": "${BUILD_ID}",
+  "botsStartupGuard": 1,
   "builtAt": "${BUILT_AT}",
   "arch": "arm64",
   "updateCommand": "zhiyu-update-cli"
 }
 EOF
+
+"$NODE_BIN" "$SUITE_DIR/bootstrap-hr-desktop.mjs" --bundle-dir "$SUITE_DIR" --verify-package
 
 # Add /Applications symlink & concise HR Quick-Start readme inside DMG
 ln -s /Applications "$STAGE_DIR/Applications"

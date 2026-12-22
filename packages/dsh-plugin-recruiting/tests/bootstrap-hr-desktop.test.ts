@@ -42,6 +42,9 @@ function createFakeBundleDir(rootDir: string, buildId = 'test-build-1'): string 
   writeFileEnsure(path.join(pluginDir, 'dist', 'index.js'), 'export default {}\n')
   writeFileEnsure(path.join(pluginDir, 'dist', 'client.js'), 'export default {}\n')
   writeFileEnsure(path.join(pluginDir, 'cordis.patch.yml'), '- id: recruiting\n')
+  for (const name of ['desktop-startup.mjs', 'schedule-rebind.mjs']) {
+    writeFileEnsure(path.join(pluginDir, 'bin', name), fs.readFileSync(path.join(__dirname, '../bin', name), 'utf8'))
+  }
   writeFileEnsure(path.join(pluginDir, 'bin', 'zhiyu-update-cli.mjs'), '#!/usr/bin/env node\n')
   for (const platform of ['liepin', 'boss', 'zhilian', '51job']) {
     writeFileEnsure(

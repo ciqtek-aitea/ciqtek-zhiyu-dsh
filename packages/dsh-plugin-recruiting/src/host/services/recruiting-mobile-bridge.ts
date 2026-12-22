@@ -482,7 +482,7 @@ export class RecruitingMobileBridge {
           jsonOk({
             ok: true,
             bridgeVersion: BRIDGE_VERSION,
-            features: [...BRIDGE_FEATURES],
+            features: [...BRIDGE_FEATURES, ...(this.roundHygieneSupervisor ? ['guarded_start'] : [])],
             disabledPlatforms: this.configStore.getDisabledPlatformsSync(),
             enabledPlatforms: this.configStore.getEnabledPlatformsSync(),
             ...(hasColdStartSignal && coldStartSummary ? { coldStartTurnGuard: coldStartSummary } : {}),
