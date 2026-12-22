@@ -88,6 +88,11 @@ export interface InspectedUnresolvedIntent {
   receiptState: string | null
   unreadable: boolean
   provenPreSubmission: boolean
+  /** Item #558 Round 2: Original unresolved request identity (NEVER mutated or substituted). */
+  accountId?: string | null
+  uid?: string | null
+  jobNumber?: string | null
+  roleKey?: string | null
 }
 
 export interface SlotLockInspectionResult {
@@ -1261,7 +1266,8 @@ export async function inspectSlotLocksAndIntents(
             receiptPresent: false,
             receiptState: 'sqlite-action-event-unknown',
             unreadable: false,
-            provenPreSubmission: false
+            provenPreSubmission: false,
+            accountId: resolvedExpectedUserId
           })
         }
         break
@@ -1273,6 +1279,115 @@ export async function inspectSlotLocksAndIntents(
         } catch {
           // ignore close failure
         }
+      }
+    }
+  }
+
+  // 5. Item #558 Round 2: Read-only inspection of per-slot `unfinished-contacts` records
+  // preserving original `accountId/uid/jobNumber/roleKey/requestId/action` so cross-command guards
+  // and Mobile Bridge `configuredAccounts` NEVER drop unresolved writes reported outside lock files.
+  if (options.platform === 'zhilian') {
+    const unfinishedCandidates = [
+      path.join(dir, 'unfinished-contacts'),
+      path.join(dir, 'unfinished-contacts.json'),
+      ...(options.workspaceDir?.trim()
+        ? [
+            path.resolve(expandHomeDirLocal(options.workspaceDir.trim()), '招聘档案', 'zhilian', 'unfinished-contacts'),
+            path.resolve(expandHomeDirLocal(options.workspaceDir.trim()), '招聘档案', 'zhilian', 'unfinished-contacts.json')
+          ]
+        : [])
+    ]
+    const TERMINAL_UNFINISHED_STATES = new Set([
+      'confirmed',
+      'failed',
+      'definitive_no_effect',
+      'cancelled',
+      'aborted',
+      'completed',
+      'succeeded',
+      'rejected',
+      'superseded',
+      'resolved'
+    ])
+    const ingestUnfinishedEntry = (sourceFile: string, entry: unknown): void => {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return
+      const rec = entry as Record<string, unknown>
+      const entryAccountId = sanitizeSafeToken(rec.accountId ?? rec.account_id)
+      if (resolvedExpectedUserId && entryAccountId && entryAccountId !== resolvedExpectedUserId) {
+        return
+      }
+      const status = sanitizeSafeToken(rec.status ?? rec.state) ?? 'unknown'
+      if (TERMINAL_UNFINISHED_STATES.has(status.toLowerCase())) return
+      const reqId = sanitizeSafeToken(rec.requestId ?? rec.originalRequestId ?? rec.request_id)
+      if (!reqId || seenIntentIds.has(reqId)) return
+      const op = sanitizeSafeToken(rec.action ?? rec.operation)
+      const idempotentMarkRead = isIdempotentReadStateOperation(op)
+      seenIntentIds.add(reqId)
+      allUnresolvedIntents.push({
+        sourcePath: sourceFile,
+        displayPath: path.basename(sourceFile),
+        lockDir: dir,
+        requestId: reqId,
+        operation: op,
+        status,
+        startedAt: sanitizeIsoTimestamp(rec.startedAt ?? rec.recordedAt ?? rec.updatedAt ?? rec.at),
+        finishedAt: null,
+        hasSubmission: true,
+        definitiveNoEffect: false,
+        idempotentMarkRead,
+        receiptPresent: false,
+        receiptState: 'unfinished-contact-unresolved',
+        unreadable: false,
+        provenPreSubmission: false,
+        ...(entryAccountId ? { accountId: entryAccountId } : {}),
+        ...(sanitizeSafeToken(rec.uid) ? { uid: sanitizeSafeToken(rec.uid) } : {}),
+        ...(sanitizeSafeToken(rec.jobNumber ?? rec.jobId)
+          ? { jobNumber: sanitizeSafeToken(rec.jobNumber ?? rec.jobId) }
+          : {}),
+        ...(sanitizeSafeToken(rec.roleKey) ? { roleKey: sanitizeSafeToken(rec.roleKey) } : {})
+      })
+    }
+    for (const candidatePath of unfinishedCandidates) {
+      try {
+        const st = await fs.lstat(candidatePath)
+        if (st.isSymbolicLink()) continue
+        if (st.isFile()) {
+          const parsed = JSON.parse(await fs.readFile(candidatePath, 'utf8')) as unknown
+          if (Array.isArray(parsed)) {
+            for (const item of parsed) ingestUnfinishedEntry(candidatePath, item)
+          } else if (parsed && typeof parsed === 'object') {
+            const obj = parsed as Record<string, unknown>
+            if (Array.isArray(obj.items)) {
+              for (const item of obj.items) ingestUnfinishedEntry(candidatePath, item)
+            } else if (Array.isArray(obj.contacts)) {
+              for (const item of obj.contacts) ingestUnfinishedEntry(candidatePath, item)
+            } else if (obj.requestId || obj.originalRequestId) {
+              ingestUnfinishedEntry(candidatePath, obj)
+            } else {
+              for (const val of Object.values(obj)) ingestUnfinishedEntry(candidatePath, val)
+            }
+          }
+        } else if (st.isDirectory()) {
+          const files = await fs.readdir(candidatePath)
+          for (const fname of files.slice(0, 200)) {
+            if (!fname.endsWith('.json')) continue
+            const fp = path.join(candidatePath, fname)
+            try {
+              const fst = await fs.lstat(fp)
+              if (fst.isSymbolicLink() || !fst.isFile()) continue
+              const parsed = JSON.parse(await fs.readFile(fp, 'utf8')) as unknown
+              if (Array.isArray(parsed)) {
+                for (const item of parsed) ingestUnfinishedEntry(fp, item)
+              } else {
+                ingestUnfinishedEntry(fp, parsed)
+              }
+            } catch {
+              // Ignore malformed individual file
+            }
+          }
+        }
+      } catch {
+        // Absent unfinished-contacts path -> non-fatal
       }
     }
   }

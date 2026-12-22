@@ -217,6 +217,11 @@ export interface CompactInboxItem {
   inTargetJobScope?: boolean
   attachmentState?: InboxAttachmentState
   replyTriageState?: InboxReplyTriageState
+  /** Item #558 Round 2: Isolated per-candidate review action (`VERIFY_SESSION` / `VERIFY_ATTACHMENT` / `VERIFY_ORIGINAL_REQUEST`). */
+  reviewAction?: string
+  sessionConflict?: boolean
+  pendingEvidence?: readonly Record<string, unknown>[]
+  originalRequestId?: string
   ledgerStatus: CandidateLedgerStatus
   skipReason?: string
 }
@@ -239,6 +244,14 @@ export interface CompactInboxProjectionResult {
   ledgerBackstopCandidates?: LedgerBackstopCandidate[]
   reconcileSummary?: InboxReconcileSummary
   partialUnread?: boolean
+  /** Item #558 Round 2: Communication partial / isolated review metadata (NEVER treat partial as fully completed). */
+  partial?: boolean
+  reviewCode?: string
+  reportPath?: string
+  verifySessionUids?: string[]
+  verifyAttachmentUids?: string[]
+  pendingEvidenceCount?: number
+  pendingEvidence?: readonly Record<string, unknown>[]
   nativeUnreadFallbackReason?: string
   artifactPath?: string
   incremental?: boolean
@@ -1568,10 +1581,12 @@ export function classifyZhilianCardPayload(rawObj: Record<string, unknown> | nul
     !/^(?:null|undefined|0+)$/i.test(rawAttId)
       ? rawAttId
       : null
-  const rawResumeNum = pickStr(innerContent, ['resumeNumber'])
+  const rawAttName = pickStr(innerContent, ['attachmentName', 'fileName', 'name', 'title'])
+  const rawAttUrl = pickStr(innerContent, ['attachmentUrl', 'downloadUrl', 'url', 'fileUrl'])
   const isType177 = !isNonAttachmentCard && hasNumericType && numericType === 177
   const hasFailedStatus = String(rawObj.status ?? effectiveObj.status ?? '').toLowerCase() === 'failed'
-  const isExplicitType177Attachment = isType177 && !hasFailedStatus && Boolean(validAttId && rawResumeNum)
+  const hasRealAttachmentMetadata = Boolean(validAttId || rawAttName || rawAttUrl)
+  const isExplicitType177Attachment = isType177 && !hasFailedStatus && hasRealAttachmentMetadata
   const attachmentVerificationRequired = isType177 && (!isExplicitType177Attachment || hasFailedStatus)
 
   return {
@@ -1989,8 +2004,23 @@ export async function projectCompactInboxOutputDetailed(
         (!isStaffOrSystem && !isZhilianNonAttachmentCard && rec.hasAttachmentHint === true) ||
         hasAttachmentTextHint
     )
+    const rawReviewAction = pickStr(rec, ['reviewAction', 'nextAction', 'actionRequired', 'statusCode'])
+    const isVerifySessionItem =
+      rawReviewAction === 'VERIFY_SESSION' ||
+      rec.verifySession === true ||
+      rec.sessionConflict === true
+    const isVerifyAttachmentItem =
+      rawReviewAction === 'VERIFY_ATTACHMENT' || rec.verifyAttachment === true
+    const itemPendingEvidence = Array.isArray(rec.pendingEvidence)
+      ? (rec.pendingEvidence.filter((e): e is Record<string, unknown> => Boolean(asRecord(e))) as Record<string, unknown>[])
+      : []
+    const itemOriginalRequestId = pickStr(rec, ['originalRequestId', 'requestId'])
+    const isAnomalousReviewItem =
+      isVerifySessionItem || isVerifyAttachmentItem || itemPendingEvidence.length > 0
+
     const isConfirmedNonAttachmentMessage = Boolean(
       platform === 'zhilian' &&
+        !isAnomalousReviewItem &&
         !hasExplicitAttachmentCard &&
         !hasAttachmentTextHint &&
         !attachmentVerificationRequired &&
@@ -2052,17 +2082,18 @@ export async function projectCompactInboxOutputDetailed(
           threadState?.attachmentState === 'downloaded_verified')
     )
     const shouldHealLegacyFalsePending = Boolean(
-      (threadState?.attachmentState === 'pending_download' &&
-        (isHistoryVerifiedNoAttachment ||
-          ((lastSenderType === 'STAFF' || lastSenderType === 'SYSTEM' || isConfirmedNonAttachmentMessage) &&
-            !hasAttachmentHint &&
-            !pendingResumeAccept &&
-            !hasExplicitAttachmentCard &&
-            !attachmentVerificationRequired &&
-            threadState.attachmentEvidence !== 'card' &&
-            threadState.attachmentEvidence !== 'history' &&
-            threadState.attachmentEvidence !== 'accept'))) ||
-        (threadState?.attachmentState === 'pending_accept' && isHistoryVerifiedNoAttachment)
+      !isAnomalousReviewItem &&
+        ((threadState?.attachmentState === 'pending_download' &&
+          (isHistoryVerifiedNoAttachment ||
+            ((lastSenderType === 'STAFF' || lastSenderType === 'SYSTEM' || isConfirmedNonAttachmentMessage) &&
+              !hasAttachmentHint &&
+              !pendingResumeAccept &&
+              !hasExplicitAttachmentCard &&
+              !attachmentVerificationRequired &&
+              threadState.attachmentEvidence !== 'card' &&
+              threadState.attachmentEvidence !== 'history' &&
+              threadState.attachmentEvidence !== 'accept'))) ||
+          (threadState?.attachmentState === 'pending_accept' && isHistoryVerifiedNoAttachment))
     )
     const effectiveHasAttachmentHint = isHistoryVerifiedNoAttachment ? false : hasAttachmentHint
     const effectiveHasExplicitAttachmentCard = isHistoryVerifiedNoAttachment
@@ -2157,6 +2188,10 @@ export async function projectCompactInboxOutputDetailed(
         ? 'none'
         : threadState?.replyTriageState
     if (effectiveReplyTriageState) item.replyTriageState = effectiveReplyTriageState
+    if (rawReviewAction) item.reviewAction = rawReviewAction
+    if (isVerifySessionItem) item.sessionConflict = true
+    if (itemPendingEvidence.length > 0) item.pendingEvidence = itemPendingEvidence.slice(0, 10)
+    if (itemOriginalRequestId) item.originalRequestId = itemOriginalRequestId
     if (skipReason) item.skipReason = skipReason
     allItems.push(item)
   }
@@ -2454,6 +2489,41 @@ export async function projectCompactInboxOutputDetailed(
       ? { fallbackReason: rawData.fallbackReason }
       : {}),
     ...(rawData.complete !== undefined ? { complete: Boolean(rawData.complete) } : {}),
+    ...(rawData.partial === true || rawData.partialInbox === true || rawData.complete === false
+      ? { partial: true }
+      : {}),
+    ...(typeof rawData.code === 'string' && rawData.code.trim()
+      ? { reviewCode: rawData.code.trim() }
+      : typeof rawData.reviewCode === 'string' && rawData.reviewCode.trim()
+        ? { reviewCode: rawData.reviewCode.trim() }
+        : {}),
+    ...(typeof rawData.report === 'string' && rawData.report.trim()
+      ? { reportPath: rawData.report.trim() }
+      : {}),
+    ...(allItems.some((it) => it.sessionConflict === true || it.reviewAction === 'VERIFY_SESSION')
+      ? {
+          verifySessionUids: allItems
+            .filter((it) => it.sessionConflict === true || it.reviewAction === 'VERIFY_SESSION')
+            .map((it) => it.uid ?? it.candidateRef)
+            .filter((x): x is string => Boolean(x))
+            .slice(0, 50)
+        }
+      : {}),
+    ...(allItems.some((it) => it.reviewAction === 'VERIFY_ATTACHMENT')
+      ? {
+          verifyAttachmentUids: allItems
+            .filter((it) => it.reviewAction === 'VERIFY_ATTACHMENT')
+            .map((it) => it.uid ?? it.candidateRef)
+            .filter((x): x is string => Boolean(x))
+            .slice(0, 50)
+        }
+      : {}),
+    ...(Array.isArray(rawData.pendingEvidence) && rawData.pendingEvidence.length > 0
+      ? {
+          pendingEvidenceCount: rawData.pendingEvidence.length,
+          pendingEvidence: (rawData.pendingEvidence as Record<string, unknown>[]).slice(0, 20)
+        }
+      : {}),
     ...(rawData.hasMore !== undefined ? { hasMore: Boolean(rawData.hasMore) } : {}),
     ...(asRecord(rawData.nextPageByOrigin) && Object.keys(asRecord(rawData.nextPageByOrigin)!).length > 0
       ? { nextPageByOrigin: asRecord(rawData.nextPageByOrigin) as Record<string, number> }

@@ -111,6 +111,11 @@ export interface ObservedInboxThreadInput {
   pendingResumeAccept?: boolean
   lastSenderType?: 'CANDIDATE' | 'STAFF' | 'SYSTEM' | null
   needsHrDecision?: boolean
+  /** Item #558 Round 2: Per-candidate anomaly guards — NEVER clear pending attachments for flagged or partial items. */
+  sessionConflict?: boolean
+  verifyAttachment?: boolean
+  hasPendingEvidence?: boolean
+  partialResult?: boolean
 }
 
 export interface PositiveNonAttachmentMessageEvidence {
@@ -139,6 +144,11 @@ export interface HistoryInspectionSummary {
   expectedRecordVersion?: number
   expectedLastMsgId?: string | null
   expectedLastMessageFingerprint?: string | null
+  /** Item #558 Round 2: Per-session anomaly isolation — never clear pending_download on conflicted/partial results. */
+  sessionConflict?: boolean
+  verifyAttachment?: boolean
+  hasPendingEvidence?: boolean
+  partialResult?: boolean
   pendingResumeAccept?: boolean
   pendingResumeAcceptState?: 'valid' | 'invalid' | 'insufficient_evidence'
   historyComplete?: boolean
@@ -964,14 +974,19 @@ export class InboxReconcileStore {
           attachmentEvidence !== 'accept'
         const sameSessionScope = !prev?.sessionId || !rawSession || prev.sessionId === rawSession
         const sameMessageVersionForPositiveHeal = Boolean(
-          sameSessionScope &&
-            ((prev?.lastSeenMsgId && incomingMsgId && prev.lastSeenMsgId === incomingMsgId &&
-              (prev.lastSeenMsgTimeMs === null || incomingMsgTimeMs === null || incomingMsgTimeMs === prev.lastSeenMsgTimeMs)) ||
-              (!prev?.lastSeenMsgId &&
-                prev?.lastSeenMsgTimeMs !== null &&
+          prev &&
+            sameSessionScope &&
+            ((prev.lastSeenMsgId &&
+              incomingMsgId &&
+              prev.lastSeenMsgId === incomingMsgId &&
+              (prev.lastSeenMsgTimeMs === null ||
+                incomingMsgTimeMs === null ||
+                incomingMsgTimeMs === prev.lastSeenMsgTimeMs)) ||
+              (!prev.lastSeenMsgId &&
+                prev.lastSeenMsgTimeMs !== null &&
                 incomingMsgTimeMs !== null &&
                 incomingMsgTimeMs === prev.lastSeenMsgTimeMs)) &&
-            (!prev?.lastMessageFingerprint ||
+            (!prev.lastMessageFingerprint ||
               !incomingFingerprint ||
               prev.lastMessageFingerprint === incomingFingerprint)
         )
@@ -1016,6 +1031,10 @@ export class InboxReconcileStore {
           } else if (
             attachmentState === 'pending_download' &&
             isWeakOrLegacyPendingEvidence &&
+            !item.sessionConflict &&
+            !item.verifyAttachment &&
+            !item.hasPendingEvidence &&
+            !item.partialResult &&
             !item.hasAttachmentHint &&
             !item.hasAttachmentTextHint &&
             !item.pendingResumeAccept &&
@@ -1279,6 +1298,10 @@ export class InboxReconcileStore {
         platform === 'zhilian' &&
         prevIsWeakOrLegacyPending &&
         recordVersionMatches &&
+        summary.sessionConflict !== true &&
+        summary.verifyAttachment !== true &&
+        summary.hasPendingEvidence !== true &&
+        summary.partialResult !== true &&
         summary.hasPendingAttachment === false &&
         summary.attachmentVerificationRequired !== true &&
         validAttIds.length === 0 &&

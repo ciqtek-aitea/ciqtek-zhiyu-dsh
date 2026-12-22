@@ -563,6 +563,17 @@ export function analyzeHistoryMessagesForReconcile(
   if (candidateRef) aliases.add(candidateRef)
   if (resumeNumber) aliases.add(resumeNumber)
 
+  const reviewAction = readStr(data, ['reviewAction', 'nextAction', 'actionRequired', 'code'])
+  const sessionConflict =
+    reviewAction === 'VERIFY_SESSION' || data.verifySession === true || data.sessionConflict === true
+  const verifyAttachment =
+    reviewAction === 'VERIFY_ATTACHMENT' || data.verifyAttachment === true
+  const hasPendingEvidence = Array.isArray(data.pendingEvidence) && data.pendingEvidence.length > 0
+  const partialResult =
+    options.isPartialResult === true ||
+    data.partial === true ||
+    reviewAction === 'COMMUNICATION_REVIEW_REQUIRED'
+
   return {
     ...(candidateRef ? { candidateRef } : {}),
     ...(resumeNumber ? { resumeNumber } : {}),
@@ -572,13 +583,17 @@ export function analyzeHistoryMessagesForReconcile(
     latestMsgId,
     ...(inspectedMsgIds.length > 0 ? { inspectedMsgIds } : {}),
     hasPendingAttachment,
-    ...(attachmentVerificationRequired ? { attachmentVerificationRequired: true } : {}),
+    ...(attachmentVerificationRequired || verifyAttachment ? { attachmentVerificationRequired: true } : {}),
     ...(validAttachmentIds.size > 0 ? { validAttachmentIds: [...validAttachmentIds] } : {}),
     ...(positiveNonAttachmentEvidence.length > 0 ? { positiveNonAttachmentEvidence } : {}),
+    ...(sessionConflict ? { sessionConflict: true } : {}),
+    ...(verifyAttachment ? { verifyAttachment: true } : {}),
+    ...(hasPendingEvidence ? { hasPendingEvidence: true } : {}),
+    ...(partialResult ? { partialResult: true } : {}),
     pendingResumeAccept,
     ...(pendingResumeAcceptState ? { pendingResumeAcceptState } : {}),
     historyComplete,
-    negativeSelfHealAllowed,
+    negativeSelfHealAllowed: sessionConflict || verifyAttachment || partialResult ? false : negativeSelfHealAllowed,
     hasUnansweredQuestion,
     needsHrDecision,
     candidateDeclined,

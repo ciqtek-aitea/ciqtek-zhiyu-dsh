@@ -448,6 +448,19 @@ export class RecruitingMobileBridge {
 
       // Route 1: GET /recruiting-mobile/health
       if (method === 'GET' && cleanPath === '/recruiting-mobile/health') {
+        const coldStartSummary = this.coldStartTurnWatchdog?.getDiagnosticsSummary()
+        const hasColdStartSignal = Boolean(
+          coldStartSummary &&
+            (coldStartSummary.activePreStepTurns > 0 ||
+              coldStartSummary.timedOutCount > 0 ||
+              coldStartSummary.tccBlockedCount > 0 ||
+              coldStartSummary.concurrentInitDeduplicatedCount > 0 ||
+              coldStartSummary.suppressedDuplicateRetries > 0 ||
+              coldStartSummary.recentIncidents.length > 0)
+        )
+        const redactedRoleTools = this.getRoleToolDiagnostics
+          ? redactRoleToolDiagnostics(this.getRoleToolDiagnostics())
+          : []
         writeHttpResponseLike(
           res,
           jsonOk({
@@ -456,12 +469,8 @@ export class RecruitingMobileBridge {
             features: [...BRIDGE_FEATURES],
             disabledPlatforms: this.configStore.getDisabledPlatformsSync(),
             enabledPlatforms: this.configStore.getEnabledPlatformsSync(),
-            ...(this.coldStartTurnWatchdog
-              ? { coldStartTurnGuard: this.coldStartTurnWatchdog.getDiagnosticsSummary() }
-              : {}),
-            ...(this.getRoleToolDiagnostics
-              ? { roleToolDiagnostics: redactRoleToolDiagnostics(this.getRoleToolDiagnostics()) }
-              : {})
+            ...(hasColdStartSignal && coldStartSummary ? { coldStartTurnGuard: coldStartSummary } : {}),
+            ...(redactedRoleTools.length > 0 ? { roleToolDiagnostics: redactedRoleTools } : {})
           })
         )
         return

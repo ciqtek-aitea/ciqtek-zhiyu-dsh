@@ -584,9 +584,14 @@ export function buildRecruitingScheduledRoundSopV3(options?: {
   readonly nowMs?: number
 }): string {
   const disabledPlatforms = normalizeDisabledPlatforms(options?.disabledPlatforms)
-  const timeAnchorLine = `- 当前时间基准：${formatBeijingTimeAnchor(options?.nowMs)}（所有简报时间请统一换算为北京时间 UTC+8）。`
+  const timeAnchorLine =
+    options?.nowMs !== undefined
+      ? `- 当前时间基准：${formatBeijingTimeAnchor(options.nowMs)}（所有简报时间请统一换算为北京时间 UTC+8）。`
+      : null
   if (disabledPlatforms.length === 0) {
-    return [RECRUITING_SCHEDULED_ROUND_SOP_V3, timeAnchorLine].join('\n')
+    return timeAnchorLine
+      ? [RECRUITING_SCHEDULED_ROUND_SOP_V3, timeAnchorLine].join('\n')
+      : RECRUITING_SCHEDULED_ROUND_SOP_V3
   }
   const enabledPlatforms = getEnabledPlatforms(disabledPlatforms)
   const enabledDesc =
@@ -596,7 +601,7 @@ export function buildRecruitingScheduledRoundSopV3(options?: {
   const disabledDesc = disabledPlatforms.map((p) => PLATFORM_DISPLAY_LABELS[p]).join('、')
   return [
     RECRUITING_SCHEDULED_ROUND_SOP_V3,
-    timeAnchorLine,
+    ...(timeAnchorLine ? [timeAnchorLine] : []),
     `- 本机平台定时范围硬约束：${disabledDesc} 已在本机停用/隐藏，定时轮严格仅执行 ${enabledDesc}，严禁触碰或派单给 ${disabledDesc}。`
   ].join('\n')
 }

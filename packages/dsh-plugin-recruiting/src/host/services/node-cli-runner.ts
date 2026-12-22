@@ -3528,6 +3528,10 @@ export interface ChannelInboxParams {
   messageTime?: string
   chatStatus?: string | string[]
   before?: string
+  /** Item #558 Round 2: Explicit in-flight pending user IDs for bounded Zhilian incremental recovery (`--pending-user-ids`). */
+  pendingUserIds?: readonly string[]
+  /** Item #558 Round 2: Explicit page cap for bounded Zhilian incremental recovery (`--max-pages`). */
+  maxPages?: number
   incremental?: boolean
   full?: boolean
   maxHydrate?: number
@@ -3629,6 +3633,7 @@ const ZHILIAN_SEARCH_SCOPE_STRIP_KEYS = new Set([
   'jobNumber',
   'jobNumbers',
   'jobId',
+  'jobTitle',
   'resume',
   'localOffset',
   'batchToken',
@@ -7037,7 +7042,8 @@ export class NodeCliRunner {
   }
 
   private async ensureBossCoexistenceReceiptBeforeSend(
-    workspaceDir: string | undefined
+    workspaceDir: string | undefined,
+    options: { skipWhoamiFallback?: boolean } = {}
   ): Promise<EnsureBossCoexistenceResult | null> {
     if (!this.recruitingSkillsPath) return null
     const targetWs = this.resolveEffectiveWorkspaceDir('boss', workspaceDir)
@@ -7069,6 +7075,29 @@ export class NodeCliRunner {
       return null
     }
 
+    // 0-HTTP fail-closed slot check against any existing on-disk coexistence receipt (even before config/whoami).
+    try {
+      const existingRaw = await fs.readFile(path.join(bossStateRoot, 'chat-coexistence-verification.json'), 'utf8')
+      const existingParsed = JSON.parse(existingRaw) as Record<string, unknown> | null
+      if (existingParsed && typeof existingParsed === 'object' && !Array.isArray(existingParsed)) {
+        const existingSlotKey =
+          typeof existingParsed.slotKey === 'string' && existingParsed.slotKey.trim()
+            ? existingParsed.slotKey.trim()
+            : null
+        if (existingSlotKey !== slotKey) {
+          return {
+            ok: false,
+            status: 'blocked',
+            reason: 'SLOT_KEY_MISMATCH',
+            preservedExisting: true,
+            detail: `BOSS 共存收据 slotKey(${existingSlotKey ?? 'missing'}) 与当前绑定槽位(${slotKey})不匹配，已原样保留旧凭证并阻断写入/标已读。`
+          }
+        }
+      }
+    } catch {
+      // Absent receipt file -> proceed to normal slot check / baseline provisioning
+    }
+
     let expectedUserId = ''
     try {
       const rawCfg = await fs.readFile(path.join(targetWs, '招聘配置', 'boss', '当前配置.json'), 'utf8')
@@ -7084,7 +7113,7 @@ export class NodeCliRunner {
     }
 
     let userId = expectedUserId
-    if (!userId && this.executor === defaultCommandExecutor) {
+    if (!userId && !options.skipWhoamiFallback && this.executor === defaultCommandExecutor) {
       try {
         const whoRes = await this.channelWhoami('boss', workspaceDir)
         const ident = isPlainRecord(whoRes.data?.identity) ? whoRes.data.identity : null
@@ -12617,6 +12646,18 @@ export class NodeCliRunner {
       if (params.messageTime?.trim()) baseArgs.push('--message-time', params.messageTime.trim())
       if (chatStatusCsv) baseArgs.push('--chat-status', chatStatusCsv)
       if (params.before?.trim()) baseArgs.push('--before', params.before.trim())
+      if (Array.isArray(params.pendingUserIds) && params.pendingUserIds.length > 0) {
+        const cleanPendingUids = params.pendingUserIds
+          .map((u) => String(u ?? '').trim())
+          .filter((u) => /^[a-zA-Z0-9_-]{1,64}$/.test(u))
+          .slice(0, 50)
+        if (cleanPendingUids.length > 0) {
+          baseArgs.push('--pending-user-ids', cleanPendingUids.join(','))
+        }
+      }
+      if (typeof params.maxPages === 'number' && Number.isInteger(params.maxPages) && params.maxPages >= 1) {
+        baseArgs.push('--max-pages', String(Math.min(10, params.maxPages)))
+      }
       usedIncremental =
         params.full === true
           ? false
@@ -12673,11 +12714,21 @@ export class NodeCliRunner {
         }
       }
     }
+    const rawDataPartialSignal = Boolean(
+      res.data &&
+        typeof res.data === 'object' &&
+        ((res.data as Record<string, unknown>).partial === true ||
+          (res.data as Record<string, unknown>).complete === false ||
+          (res.data as Record<string, unknown>).hasMore === true ||
+          (res.data as Record<string, unknown>).code === 'COMMUNICATION_REVIEW_REQUIRED')
+    )
     const isPartialZhilianInbox =
       platform === 'zhilian' &&
       (res.signal?.code === 'PARTIAL_OK' ||
         res.errorCode === 'INBOX_INCOMPLETE' ||
-        res.errorCode === 'RESULT_INCOMPLETE') &&
+        res.errorCode === 'RESULT_INCOMPLETE' ||
+        res.errorCode === 'COMMUNICATION_REVIEW_REQUIRED' ||
+        rawDataPartialSignal) &&
       Boolean(res.data && typeof res.data === 'object')
     if (platform === 'zhilian' && (res.ok || isPartialZhilianInbox)) {
       if (res.ok && !isPartialZhilianInbox) {
@@ -14039,7 +14090,9 @@ export class NodeCliRunner {
         }
       }
       if (subcommand === 'send' || (subcommand === 'mark-read' && (params.execute === true || params.preflight === true))) {
-        const coexRes = await this.ensureBossCoexistenceReceiptBeforeSend(params.workspaceDir)
+        const coexRes = await this.ensureBossCoexistenceReceiptBeforeSend(params.workspaceDir, {
+          skipWhoamiFallback: subcommand === 'mark-read' && params.isAutoMarkRead === true
+        })
         if (
           coexRes &&
           !coexRes.ok &&
@@ -14729,8 +14782,10 @@ export class NodeCliRunner {
         sessionExtraEnv[RECRUITING_STATE_ROOT_ENV] = activeSlot.stateRoot
       }
       if (platform === 'boss') {
-        // Item #558 P2-4: ALWAYS pass bound RECRUITING_SLOT_KEY=boss:<accountId> and independent
-        // RECRUITING_STATE_ROOT to EVERY BOSS CLI invocation (both primary default and secondary slots!).
+        // Item #558 P2-4: ALWAYS pass bound RECRUITING_SLOT_KEY=boss:<accountId> on EVERY BOSS CLI invocation
+        // (both primary default and secondary slots). Pass explicit RECRUITING_STATE_ROOT whenever the slot defines
+        // an isolated stateRoot (all secondary slots + explicit stateRoot slots); primary default without explicit
+        // stateRoot relies on its canonical default `~/.local/state/boss-operations` root (preserving E-MA-01/07).
         if (!sessionExtraEnv[RECRUITING_SLOT_KEY_ENV]) {
           sessionExtraEnv[RECRUITING_SLOT_KEY_ENV] = slotKey
         }
@@ -14747,14 +14802,8 @@ export class NodeCliRunner {
         if (bossSessionPath && !sessionExtraEnv.BOSS_SESSION_CACHE) {
           sessionExtraEnv.BOSS_SESSION_CACHE = bossSessionPath
         }
-        if (!sessionExtraEnv[RECRUITING_STATE_ROOT_ENV]) {
-          const resolvedBossStateRoot =
-            (activeSlot?.stateRoot ? path.resolve(expandHomeDir(activeSlot.stateRoot)) : null) ??
-            (bossSessionPath ? path.dirname(path.resolve(expandHomeDir(bossSessionPath))) : null) ??
-            (this.platformStateRoot
-              ? path.join(path.resolve(expandHomeDir(this.platformStateRoot)), 'boss-operations')
-              : path.dirname(defaultPlatformSessionPath('boss')))
-          sessionExtraEnv[RECRUITING_STATE_ROOT_ENV] = resolvedBossStateRoot
+        if (activeSlot?.stateRoot && !sessionExtraEnv[RECRUITING_STATE_ROOT_ENV]) {
+          sessionExtraEnv[RECRUITING_STATE_ROOT_ENV] = path.resolve(expandHomeDir(activeSlot.stateRoot))
         }
       } else if (platform === 'zhilian' && explicitPlatformSessionPath) {
         if (!sessionExtraEnv.ZHILIAN_SESSION_CACHE) {
@@ -14776,7 +14825,7 @@ export class NodeCliRunner {
             : undefined,
         extraEnv: sessionExtraEnv
       })
-      if (platform !== 'boss' && !isSecondarySlot && !options.extraEnv?.[RECRUITING_STATE_ROOT_ENV]) {
+      if (!isSecondarySlot && !activeSlot?.stateRoot && !options.extraEnv?.[RECRUITING_STATE_ROOT_ENV]) {
         delete env[RECRUITING_STATE_ROOT_ENV]
       }
 
