@@ -448,7 +448,7 @@ export async function runRecruitingDiagnostics(
         id: 'cold_start_turn_guard',
         label: '冷启动会话初始化与 TCC 守卫',
         status: csDiag.tccBlockedCount > 0 || csDiag.timedOutCount > 0 ? 'warn' : 'pass',
-        summary: `当前等待首步 ${csDiag.activePreStepTurns} · 超时有界退出 ${csDiag.timedOutCount} 次（TCC 阻塞 ${csDiag.tccBlockedCount} 次）· 并发初始化去重 ${csDiag.concurrentInitDeduplicatedCount} 次 · 阻止重试重复外发 ${csDiag.suppressedDuplicateRetries} 次${latest ? ` · 最近事件=${latest.code}` : ''}`,
+        summary: `当前等待首步 ${csDiag.activePreStepTurns} · 超时 ${csDiag.timedOutCount} 次 · 隔离待终止 ${csDiag.pendingTerminationCount} 轮（TCC 阻塞 ${csDiag.tccBlockedCount} 次）· 并发初始化去重 ${csDiag.concurrentInitDeduplicatedCount} 次 · 阻止重试重复外发 ${csDiag.suppressedDuplicateRetries} 次${latest ? ` · 最近事件=${latest.code}` : ''}`,
         remediation: latest?.remediation
       })
     }

@@ -106,6 +106,9 @@ class Bot {
   final String id;
   final String name;
   final String handle;
+  bool get needsRecruitingStartGuard =>
+      RegExp(r'^@?(?:zp|(?:boss|zhilian)(?:-.+)?)$', caseSensitive: false).hasMatch(handle.trim());
+
   final bool isDispatcher;
   final BotAvatar avatar;
   final String bio;

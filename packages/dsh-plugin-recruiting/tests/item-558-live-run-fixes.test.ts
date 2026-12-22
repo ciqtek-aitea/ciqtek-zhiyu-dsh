@@ -303,8 +303,12 @@ describe('Item #558 P1-1 & P2-5: Contention guard, schedule binding, and legacy 
     // Ensure schedule.json is NEVER mutated on read/dispatch
     expect(await fs.readFile(scheduleJsonPath, 'utf8')).toBe(rawSchedBefore)
 
+    // Simulate the next boot after offline relocation. A still-drifted target must never reach /run.
+    initialScheduleDoc.tables.tasks['schedule-59dd6a8a'].target.sessionId = 'session-new-boss-d91cd'
+    await writeJson(scheduleJsonPath, initialScheduleDoc)
     // Write-handle contention returns structured SESSION_WRITE_HANDLE_LOCKED
     const lockedSup = new RoundHygieneSupervisor({
+      listProcesses: async () => '',
       botsCacheDir,
       scheduleJsonPath,
       workbenchDir,

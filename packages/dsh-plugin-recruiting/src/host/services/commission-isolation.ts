@@ -127,7 +127,7 @@ export function getDefaultCommissionWorkspaceDir(homeDir = os.homedir()): string
 }
 
 export function getDefaultRecruitingWorkspaceDir(homeDir = os.homedir()): string {
-  return path.join(homeDir, 'Documents', 'deepseek-harness', 'zhiyu-recruiting')
+  return path.join(homeDir, '.local', 'share', 'zhiyu-workbench', 'agent-workdir')
 }
 
 export function isCommissionBotRecord(bot: DshBotStoreRecord | null | undefined): boolean {

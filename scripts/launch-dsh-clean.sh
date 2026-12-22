@@ -9,7 +9,6 @@ set -euo pipefail
 #   bash scripts/launch-dsh-clean.sh [--dry-run] [--app "DeepSeek Harness"]
 
 DRY_RUN=0
-FORCE_LAUNCH=0
 APP_NAME="DeepSeek Harness"
 
 while [[ $# -gt 0 ]]; do
@@ -19,7 +18,7 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     --force)
-      FORCE_LAUNCH=1
+      # Kept for compatibility. Never override a competing writer.
       shift
       ;;
     --app)
@@ -56,19 +55,17 @@ fi
 
 export TMPDIR="$CLEAN_TMPDIR"
 
-# Item #558 P0-1 / P1-1 read-only preflight:
-# 1. Warn on competing non-desktop DSH profiles (e.g. dsbot-trial) sharing ~/.dsh session/schedule locks.
-# 2. Prevent accidental duplicate desktop host launches unless --force is passed.
-COMPETING_PROFILES="$(ps -axo pid=,command= 2>/dev/null | grep -E 'dsh-desktop-host|ds-bot' | grep -E -- '--profile[= ]+(dsbot-trial|trial)' | grep -v grep || true)"
-if [[ -n "$COMPETING_PROFILES" ]]; then
-  echo "[launch-dsh-clean] WARNING: competing non-desktop DSH profile detected (may hold ~/.dsh session/schedule write handles; do NOT blind-kill without verifying idle):" >&2
-  echo "$COMPETING_PROFILES" >&2
+# Never open another writer against the same desktop/trial storage.
+if ! PROCESS_LIST="$(ps -axo pid=,command= 2>/dev/null)"; then
+  echo "[launch-dsh-clean] Cannot confirm DSH storage ownership" >&2
+  exit 2
 fi
-
-EXISTING_DESKTOP="$(ps -axo pid=,command= 2>/dev/null | grep -E 'dsh-desktop-host.*--profile[= ]+desktop' | grep -v grep || true)"
-if [[ -n "$EXISTING_DESKTOP" && "$DRY_RUN" -eq 0 && "$FORCE_LAUNCH" -eq 0 ]]; then
-  echo "[launch-dsh-clean] ERROR: desktop dsh-desktop-host is already running; refusing duplicate launch (pass --force to override):" >&2
-  echo "$EXISTING_DESKTOP" >&2
+if printf '%s\n' "$PROCESS_LIST" | grep -E 'dsh-desktop-host|ds-bot' | grep -E -- '--profile[= ]+["'"'"']?(dsbot-trial|trial|desktop)([ "'"'"']|$)' >/dev/null; then
+  echo "[launch-dsh-clean] DSH_PROFILE_CONTENTION_DETECTED: close the competing instance normally after checking active tasks." >&2
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    echo "[launch-dsh-clean] DRY_RUN TMPDIR=$TMPDIR launch blocked"
+    exit 0
+  fi
   exit 2
 fi
 

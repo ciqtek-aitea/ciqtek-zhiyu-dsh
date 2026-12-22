@@ -606,6 +606,17 @@ export function createRecruitingHostPlugin(
     coordinator,
     workbenchDir: configStore.getWorkbenchDir(),
     fetchImpl: options.fetchImpl,
+    validScheduleBinding: ({ id, handle }, platform, accountId) => {
+      const bindings = Object.values(accountBotService.readBindingsSync().bindings)
+        .filter(row => row.state === 'active' && (row.botId === id || row.handle === handle ||
+          (row.platform === platform && row.accountId === accountId)))
+      if (bindings.length > 1) return false
+      const bound = bindings[0]
+      if (bound && (bound.botId !== id || bound.handle !== handle ||
+          bound.platform !== platform || bound.accountId !== accountId)) return false
+      if ((handle === 'boss' || handle === 'zhilian') && (platform !== handle || accountId !== 'default')) return false
+      return !platform || coordinator.getPlatformAccountSlots(platform).some(slot => slot.accountId === accountId)
+    },
     getLastCliActivityAt: (p) => cliRunner.getLastCliActivityAt(p),
     getActiveCliCount: (p) => cliRunner.getActiveCliCount(p),
     resolveAccountBot: (bot) => {
@@ -624,6 +635,7 @@ export function createRecruitingHostPlugin(
     now: options.now,
     ...(options.coldStartTurnWatchdogOptions ?? {})
   })
+  cliRunner.onDuplicateOutbound = () => coldStartTurnWatchdog.noteDuplicateOutbound()
   let roleToolDiagnosticsProvider: (() => readonly RoleToolApplicationDiagnostic[]) | null = null
   const getRoleToolDiagnostics = (): readonly RoleToolApplicationDiagnostic[] =>
     roleToolDiagnosticsProvider ? roleToolDiagnosticsProvider() : []
@@ -650,6 +662,7 @@ export function createRecruitingHostPlugin(
   })
 
   const toolRegistry = createRecruitingToolRegistry({
+    turnIsolation: coldStartTurnWatchdog.isolation,
     cliRunner,
     coordinator,
     configStore,
@@ -706,6 +719,7 @@ export function createRecruitingHostPlugin(
   const nodeHttpHandler = createNodeHttpHandler(httpRouter)
 
   const mobileBridge = new RecruitingMobileBridge({
+    roundHygieneSupervisor,
     configStore,
     talentPoolStore,
     captureBatchStore,

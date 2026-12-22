@@ -1,3 +1,4 @@
+import type { TurnIsolation } from './services/turn-isolation.js'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { createHash, randomBytes } from 'node:crypto'
 import fsSync from 'node:fs'
@@ -234,6 +235,7 @@ export interface RecruitingToolDefinition<TOutputInput = Record<string, unknown>
 }
 
 export interface RecruitingToolsDependencies {
+  turnIsolation?: TurnIsolation
   cliRunner: NodeCliRunner
   coordinator: ChannelSessionCoordinator
   configStore: ConfigStore
@@ -10312,9 +10314,12 @@ export function createRecruitingToolRegistry(
         ambientInvokeToolOptions.run(options ?? {}, () =>
           runWithPreExecuteGuardOptions(options, runInvocation)
         )
-      return typeof cliRunner?.runWithAbortSignal === 'function'
+      const invoke = () => typeof cliRunner?.runWithAbortSignal === 'function'
         ? cliRunner.runWithAbortSignal(options?.signal, runWithOptions)
         : runWithOptions()
+      return deps.turnIsolation && name.startsWith('recruit_channel_')
+        ? deps.turnIsolation.run(options?.sessionId, options?.deliveryId, invoke)
+        : invoke()
     }
   }
 }

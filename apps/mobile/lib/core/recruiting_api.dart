@@ -325,6 +325,15 @@ class RecruitingApi {
     );
   }
 
+  /// Never fall back to a second direct Bots POST after a timeout or an uncertain result.
+  Future<Map<String, Object?>> startAction(String action, Map<String, Object?> body) async {
+    try {
+      return await _withOneIdRetry((headers) => api.post('$_prefix/$action', body, extraHeaders: headers));
+    } on RecruitingApiException catch (error) {
+      return {'ok': false, 'reason': error.message};
+    }
+  }
+
   /// 1. `GET /__dsh_bots/recruiting/health`
   Future<Map<String, Object?>> health() => _withOneIdRetry((headers) async {
         final raw = await api.get('$_prefix/health', extraHeaders: headers);

@@ -219,8 +219,29 @@ describe('bootstrap-hr-desktop local file: plugin spec regression', () => {
     expect(pkg.dsh.profile.bundles).toContain('@ciqtek/dsh-plugin-recruiting')
     expect(pkg.dsh.profile.bundles).toContain('@kadaliao/dsh-bots')
 
-    // Second run is idempotent and hits fast path without corrupting symlink or manifest
-    runBootstrap(bundleDir, homeDir, dshHome)
+    // A same-stamp restart still performs the offline binding check outside install().
+    if (process.platform === 'darwin') {
+      const fakePs = path.join(root, 'tools/ps')
+      writeFileEnsure(fakePs, '#!/bin/sh\nexit 0\n')
+      fs.chmodSync(fakePs, 0o700)
+      const sentinel = path.join(localPluginDir, 'same-stamp-marker')
+      writeFileEnsure(sentinel, 'untouched')
+      const schedule = path.join(dshHome, 'storages/schedule.json')
+      writeFileEnsure(path.join(dshHome, 'cache/bots/bots.json'), JSON.stringify({
+        bots: [{ id: 'b', sessionId: 'new', handle: 'boss' }]
+      }))
+      writeFileEnsure(path.join(dshHome, 'cache/bots/topics.json'), JSON.stringify({
+        bots: { b: { current: { sessionId: 'new' }, history: [{ sessionId: 'old' }] } }
+      }))
+      writeFileEnsure(schedule, JSON.stringify({ tables: { tasks: { one: {
+        target: { sessionId: 'old' }, record: { prompt: 'unchanged' }, status: 'active'
+      } } } }))
+      execFileSync(process.execPath, [
+        BOOTSTRAP_SCRIPT, '--desktop-start', '--bundle-dir', bundleDir, '--home', homeDir, '--dsh-home', dshHome
+      ], { env: { HOME: homeDir, PATH: path.dirname(fakePs) }, stdio: 'pipe' })
+      expect(fs.readFileSync(sentinel, 'utf8')).toBe('untouched')
+      expect(JSON.parse(fs.readFileSync(schedule, 'utf8')).tables.tasks.one.target.sessionId).toBe('new')
+    } else runBootstrap(bundleDir, homeDir, dshHome)
     expect(fs.lstatSync(linkPath).isSymbolicLink()).toBe(true)
     expect(
       JSON.parse(fs.readFileSync(path.join(profileDir, 'package.json'), 'utf8')).dependencies[

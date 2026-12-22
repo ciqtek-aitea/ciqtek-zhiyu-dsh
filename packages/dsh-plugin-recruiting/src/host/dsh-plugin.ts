@@ -1,3 +1,5 @@
+import os from 'node:os'
+import { inspectStartup } from '../../bin/desktop-startup.mjs'
 import { createHash } from 'node:crypto'
 import fs from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
@@ -81,9 +83,6 @@ import {
   hasValidRecruitingCliDirSync,
   resolveActiveRecruitingSkillsPathSync
 } from './services/cli-runtime-manager.js'
-import {
-  RETRY_DUPLICATE_OUTBOUND_BLOCKED_CODE
-} from './services/cold-start-turn-guard.js'
 import {
   buildCommissionIsolationSystemPrompt,
   evaluateCrossDomainBotMessageGuard
@@ -11460,7 +11459,9 @@ export function createRecruitingDshTools(
         try {
           return await host.captureBatchStore.runWithExecutionContext(
             { sessionId, platform: argPlat },
-            () => originalExecute(effectiveArgs, exec)
+            () => host.coldStartTurnWatchdog.isolation.run(
+              sessionId, extractSessionEventPayload([exec]).turnId, () => originalExecute(effectiveArgs, exec)
+            )
           )
         } catch (err) {
           const errorObj = err as Error & {
@@ -11546,9 +11547,27 @@ export async function apply(
   const activeAutomatedTurnsBySession = new Map<string, string>()
   const scopedPromptRefreshers = new Map<string, () => void>()
 
+  // ConfigStore synchronously reads .workbench/config.json in its constructor. Gate it first.
+  const hrWorkspace = config.hrWorkspace ?? process.env.DSH_RECRUITING_HR_WORKSPACE ??
+    path.join(os.homedir(), '.local', 'share', 'zhiyu-workbench')
+  try {
+    await inspectStartup({
+      hrWorkspace,
+      skillsPath: config.recruitingSkillsPath ?? process.env.DSH_RECRUITING_SKILLS_PATH,
+      timeoutMs: config.coldStartTurnWatchdogOptions?.probeTimeoutMs
+    })
+  } catch (error) {
+    const reason = '招聘工作区不可读或访问超时，请核对目录和系统授权后重新启动。原配置和会话已保留。'
+    ctx.logger?.warn?.(reason, error instanceof Error ? error.message : 'WORKSPACE_PROBE_FAILED')
+    ctx.effect(() => ctx.tools.guard(exec => exec.name.startsWith('recruit_')
+      ? { reason, info: { name: 'RecruitingPolicyError', code: 'WORKSPACE_START_BLOCKED', reason } }
+      : undefined), 'recruiting.workspace.blocked')
+    return
+  }
+
   const host = createRecruitingHostPlugin({
     ...config,
-    hrWorkspace: config.hrWorkspace ?? process.env.DSH_RECRUITING_HR_WORKSPACE,
+    hrWorkspace,
     recruitingSkillsPath:
       config.recruitingSkillsPath ?? process.env.DSH_RECRUITING_SKILLS_PATH,
     liepinSessionPath: config.liepinSessionPath ?? process.env.DSH_RECRUITING_LIEPIN_SESSION,
@@ -12023,39 +12042,12 @@ export async function apply(
         const execSessionId = extractSessionIdFromExec(exec)
         const callerDomain = domainResolver.resolveSessionDomain(execSessionId)
 
-        // Item #558 P0-1: Any tool invocation proves the turn passed pre-step initialization.
-        if (execSessionId) {
-          host.coldStartTurnWatchdog.markStepStarted(execSessionId)
+        const execTurn = extractSessionEventPayload([exec]).turnId
+        if (callerDomain !== 'commission' && host.coldStartTurnWatchdog.isolation.blocked(execSessionId, execTurn)) {
+          const reason = '原轮次超时或已失效，等待终止确认，未下发操作。'
+          return { reason, info: { name: 'RecruitingPolicyError', code: 'TURN_QUARANTINED', reason } }
         }
-        // Item #558 P0-1: Prevent duplicate outbound writes if a retried turn repeats an already-executed requestId/retryKey.
-        const OUTBOUND_DEDUP_TOOLS = new Set([
-          'recruit_channel_greet',
-          'recruit_channel_send',
-          'recruit_channel_request_attachment',
-          'recruit_channel_accept_attachment'
-        ])
-        const cleanExecName = exec.name.trim()
-        if (OUTBOUND_DEDUP_TOOLS.has(cleanExecName) && argObj?.execute === true) {
-          const explicitReqKey =
-            (typeof argObj.requestId === 'string' && argObj.requestId.trim()) ||
-            (typeof argObj.retryKey === 'string' && argObj.retryKey.trim()) ||
-            ''
-          if (explicitReqKey) {
-            const dedupScope = `${typeof argObj.platform === 'string' ? argObj.platform.trim() : 'unknown'}:${typeof argObj.account === 'string' && argObj.account.trim() ? argObj.account.trim() : 'default'}:${cleanExecName}`
-            if (host.coldStartTurnWatchdog.shouldSuppressRetryOutboundWrite(dedupScope, explicitReqKey)) {
-              const reason =
-                '安全防重红线：检测到该外发请求编号（requestId/retryKey）已在此前轮次执行过，已阻止重试重复外发。如需发送新消息请使用新的 requestId 并先核实聊天记录。'
-              return {
-                reason,
-                info: {
-                  name: 'RecruitingPolicyError',
-                  code: RETRY_DUPLICATE_OUTBOUND_BLOCKED_CODE,
-                  reason
-                }
-              }
-            }
-          }
-        }
+        if (execSessionId) host.coldStartTurnWatchdog.markStepStarted(execSessionId, execTurn)
 
         // Hard code-level boundary: external DingTalk HM sessions (`[DINGTALK_HM_SESSION]`)
         // are strictly forbidden from Zhiyu push/reviewer tools and Beisen personal/write tools.
@@ -12300,19 +12292,7 @@ export async function apply(
           }
         }
         const blocked = evaluateSyncHardGuard(exec.name, exec.arguments)
-        if (!blocked) {
-          if (OUTBOUND_DEDUP_TOOLS.has(cleanExecName) && argObj?.execute === true) {
-            const explicitReqKey =
-              (typeof argObj.requestId === 'string' && argObj.requestId.trim()) ||
-              (typeof argObj.retryKey === 'string' && argObj.retryKey.trim()) ||
-              ''
-            if (explicitReqKey) {
-              const dedupScope = `${typeof argObj.platform === 'string' ? argObj.platform.trim() : 'unknown'}:${typeof argObj.account === 'string' && argObj.account.trim() ? argObj.account.trim() : 'default'}:${cleanExecName}`
-              host.coldStartTurnWatchdog.recordOutboundWriteExecuted(dedupScope, explicitReqKey)
-            }
-          }
-          return undefined
-        }
+        if (!blocked) return undefined
         return {
           reason: blocked.reason,
           info: {
@@ -12527,6 +12507,7 @@ export async function apply(
   }
 
   const releaseAllSessionTurnLocks = () => {
+    if (host.coldStartTurnWatchdog.isolation.count) return
     clearTurnFallbackTimer()
     activeChannelCalls.clear()
     sessionLockedSlots.clear()
@@ -12541,7 +12522,7 @@ export async function apply(
 
   const releaseAutoTurnLockIfIdle = () => {
     clearTurnFallbackTimer()
-    if (activeChannelCalls.size > 0 || activeSessionTurns.size > 0) return
+    if (activeChannelCalls.size > 0 || activeSessionTurns.size > 0 || host.coldStartTurnWatchdog.isolation.count) return
     sessionLockedSlots.clear()
     activeTurnSessionId = null
     host.coordinator.clearAllPlatformTasks()
@@ -12553,6 +12534,26 @@ export async function apply(
   }
 
   const activeTurnDeliveryBySession = new Map<string, string>()
+  const emptySessions = new Map<string, string>()
+  const watchdog = host.coldStartTurnWatchdog
+  const isolation = watchdog.isolation
+  const requestTermination = (key: string, delivery: string) => {
+    if (activeTurnDeliveryBySession.get(key) !== delivery || key.startsWith('cold-empty::')) return
+    try {
+      const controller = config.getSessionController?.() ?? activeSessionController
+      const abort = controller?.abortTurn ?? controller?.abort
+      if (!abort) return
+      void Promise.resolve(abort.call(controller, key, delivery)).then(reply => {
+        // Session-wide booleans/counters are not proof that this particular delivery stopped.
+        const result = reply as { sessionId?: string; turnId?: string; terminated?: boolean } | null
+        if (!result?.terminated || result.sessionId !== key || result.turnId !== delivery) return
+        if (!isolation.isPending(key, delivery)) return
+        if (activeTurnDeliveryBySession.get(key) === delivery) {
+          handleDisposedSession({ sessionId: key, turnId: delivery })
+        } else isolation.finish(key, delivery)
+      }).catch(() => undefined)
+    } catch { /* keep the original delivery fenced */ }
+  }
 
   const scheduleTurnFallbackRelease = () => {
     clearTurnFallbackTimer()
@@ -12604,6 +12605,10 @@ export async function apply(
 
           const execSessionIdForGuard = extractSessionIdFromExec(exec)
           const callerDomain = domainResolver.resolveSessionDomain(execSessionIdForGuard)
+          if (callerDomain !== 'commission' && isolation.blocked(execSessionIdForGuard, extractSessionEventPayload([exec]).turnId)) {
+            const reason = '原轮次超时或已失效，等待终止确认。'
+            return { kind: 'deny', reason, info: { name: 'RecruitingPolicyError', code: 'TURN_QUARANTINED', reason } }
+          }
 
           // Hard code-level boundary: external DingTalk HM sessions (`[DINGTALK_HM_SESSION]`)
           // are strictly forbidden from Zhiyu push/reviewer tools and Beisen personal/write tools.
@@ -13425,7 +13430,51 @@ export async function apply(
         ) {
           invalidateSessionJobPromptCache(sessionId)
         }
-        const hmKey = normalizeTrackerSessionKey(sessionId)
+        const deliveryId = turnId?.trim() || (eventType === 'turn/start' ? generateOpaqueDeliveryId() : '')
+        const pendingKey = deliveryId && emptySessions.get(deliveryId)
+        let hmKey = sessionId || pendingKey || normalizeTrackerSessionKey(sessionId)
+        if (sessionId && pendingKey && !activeTurnDeliveryBySession.has(sessionId)) {
+          watchdog.bindResolvedSession(pendingKey, sessionId)
+          isolation.bind(pendingKey, sessionId, deliveryId)
+          emptySessions.delete(deliveryId)
+          activeTurnDeliveryBySession.delete(pendingKey)
+          activeTurnDeliveryBySession.set(sessionId, deliveryId)
+          activeSessionTurns.delete(pendingKey)
+          activeSessionTurns.add(sessionId)
+          const source = activeAutomatedTurnsBySession.get(pendingKey)
+          if (source) activeAutomatedTurnsBySession.set(sessionId, source)
+          activeAutomatedTurnsBySession.delete(pendingKey)
+          const oldTopic = activeTurnTopicByDelivery.get(`${pendingKey}::${deliveryId}`)
+          activeTurnTopicByDelivery.delete(`${pendingKey}::${deliveryId}`)
+          activeTurnTopicByDelivery.set(`${sessionId}::${deliveryId}`, oldTopic ?? topicId ?? null)
+          host.captureBatchStore.endTurn(pendingKey)
+          host.captureBatchStore.beginTurn(sessionId, deliveryId)
+          void host.roundProgressTracker.endTurnDelivery(pendingKey, deliveryId).catch(() => undefined)
+          host.roundProgressTracker.beginTurnDelivery(sessionId, deliveryId, Date.now())
+          if (isolation.isPending(sessionId, deliveryId)) requestTermination(sessionId, deliveryId)
+        }
+        const activeId = activeTurnDeliveryBySession.get(hmKey)
+        const terminal = eventType === 'turn/end' || eventType === 'turn/error' || eventType === 'turn/abort'
+        if (turnId && isolation.isRetired(hmKey, turnId)) return
+        if (terminal || eventType === 'step/start') {
+          if ((!turnId && (isolation.isPending(hmKey) || !sessionId)) ||
+              (turnId && activeId !== turnId)) {
+            if (terminal && turnId) isolation.finish(hmKey, turnId)
+            return
+          }
+        }
+        if (eventType === 'turn/start') {
+          if (activeId === deliveryId || isolation.isPending(hmKey, deliveryId)) return
+          const session = (listenerArgs[1] ? listenerArgs[0] : rawSessionEvent?.session) as
+            { cwd?: unknown; header?: { cwd?: unknown } } | undefined
+          const cwd = [rawEventData?.cwd, rawSessionEvent?.cwd, session?.cwd, session?.header?.cwd]
+            .find((v): v is string => typeof v === 'string' && !!v.trim())
+          const tracked = watchdog.beginTurn({
+            sessionId, turnId: deliveryId, workspaceDir: cwd, onDeadline: requestTermination
+          })
+          hmKey = tracked.sessionKey
+          if (!sessionId) emptySessions.set(deliveryId, hmKey)
+        }
         if (hasDingTalkHmSessionMarker(listenerArgs)) {
           const alreadyMarked = activeDingTalkHmSessions.has(hmKey)
           activeDingTalkHmSessions.add(hmKey)
@@ -13458,6 +13507,7 @@ export async function apply(
         // Sales Commission sessions live in an isolated domain: NEVER lock HR's recruiting browsers
         // or pollute recruiting capture batches when the HR talks to the Commission Bot.
         if (sessionId && domainResolver.isCommissionSession(sessionId)) {
+          if (eventType === 'turn/start') watchdog.markTurnSettled(sessionId, 'completed', deliveryId)
           return
         }
         host.blockerWatcher.observeSessionEvent(sessionId, rawSessionEvent)
@@ -13468,11 +13518,6 @@ export async function apply(
         if (eventType === 'turn/start') {
           const turnKey = hmKey
           activeSessionTurns.add(turnKey)
-          const coldStartBot = sessionId ? domainResolver.resolveBotForSession(sessionId) : null
-          const rawEventCwd =
-            (typeof rawEventData?.cwd === 'string' && rawEventData.cwd.trim()) ||
-            (typeof rawSessionEvent?.cwd === 'string' && rawSessionEvent.cwd.trim()) ||
-            null
           if (sessionId) {
             activeTurnSessionId = sessionId
             // Item #510: refresh pre-search Calibration Studio truth section on turn/start (no-op if unchanged)
@@ -13480,33 +13525,6 @@ export async function apply(
           }
           // P1-03: Bump context epoch on every new turn/delivery so jobPrompt cache is conservatively delivery-scoped
           bumpSessionContextEpoch(turnKey)
-          // P2-02: Generate opaque random deliveryId (NEVER embed full session key!)
-          const deliveryId = turnId?.trim() || generateOpaqueDeliveryId()
-          // Item #558 P0-1: Arm bounded pre-step initialization watchdog (handles initial empty sessionId,
-          // dual simultaneous bots, concurrent init, and macOS Documents TCC deadlocks cleanly).
-          host.coldStartTurnWatchdog.beginTurn({
-            sessionId: sessionId || null,
-            turnId: deliveryId,
-            botId: coldStartBot?.id ?? null,
-            botHandle: coldStartBot?.handle ?? null,
-            workspaceDir: rawEventCwd,
-            isInitialEmptySession: !sessionId,
-            onTimeout: () => {
-              activeSessionTurns.delete(turnKey)
-              if (activeTurnDeliveryBySession.get(turnKey) === deliveryId) {
-                activeTurnDeliveryBySession.delete(turnKey)
-              }
-              if (sessionId) {
-                host.coordinator.releaseAllPlatformTasksForSession(sessionId)
-                releaseSessionLockedSlotsForTurn(sessionId)
-                host.captureBatchStore.endTurn(sessionId)
-              }
-              void host.roundProgressTracker.endTurnDelivery(turnKey, deliveryId).catch(() => undefined)
-              if (activeSessionTurns.size === 0) {
-                releaseAllSessionTurnLocks()
-              }
-            }
-          })
           // B08: Lock original topicId at turn/start bound strictly to `(turnKey, deliveryId)` as SOLE truth!
           let capturedTopicId: string | null = topicId ?? null
           if (!capturedTopicId && sessionId) {
@@ -13540,15 +13558,8 @@ export async function apply(
           const turnKey = hmKey
           const activeDeliveryId = activeTurnDeliveryBySession.get(turnKey) ?? null
           const incomingTurnId = turnId?.trim() || null
-          // B02: REJECT stale end/abort/error for older delivery A AFTER newer delivery B started
-          // BEFORE executing ANY task-release, lock-release, or state-clearing side effects!
-          if (incomingTurnId && activeDeliveryId && incomingTurnId !== activeDeliveryId) {
-            void host.roundProgressTracker
-              .endTurnDelivery(turnKey, incomingTurnId)
-              .catch(() => undefined)
-            return
-          }
           const targetDeliveryId = incomingTurnId || activeDeliveryId || null
+          const wasQuarantined = isolation.isPending(turnKey, targetDeliveryId)
           host.coldStartTurnWatchdog.markTurnSettled(
             sessionId || turnKey,
             eventType === 'turn/abort'
@@ -13586,7 +13597,7 @@ export async function apply(
               scopedPromptRefreshers.get(sessionId)?.()
             }
             if (
-              wasScheduledTurn &&
+              wasScheduledTurn && !wasQuarantined &&
               eventType === 'turn/end' &&
               Boolean(startedTopicId) &&
               !hasTopicDriftConflict
@@ -13603,11 +13614,7 @@ export async function apply(
                 )
               }
             }
-            const deletedExact = activeSessionTurns.delete(turnKey)
-            if (!deletedExact) {
-              activeSessionTurns.delete('default')
-              activeAutomatedTurnsBySession.delete('default')
-            }
+            activeSessionTurns.delete(turnKey)
             host.coordinator.releaseAllPlatformTasksForSession(sessionId)
             for (const [cid, entry] of activeChannelCalls.entries()) {
               if (entry.sessionId === sessionId) {
@@ -13620,14 +13627,13 @@ export async function apply(
               .endTurnDelivery(turnKey, targetDeliveryId)
               .catch(() => undefined)
           } else {
-            activeDingTalkHmSessions.clear()
-            activeAutomatedTurnsBySession.clear()
-            activeSessionTurns.clear()
-            activeTurnDeliveryBySession.delete('default')
-            host.coordinator.clearAllPlatformTasks()
-            host.captureBatchStore.clearAllTurns()
+            if (targetDeliveryId) emptySessions.delete(targetDeliveryId)
+            activeDingTalkHmSessions.delete(turnKey)
+            activeAutomatedTurnsBySession.delete(turnKey)
+            activeSessionTurns.delete(turnKey)
+            host.captureBatchStore.endTurn(turnKey)
             void host.roundProgressTracker
-              .endTurnDelivery('default', targetDeliveryId)
+              .endTurnDelivery(turnKey, targetDeliveryId)
               .catch(() => undefined)
           }
 
@@ -13656,11 +13662,9 @@ export async function apply(
     const turnKey = normalizeTrackerSessionKey(sessionId)
     const activeDeliveryId = activeTurnDeliveryBySession.get(turnKey) ?? null
     const incomingTurnId = turnId?.trim() || null
-    // B02: Never let a stale turnId dispose/error callback release tasks belonging to newer active delivery B!
-    if (incomingTurnId && activeDeliveryId && incomingTurnId !== activeDeliveryId) {
-      void host.roundProgressTracker
-        .endTurnDelivery(turnKey, incomingTurnId)
-        .catch(() => undefined)
+    if (!sessionId || (!incomingTurnId && isolation.isPending(turnKey))) return
+    if (incomingTurnId && incomingTurnId !== activeDeliveryId) {
+      isolation.finish(turnKey, incomingTurnId)
       return
     }
     const targetDeliveryId = incomingTurnId || activeDeliveryId || null
@@ -13699,17 +13703,6 @@ export async function apply(
         }
       }
       sessionContextEpochCounter.delete(turnKey)
-    } else {
-      activeDingTalkHmSessions.clear()
-      activeAutomatedTurnsBySession.clear()
-      activeSessionTurns.clear()
-      activeTurnTopicByDelivery.clear()
-      activeTurnDeliveryBySession.delete('default')
-      host.coordinator.clearAllPlatformTasks()
-      host.captureBatchStore.clearAllTurns()
-      void host.roundProgressTracker
-        .endTurnDelivery('default', targetDeliveryId)
-        .catch(() => undefined)
     }
     if (activeSessionTurns.size === 0) {
       host.captureBatchStore.clearAllTurns()
@@ -13742,12 +13735,9 @@ export async function apply(
         const turnKey = normalizeTrackerSessionKey(sessionId)
         const activeDeliveryId = activeTurnDeliveryBySession.get(turnKey) ?? null
         const incomingTurnId = turnId?.trim() || null
-        // B02: Stale turnId OR ID-less `idle` callback while a tracked active delivery is in flight
-        // MUST NOT release the newer active delivery's platform tasks or locks!
-        if (incomingTurnId && activeDeliveryId && incomingTurnId !== activeDeliveryId) {
-          void host.roundProgressTracker
-            .endTurnDelivery(turnKey, incomingTurnId)
-            .catch(() => undefined)
+        if (!incomingTurnId && isolation.isPending(turnKey)) return
+        if (incomingTurnId && incomingTurnId !== activeDeliveryId) {
+          isolation.finish(turnKey, incomingTurnId)
           return
         }
         if (statusKind === 'idle' && !incomingTurnId && activeDeliveryId) {

@@ -1715,7 +1715,7 @@ export class CommissionRuntimeManager {
     const activeSessionWorkspaceDir = this.readWorkspaceOfSession(bot?.sessionId)
     const sessionStillInRecruitingWorkspace = Boolean(
       activeSessionWorkspaceDir &&
-        path.resolve(activeSessionWorkspaceDir) === this.recruitingWorkspaceDir
+        [this.recruitingWorkspaceDir, path.join(this.homeDir, 'Documents', 'deepseek-harness', 'zhiyu-recruiting')].includes(path.resolve(activeSessionWorkspaceDir))
     )
 
     const denyList = Array.isArray(bot?.tools)

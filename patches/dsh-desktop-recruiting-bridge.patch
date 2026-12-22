@@ -1043,19 +1043,19 @@ index 8453e33d..ed79efa7 100644
 +    const bundleDir = join(process.resourcesPath, 'bundled-recruiting-suite')
 +    const bootstrapScript = join(bundleDir, 'bootstrap-hr-desktop.mjs')
 +    try {
-+      await access(bootstrapScript)
++      await access(bundleDir)
 +    } catch {
 +      return
 +    }
 +    const bundledNode = join(primaryRuntime, 'dependencies', 'node', 'bin', 'node')
 +    const dshHome = dirname(dirname(paths.profile))
-+    await new Promise<void>((resolve) => {
++    await new Promise<void>((resolve, reject) => {
 +      execFile(
 +        bundledNode,
-+        [bootstrapScript, '--bundle-dir', bundleDir, '--dsh-home', dshHome, '--profile', 'desktop', '--node', bundledNode],
++        [bootstrapScript, '--desktop-start', '--bundle-dir', bundleDir, '--dsh-home', dshHome, '--profile', 'desktop', '--node', bundledNode],
 +        { timeout: 60_000, env: { ...hostEnvironment, DSH_PRIMARY_RUNTIME: primaryRuntime } },
 +        (error, _stdout, stderr) => {
-+          if (error) console.error('desktop: bundled recruiting suite bootstrap failed:', error.message, stderr)
++          if (error) return reject(new Error('Recruiting startup blocked: ' + (stderr || error.message)))
 +          resolve()
 +        },
 +      )

@@ -1,3 +1,4 @@
+import type { RoundHygieneSupervisor } from './round-hygiene-supervisor.js'
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import fsSync from 'node:fs'
 import fs from 'node:fs/promises'
@@ -88,6 +89,7 @@ export interface RecruitingMobileBridgeOptions {
   jobPromptStore?: JobPromptStore
   beisenMavensPhoneService?: BeisenMavensPhoneService
   beisenPhonePoller?: BeisenPhoneAutoPoller
+  roundHygieneSupervisor?: RoundHygieneSupervisor
   coldStartTurnWatchdog?: ColdStartTurnWatchdog
   getRoleToolDiagnostics?: () => readonly RoleToolApplicationDiagnostic[]
   workbenchDir?: string
@@ -200,6 +202,7 @@ export class RecruitingMobileBridge {
   private readonly jobPromptStore: JobPromptStore
   private readonly beisenMavensPhoneService?: BeisenMavensPhoneService
   private readonly beisenPhonePoller?: BeisenPhoneAutoPoller
+  private readonly roundHygieneSupervisor?: RoundHygieneSupervisor
   private readonly coldStartTurnWatchdog?: ColdStartTurnWatchdog
   private readonly getRoleToolDiagnostics?: () => readonly RoleToolApplicationDiagnostic[]
   private readonly explicitWorkbenchDir?: string
@@ -240,6 +243,7 @@ export class RecruitingMobileBridge {
     this.jobPromptStore = options.jobPromptStore ?? new JobPromptStore({ configStore: options.configStore })
     this.beisenMavensPhoneService = options.beisenMavensPhoneService
     this.beisenPhonePoller = options.beisenPhonePoller
+    this.roundHygieneSupervisor = options.roundHygieneSupervisor
     this.coldStartTurnWatchdog = options.coldStartTurnWatchdog
     this.getRoleToolDiagnostics = options.getRoleToolDiagnostics
     this.explicitWorkbenchDir = options.workbenchDir
@@ -445,6 +449,18 @@ export class RecruitingMobileBridge {
 
       const deviceId = readSingleHeader(req, 'x-recruiting-device-id')
       const actorSub = readSingleHeader(req, 'x-ciqtek-oneid-sub')
+
+      const action = /^\/recruiting-mobile\/(topic\/new|send|schedules\/run)$/.exec(cleanPath)?.[1]
+      if (method === 'POST' && action && this.roundHygieneSupervisor) {
+        const body = await readJsonBodyWithLimit(req, MAX_JSON_BODY_BYTES)
+        if (!deviceId || !body || typeof body !== 'object' || Array.isArray(body)) {
+          writeHttpResponseLike(res, jsonError(400, 'INVALID_MOBILE_ACTION', '缺少设备或任务信息。'))
+          return
+        }
+        const reply = await this.roundHygieneSupervisor.runMobileAction(action, body as Record<string, unknown>)
+        writeHttpResponseLike(res, jsonOk(reply))
+        return
+      }
 
       // Route 1: GET /recruiting-mobile/health
       if (method === 'GET' && cleanPath === '/recruiting-mobile/health') {

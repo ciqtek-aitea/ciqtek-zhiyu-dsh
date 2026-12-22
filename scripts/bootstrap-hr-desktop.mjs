@@ -14,7 +14,7 @@
  *     ensures both plugins are in `<dshHome>/profiles/desktop/package.json` (`dsh.profile.bundles`),
  *     and configures `@kadaliao/dsh-bots` workdir in `cordis.patch.yml` (preserving all user config
  *     and NEVER touching `.credentials.yaml`).
- *  3. Seeds `~/Documents/deepseek-harness/zhiyu-recruiting/AGENTS.md` (if absent).
+ *  3. Seeds `~/.local/share/zhiyu-workbench/agent-workdir/AGENTS.md` (if absent).
  *  4. Seeds the 6 recruiting Bots (`@zp` primary dispatcher + `@zhilian`/`@liepin`/`@boss`/`@job51`/`@beisen`
  *     grouped under `team` = "知遇全流程招聘团队") + CLI manuals into `<dshHome>/cache/bots/bots.json`
  *     and losslessly merges `dispatcher: 'router'` + `teams.team` into `<dshHome>/cache/bots/settings.json`
@@ -26,6 +26,7 @@
  * Usage:
  *   node bootstrap-hr-desktop.mjs --bundle-dir <dir> [--dsh-home ~/.dsh] [--profile desktop] [--home <dir>] [--node <node24>]
  */
+import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import fsSync from 'node:fs'
 import fs from 'node:fs/promises'
@@ -747,7 +748,7 @@ async function seedWorkbenchConfig(homeDir, bundledCliDir, explicitDisabledPlatf
       })
       return { changed: true, workbenchDir, disabledPlatforms: effectiveDisabled }
     } catch {
-      // Rewrite corrupt config
+      throw new Error('WORKSPACE_CONFIG_UNREADABLE 请核对已有工作区设置，未覆盖原文件。')
     }
   }
 
@@ -785,7 +786,7 @@ async function seedAgentsMd(recruitingWorkdir, presetsDir, bundledCliDir) {
   if (fsSync.existsSync(dstPath)) return false
   const templatePath = path.join(presetsDir, 'zhiyu-recruiting', 'AGENTS.md')
   if (!fsSync.existsSync(templatePath)) return false
-  await fs.mkdir(recruitingWorkdir, { recursive: true })
+  await fs.mkdir(recruitingWorkdir, { recursive: true, mode: 0o700 })
   const raw = await fs.readFile(templatePath, 'utf8')
   const rendered = raw.replace(/\$\{RECRUITING_SKILLS_DIR\}/g, bundledCliDir)
   await fs.writeFile(dstPath, rendered, 'utf8')
@@ -841,6 +842,35 @@ exec "$NODE_BIN" "${updateCliEntry}" "$@"
 async function main() {
   const opts = parseArgs(process.argv.slice(2))
   const profileDir = path.join(opts.dshHome, 'profiles', opts.profile)
+  // The packaged shell calls this before enabling the backend, including same-build restarts.
+  const desktopStart = process.argv.includes('--desktop-start') && process.platform === 'darwin'
+  const assertOffline = () => {
+    const listing = execFileSync('ps', ['-axo', 'command='], { encoding: 'utf8', timeout: 2000, maxBuffer: 4194304 })
+    if (listing.split(/\r?\n/).some(line =>
+      /(?:^|[\s/])(?:dsh-desktop-host|ds-bot)(?:\s|$)/i.test(line) &&
+      !/^\s*(?:grep|rg|pgrep)\b/.test(line))) {
+      throw new Error('DSH_PROFILE_CONTENTION_DETECTED 请确认旧实例的任务已结束后正常退出旧实例。')
+    }
+  }
+  if (desktopStart) assertOffline()
+  // The DMG ships the guard inside the plugin's bin directory. Source checkouts use the same module.
+  const guard = new URL('./plugins/@ciqtek/dsh-plugin-recruiting/bin/desktop-startup.mjs', import.meta.url)
+  const { inspectStartup, privateWorkspace } = await import(fsSync.existsSync(guard)
+    ? guard.href : '../packages/dsh-plugin-recruiting/bin/desktop-startup.mjs')
+  const checked = await inspectStartup({
+    home: opts.homeDir, profileDir,
+    hrWorkspace: path.join(opts.homeDir, '.local', 'share', 'zhiyu-workbench')
+  })
+  await install(opts, profileDir, checked, privateWorkspace)
+  if (desktopStart) {
+    const { rebindOfflineSchedules } = await import(fsSync.existsSync(guard)
+      ? new URL('schedule-rebind.mjs', guard).href : '../packages/dsh-plugin-recruiting/bin/schedule-rebind.mjs')
+    assertOffline()
+    rebindOfflineSchedules({ dshHome: opts.dshHome, home: opts.homeDir, assertOffline })
+  }
+}
+
+async function install(opts, profileDir, checked, privateWorkspace) {
   const nodeModulesDir = path.join(profileDir, 'node_modules')
   const bundleManifestPath = path.join(opts.bundleDir, 'suite-manifest.json')
   const stampPath = path.join(profileDir, '.zhiyu-suite-bootstrap.json')
@@ -867,7 +897,7 @@ async function main() {
     fsSync.existsSync(path.join(localPluginDir, 'dist', 'client.js')) &&
     fsSync.existsSync(path.join(installedCliDir, 'packages', 'liepin', 'bin', 'recruit-liepin.mjs')) &&
     isSymlinkTargeting(installedPluginDir, localPluginDir) &&
-    hasUpToDateProfileManifest(profileDir)
+    checked.configured && hasUpToDateProfileManifest(profileDir)
   ) {
     try {
       const prev = JSON.parse(await fs.readFile(stampPath, 'utf8'))
@@ -913,16 +943,9 @@ async function main() {
     }
   }
 
-  // Item #558 P0-1: Support `--workdir-mode tcc-safe` (or `ZHIYU_TCC_SAFE_WORKDIR=1`) on fresh
-  // unattended macOS devices so bots never block on `~/Documents` TCC prompt dialogs.
-  // Existing `cordis.patch.yml` entries are strictly preserved untouched (zero config migration).
-  const useTccSafeWorkdir = opts.workdirMode === 'tcc-safe'
-  const recruitingWorkdir = useTccSafeWorkdir
-    ? path.join(opts.homeDir, '.local', 'share', 'zhiyu-workbench', 'agent-workdir')
-    : path.join(opts.homeDir, 'Documents', 'deepseek-harness', 'zhiyu-recruiting')
-  const commissionWorkdir = useTccSafeWorkdir
-    ? path.join(opts.homeDir, '.local', 'share', 'zhiyu-commission', 'agent-workdir')
-    : path.join(opts.homeDir, 'Documents', 'deepseek-harness', 'sales-commission')
+  // Both legacy flags and the default now select the private path on fresh installs.
+  const recruitingWorkdir = checked.directory
+  const commissionWorkdir = path.join(opts.homeDir, 'Documents', 'deepseek-harness', 'sales-commission')
   const bundledBotsVersion = fsSync.existsSync(srcBotsDir) ? readPackageVersion(srcBotsDir) : null
   await seedProfileManifest(profileDir, recruitingWorkdir, commissionWorkdir, bundledBotsVersion)
 
@@ -933,8 +956,14 @@ async function main() {
     workbenchDir: wbCfgRes.workbenchDir,
     disabledPlatforms: wbCfgRes.disabledPlatforms
   })
-  await seedAgentsMd(recruitingWorkdir, presetsDir, installedCliDir)
-  await seedCommissionWorkspace(commissionWorkdir, presetsDir)
+  if (recruitingWorkdir === privateWorkspace(opts.homeDir)) {
+    await fs.mkdir(recruitingWorkdir, { recursive: true, mode: 0o700 })
+    await seedAgentsMd(recruitingWorkdir, presetsDir, installedCliDir)
+  }
+  // @xs keeps its existing directory. On macOS commission-runtime prepares it on explicit use.
+  if (process.platform !== 'darwin' && !checked.configured) {
+    await seedCommissionWorkspace(commissionWorkdir, presetsDir)
+  }
   await installBundledCommissionUvIfPresent(opts.bundleDir, opts.homeDir)
   await installUpdateCliWrapper(
     opts.homeDir,

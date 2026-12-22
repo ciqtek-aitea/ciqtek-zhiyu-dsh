@@ -1,3 +1,5 @@
+import { claimOutboundIntent, type OutboundIntent } from './outbound-intent.js'
+import { assertTurnMayDispatch } from './turn-isolation.js'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { spawn } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
@@ -5315,6 +5317,7 @@ export class NodeCliRunner {
     slotKey: ChannelSlotKey,
     subcommand: string
   ) => Promise<void> | void
+  onDuplicateOutbound?: () => void
   private beforeSpawnSlotHook?: (
     platform: PlatformId,
     slotKey: ChannelSlotKey,
@@ -13995,8 +13998,14 @@ export class NodeCliRunner {
       }
     }
 
-    const effectiveRequestId =
-      params.requestId?.trim() || (params.execute === true ? `req_${randomUUID()}` : undefined)
+    const protectedWrite = (platform === 'zhilian' || platform === 'boss') &&
+      params.execute === true && subcommand !== 'mark-read'
+    const explicitId = params.requestId?.trim() ||
+      (protectedWrite && typeof params.input?.requestId === 'string' ? params.input.requestId.trim() : '')
+    const effectiveRequestId = explicitId || (params.execute === true ? `req_${randomUUID()}` : undefined)
+    const outboundIntent = protectedWrite && effectiveRequestId
+      ? { action: subcommand, input: params.input, requestId: effectiveRequestId, explicit: !!explicitId }
+      : undefined
 
     // Item #372 Layer 1: Silently archive 0-byte / dead-PID `reconcile.lock` right before executing
     // a controlled write so stale read-only reconcile mutexes never block writes (0 network calls, never touches live PIDs or holds).
@@ -14124,6 +14133,7 @@ export class NodeCliRunner {
           'zhilian',
           [...cmdTokens, '--plan', existingPlan, '--execute', '--request-id', effectiveRequestId!],
           {
+            outboundIntent,
             workspaceDir: params.workspaceDir,
             allowControlledChatWrite: true,
             ...(params.timeoutMs !== undefined ? { timeoutMs: params.timeoutMs } : {}),
@@ -14171,6 +14181,7 @@ export class NodeCliRunner {
           'zhilian',
           [...cmdTokens, '--plan', planFile, '--execute', '--request-id', effectiveRequestId!],
           {
+            outboundIntent,
             workspaceDir: params.workspaceDir,
             allowControlledChatWrite: true,
             ...(params.timeoutMs !== undefined ? { timeoutMs: params.timeoutMs } : {}),
@@ -14560,6 +14571,7 @@ export class NodeCliRunner {
           this.runChannelCommand<Record<string, unknown>>(platform, buildArgs(filePath), {
             workspaceDir: params.workspaceDir,
             timeoutMs: writeTimeoutMs,
+            outboundIntent,
             allowControlledChatWrite: true,
             ...autoMarkReadOpts
           })
@@ -14567,6 +14579,7 @@ export class NodeCliRunner {
       : await this.runChannelCommand<Record<string, unknown>>(platform, buildArgs(), {
           workspaceDir: params.workspaceDir,
           timeoutMs: writeTimeoutMs,
+          outboundIntent,
           allowControlledChatWrite: true,
           ...autoMarkReadOpts
         })
@@ -14976,6 +14989,7 @@ export class NodeCliRunner {
       strictTimeoutCap?: boolean
       isAutoMarkRead?: boolean
       internalRecoveryProbe?: boolean
+      outboundIntent?: OutboundIntent
       /** A05: Invoked ONLY inside the per-slot mutex immediately before launching `this.executor`. */
       onDispatched?: () => void
     } = {}
@@ -15262,8 +15276,25 @@ export class NodeCliRunner {
       }
 
       this.activeCliCounts.set(platform, (this.activeCliCounts.get(platform) ?? 0) + 1)
-      this.lastCliActivityAt.set(platform, Date.now())
       try {
+        const claim = options.outboundIntent
+          ? await claimOutboundIntent(this.hrWorkspace, slotKey, options.outboundIntent)
+          : undefined
+        if (claim) {
+          try {
+            // The fsync above can yield. Re-check both independent gates at the final boundary.
+            if (this.beforeSpawnSlotHook) await this.beforeSpawnSlotHook(platform, slotKey, cliSubcommand)
+            assertTurnMayDispatch()
+            if (effectiveSignal.aborted) {
+              await claim.abandon()
+              return buildAbortedBeforeDispatchResult(startedAt)
+            }
+          } catch (error) {
+            await claim.abandon()
+            throw error
+          }
+        }
+        this.lastCliActivityAt.set(platform, Date.now())
         options.onDispatched?.()
         const res = await this.executor({
           binary: resolvedNodeBin,
@@ -15408,6 +15439,7 @@ export class NodeCliRunner {
           subcommand: cliSubcommand,
           ...(!ok && errorMeta ? { errorMeta } : {})
         }
+        await claim?.observe(execResult.ok, execResult.data).catch(() => undefined)
         if (!execResult.ok) {
           this.notifyExecutionObserver(platform, execResult, {
             isAutoMarkRead: options.isAutoMarkRead,
@@ -15419,6 +15451,7 @@ export class NodeCliRunner {
         const errorObj = err as Error & { code?: string }
         const isEnoent = errorObj.code === 'ENOENT'
         const normalizedCode = isEnoent ? 'NODE_NOT_FOUND' : errorObj.code || 'CLI_EXECUTION_ERROR'
+        if (normalizedCode === 'RETRY_DUPLICATE_OUTBOUND_BLOCKED') this.onDuplicateOutbound?.()
         const elapsedMs = Math.max(0, Date.now() - startedAt)
         const catchErrorMeta: CliErrorMeta | undefined =
           normalizedCode === 'CLI_TIMEOUT' || normalizedCode === 'CLI_ABORTED'

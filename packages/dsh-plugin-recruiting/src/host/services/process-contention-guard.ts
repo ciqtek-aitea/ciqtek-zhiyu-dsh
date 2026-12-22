@@ -152,7 +152,7 @@ export async function detectDshProfileContention(
     return {
       checkedAt: new Date(nowMs).toISOString(),
       hasContention: false,
-      code: null,
+      code: 'DSH_PROFILE_CHECK_UNAVAILABLE',
       currentPid,
       expectedProfile,
       competingProfiles: [],

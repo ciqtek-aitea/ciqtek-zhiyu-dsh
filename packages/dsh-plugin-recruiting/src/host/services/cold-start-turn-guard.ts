@@ -1,3 +1,4 @@
+import { TurnIsolation } from './turn-isolation.js'
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import fs from 'node:fs/promises'
@@ -68,6 +69,7 @@ export interface BeginColdStartTurnParams {
   readonly workspaceDir?: string | null
   readonly isInitialEmptySession?: boolean
   readonly retryKey?: string | null
+  readonly onDeadline?: (sessionKey: string, turnId: string) => void
   readonly onTimeout?: (incident: ColdStartTurnIncident) => void | Promise<void>
 }
 
@@ -81,6 +83,7 @@ export interface TrackedPreStepTurnView {
 
 export interface ColdStartTurnDiagnosticsSummary {
   readonly activePreStepTurns: number
+  readonly pendingTerminationCount: number
   readonly timedOutCount: number
   readonly tccBlockedCount: number
   readonly concurrentInitDeduplicatedCount: number
@@ -384,6 +387,7 @@ interface InternalTrackedTurn {
   startedAtMs: number
   status: 'waiting_step' | 'step_started' | 'settled' | 'timed_out'
   timer: ReturnType<typeof setTimeout> | null
+  onDeadline?: (sessionKey: string, turnId: string) => void
   onTimeout?: (incident: ColdStartTurnIncident) => void | Promise<void>
 }
 
@@ -406,6 +410,7 @@ interface OutboundWriteReceipt {
  *   that already transmitted an outbound write before timeout/abort.
  */
 export class ColdStartTurnWatchdog {
+  readonly isolation = new TurnIsolation()
   private readonly preStepTimeoutMs: number
   private readonly probeTimeoutMs: number
   private readonly retryOutboundTtlMs: number
@@ -522,6 +527,7 @@ export class ColdStartTurnWatchdog {
       startedAtMs,
       status: 'waiting_step',
       timer: null,
+      onDeadline: params.onDeadline,
       onTimeout: params.onTimeout
     }
 
@@ -530,6 +536,7 @@ export class ColdStartTurnWatchdog {
     }, this.preStepTimeoutMs)
     entry.timer.unref?.()
 
+    this.isolation.begin(key, effectiveTurnId)
     this.activeTurns.set(key, entry)
     return {
       sessionKey: entry.sessionKey,
@@ -549,14 +556,9 @@ export class ColdStartTurnWatchdog {
     if (!cleanReal || pendingKey === cleanReal) return false
     const existing = this.activeTurns.get(pendingKey)
     if (!existing) return false
+    if (this.activeTurns.has(cleanReal)) return false
     this.activeTurns.delete(pendingKey)
-    const collided = this.activeTurns.get(cleanReal)
-    if (collided && collided !== existing) {
-      if (collided.timer) clearTimeout(collided.timer)
-      collided.timer = null
-      collided.status = 'settled'
-      this.concurrentInitDeduplicatedCount += 1
-    }
+    this.isolation.bind(pendingKey, cleanReal, existing.turnId)
     existing.sessionKey = cleanReal
     this.activeTurns.set(cleanReal, existing)
     return true
@@ -583,6 +585,7 @@ export class ColdStartTurnWatchdog {
   ): boolean {
     const cleanKey = typeof sessionKey === 'string' ? sessionKey.trim() : ''
     if (!cleanKey) return false
+    if (turnId) this.isolation.finish(cleanKey, turnId)
     const entry = this.activeTurns.get(cleanKey)
     if (!entry) return false
     const cleanTurn = typeof turnId === 'string' ? turnId.trim() : ''
@@ -601,10 +604,14 @@ export class ColdStartTurnWatchdog {
     entry.status = 'timed_out'
     this.activeTurns.delete(entry.sessionKey)
 
+    this.timedOutCount += 1
+    this.isolation.quarantine(entry.sessionKey, entry.turnId)
+    // Do not wait for the optional diagnostic probe before fencing writes or requesting cancellation.
+    try { entry.onDeadline?.(entry.sessionKey, entry.turnId) } catch { /* still quarantined */ }
     const elapsedMs = Math.max(0, this.now() - entry.startedAtMs)
     let probeStatus: ColdStartTurnIncident['probeStatus'] = 'skipped'
     let code = COLD_START_TURN_INIT_TIMEOUT_CODE
-    let reason = `会话在 turn/start 后 ${elapsedMs}ms 内未进入首步执行（step/start），已触发有界超时退出以避免无限挂起。`
+    let reason = `会话在 turn/start 后 ${elapsedMs}ms 内未进入首步执行（step/start），已隔离该轮，等待终止确认。`
     let remediation: string | undefined
 
     if (entry.workspaceDir) {
@@ -625,7 +632,7 @@ export class ColdStartTurnWatchdog {
       }
     }
 
-    this.timedOutCount += 1
+    if (this.disposed) return
     const incident: ColdStartTurnIncident = {
       at: new Date(this.now()).toISOString(),
       code,
@@ -642,6 +649,7 @@ export class ColdStartTurnWatchdog {
       this.recentIncidents.splice(0, this.recentIncidents.length - this.maxRecentIncidents)
     }
 
+    if (!this.isolation.isCurrent(entry.sessionKey, entry.turnId)) return
     if (entry.onTimeout) {
       try {
         await entry.onTimeout(incident)
@@ -649,7 +657,7 @@ export class ColdStartTurnWatchdog {
         // Never throw unhandled errors from bounded timeout callbacks
       }
     }
-    if (this.globalOnTimeout) {
+    if (this.globalOnTimeout && this.isolation.isCurrent(entry.sessionKey, entry.turnId)) {
       try {
         await this.globalOnTimeout(incident, {
           sessionKey: entry.sessionKey,
@@ -709,6 +717,10 @@ export class ColdStartTurnWatchdog {
     return false
   }
 
+  noteDuplicateOutbound(): void {
+    this.suppressedDuplicateRetries += 1
+  }
+
   getActiveCount(): number {
     return this.activeTurns.size
   }
@@ -716,6 +728,7 @@ export class ColdStartTurnWatchdog {
   getDiagnosticsSummary(): ColdStartTurnDiagnosticsSummary {
     return {
       activePreStepTurns: this.activeTurns.size,
+      pendingTerminationCount: this.isolation.count,
       timedOutCount: this.timedOutCount,
       tccBlockedCount: this.tccBlockedCount,
       concurrentInitDeduplicatedCount: this.concurrentInitDeduplicatedCount,

@@ -1,3 +1,5 @@
+import { consistentTopicEvidence, matchScheduleTarget } from '../../../bin/schedule-rebind.mjs'
+import { assertSingleWriter, checkBotsReply, ScheduleBlocked, withScheduleWriter } from './schedule-dispatch.js'
 import fsSync from 'node:fs'
 import fs from 'node:fs/promises'
 import os from 'node:os'
@@ -47,6 +49,8 @@ const RECRUITING_OPS_HANDLES = new Set(['zp', 'boss', 'zhilian', 'liepin', 'job5
 
 export interface ActiveScheduleSummary {
   scheduleId: string
+  executionActive?: boolean
+  lastDeliverySessionId?: string
   title: string
   kind: string
   status: string
@@ -125,6 +129,8 @@ export interface HygieneAuditEntry {
 
 export interface RoundHygieneSupervisorOptions {
   coordinator?: ChannelSessionCoordinator
+  listProcesses?: () => Promise<string>
+  validScheduleBinding?: (bot: { id: string; handle: string }, platform: PlatformId | null, slot: string | null) => boolean
   botsCacheDir?: string
   scheduleJsonPath?: string
   workbenchDir?: string
@@ -233,12 +239,6 @@ function extractScheduleExpression(record: Record<string, unknown> | null): stri
   return null
 }
 
-function normalizeHandleToken(raw: unknown): string | null {
-  if (typeof raw !== 'string') return null
-  const clean = raw.trim().replace(/^@+/, '').toLowerCase()
-  return clean || null
-}
-
 interface StoredTicketReport {
   at?: number
   status?: string
@@ -293,6 +293,8 @@ function asRecord(v: unknown): Record<string, unknown> | null {
  */
 export class RoundHygieneSupervisor {
   private readonly coordinator?: ChannelSessionCoordinator
+  private readonly listProcesses?: () => Promise<string>
+  private readonly validScheduleBinding?: RoundHygieneSupervisorOptions['validScheduleBinding']
   private readonly botsCacheDir: string
   private readonly scheduleJsonPath: string
   private readonly workbenchDir?: string
@@ -335,6 +337,8 @@ export class RoundHygieneSupervisor {
   constructor(options: RoundHygieneSupervisorOptions = {}) {
     const dshHome = path.join(os.homedir(), '.dsh')
     this.coordinator = options.coordinator
+    this.listProcesses = options.listProcesses
+    this.validScheduleBinding = options.validScheduleBinding
     this.botsCacheDir = options.botsCacheDir ?? path.join(dshHome, 'cache', 'bots')
     this.scheduleJsonPath =
       options.scheduleJsonPath ?? path.join(dshHome, 'storages', 'schedule.json')
@@ -571,17 +575,14 @@ export class RoundHygieneSupervisor {
   ): Promise<T> {
     const url = `http://127.0.0.1:${creds.port}/__dsh_bots/${relPath}`
     const resp = await this.fetchImpl(url, {
-      method,
+      method, signal: AbortSignal.timeout(10_000),
       headers: {
         Authorization: `Bearer ${creds.token}`,
         ...(body ? { 'Content-Type': 'application/json' } : {})
       },
       ...(body ? { body: JSON.stringify(body) } : {})
     })
-    if (!resp.ok) {
-      throw new Error(`DSH Bots API ${method} /${relPath} returned HTTP ${resp.status}`)
-    }
-    return (await resp.json()) as T
+    return checkBotsReply(resp.status, await resp.text()) as T
   }
 
   private rememberBotSession(botId: string, sessionId?: string | null): void {
@@ -593,14 +594,6 @@ export class RoundHygieneSupervisor {
     this.knownHistoricalSessionsByBot.set(cleanBot, set)
   }
 
-  /**
-   * Deterministic multi-tier schedule-to-bot binding (Item #558 P1-1) without mutating `schedule.json`:
-   *  1. Explicit `target.botId` / `record.botId` / `entry.botId`
-   *  2. Current live `bot.sessionId === target.sessionId`
-   *  3. Historical session ownership in `topics.json`, `entry.involvedSessionIds`, or rotated session memory
-   *  4. Unambiguous `target.botHandle` / `record.botHandle`
-   *  5. Unambiguous `(platform, accountId)` match via `resolveRecruitingBotTarget`
-   */
   private resolveScheduleOwnerBot(
     entry: Record<string, unknown>,
     record: Record<string, unknown> | null,
@@ -612,134 +605,22 @@ export class RoundHygieneSupervisor {
     activeBotSessionId: string | null
     bindingSource: NonNullable<ActiveScheduleSummary['bindingSource']>
   } {
-    const botById = new Map<string, StoredBot>()
-    const botByCurrentSession = new Map<string, StoredBot>()
-    const botByHistoricalSession = new Map<string, StoredBot | 'ambiguous'>()
-    const botByHandle = new Map<string, StoredBot | 'ambiguous'>()
-
-    const resolveActiveSessionForBot = (bot: StoredBot): string | null => {
-      const fromTopic = topicsDoc?.bots?.[bot.id]?.current?.sessionId
-      if (typeof fromTopic === 'string' && fromTopic.trim()) return fromTopic.trim()
-      if (typeof bot.sessionId === 'string' && bot.sessionId.trim()) return bot.sessionId.trim()
-      return null
-    }
-
-    for (const bot of bots) {
-      botById.set(bot.id, bot)
-      const activeSid = resolveActiveSessionForBot(bot)
-      if (activeSid) botByCurrentSession.set(activeSid, bot)
-      if (typeof bot.sessionId === 'string' && bot.sessionId.trim()) {
-        botByCurrentSession.set(bot.sessionId.trim(), bot)
-      }
-      const handle = normalizeHandleToken(bot.handle)
-      if (handle) {
-        botByHandle.set(handle, botByHandle.has(handle) ? 'ambiguous' : bot)
-      }
-      const histSessions = collectBotKnownSessionIds(
-        bot,
-        topicsDoc?.bots?.[bot.id],
-        this.knownHistoricalSessionsByBot.get(bot.id)
+    const candidates = bots.map(bot => {
+      const current = topicsDoc?.bots?.[bot.id]?.current?.sessionId?.trim() || bot.sessionId?.trim() || null
+      const history = collectBotKnownSessionIds(
+        bot, topicsDoc?.bots?.[bot.id], this.knownHistoricalSessionsByBot.get(bot.id)
       )
-      for (const sid of histSessions) {
-        const prev = botByHistoricalSession.get(sid)
-        if (!prev) botByHistoricalSession.set(sid, bot)
-        else if (prev !== bot) botByHistoricalSession.set(sid, 'ambiguous')
-      }
+      const { platform, accountId, handle, isOpsBot } = this.resolveRecruitingBotTarget(bot)
+      const valid = !!bot.id && !!handle && isOpsBot && (!bot.sessionId || current === bot.sessionId.trim()) &&
+        (this.validScheduleBinding?.({ id: bot.id, handle }, platform, accountId) ?? true)
+      return { id: bot.id, current, history, valid, platform, accountId, handle }
+    })
+    const match = matchScheduleTarget(candidates, target, record, entry)
+    if (match && !consistentTopicEvidence(topicsDoc?.bots ?? {}, candidates[match.index], target, record, entry)) {
+      return { bot: null, activeBotSessionId: null, bindingSource: 'unresolved' }
     }
-
-    // Tier 1: explicit botId
-    const explicitBotId = [target?.botId, record?.botId, entry.botId].find(
-      (v): v is string => typeof v === 'string' && v.trim().length > 0
-    )
-    if (explicitBotId) {
-      const hit = botById.get(explicitBotId.trim())
-      if (hit) {
-        return { bot: hit, activeBotSessionId: resolveActiveSessionForBot(hit), bindingSource: 'bot_id' }
-      }
-    }
-
-    // Tier 2: current live sessionId match
-    const targetSessionId = typeof target?.sessionId === 'string' && target.sessionId.trim()
-      ? target.sessionId.trim()
-      : null
-    if (targetSessionId) {
-      const hit = botByCurrentSession.get(targetSessionId)
-      if (hit) {
-        return { bot: hit, activeBotSessionId: resolveActiveSessionForBot(hit), bindingSource: 'current_session' }
-      }
-    }
-
-    // Tier 3: historical session match (topics.json / rotated memory / involvedSessionIds)
-    const candidateSessions: string[] = []
-    if (targetSessionId) candidateSessions.push(targetSessionId)
-    const involved = Array.isArray(entry.involvedSessionIds)
-      ? entry.involvedSessionIds
-      : Array.isArray(target?.involvedSessionIds)
-        ? target.involvedSessionIds
-        : []
-    for (const s of involved) {
-      if (typeof s === 'string' && s.trim() && !candidateSessions.includes(s.trim())) {
-        candidateSessions.push(s.trim())
-      }
-    }
-    for (const sid of candidateSessions) {
-      const hitCurrent = botByCurrentSession.get(sid)
-      if (hitCurrent) {
-        return {
-          bot: hitCurrent,
-          activeBotSessionId: resolveActiveSessionForBot(hitCurrent),
-          bindingSource: 'topic_history'
-        }
-      }
-      const hitHist = botByHistoricalSession.get(sid)
-      if (hitHist && hitHist !== 'ambiguous') {
-        return {
-          bot: hitHist,
-          activeBotSessionId: resolveActiveSessionForBot(hitHist),
-          bindingSource: 'topic_history'
-        }
-      }
-    }
-
-    // Tier 4: unambiguous explicit botHandle
-    const explicitHandle =
-      normalizeHandleToken(target?.botHandle) ??
-      normalizeHandleToken(record?.botHandle) ??
-      normalizeHandleToken(entry.botHandle)
-    if (explicitHandle) {
-      const hit = botByHandle.get(explicitHandle)
-      if (hit && hit !== 'ambiguous') {
-        return { bot: hit, activeBotSessionId: resolveActiveSessionForBot(hit), bindingSource: 'bot_handle' }
-      }
-    }
-
-    // Tier 5: unambiguous (platform, accountId) binding
-    const explicitPlatform = [target?.platform, record?.platform, entry.platform].find(
-      (v): v is PlatformId =>
-        v === 'boss' || v === 'zhilian' || v === 'liepin' || v === '51job'
-    )
-    const explicitAccountId = [target?.accountId, record?.accountId, entry.accountId].find(
-      (v): v is string => typeof v === 'string' && v.trim().length > 0
-    )
-    if (explicitPlatform) {
-      const matches = bots.filter((b) => {
-        const res = this.resolveRecruitingBotTarget(b)
-        if (res.platform !== explicitPlatform) return false
-        if (explicitAccountId) {
-          return (res.accountId ?? 'default') === explicitAccountId.trim()
-        }
-        return !res.accountId || res.accountId === 'default'
-      })
-      if (matches.length === 1) {
-        return {
-          bot: matches[0]!,
-          activeBotSessionId: resolveActiveSessionForBot(matches[0]!),
-          bindingSource: 'account_binding'
-        }
-      }
-    }
-
-    return { bot: null, activeBotSessionId: null, bindingSource: 'unresolved' }
+    if (!match) return { bot: null, activeBotSessionId: null, bindingSource: 'unresolved' }
+    return { bot: bots[match.index], activeBotSessionId: candidates[match.index].current, bindingSource: match.bindingSource }
   }
 
   /**
@@ -790,6 +671,10 @@ export class RoundHygieneSupervisor {
             : null
       out.push({
         scheduleId,
+        ...(typeof lastDelivery?.sessionId === 'string' ? { lastDeliverySessionId: lastDelivery.sessionId } : {}),
+        ...(entry.executionActive || record?.executionActive || entry.activeExecution || entry.running ||
+          entry.pendingDelivery || /^(?:running|pending|active|queued|started|in_progress)$/i.test(String(lastDelivery?.status))
+          ? { executionActive: true } : {}),
         title: typeof record?.title === 'string' ? record.title : scheduleId,
         kind: typeof record?.kind === 'string' ? record.kind : 'unknown',
         status: String(entry.status),
@@ -1024,9 +909,10 @@ export class RoundHygieneSupervisor {
           : `task_threshold(tasks=${tasks},lastPrompt=${lastPrompt})`
 
       try {
-        const rotatedRes = await this.callBotsApi<{ ok?: boolean; sessionId?: string }>(creds, 'POST', 'topic/new', {
-          id: bot.id
-        })
+        const rotatedRes = await withScheduleWriter(this.scheduleJsonPath, this.listProcesses, handle, () =>
+          this.callBotsApi<{ ok?: boolean; sessionId?: string }>(creds, 'POST', 'topic/new', { id: bot.id })
+        )
+        if (!rotatedRes.ok) continue
         // Item #558 P1-1: Remember both the rotated-out sessionId and new sessionId so schedules bound to
         // the old sessionId never lose their owning botId/platform/account mapping after topic rotation.
         this.rememberBotSession(bot.id, topicSessionId)
@@ -1232,6 +1118,10 @@ export class RoundHygieneSupervisor {
       const rawPrompt = typeof record?.prompt === 'string' ? record.prompt.replace(/\s+/g, ' ').trim() : ''
       out.push({
         scheduleId,
+        ...(typeof lastDelivery?.sessionId === 'string' ? { lastDeliverySessionId: lastDelivery.sessionId } : {}),
+        ...(entry.executionActive || record?.executionActive || entry.activeExecution || entry.running ||
+          entry.pendingDelivery || /^(?:running|pending|active|queued|started|in_progress)$/i.test(String(lastDelivery?.status))
+          ? { executionActive: true } : {}),
         title: typeof record?.title === 'string' ? record.title : scheduleId,
         kind: typeof record?.kind === 'string' ? record.kind : 'unknown',
         status,
@@ -1402,9 +1292,10 @@ export class RoundHygieneSupervisor {
       }
     }
     try {
-      await this.callBotsApi(creds, 'POST', 'schedules/toggle', {
-        id: scheduleId,
-        active: params.active
+      await withScheduleWriter(this.scheduleJsonPath, this.listProcesses, matched.botHandle, async () => {
+        if (params.active && matched.sessionDrifted) throw new ScheduleBlocked('SCHEDULE_SESSION_DRIFTED', '请先核对旧话题归属。')
+        await this.verifyCurrentSchedule(matched)
+        await this.callBotsApi(creds, 'POST', 'schedules/toggle', { id: scheduleId, active: params.active })
       })
       const updated: ActiveScheduleSummary = {
         ...matched,
@@ -1432,14 +1323,69 @@ export class RoundHygieneSupervisor {
         ok: false,
         error: msg
       })
+      if (err instanceof ScheduleBlocked) return { ok: false, code: err.code, message: err.message }
       return { ok: false, code: 'SCHEDULE_TOGGLE_FAILED', message: `操作定时任务失败：${msg}` }
     }
+  }
+
+  async runMobileAction(action: string, input: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const botId = action === 'send' ? input.to : action === 'topic/new' ? input.id : input.botId
+    const reject = { ok: false, reason: '未能核对招聘专员与会话归属，未下发。' }
+    if (typeof botId !== 'string' || !botId.trim()) return reject
+    const lookup = async () => {
+      const bots = await this.readBots()
+      const hits = bots.filter(b => b.id === botId)
+      const bot = hits[0]
+      if (hits.length !== 1 || !bot.handle || !/^(?:zp|(?:boss|zhilian)(?:-.+)?)$/i.test(bot.handle)) return null
+      const { platform, accountId, handle, isOpsBot } = this.resolveRecruitingBotTarget(bot)
+      if (!handle || !isOpsBot || bots.filter(b => b.handle?.toLowerCase() === handle).length !== 1 ||
+          this.validScheduleBinding?.({ id: botId, handle }, platform, accountId) === false) return null
+      return { handle, sessionId: bot.sessionId, platform, accountId }
+    }
+    const bot = await lookup()
+    if (!bot) return reject
+    if (action === 'schedules/run' && typeof input.id === 'string') {
+      const r = await this.runRecruitingScheduleNow({ scheduleId: input.id, expectedBotId: botId })
+      return r.ok ? { ok: true } : { ok: false, code: r.code, reason: r.message }
+    }
+    if (action !== 'topic/new' && action !== 'send') return reject
+    const creds = await this.readMobileCreds()
+    if (!creds) return reject
+    const body = action === 'topic/new' ? { id: botId } : {
+      to: botId, text: input.text, replyTo: input.replyTo, images: input.images, files: input.files
+    }
+    try {
+      return await withScheduleWriter(this.scheduleJsonPath, this.listProcesses, bot.handle, async () => {
+        if (JSON.stringify(await lookup()) !== JSON.stringify(bot)) return reject
+        const reply = await this.callBotsApi<Record<string, unknown>>(creds, 'POST', action, body)
+        return reply?.ok === true ? reply : reject
+      })
+    } catch (err) {
+      return err instanceof ScheduleBlocked ? { ok: false, code: err.code, reason: err.message } :
+        { ok: false, reason: '未确认任务执行结果，请先查看原会话。' }
+    }
+  }
+
+  private async verifyCurrentSchedule(matched: ActiveScheduleSummary, after = false): Promise<ActiveScheduleSummary> {
+    const live = (await this.listRecruitingSchedules()).find(s => s.scheduleId === matched.scheduleId)
+    if (!live || !live.botId || !live.activeBotSessionId ||
+        live.botId !== matched.botId || live.activeBotSessionId !== matched.activeBotSessionId ||
+        live.sessionId !== matched.sessionId || live.status !== matched.status ||
+        live.platform !== matched.platform || live.accountId !== matched.accountId || live.botHandle !== matched.botHandle) {
+      throw new ScheduleBlocked('SCHEDULE_BINDING_CHANGED', '任务或会话归属已变更，未下发。')
+    }
+    if (after) return live
+    if (live.executionActive || (live.platform && this.getActiveCliCount?.(live.platform))) {
+      throw new ScheduleBlocked('ACTIVE_CLI_PROCESS_RUNNING', '目标平台有活动任务，未下发。')
+    }
+    return live
   }
 
   /**
    * Triggers an immediate run of a recruiting schedule after verifying the target bot and platform are idle.
    */
   async runRecruitingScheduleNow(params: {
+    expectedBotId?: string
     scheduleId: string
     reason?: string
   }): Promise<{ ok: true; schedule: ActiveScheduleSummary } | { ok: false; code: string; message: string }> {
@@ -1462,6 +1408,9 @@ export class RoundHygieneSupervisor {
         message: `未找到编号为「${scheduleId}」的招聘定时任务。`
       }
     }
+    if (params.expectedBotId && matched.botId !== params.expectedBotId) {
+      return { ok: false, code: 'SCHEDULE_BINDING_CHANGED', message: '定时任务专员已变更，未下发。' }
+    }
     if (matched.platform && this.getActiveCliCount && this.getActiveCliCount(matched.platform) > 0) {
       return {
         ok: false,
@@ -1478,19 +1427,29 @@ export class RoundHygieneSupervisor {
       }
     }
     try {
-      const act = await this.callBotsApi<{ bots?: Record<string, { status?: string }> }>(
-        creds,
-        'GET',
-        'activity'
-      )
-      if (matched.botId && act.bots?.[matched.botId]?.status === 'running') {
-        return {
-          ok: false,
-          code: 'BOT_CURRENTLY_RUNNING',
-          message: `目标专员（@${matched.botHandle}）当前正在执行任务，请等待当前回合结束后再立即触发。`
+      await withScheduleWriter(this.scheduleJsonPath, this.listProcesses, matched.botHandle, async () => {
+        const act = await this.callBotsApi<{ bots?: Record<string, { status?: string }> }>(creds, 'GET', 'activity')
+        if (!matched.botId || act.bots?.[matched.botId]?.status !== 'idle') {
+          throw new ScheduleBlocked('BOT_CURRENTLY_RUNNING', '无法确认目标专员空闲，未下发。')
         }
-      }
-      await this.callBotsApi(creds, 'POST', 'schedules/run', { id: scheduleId })
+        await assertSingleWriter(this.listProcesses)
+        await this.verifyCurrentSchedule(matched)
+        if (!matched.sessionId || matched.sessionId !== matched.activeBotSessionId) {
+          throw new ScheduleBlocked('SCHEDULE_SESSION_DRIFTED', '任务仍指向旧话题。请在空闲时正常退出再启动桌面端，重新核对绑定。未触发任务。')
+        }
+        // Bots 0.24 accepts an ID only. The pre-backend migration has to be visible in storage first.
+        const reply = await this.callBotsApi<Record<string, unknown>>(creds, 'POST', 'schedules/run', { id: scheduleId })
+        const live = await this.verifyCurrentSchedule(matched, true)
+        const fields = { id: scheduleId, botId: live.botId, sessionId: live.sessionId,
+          platform: live.platform, accountId: live.accountId ?? null }
+        const conflict = Object.entries(fields).some(([key, value]) => key in reply && reply[key] !== value)
+        const exact = reply.botId === live.botId && reply.sessionId === live.sessionId
+        const advanced = live.lastDeliverySessionId === live.sessionId &&
+          live.lastDeliveredAt && live.lastDeliveredAt !== matched.lastDeliveredAt
+        if (reply.ok !== true || conflict || (!exact && !advanced)) {
+          throw new ScheduleBlocked('SCHEDULE_DELIVERY_UNVERIFIED', '缺少与当前会话匹配的执行回执，请先核对原任务，勿重复执行。')
+        }
+      })
       await this.recordAudit({
         at: new Date(this.now()).toISOString(),
         action: 'schedule_run_now',
@@ -1503,11 +1462,12 @@ export class RoundHygieneSupervisor {
       return { ok: true, schedule: matched }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
+      if (err instanceof ScheduleBlocked) return { ok: false, code: err.code, message: err.message }
       if (/already owned by an active write handle|active write handle|write handle/i.test(msg)) {
         return {
           ok: false,
           code: 'SESSION_WRITE_HANDLE_LOCKED',
-          message: `目标会话当前被其他写句柄占用（疑似存在竞争 DSH profile 如 dsbot-trial 或并发会话写锁），严禁强制覆盖或重复触发：${msg}`
+          message: '目标会话有其他写入实例，未确认运行结果，请先核查。'
         }
       }
       if (matched.sessionDrifted && /404|not found|session/i.test(msg)) {
@@ -1517,7 +1477,7 @@ export class RoundHygieneSupervisor {
           message: `该定时任务仍指向轮转前旧会话（当前专员 @${matched.botHandle ?? ''} 已切换至新会话），已保留原任务自定义与时窗配置未自动改写；请确认或使用当前会话触发。`
         }
       }
-      return { ok: false, code: 'SCHEDULE_RUN_FAILED', message: `立即触发定时任务失败：${msg}` }
+      return { ok: false, code: 'SCHEDULE_RUN_FAILED', message: '未确认定时任务结果，请核对原任务再决定是否重试。' }
     }
   }
 
