@@ -22,6 +22,10 @@ import {
   type NodeCliRunner
 } from './node-cli-runner.js'
 import type { ColdStartTurnWatchdog } from './cold-start-turn-guard.js'
+import {
+  detectDshProfileContention,
+  type ProcessContentionReport
+} from './process-contention-guard.js'
 import type { RoundProgressTracker } from './round-progress-tracker.js'
 import type { SpecialistBlockerWatcher } from './specialist-blocker-watcher.js'
 import type { ZhiyuClient } from './zhiyu-client.js'
@@ -44,6 +48,7 @@ export interface DiagnosticsDependencies {
   roundProgressTracker?: RoundProgressTracker
   blockerWatcher?: SpecialistBlockerWatcher
   coldStartTurnWatchdog?: ColdStartTurnWatchdog
+  detectProfileContention?: () => Promise<ProcessContentionReport>
 }
 
 async function detectRecruitingCli(
@@ -442,6 +447,18 @@ export async function runRecruitingDiagnostics(
         remediation: latest?.remediation
       })
     }
+  }
+
+  const contentionDetector = deps.detectProfileContention ?? (() => detectDshProfileContention())
+  const contentionReport = await contentionDetector().catch(() => null)
+  if (contentionReport?.hasContention) {
+    items.push({
+      id: 'process_contention_guard',
+      label: 'DSH 进程与会话写锁竞争巡检',
+      status: 'warn',
+      summary: contentionReport.summary,
+      remediation: contentionReport.remediation
+    })
   }
 
   return {

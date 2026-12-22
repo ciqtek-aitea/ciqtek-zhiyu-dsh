@@ -55,6 +55,14 @@ export interface ActiveScheduleSummary {
   platform: PlatformId | null
   accountId?: string | null
   sessionId: string | null
+  /** Item #558 P1-1: Current live sessionId of the bound bot (may differ from target.sessionId after topic rotation). */
+  activeBotSessionId?: string | null
+  /** Item #558 P1-1: True when schedule target.sessionId has drifted from the bot's current active sessionId. */
+  sessionDrifted?: boolean
+  /** Item #558 P1-1: How this schedule was deterministically bound to its owning bot without mutating schedule.json. */
+  bindingSource?: 'bot_id' | 'current_session' | 'topic_history' | 'bot_handle' | 'account_binding' | 'unresolved'
+  /** Item #558 P1-1: Read-only view of HR's configured cron/time-window expression (never modified). */
+  scheduleExpression?: string | null
   nextScheduledAt?: string | null
   lastDeliveredAt: string | null
   /** B08: Original topicId recorded on `lastDelivery`, required whenever current topic has a topicId. */
@@ -166,6 +174,71 @@ interface StoredTopicCurrent {
   tasks?: number
 }
 
+interface StoredTopicHistoryEntry {
+  sessionId?: string
+  topicId?: string
+}
+
+interface StoredBotTopicsEntry {
+  current?: StoredTopicCurrent
+  history?: StoredTopicHistoryEntry[]
+  topics?: StoredTopicHistoryEntry[]
+  sessions?: Array<string | StoredTopicHistoryEntry>
+}
+
+interface StoredTopicsDoc {
+  bots?: Record<string, StoredBotTopicsEntry>
+}
+
+function collectBotKnownSessionIds(
+  bot: StoredBot,
+  topicsEntry?: StoredBotTopicsEntry | null,
+  extraSessions?: ReadonlySet<string>
+): Set<string> {
+  const out = new Set<string>()
+  if (typeof bot.sessionId === 'string' && bot.sessionId.trim()) out.add(bot.sessionId.trim())
+  if (typeof topicsEntry?.current?.sessionId === 'string' && topicsEntry.current.sessionId.trim()) {
+    out.add(topicsEntry.current.sessionId.trim())
+  }
+  for (const h of topicsEntry?.history ?? []) {
+    if (typeof h?.sessionId === 'string' && h.sessionId.trim()) out.add(h.sessionId.trim())
+  }
+  for (const t of topicsEntry?.topics ?? []) {
+    if (typeof t?.sessionId === 'string' && t.sessionId.trim()) out.add(t.sessionId.trim())
+  }
+  for (const s of topicsEntry?.sessions ?? []) {
+    if (typeof s === 'string' && s.trim()) out.add(s.trim())
+    else if (s && typeof s === 'object' && typeof s.sessionId === 'string' && s.sessionId.trim()) {
+      out.add(s.sessionId.trim())
+    }
+  }
+  if (extraSessions) {
+    for (const s of extraSessions) {
+      if (s.trim()) out.add(s.trim())
+    }
+  }
+  return out
+}
+
+function extractScheduleExpression(record: Record<string, unknown> | null): string | null {
+  if (!record) return null
+  for (const key of ['cron', 'cronExpression', 'expression', 'rrule', 'schedule', 'window']) {
+    const val = record[key]
+    if (typeof val === 'string' && val.trim()) return val.trim()
+  }
+  const interval = record.intervalMs ?? record.everyMs ?? record.every
+  if (typeof interval === 'number' && Number.isFinite(interval) && interval > 0) {
+    return `interval:${interval}ms`
+  }
+  return null
+}
+
+function normalizeHandleToken(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null
+  const clean = raw.trim().replace(/^@+/, '').toLowerCase()
+  return clean || null
+}
+
 interface StoredTicketReport {
   at?: number
   status?: string
@@ -251,6 +324,8 @@ export class RoundHygieneSupervisor {
     string,
     { sessionId: string; topicId?: string | null; completedAtMs: number }
   >()
+  /** Item #558 P1-1: Remembers prior sessionIds rotated away from a bot so active schedules stay bound to that bot. */
+  private readonly knownHistoricalSessionsByBot = new Map<string, Set<string>>()
 
   private rotationTimer: ReturnType<typeof setInterval> | null = null
   private zombieTimer: ReturnType<typeof setInterval> | null = null
@@ -509,23 +584,177 @@ export class RoundHygieneSupervisor {
     return (await resp.json()) as T
   }
 
+  private rememberBotSession(botId: string, sessionId?: string | null): void {
+    const cleanBot = botId.trim()
+    const cleanSession = typeof sessionId === 'string' ? sessionId.trim() : ''
+    if (!cleanBot || !cleanSession) return
+    const set = this.knownHistoricalSessionsByBot.get(cleanBot) ?? new Set<string>()
+    set.add(cleanSession)
+    this.knownHistoricalSessionsByBot.set(cleanBot, set)
+  }
+
   /**
-   * Read-only lookup of active recurring recruiting schedules from `schedule.json` + `bots.json`.
+   * Deterministic multi-tier schedule-to-bot binding (Item #558 P1-1) without mutating `schedule.json`:
+   *  1. Explicit `target.botId` / `record.botId` / `entry.botId`
+   *  2. Current live `bot.sessionId === target.sessionId`
+   *  3. Historical session ownership in `topics.json`, `entry.involvedSessionIds`, or rotated session memory
+   *  4. Unambiguous `target.botHandle` / `record.botHandle`
+   *  5. Unambiguous `(platform, accountId)` match via `resolveRecruitingBotTarget`
+   */
+  private resolveScheduleOwnerBot(
+    entry: Record<string, unknown>,
+    record: Record<string, unknown> | null,
+    target: Record<string, unknown> | null,
+    bots: readonly StoredBot[],
+    topicsDoc: StoredTopicsDoc | null
+  ): {
+    bot: StoredBot | null
+    activeBotSessionId: string | null
+    bindingSource: NonNullable<ActiveScheduleSummary['bindingSource']>
+  } {
+    const botById = new Map<string, StoredBot>()
+    const botByCurrentSession = new Map<string, StoredBot>()
+    const botByHistoricalSession = new Map<string, StoredBot | 'ambiguous'>()
+    const botByHandle = new Map<string, StoredBot | 'ambiguous'>()
+
+    const resolveActiveSessionForBot = (bot: StoredBot): string | null => {
+      const fromTopic = topicsDoc?.bots?.[bot.id]?.current?.sessionId
+      if (typeof fromTopic === 'string' && fromTopic.trim()) return fromTopic.trim()
+      if (typeof bot.sessionId === 'string' && bot.sessionId.trim()) return bot.sessionId.trim()
+      return null
+    }
+
+    for (const bot of bots) {
+      botById.set(bot.id, bot)
+      const activeSid = resolveActiveSessionForBot(bot)
+      if (activeSid) botByCurrentSession.set(activeSid, bot)
+      if (typeof bot.sessionId === 'string' && bot.sessionId.trim()) {
+        botByCurrentSession.set(bot.sessionId.trim(), bot)
+      }
+      const handle = normalizeHandleToken(bot.handle)
+      if (handle) {
+        botByHandle.set(handle, botByHandle.has(handle) ? 'ambiguous' : bot)
+      }
+      const histSessions = collectBotKnownSessionIds(
+        bot,
+        topicsDoc?.bots?.[bot.id],
+        this.knownHistoricalSessionsByBot.get(bot.id)
+      )
+      for (const sid of histSessions) {
+        const prev = botByHistoricalSession.get(sid)
+        if (!prev) botByHistoricalSession.set(sid, bot)
+        else if (prev !== bot) botByHistoricalSession.set(sid, 'ambiguous')
+      }
+    }
+
+    // Tier 1: explicit botId
+    const explicitBotId = [target?.botId, record?.botId, entry.botId].find(
+      (v): v is string => typeof v === 'string' && v.trim().length > 0
+    )
+    if (explicitBotId) {
+      const hit = botById.get(explicitBotId.trim())
+      if (hit) {
+        return { bot: hit, activeBotSessionId: resolveActiveSessionForBot(hit), bindingSource: 'bot_id' }
+      }
+    }
+
+    // Tier 2: current live sessionId match
+    const targetSessionId = typeof target?.sessionId === 'string' && target.sessionId.trim()
+      ? target.sessionId.trim()
+      : null
+    if (targetSessionId) {
+      const hit = botByCurrentSession.get(targetSessionId)
+      if (hit) {
+        return { bot: hit, activeBotSessionId: resolveActiveSessionForBot(hit), bindingSource: 'current_session' }
+      }
+    }
+
+    // Tier 3: historical session match (topics.json / rotated memory / involvedSessionIds)
+    const candidateSessions: string[] = []
+    if (targetSessionId) candidateSessions.push(targetSessionId)
+    const involved = Array.isArray(entry.involvedSessionIds)
+      ? entry.involvedSessionIds
+      : Array.isArray(target?.involvedSessionIds)
+        ? target.involvedSessionIds
+        : []
+    for (const s of involved) {
+      if (typeof s === 'string' && s.trim() && !candidateSessions.includes(s.trim())) {
+        candidateSessions.push(s.trim())
+      }
+    }
+    for (const sid of candidateSessions) {
+      const hitCurrent = botByCurrentSession.get(sid)
+      if (hitCurrent) {
+        return {
+          bot: hitCurrent,
+          activeBotSessionId: resolveActiveSessionForBot(hitCurrent),
+          bindingSource: 'topic_history'
+        }
+      }
+      const hitHist = botByHistoricalSession.get(sid)
+      if (hitHist && hitHist !== 'ambiguous') {
+        return {
+          bot: hitHist,
+          activeBotSessionId: resolveActiveSessionForBot(hitHist),
+          bindingSource: 'topic_history'
+        }
+      }
+    }
+
+    // Tier 4: unambiguous explicit botHandle
+    const explicitHandle =
+      normalizeHandleToken(target?.botHandle) ??
+      normalizeHandleToken(record?.botHandle) ??
+      normalizeHandleToken(entry.botHandle)
+    if (explicitHandle) {
+      const hit = botByHandle.get(explicitHandle)
+      if (hit && hit !== 'ambiguous') {
+        return { bot: hit, activeBotSessionId: resolveActiveSessionForBot(hit), bindingSource: 'bot_handle' }
+      }
+    }
+
+    // Tier 5: unambiguous (platform, accountId) binding
+    const explicitPlatform = [target?.platform, record?.platform, entry.platform].find(
+      (v): v is PlatformId =>
+        v === 'boss' || v === 'zhilian' || v === 'liepin' || v === '51job'
+    )
+    const explicitAccountId = [target?.accountId, record?.accountId, entry.accountId].find(
+      (v): v is string => typeof v === 'string' && v.trim().length > 0
+    )
+    if (explicitPlatform) {
+      const matches = bots.filter((b) => {
+        const res = this.resolveRecruitingBotTarget(b)
+        if (res.platform !== explicitPlatform) return false
+        if (explicitAccountId) {
+          return (res.accountId ?? 'default') === explicitAccountId.trim()
+        }
+        return !res.accountId || res.accountId === 'default'
+      })
+      if (matches.length === 1) {
+        return {
+          bot: matches[0]!,
+          activeBotSessionId: resolveActiveSessionForBot(matches[0]!),
+          bindingSource: 'account_binding'
+        }
+      }
+    }
+
+    return { bot: null, activeBotSessionId: null, bindingSource: 'unresolved' }
+  }
+
+  /**
+   * Read-only lookup of active recurring recruiting schedules from `schedule.json` + `bots.json` + `topics.json`.
    * Used by `recruit_channel_accounts` so `@zp` can avoid spawning conflicting ad-hoc tickets.
    */
   async listActiveRecruitingSchedules(): Promise<ActiveScheduleSummary[]> {
-    const [schedDoc, bots] = await Promise.all([
+    const [schedDoc, bots, topicsDoc] = await Promise.all([
       readJsonSafe<Record<string, unknown>>(this.scheduleJsonPath),
-      this.readBots()
+      this.readBots(),
+      readJsonSafe<StoredTopicsDoc>(path.join(this.botsCacheDir, 'topics.json'))
     ])
     const tables = asRecord(schedDoc?.tables)
     const tasks = asRecord(tables?.tasks)
     if (!tasks) return []
-
-    const botBySession = new Map<string, StoredBot>()
-    for (const bot of bots) {
-      if (bot.sessionId) botBySession.set(bot.sessionId, bot)
-    }
 
     const out: ActiveScheduleSummary[] = []
     for (const [scheduleId, entryRaw] of Object.entries(tasks)) {
@@ -534,10 +763,14 @@ export class RoundHygieneSupervisor {
       const record = asRecord(entry.record)
       const target = asRecord(entry.target)
       const sessionId = typeof target?.sessionId === 'string' ? target.sessionId : null
-      const bot = sessionId ? botBySession.get(sessionId) ?? null : null
+      const owner = this.resolveScheduleOwnerBot(entry, record, target, bots, topicsDoc)
+      const bot = owner.bot
       const resolved = this.resolveRecruitingBotTarget(bot)
       const handle = resolved.handle
       const platform = resolved.platform
+      const activeBotSessionId = owner.activeBotSessionId
+      const sessionDrifted = Boolean(sessionId && activeBotSessionId && sessionId !== activeBotSessionId)
+      const scheduleExpression = extractScheduleExpression(record)
       const lastDelivery = asRecord(entry.lastDelivery)
       const deliveryStatus = String(lastDelivery?.status ?? lastDelivery?.outcome ?? '')
         .trim()
@@ -565,6 +798,10 @@ export class RoundHygieneSupervisor {
         platform,
         ...(resolved.accountId ? { accountId: resolved.accountId } : {}),
         sessionId,
+        ...(activeBotSessionId ? { activeBotSessionId } : {}),
+        ...(sessionDrifted ? { sessionDrifted: true } : {}),
+        bindingSource: owner.bindingSource,
+        ...(scheduleExpression ? { scheduleExpression } : {}),
         lastDeliveredAt: explicitCompletedAt,
         ...(explicitDeliveryTopicId ? { lastDeliveryTopicId: explicitDeliveryTopicId } : {})
       })
@@ -677,7 +914,9 @@ export class RoundHygieneSupervisor {
         const clean = typeof candidateTopicId === 'string' ? candidateTopicId.trim() : ''
         return clean.length > 0 && clean === currentTopicId
       }
-      const matchingSchedule = botSchedules.find((s) => s.sessionId === topicSessionId)
+      const matchingSchedule = botSchedules.find(
+        (s) => s.sessionId === topicSessionId || (s.botId === bot.id && s.activeBotSessionId === topicSessionId)
+      )
       const recordedCompletion = this.completedScheduledDeliveryByBot.get(bot.id)
       const hasMatchingCompletion = Boolean(
         recordedCompletion &&
@@ -785,9 +1024,15 @@ export class RoundHygieneSupervisor {
           : `task_threshold(tasks=${tasks},lastPrompt=${lastPrompt})`
 
       try {
-        await this.callBotsApi<{ ok?: boolean; sessionId?: string }>(creds, 'POST', 'topic/new', {
+        const rotatedRes = await this.callBotsApi<{ ok?: boolean; sessionId?: string }>(creds, 'POST', 'topic/new', {
           id: bot.id
         })
+        // Item #558 P1-1: Remember both the rotated-out sessionId and new sessionId so schedules bound to
+        // the old sessionId never lose their owning botId/platform/account mapping after topic rotation.
+        this.rememberBotSession(bot.id, topicSessionId)
+        if (typeof rotatedRes?.sessionId === 'string' && rotatedRes.sessionId.trim()) {
+          this.rememberBotSession(bot.id, rotatedRes.sessionId)
+        }
         const entry: HygieneAuditEntry = {
           at: new Date(nowMs).toISOString(),
           action: 'topic_rotated',
@@ -949,18 +1194,14 @@ export class RoundHygieneSupervisor {
     platform?: PlatformId | 'beisen'
   }): Promise<ActiveScheduleSummary[]> {
     const includePaused = options?.includePaused !== false
-    const [schedDoc, bots] = await Promise.all([
+    const [schedDoc, bots, topicsDoc] = await Promise.all([
       readJsonSafe<Record<string, unknown>>(this.scheduleJsonPath),
-      this.readBots()
+      this.readBots(),
+      readJsonSafe<StoredTopicsDoc>(path.join(this.botsCacheDir, 'topics.json'))
     ])
     const tables = asRecord(schedDoc?.tables)
     const tasks = asRecord(tables?.tasks)
     if (!tasks) return []
-
-    const botBySession = new Map<string, StoredBot>()
-    for (const bot of bots) {
-      if (bot.sessionId) botBySession.set(bot.sessionId, bot)
-    }
 
     const out: ActiveScheduleSummary[] = []
     for (const [scheduleId, entryRaw] of Object.entries(tasks)) {
@@ -971,7 +1212,8 @@ export class RoundHygieneSupervisor {
       const record = asRecord(entry.record)
       const target = asRecord(entry.target)
       const sessionId = typeof target?.sessionId === 'string' ? target.sessionId : null
-      const bot = sessionId ? botBySession.get(sessionId) ?? null : null
+      const owner = this.resolveScheduleOwnerBot(entry, record, target, bots, topicsDoc)
+      const bot = owner.bot
       const resolved = this.resolveRecruitingBotTarget(bot)
       const handle = resolved.handle
       if (!handle || !resolved.isOpsBot) continue
@@ -983,6 +1225,9 @@ export class RoundHygieneSupervisor {
           continue
         }
       }
+      const activeBotSessionId = owner.activeBotSessionId
+      const sessionDrifted = Boolean(sessionId && activeBotSessionId && sessionId !== activeBotSessionId)
+      const scheduleExpression = extractScheduleExpression(record)
       const lastDelivery = asRecord(entry.lastDelivery)
       const rawPrompt = typeof record?.prompt === 'string' ? record.prompt.replace(/\s+/g, ' ').trim() : ''
       out.push({
@@ -995,6 +1240,10 @@ export class RoundHygieneSupervisor {
         platform,
         ...(resolved.accountId ? { accountId: resolved.accountId } : {}),
         sessionId,
+        ...(activeBotSessionId ? { activeBotSessionId } : {}),
+        ...(sessionDrifted ? { sessionDrifted: true } : {}),
+        bindingSource: owner.bindingSource,
+        ...(scheduleExpression ? { scheduleExpression } : {}),
         nextScheduledAt: typeof record?.scheduledAt === 'string' ? record.scheduledAt : null,
         lastDeliveredAt:
           typeof lastDelivery?.deliveredAt === 'string'
@@ -1254,6 +1503,20 @@ export class RoundHygieneSupervisor {
       return { ok: true, schedule: matched }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
+      if (/already owned by an active write handle|active write handle|write handle/i.test(msg)) {
+        return {
+          ok: false,
+          code: 'SESSION_WRITE_HANDLE_LOCKED',
+          message: `目标会话当前被其他写句柄占用（疑似存在竞争 DSH profile 如 dsbot-trial 或并发会话写锁），严禁强制覆盖或重复触发：${msg}`
+        }
+      }
+      if (matched.sessionDrifted && /404|not found|session/i.test(msg)) {
+        return {
+          ok: false,
+          code: 'SCHEDULE_SESSION_DRIFTED',
+          message: `该定时任务仍指向轮转前旧会话（当前专员 @${matched.botHandle ?? ''} 已切换至新会话），已保留原任务自定义与时窗配置未自动改写；请确认或使用当前会话触发。`
+        }
+      }
       return { ok: false, code: 'SCHEDULE_RUN_FAILED', message: `立即触发定时任务失败：${msg}` }
     }
   }

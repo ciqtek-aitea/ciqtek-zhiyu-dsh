@@ -830,7 +830,9 @@ export function evaluateScheduledBriefingMessageGuard(
     /** P1-09: True when session/ticket origin could not be conclusively resolved; prompt to preserve message instead of silent rerouting. */
     sessionOriginUnknown?: boolean
   }
-): { allowed: true } | { allowed: false; code: string; reason: string } {
+):
+  | { allowed: true; normalizedTo?: string }
+  | { allowed: false; code: string; reason: string; legacyCompatibilityHandled?: boolean } {
   if (
     toolName !== 'bot_send_message' ||
     !args ||
@@ -842,12 +844,15 @@ export function evaluateScheduledBriefingMessageGuard(
   if (options.isRecruitingSpecialist === false) {
     return { allowed: true }
   }
-  const to = typeof args.to === 'string' ? args.to.trim() : ''
+  const rawTo = typeof args.to === 'string' ? args.to.trim() : ''
+  // Item #558 P2-5: Safely normalize leading `@` on an explicit handle (`@zp` -> `zp`) without ever auto-rerouting omitted `to`.
+  const to = rawTo.startsWith('@') ? rawTo.replace(/^@+/, '').trim() : rawTo
+  const normalizedTo = rawTo && to !== rawTo ? to : undefined
   const status = typeof args.status === 'string' ? args.status.trim().toLowerCase() : ''
   const isUrgentBlockerStatus = status === 'blocked' || status === 'question'
   // In confirmed interactive (non-scheduled) sessions, allow directed messages without non-ticket status
   if (options.isScheduledTurn === false && to && !status) {
-    return { allowed: true }
+    return normalizedTo ? { allowed: true, normalizedTo } : { allowed: true }
   }
   // B11: NEVER echo raw `args.message` content in error reasons!
   // Preserve pending blocker report state clearly and guide exact non-silent retry contract.
@@ -873,8 +878,9 @@ export function evaluateScheduledBriefingMessageGuard(
     return {
       allowed: false,
       code: 'NON_TICKET_BRIEFING_DIRECT_OUTPUT',
+      legacyCompatibilityHandled: true,
       reason:
-        '当前为非工单会话（普通定时寻聘轮/独立对话），常规完成简报请直接输出精简中文正文结束回合，无需调用 bot_send_message；仅当遇到真实阻断卡点确需上报总控时，才显式传入 to: "zp" 并省略 status。'
+        '【旧定时提示词安全兼容提示（非故障，无需重试 bot_send_message）】当前为非工单定时寻聘轮/独立对话，HR 自定义岗位口径与触发时窗保持不变；常规完成简报请直接输出精简中文正文结束回合，仅遇真实阻断卡点确需通知总控时才显式传 to: "zp" 并省略 status。'
     }
   }
   if (status) {
@@ -883,12 +889,13 @@ export function evaluateScheduledBriefingMessageGuard(
       code: isUrgentBlockerStatus
         ? 'NON_TICKET_BLOCKER_REQUIRES_EXPLICIT_ZP_TARGET'
         : 'NON_TICKET_STATUS_FIELD_FORBIDDEN',
+      ...(!isUrgentBlockerStatus ? { legacyCompatibilityHandled: true } : {}),
       reason: isUrgentBlockerStatus
         ? '检测到非工单会话下附带 status 的真实卡点上报，本次尚未送达总控（请保留待报内容，切勿丢弃）；请省略 status 字段并显式传 to: "zp" 重试调用 bot_send_message。'
-        : '当前为非工单会话，bot_send_message 不支持 status 字段；普通定时轮简报请直接输出正文结束，若需向 @zp 上报真实阻断卡点请传 to: "zp" 并省略 status 字段。'
+        : '【旧定时提示词安全兼容提示（非故障）】非工单会话下 bot_send_message 不支持 status 字段，HR 自定义规则与时窗保持不变；常规完成简报请直接输出正文结束，仅遇真实阻断卡点才传 to: "zp" 且省略 status。'
     }
   }
-  return { allowed: true }
+  return normalizedTo ? { allowed: true, normalizedTo } : { allowed: true }
 }
 
 function normalizeMissingPlatformArgs(
@@ -12214,9 +12221,15 @@ export async function apply(
               info: {
                 name: 'RecruitingPolicyError',
                 code: scheduledBriefingDecision.code,
-                reason: scheduledBriefingDecision.reason
+                reason: scheduledBriefingDecision.reason,
+                ...(scheduledBriefingDecision.legacyCompatibilityHandled
+                  ? { legacyCompatibilityHandled: true, nonFatal: true }
+                  : {})
               }
             }
+          }
+          if (scheduledBriefingDecision.normalizedTo && argObj) {
+            argObj.to = scheduledBriefingDecision.normalizedTo
           }
         }
         const blocked = evaluateSyncHardGuard(exec.name, exec.arguments)

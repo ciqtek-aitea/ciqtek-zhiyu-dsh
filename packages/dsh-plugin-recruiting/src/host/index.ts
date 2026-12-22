@@ -160,6 +160,7 @@ export * from './services/calibration-manage-service.js'
 export * from './services/zhiyu-query-service.js'
 export * from './services/boss-coexistence-receipt.js'
 export * from './services/cold-start-turn-guard.js'
+export * from './services/process-contention-guard.js'
 export * from './services/role-tool-profile.js'
 
 export interface CreateRecruitingHostPluginOptions {

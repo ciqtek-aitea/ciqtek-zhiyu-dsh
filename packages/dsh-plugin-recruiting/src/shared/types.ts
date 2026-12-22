@@ -1035,6 +1035,7 @@ export type DiagnosticCheckId =
   | 'round_efficiency_telemetry'
   | 'blocker_watcher_epoch_hygiene'
   | 'cold_start_turn_guard'
+  | 'process_contention_guard'
 
 export interface DiagnosticItem {
   id: DiagnosticCheckId
