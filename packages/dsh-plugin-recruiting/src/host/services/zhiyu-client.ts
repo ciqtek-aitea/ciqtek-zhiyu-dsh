@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import type {
+  BeisenOpenApiProxyHealthState,
   CandidatePushMode,
   CommunicationConfirmation,
   CommunicationConfirmationTopic,
@@ -25,10 +26,13 @@ import {
 } from '../../shared/communication-confirmations.js'
 import { isValidIsoTimestamp } from '../../shared/push-timestamp.js'
 import type { ConfigStore } from './config-store.js'
-import { maskSecret, type SecretStore } from './secret-store.js'
+import { maskSecret, redactSecrets, type SecretStore } from './secret-store.js'
 
 const MAX_ATTACHMENT_BYTES = 30 * 1024 * 1024 // 30MB
 const DEFAULT_TIMEOUT_MS = 60_000
+const BEISEN_PROXY_STATUS_TIMEOUT_MS = 15_000
+const BEISEN_PROXY_CALL_TIMEOUT_MS = 35_000
+const BEISEN_PROXY_IDEMPOTENCY_KEY_RE = /^[A-Za-z0-9_.:-]{8,128}$/
 export const DEFAULT_APPEND_REVISION_REASON = '同日同轮校准台补充推送候选人'
 export const DEFAULT_AUTO_PUSH_APPEND_REVISION_REASON = '定稿岗位当日新收附件自动追加推送'
 export const ZHILIAN_OFFICIAL_EXPORT_REASON_TAG =
@@ -407,11 +411,25 @@ export class ZhiyuClientError extends Error {
   readonly status?: number
   readonly exitCode?: number
   readonly requestId?: string
+  readonly intentId?: string
+  readonly healthState?: string
+  readonly reason?: string
+  readonly retryAllowed?: boolean
+  readonly retryAfterSec?: number
 
   constructor(
     code: string,
     message: string,
-    details: { status?: number; exitCode?: number; requestId?: string } = {}
+    details: {
+      status?: number
+      exitCode?: number
+      requestId?: string
+      intentId?: string
+      healthState?: string
+      reason?: string
+      retryAllowed?: boolean
+      retryAfterSec?: number
+    } = {}
   ) {
     super(message)
     this.name = 'ZhiyuClientError'
@@ -419,7 +437,94 @@ export class ZhiyuClientError extends Error {
     this.status = details.status
     this.exitCode = details.exitCode
     this.requestId = details.requestId
+    this.intentId = details.intentId
+    this.healthState = details.healthState
+    this.reason = details.reason
+    this.retryAllowed = details.retryAllowed
+    this.retryAfterSec = details.retryAfterSec
   }
+}
+
+export interface ZhiyuBeisenProxyStatusResponse {
+  ok: boolean
+  ready: boolean
+  healthState: BeisenOpenApiProxyHealthState
+  healthCode: string | null
+  healthMessage: string | null
+  transport?: 'zhiyu_proxy'
+  connectorEnabled?: boolean
+  connectorConfigured?: boolean
+  tenantId?: string | null
+  registryReady?: boolean
+  registrySha256?: string | null
+  endpointCount?: number
+  hardBlockedActions?: string[]
+  user?: {
+    userId: string
+    userName: string
+    writeEnabled: boolean
+    rateLimitReadPerMin?: number
+    rateLimitWritePerMin?: number
+  } | null
+  probe?: {
+    executed: boolean
+    state: 'skipped' | 'passed' | 'failed'
+    checkedAt: string | null
+  } | null
+  checkedAt: string
+}
+
+export interface ZhiyuBeisenProxyCallPayload {
+  action: string
+  params?: Record<string, unknown> | unknown[]
+  query?: Record<string, unknown>
+  executeWrite?: boolean
+  confirmedByUser?: boolean
+  purpose?: string
+  maxBatches?: number
+}
+
+export interface ZhiyuBeisenProxyCallResponse {
+  ok: boolean
+  mode: 'read' | 'preview' | 'executed' | 'hitl_blocked' | 'hard_blocked'
+  action: string
+  name: string
+  workflow: string
+  write: boolean
+  hitlTier: string
+  requiresUserConfirmation: boolean
+  replayed?: boolean
+  intentId?: string | null
+  requestPreview?: {
+    method: string
+    pathname?: string
+    url?: string
+    hasBody: boolean
+  }
+  summary?: Record<string, unknown>
+  data?: unknown
+  rows?: unknown[]
+  requestId?: string
+  checkedAt: string
+}
+
+export interface ZhiyuBeisenProxyWriteIntentResponse {
+  ok: boolean
+  intentId: string
+  userId?: string
+  idempotencyKey: string
+  action: string
+  workflow: string
+  state: 'in_flight' | 'succeeded' | 'failed' | 'outcome_unknown'
+  retryAllowed: boolean
+  upstreamHttpStatus: number | null
+  upstreamBusinessCode: string | null
+  errorCode: string | null
+  errorMessage: string | null
+  response: unknown
+  createdAt: string
+  updatedAt: string
+  completedAt: string | null
 }
 
 export interface ZhiyuClientOptions {
@@ -957,6 +1062,124 @@ export class ZhiyuClient {
 
   async getIdentity(): Promise<Record<string, unknown>> {
     return this.callReadOnlySkillTool('screening_identity', {})
+  }
+
+  /**
+   * Queries Zhiyu server-hosted Beisen OpenAPI proxy readiness & optional live upstream probe.
+   * Uses the HR's own personal OneID `sk_screening_*` token with strict origin consistency check.
+   */
+  async getBeisenProxyStatus(
+    options: { probe?: boolean } = {}
+  ): Promise<ZhiyuBeisenProxyStatusResponse> {
+    const stored = await this.requireBeisenProxyCredential()
+    const deviceId = await this.resolveBeisenProxyDeviceId()
+    const probeFlag = options.probe === true ? '1' : '0'
+    const raw = await this.requestBeisenProxyJson(`/api/beisen-proxy/status?probe=${probeFlag}`, {
+      method: 'GET',
+      token: stored.token,
+      deviceId,
+      timeoutMs: BEISEN_PROXY_STATUS_TIMEOUT_MS,
+      isWrite: false
+    })
+    return raw as unknown as ZhiyuBeisenProxyStatusResponse
+  }
+
+  /**
+   * Invokes a single allowlisted Beisen OpenAPI action via Zhiyu server-hosted proxy.
+   * Preserves exact server business error codes without collapsing into generic Zhiyu errors.
+   * Strictly 0 automatic retries on writes; network/timeout/5xx faults surface `BEISEN_WRITE_OUTCOME_UNKNOWN`.
+   */
+  async callBeisenProxy(
+    request: ZhiyuBeisenProxyCallPayload,
+    options: { isWrite: boolean; idempotencyKey?: string }
+  ): Promise<ZhiyuBeisenProxyCallResponse> {
+    const stored = await this.requireBeisenProxyCredential()
+    const isWrite = options.isWrite === true
+    const idempotencyKey = options.idempotencyKey?.trim()
+    if (isWrite && (!idempotencyKey || !BEISEN_PROXY_IDEMPOTENCY_KEY_RE.test(idempotencyKey))) {
+      throw new ZhiyuClientError(
+        'BEISEN_INVALID_REQUEST',
+        '北森代理写操作必须携带合法的 Idempotency-Key（8-128 位字母/数字/_.:-）。',
+        { status: 400 }
+      )
+    }
+    const deviceId = await this.resolveBeisenProxyDeviceId()
+    const body: Record<string, unknown> = {
+      action: request.action,
+      params: request.params ?? {},
+      query: request.query ?? {},
+      executeWrite: request.executeWrite === true,
+      confirmedByUser: request.confirmedByUser === true,
+      purpose: request.purpose ?? '',
+      ...(request.maxBatches !== undefined ? { maxBatches: request.maxBatches } : {})
+    }
+    const raw = await this.requestBeisenProxyJson('/api/beisen-proxy/call', {
+      method: 'POST',
+      token: stored.token,
+      deviceId,
+      idempotencyKey: isWrite ? idempotencyKey : undefined,
+      timeoutMs: BEISEN_PROXY_CALL_TIMEOUT_MS,
+      isWrite,
+      body
+    })
+    return raw as unknown as ZhiyuBeisenProxyCallResponse
+  }
+
+  /**
+   * Read-only lookup of an HR's own write intent status (`GET /api/beisen-proxy/writes/:intentId`)
+   * for safe reconciliation after `BEISEN_WRITE_OUTCOME_UNKNOWN`.
+   */
+  async getBeisenProxyWriteStatus(intentId: string): Promise<ZhiyuBeisenProxyWriteIntentResponse> {
+    const cleanIntentId = String(intentId ?? '').trim()
+    if (!cleanIntentId) {
+      throw new ZhiyuClientError('BEISEN_INVALID_REQUEST', '写入意图 ID（intentId）不能为空。', {
+        status: 400
+      })
+    }
+    const stored = await this.requireBeisenProxyCredential()
+    const deviceId = await this.resolveBeisenProxyDeviceId()
+    const raw = await this.requestBeisenProxyJson(
+      `/api/beisen-proxy/writes/${encodeURIComponent(cleanIntentId)}`,
+      {
+        method: 'GET',
+        token: stored.token,
+        deviceId,
+        timeoutMs: BEISEN_PROXY_STATUS_TIMEOUT_MS,
+        isWrite: false
+      }
+    )
+    return raw as unknown as ZhiyuBeisenProxyWriteIntentResponse
+  }
+
+  /**
+   * Read-only lookup of an HR's own write intent status by client Idempotency-Key
+   * (`GET /api/beisen-proxy/writes?idempotencyKey=...`) for safe reconciliation when a timeout
+   * or disconnect occurred before an `intentId` was received.
+   */
+  async getBeisenProxyWriteStatusByKey(
+    idempotencyKey: string
+  ): Promise<ZhiyuBeisenProxyWriteIntentResponse> {
+    const cleanKey = String(idempotencyKey ?? '').trim()
+    if (!cleanKey || !BEISEN_PROXY_IDEMPOTENCY_KEY_RE.test(cleanKey)) {
+      throw new ZhiyuClientError(
+        'BEISEN_INVALID_REQUEST',
+        'Idempotency-Key 不合法（需 8-128 位字母/数字/_.:-）。',
+        { status: 400 }
+      )
+    }
+    const stored = await this.requireBeisenProxyCredential()
+    const deviceId = await this.resolveBeisenProxyDeviceId()
+    const raw = await this.requestBeisenProxyJson(
+      `/api/beisen-proxy/writes?idempotencyKey=${encodeURIComponent(cleanKey)}`,
+      {
+        method: 'GET',
+        token: stored.token,
+        deviceId,
+        timeoutMs: BEISEN_PROXY_STATUS_TIMEOUT_MS,
+        isWrite: false
+      }
+    )
+    return raw as unknown as ZhiyuBeisenProxyWriteIntentResponse
   }
 
   /**
@@ -2125,6 +2348,272 @@ export class ZhiyuClient {
         '知遇响应格式非对象',
         { exitCode: isWrite ? 4 : 1, requestId: options.requestId }
       )
+    }
+
+    return parsed
+  }
+
+  private async requireBeisenProxyCredential(): Promise<{
+    origin: string
+    token: string
+    userId: string
+    userName: string
+    agentId: string
+    role: 'admin' | 'member'
+    expiresAt: string
+  }> {
+    const stored = await this.secretStore.getZhiyuCredential()
+    if (!stored || !stored.token) {
+      throw new ZhiyuClientError(
+        'BEISEN_PROXY_AUTH_REQUIRED',
+        '尚未完成知遇登录授权或授权已过期，请先在「知遇」页完成设备授权后再使用北森官方接口。',
+        { status: 401, healthState: 'auth_required' }
+      )
+    }
+    let normalizedStoredOrigin: string | null = null
+    try {
+      normalizedStoredOrigin = normalizeZhiyuOrigin(stored.origin)
+    } catch {
+      normalizedStoredOrigin = null
+    }
+    if (!normalizedStoredOrigin || normalizedStoredOrigin !== this.origin) {
+      throw new ZhiyuClientError(
+        'BEISEN_PROXY_AUTH_REQUIRED',
+        '当前知遇服务地址与本地授权域名不一致，请重新在「知遇」页完成设备授权。',
+        { status: 401, healthState: 'auth_required' }
+      )
+    }
+    if (stored.expiresAt && Number.isFinite(Date.parse(stored.expiresAt))) {
+      if (Date.parse(stored.expiresAt) <= Date.now()) {
+        throw new ZhiyuClientError(
+          'BEISEN_PROXY_AUTH_REQUIRED',
+          '知遇设备授权已过期，请先在「知遇」页重新完成设备授权。',
+          { status: 401, healthState: 'auth_required' }
+        )
+      }
+    }
+    return stored
+  }
+
+  private async resolveBeisenProxyDeviceId(): Promise<string | undefined> {
+    try {
+      const cfg = await this.configStore.getConfig()
+      const trimmed = cfg.deviceId?.trim()
+      return trimmed ? trimmed.slice(0, 128) : undefined
+    } catch {
+      return undefined
+    }
+  }
+
+  private async requestBeisenProxyJson(
+    route: string,
+    options: {
+      method: 'GET' | 'POST'
+      body?: Record<string, unknown>
+      token: string
+      deviceId?: string
+      idempotencyKey?: string
+      timeoutMs: number
+      isWrite: boolean
+    }
+  ): Promise<Record<string, unknown>> {
+    const isWrite = options.isWrite
+    const headers: Record<string, string> = {
+      Accept: 'application/json',
+      Authorization: `Bearer ${options.token}`
+    }
+    if (options.body !== undefined) {
+      headers['Content-Type'] = 'application/json'
+    }
+    if (options.deviceId) {
+      headers['X-Zhiyu-Device-Id'] = options.deviceId
+    }
+    if (options.idempotencyKey) {
+      headers['Idempotency-Key'] = options.idempotencyKey
+    }
+
+    let response: Response
+    try {
+      response = await this.fetchImpl(`${this.origin}${route}`, {
+        method: options.method,
+        redirect: 'error',
+        headers,
+        signal: AbortSignal.timeout(options.timeoutMs),
+        ...(options.body !== undefined ? { body: JSON.stringify(options.body) } : {})
+      })
+    } catch (err) {
+      const safeErrMsg = redactSecrets(err instanceof Error ? err.message : String(err))
+      if (isWrite) {
+        throw new ZhiyuClientError(
+          'BEISEN_WRITE_OUTCOME_UNKNOWN',
+          `北森代理写入请求超时或网络中断（${safeErrMsg}），结果未知且严禁自动重试。请先调用只读接口或查询写入意图（idempotencyKey=${options.idempotencyKey ?? 'unknown'}）核验北森真实终态。`,
+          {
+            exitCode: 4,
+            requestId: options.idempotencyKey,
+            retryAllowed: false,
+            healthState: 'unreachable'
+          }
+        )
+      }
+      throw new ZhiyuClientError(
+        'BEISEN_PROXY_UNREACHABLE',
+        `暂时无法连接知遇服务端（${safeErrMsg}），请检查网络后重试。`,
+        { healthState: 'unreachable' }
+      )
+    }
+
+    if (response.status >= 300 && response.status < 400) {
+      if (isWrite) {
+        throw new ZhiyuClientError(
+          'BEISEN_WRITE_OUTCOME_UNKNOWN',
+          `知遇北森代理返回意外重定向（HTTP ${response.status}），写入状态未知，严禁自动重试（idempotencyKey=${options.idempotencyKey ?? 'unknown'}）。`,
+          {
+            status: response.status,
+            exitCode: 4,
+            requestId: options.idempotencyKey,
+            retryAllowed: false,
+            healthState: 'unreachable'
+          }
+        )
+      }
+      throw new ZhiyuClientError(
+        'BEISEN_PROXY_UNREACHABLE',
+        `知遇北森代理返回意外重定向（HTTP ${response.status}），请核对服务地址。`,
+        { status: response.status, healthState: 'unreachable' }
+      )
+    }
+
+    let parsed: unknown = null
+    let rawText = ''
+    try {
+      rawText = await response.text()
+      parsed = rawText ? JSON.parse(rawText) : null
+    } catch {
+      parsed = null
+    }
+
+    if (!response.ok) {
+      const errObj = isPlainObject(parsed) ? parsed : {}
+      const rawServerCode =
+        typeof errObj.error === 'string' && errObj.error.trim()
+          ? errObj.error.trim()
+          : typeof errObj.code === 'string' && errObj.code.trim()
+            ? errObj.code.trim()
+            : null
+      const serverMsg =
+        typeof errObj.message === 'string' && errObj.message.trim()
+          ? redactSecrets(errObj.message.trim())
+          : null
+      const intentId =
+        typeof errObj.intentId === 'string' && errObj.intentId.trim()
+          ? errObj.intentId.trim()
+          : undefined
+      const healthState =
+        typeof errObj.healthState === 'string' && errObj.healthState.trim()
+          ? errObj.healthState.trim()
+          : undefined
+      const reason =
+        typeof errObj.reason === 'string' && errObj.reason.trim()
+          ? errObj.reason.trim()
+          : undefined
+      const retryAllowed =
+        typeof errObj.retryAllowed === 'boolean' ? errObj.retryAllowed : undefined
+      const retryAfterHeader = response.headers.get('retry-after')
+      const retryAfterSec =
+        typeof errObj.retryAfterSec === 'number' && Number.isFinite(errObj.retryAfterSec)
+          ? errObj.retryAfterSec
+          : retryAfterHeader && Number.isFinite(Number(retryAfterHeader))
+            ? Number(retryAfterHeader)
+            : undefined
+
+      // On write HTTP 5xx, preserve confirmed pre-mutation / secret-guard server codes;
+      // ALL other 5xx / timeout / unparseable responses MUST surface BEISEN_WRITE_OUTCOME_UNKNOWN with 0 retries.
+      const CONFIRMED_NON_UNKNOWN_WRITE_5XX = new Set([
+        'BEISEN_PROXY_UNAVAILABLE',
+        'BEISEN_TOKEN_REJECTED',
+        'BEISEN_UPSTREAM_UNAUTHORIZED',
+        'BEISEN_SECRET_GUARD_TRIPPED'
+      ])
+      if (
+        isWrite &&
+        response.status >= 500 &&
+        (!rawServerCode || !CONFIRMED_NON_UNKNOWN_WRITE_5XX.has(rawServerCode))
+      ) {
+        throw new ZhiyuClientError(
+          'BEISEN_WRITE_OUTCOME_UNKNOWN',
+          serverMsg ||
+            `知遇北森代理返回 HTTP ${response.status}，写入状态未知且严禁自动重试。请先调用只读接口或查询写入意图（idempotencyKey=${options.idempotencyKey ?? 'unknown'}）核验北森真实终态。`,
+          {
+            status: response.status,
+            exitCode: 4,
+            requestId: options.idempotencyKey,
+            intentId,
+            healthState,
+            reason,
+            retryAllowed: false
+          }
+        )
+      }
+
+      const resolvedCode =
+        rawServerCode ??
+        (response.status === 401
+          ? 'BEISEN_PROXY_AUTH_REQUIRED'
+          : response.status === 403
+            ? 'BEISEN_PROXY_ACCESS_DENIED'
+            : response.status === 404
+              ? 'BEISEN_WRITE_INTENT_NOT_FOUND'
+              : response.status === 409
+                ? 'BEISEN_IDEMPOTENCY_CONFLICT'
+                : response.status === 429
+                  ? 'BEISEN_PROXY_RATE_LIMITED'
+                  : response.status === 503
+                    ? 'BEISEN_PROXY_UNAVAILABLE'
+                    : response.status === 504
+                      ? 'BEISEN_UPSTREAM_TIMEOUT'
+                      : response.status >= 500
+                        ? 'BEISEN_UPSTREAM_ERROR'
+                        : 'BEISEN_PROXY_REQUEST_FAILED')
+
+      const isUnknownOutcome = resolvedCode === 'BEISEN_WRITE_OUTCOME_UNKNOWN'
+      const resolvedMessage =
+        serverMsg ||
+        (resolvedCode === 'BEISEN_PROXY_UNAVAILABLE'
+          ? '当前知遇服务未启用北森 OpenAPI 托管能力'
+          : resolvedCode === 'BEISEN_PROXY_ACCESS_DENIED'
+            ? '当前账号暂未开通北森云端代理权限，请联系管理员开通'
+            : resolvedCode === 'BEISEN_PROXY_AUTH_REQUIRED'
+              ? '知遇设备授权缺失或已过期，请先完成知遇授权'
+              : `知遇北森代理请求失败（HTTP ${response.status}）`)
+
+      throw new ZhiyuClientError(resolvedCode, resolvedMessage, {
+        status: response.status,
+        exitCode: isUnknownOutcome ? 4 : undefined,
+        requestId: options.idempotencyKey ?? (typeof errObj.requestId === 'string' ? errObj.requestId : undefined),
+        intentId,
+        healthState,
+        reason,
+        retryAllowed: isUnknownOutcome ? false : retryAllowed,
+        retryAfterSec
+      })
+    }
+
+    if (!isPlainObject(parsed)) {
+      if (isWrite) {
+        throw new ZhiyuClientError(
+          'BEISEN_WRITE_OUTCOME_UNKNOWN',
+          `知遇北森代理返回了不可解析的写入响应，结果未知且严禁自动重试（idempotencyKey=${options.idempotencyKey ?? 'unknown'}）。`,
+          {
+            status: response.status,
+            exitCode: 4,
+            requestId: options.idempotencyKey,
+            retryAllowed: false
+          }
+        )
+      }
+      throw new ZhiyuClientError('BEISEN_PROXY_RESPONSE_INVALID', '知遇北森代理返回了无效 JSON 响应。', {
+        status: response.status
+      })
     }
 
     return parsed

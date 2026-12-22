@@ -26,6 +26,8 @@ local.properties
 *.sqlite
 *.sqlite3
 data/
+!packages/dsh-plugin-recruiting/assets/beisen/assets/data/
+!packages/dsh-plugin-recruiting/assets/beisen/assets/data/*.json
 
 # Node / JS / TS
 node_modules/

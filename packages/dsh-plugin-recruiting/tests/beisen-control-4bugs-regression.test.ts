@@ -181,6 +181,7 @@ describe('Issue 1 (P0): recruit_beisen_call & JSON tool arg normalization', () =
 
     const host = createRecruitingHostPlugin({
       hrWorkspace: wbDir,
+      beisenOpenApiMode: 'direct',
       fetchImpl: fetchMock as unknown as typeof globalThis.fetch
     })
 
@@ -880,6 +881,7 @@ describe('Issue 4 (P1): OpenAPI real health tracking, SSE broadcast, and zero fa
 
     const host = createRecruitingHostPlugin({
       hrWorkspace: wbDir,
+      beisenOpenApiMode: 'direct',
       fetchImpl: fetchMock as unknown as typeof globalThis.fetch
     })
 

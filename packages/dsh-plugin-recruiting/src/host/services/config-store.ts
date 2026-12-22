@@ -22,6 +22,7 @@ import {
   reviewRoundFileSchema
 } from '../../shared/schemas.js'
 import type {
+  BeisenOpenApiMode,
   ChannelAccountSlotConfig,
   ChannelAccountsConfigMap,
   PlatformId,
@@ -135,6 +136,9 @@ export class ConfigStore {
   private cachedDispatcherSummaryOnly = true
   private cachedDisabledPlatforms: PlatformId[] = []
   private cachedAutoOpenBotsOnStartup = true
+  private cachedBeisenOpenApiMode: BeisenOpenApiMode = 'proxy'
+  private cachedBeisenOpenApiModeExplicit = false
+  private cachedZhiyuOrigin: string = process.env.ZHIYU_ORIGIN || DEFAULT_ZHIYU_ORIGIN
 
   constructor(options: ConfigStoreOptions = {}) {
     if (
@@ -179,8 +183,15 @@ export class ConfigStore {
       if (typeof parsed.autoOpenBotsOnStartup === 'boolean') {
         this.cachedAutoOpenBotsOnStartup = parsed.autoOpenBotsOnStartup
       }
+      if (parsed.beisenOpenApiMode === 'proxy' || parsed.beisenOpenApiMode === 'direct') {
+        this.cachedBeisenOpenApiMode = parsed.beisenOpenApiMode
+        this.cachedBeisenOpenApiModeExplicit = true
+      }
+      if (typeof parsed.zhiyuOrigin === 'string' && parsed.zhiyuOrigin.trim()) {
+        this.cachedZhiyuOrigin = parsed.zhiyuOrigin.trim()
+      }
     } catch {
-      // Keep defaults (`true` / `[]` / `true`) when config file does not exist yet
+      // Keep defaults (`true` / `[]` / `true` / `'proxy'`) when config file does not exist yet
     }
   }
 
@@ -202,6 +213,18 @@ export class ConfigStore {
 
   getAutoOpenBotsOnStartupSync(): boolean {
     return this.cachedAutoOpenBotsOnStartup
+  }
+
+  getBeisenOpenApiModeSync(): BeisenOpenApiMode {
+    return this.cachedBeisenOpenApiMode
+  }
+
+  hasExplicitBeisenOpenApiModeSync(): boolean {
+    return this.cachedBeisenOpenApiModeExplicit
+  }
+
+  getZhiyuOriginSync(): string {
+    return this.cachedZhiyuOrigin
   }
 
   onConfigChange(listener: ConfigChangeListener): () => void {
@@ -271,7 +294,8 @@ export class ConfigStore {
       dispatcherSummaryOnly: true,
       blockerDesktopNotify: true,
       disabledPlatforms: [],
-      autoOpenBotsOnStartup: true
+      autoOpenBotsOnStartup: true,
+      beisenOpenApiMode: 'proxy'
     }
   }
 
@@ -325,6 +349,10 @@ export class ConfigStore {
           typeof parsed.autoOpenBotsOnStartup === 'boolean'
             ? parsed.autoOpenBotsOnStartup
             : defaults.autoOpenBotsOnStartup,
+        beisenOpenApiMode:
+          parsed.beisenOpenApiMode === 'proxy' || parsed.beisenOpenApiMode === 'direct'
+            ? parsed.beisenOpenApiMode
+            : defaults.beisenOpenApiMode,
         ...(parsed.channelAccounts !== undefined
           ? {
               channelAccounts: channelAccountsConfigMapSchema.safeParse(parsed.channelAccounts)
@@ -340,28 +368,48 @@ export class ConfigStore {
       this.cachedDispatcherSummaryOnly = validated.dispatcherSummaryOnly
       this.cachedDisabledPlatforms = normalizeDisabledPlatforms(validated.disabledPlatforms)
       this.cachedAutoOpenBotsOnStartup = validated.autoOpenBotsOnStartup
+      this.cachedBeisenOpenApiMode = validated.beisenOpenApiMode
+      this.cachedZhiyuOrigin = validated.zhiyuOrigin
+      if (parsed.beisenOpenApiMode === 'proxy' || parsed.beisenOpenApiMode === 'direct') {
+        this.cachedBeisenOpenApiModeExplicit = true
+      }
       return validated
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
         const defaults = this.createDefaultConfig()
-        await this.saveConfig(defaults)
+        await this.saveConfig(defaults, { markExplicitBeisenMode: false })
         return defaults
       }
       throw error
     }
   }
 
-  async saveConfig(config: RecruitingPluginConfig): Promise<RecruitingPluginConfig> {
+  async saveConfig(
+    config: RecruitingPluginConfig,
+    options?: { markExplicitBeisenMode?: boolean }
+  ): Promise<RecruitingPluginConfig> {
     const validated = recruitingPluginConfigSchema.parse({
       ...config,
       disabledPlatforms: normalizeDisabledPlatforms(config.disabledPlatforms),
       autoOpenBotsOnStartup: config.autoOpenBotsOnStartup !== false,
+      beisenOpenApiMode:
+        config.beisenOpenApiMode === 'direct' || config.beisenOpenApiMode === 'proxy'
+          ? config.beisenOpenApiMode
+          : 'proxy',
       attachmentPolicy: 'original-attachment-only'
     })
     await atomicWriteJson0600(this.getConfigPath(), validated)
     this.cachedDispatcherSummaryOnly = validated.dispatcherSummaryOnly
     this.cachedDisabledPlatforms = normalizeDisabledPlatforms(validated.disabledPlatforms)
     this.cachedAutoOpenBotsOnStartup = validated.autoOpenBotsOnStartup
+    this.cachedBeisenOpenApiMode = validated.beisenOpenApiMode
+    this.cachedZhiyuOrigin = validated.zhiyuOrigin
+    if (
+      options?.markExplicitBeisenMode !== false &&
+      (config.beisenOpenApiMode === 'proxy' || config.beisenOpenApiMode === 'direct')
+    ) {
+      this.cachedBeisenOpenApiModeExplicit = true
+    }
     this.emitConfigChange(validated)
     return validated
   }
@@ -374,7 +422,10 @@ export class ConfigStore {
       // Policy 2 is locked in MVP and cannot be weakened
       attachmentPolicy: 'original-attachment-only'
     }
-    const saved = await this.saveConfig(next)
+    const saved = await this.saveConfig(next, {
+      markExplicitBeisenMode:
+        patch.beisenOpenApiMode === 'proxy' || patch.beisenOpenApiMode === 'direct'
+    })
     if (patch.hrWorkspace && patch.hrWorkspace !== this.hrWorkspace) {
       this.hrWorkspace = patch.hrWorkspace
       await atomicWriteJson0600(this.getConfigPath(), saved)

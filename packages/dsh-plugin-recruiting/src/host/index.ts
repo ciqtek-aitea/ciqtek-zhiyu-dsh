@@ -1,5 +1,5 @@
 import path from 'node:path'
-import type { PreExecuteGuardDecision } from '../shared/types.js'
+import type { BeisenOpenApiMode, PreExecuteGuardDecision } from '../shared/types.js'
 import { evaluatePreExecuteGuard } from './guard-policy.js'
 import {
   createNodeHttpHandler,
@@ -234,6 +234,8 @@ export interface CreateRecruitingHostPluginOptions {
   beisenPhonePollerOptions?: Partial<Omit<BeisenPhoneAutoPollerOptions, 'phoneService'>>
   /** Optional overrides for ColdStartTurnWatchdog (Item #558 P0-1). */
   coldStartTurnWatchdogOptions?: ColdStartTurnWatchdogOptions
+  /** Optional explicit override for Beisen OpenAPI transport mode ('proxy' | 'direct'). */
+  beisenOpenApiMode?: BeisenOpenApiMode
 }
 
 export interface RecruitingHostPlugin {
@@ -385,8 +387,17 @@ export function createRecruitingHostPlugin(
     ...(options.commissionOptions ?? {})
   })
 
+  const zhiyuClient = new ZhiyuClient({
+    origin: options.zhiyuOrigin ?? defaults.zhiyuOrigin,
+    secretStore,
+    configStore,
+    fetchImpl: options.fetchImpl
+  })
+
   const beisenService = new BeisenWorkflowService({
     configStore,
+    zhiyuClient,
+    ...(options.beisenOpenApiMode ? { beisenOpenApiMode: options.beisenOpenApiMode } : {}),
     fetchImpl: options.fetchImpl
   })
 
@@ -544,13 +555,6 @@ export function createRecruitingHostPlugin(
       })
     }
   )
-
-  const zhiyuClient = new ZhiyuClient({
-    origin: options.zhiyuOrigin ?? defaults.zhiyuOrigin,
-    secretStore,
-    configStore,
-    fetchImpl: options.fetchImpl
-  })
 
   const talentPoolStore = new TalentPoolStore({ configStore })
   const captureBatchStore = new CaptureBatchStore({ configStore, talentPoolStore })

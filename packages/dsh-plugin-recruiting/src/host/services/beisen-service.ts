@@ -1,4 +1,5 @@
-import { createHash } from 'node:crypto'
+import { AsyncLocalStorage } from 'node:async_hooks'
+import { createHash, randomUUID } from 'node:crypto'
 import fsSync from 'node:fs'
 import fs from 'node:fs/promises'
 import os from 'node:os'
@@ -6,7 +7,10 @@ import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import type {
   BeisenDualStatusResponse,
+  BeisenOpenApiHealthDetail,
   BeisenOpenApiHealthState,
+  BeisenOpenApiMode,
+  BeisenOpenApiProxyHealthState,
   BeisenPersonalWebStatus,
   BeisenStatusSsePayload
 } from '../../shared/types.js'
@@ -27,6 +31,12 @@ import {
   normalizeJsonToolArg
 } from './json-tool-arg.js'
 import { redactSecrets } from './secret-store.js'
+import {
+  ZhiyuClientError,
+  type ZhiyuBeisenProxyStatusResponse,
+  type ZhiyuBeisenProxyWriteIntentResponse,
+  type ZhiyuClient
+} from './zhiyu-client.js'
 
 export { normalizeJsonArrayElementsToolArg, normalizeJsonToolArg }
 
@@ -93,6 +103,7 @@ export interface BeisenCallOptions {
   confirmedByUser?: boolean
   purpose?: string
   maxBatches?: number
+  idempotencyKey?: string
 }
 
 export interface BeisenCallResult {
@@ -106,6 +117,9 @@ export interface BeisenCallResult {
   requiresUserConfirmation: boolean
   blockedCode?: string
   blockedReason?: string
+  idempotencyKey?: string
+  intentId?: string | null
+  replayed?: boolean
   requestPreview?: {
     method: string
     url: string
@@ -117,10 +131,51 @@ export interface BeisenCallResult {
   checkedAt: string
 }
 
+export class BeisenProxyCallError extends Error {
+  readonly code: string
+  readonly status?: number
+  readonly exitCode?: number
+  readonly idempotencyKey?: string
+  readonly intentId?: string
+  readonly healthState?: string
+  readonly reason?: string
+  readonly retryAllowed?: boolean
+  readonly retryAfterSec?: number
+
+  constructor(
+    code: string,
+    message: string,
+    details: {
+      status?: number
+      exitCode?: number
+      idempotencyKey?: string
+      intentId?: string
+      healthState?: string
+      reason?: string
+      retryAllowed?: boolean
+      retryAfterSec?: number
+    } = {}
+  ) {
+    super(message)
+    this.name = 'BeisenProxyCallError'
+    this.code = code
+    this.status = details.status
+    this.exitCode = details.exitCode
+    this.idempotencyKey = details.idempotencyKey
+    this.intentId = details.intentId
+    this.healthState = details.healthState
+    this.reason = details.reason
+    this.retryAllowed = details.retryAllowed
+    this.retryAfterSec = details.retryAfterSec
+  }
+}
+
 export type BeisenStatusSummary = BeisenDualStatusResponse
 
 export interface BeisenServiceOptions {
   configStore: ConfigStore
+  zhiyuClient?: ZhiyuClient
+  beisenOpenApiMode?: BeisenOpenApiMode
   envFilePath?: string
   assetsDir?: string
   envOverride?: NodeJS.ProcessEnv
@@ -661,6 +716,260 @@ interface BeisenOpenApiHealthSnapshot {
   readonly lastCheckedAt: string | null
 }
 
+interface BeisenProxyHealthSnapshot {
+  readonly configured: boolean
+  readonly ready: boolean
+  readonly state: BeisenOpenApiProxyHealthState
+  readonly legacyHealth: BeisenOpenApiHealthState
+  readonly code: string | null
+  readonly message: string | null
+  readonly userName: string | null
+  readonly checkedAt: string | null
+  readonly verified: boolean
+}
+
+const PROXY_HEALTH_ERROR_CODES = new Set([
+  'BEISEN_PROXY_AUTH_REQUIRED',
+  'BEISEN_PROXY_ACCESS_DENIED',
+  'BEISEN_PROXY_UNAVAILABLE',
+  'BEISEN_TOKEN_REJECTED',
+  'BEISEN_UPSTREAM_UNAUTHORIZED',
+  'BEISEN_PROXY_UNREACHABLE',
+  'ZHIYU_NETWORK_ERROR'
+])
+
+function mapProxyHealthStateToLegacy(
+  state: BeisenOpenApiProxyHealthState,
+  code?: string | null
+): BeisenOpenApiHealthState {
+  if (state === 'healthy') return 'healthy'
+  if (state === 'unknown') return 'unknown'
+  if (state === 'auth_required' || state === 'permission_denied' || state === 'upstream_401') {
+    return 'auth_failed'
+  }
+  if (state === 'upstream_403_ip_or_perm') {
+    return code === 'CHECK_TRUSTED_IP' ? 'ip_blocked' : 'auth_failed'
+  }
+  return 'error'
+}
+
+function defaultProxyHealthMessage(
+  state: BeisenOpenApiProxyHealthState,
+  userName?: string | null
+): string {
+  switch (state) {
+    case 'healthy':
+      return userName
+        ? `已通过知遇云端安全托管访问北森，本机无需保存密钥；操作人：${userName}`
+        : '已通过知遇云端安全托管访问北森，本机无需保存密钥'
+    case 'auth_required':
+      return '尚未完成知遇登录授权或授权已过期，请先在「知遇」页完成设备授权后再使用北森官方接口'
+    case 'permission_denied':
+      return '当前账号暂未开通北森云端托管权限，请联系管理员在知遇开通'
+    case 'connector_disabled':
+      return '当前服务暂未开通北森 OpenAPI 云端托管能力'
+    case 'upstream_401':
+      return '服务端北森连接器凭据已失效或未通过认证，请联系管理员检查知遇后台北森连接器'
+    case 'upstream_403_ip_or_perm':
+      return '北森开放平台拒绝本次接口访问（接口未授权或出口 IP 受限），请联系管理员核查连接器权限'
+    case 'unreachable':
+      return '暂时无法连接知遇服务端，请检查网络后重试'
+    case 'unknown':
+      return '知遇云端托管代理状态尚未验证，点击刷新状态完成校验'
+    default:
+      return '北森云端代理状态异常，请稍后重试'
+  }
+}
+
+function sanitizeBeisenProxyErrorText(input: string): string {
+  return redactSecrets(input)
+    .replace(/https?:\/\/[^\s"'<>)]+/gi, (match) => {
+      const qIdx = match.indexOf('?')
+      return qIdx >= 0 ? `${match.slice(0, qIdx)}?[REDACTED]` : match
+    })
+    .replace(
+      /([?&](?:access_token|app_secret|quark_s|token|sig|signature)=)[^&\s"'<>)]+/gi,
+      '$1[REDACTED]'
+    )
+    .replace(
+      /((?:access_token|app_secret|quark_s)["']?\s*[:=]\s*["']?)[^\s&"',;}\])]+/gi,
+      '$1[REDACTED]'
+    )
+    .replace(/((?:set-cookie|cookie)\s*[:=]\s*)[^\r\n]+/gi, '$1[REDACTED]')
+}
+
+function mapProxyStatusResponseToSnapshot(
+  res: ZhiyuBeisenProxyStatusResponse,
+  fallbackCheckedAt: string
+): BeisenProxyHealthSnapshot {
+  const state: BeisenOpenApiProxyHealthState = res.healthState ?? (res.ready ? 'healthy' : 'error')
+  const code = res.healthCode ?? null
+  const userName = res.user?.userName?.trim() || null
+  const checkedAt = res.checkedAt || fallbackCheckedAt
+  const ready = Boolean(res.ready && state === 'healthy')
+  const configured =
+    ready ||
+    state === 'upstream_401' ||
+    state === 'upstream_403_ip_or_perm' ||
+    Boolean(res.connectorEnabled && res.connectorConfigured && state !== 'connector_disabled' && state !== 'permission_denied' && state !== 'auth_required' && state !== 'unreachable')
+  const verified = Boolean(res.probe?.executed ? res.probe.state === 'passed' : ready)
+  // Always use sanitized plain-language messages; never expose internal host/IP/connector metadata on connector_disabled
+  const message =
+    state === 'connector_disabled' ||
+    state === 'auth_required' ||
+    state === 'permission_denied' ||
+    state === 'upstream_401' ||
+    state === 'upstream_403_ip_or_perm'
+      ? defaultProxyHealthMessage(state, userName)
+      : state === 'healthy'
+        ? defaultProxyHealthMessage('healthy', userName)
+        : res.healthMessage?.trim()
+          ? sanitizeBeisenProxyErrorText(res.healthMessage.trim())
+          : defaultProxyHealthMessage(state, userName)
+
+  return {
+    configured,
+    ready,
+    state,
+    legacyHealth: mapProxyHealthStateToLegacy(state, code),
+    code,
+    message,
+    userName,
+    checkedAt,
+    verified
+  }
+}
+
+function classifyProxyHealthFromError(
+  err: unknown,
+  checkedAt: string,
+  fallbackUserName: string | null = null
+): BeisenProxyHealthSnapshot {
+  if (err instanceof ZhiyuClientError) {
+    const code = err.code
+    const hs = err.healthState
+    if (code === 'BEISEN_PROXY_AUTH_REQUIRED' || err.status === 401 || hs === 'auth_required') {
+      return {
+        configured: false,
+        ready: false,
+        state: 'auth_required',
+        legacyHealth: 'auth_failed',
+        code: 'BEISEN_PROXY_AUTH_REQUIRED',
+        message: defaultProxyHealthMessage('auth_required'),
+        userName: null,
+        checkedAt,
+        verified: false
+      }
+    }
+    if (code === 'BEISEN_PROXY_ACCESS_DENIED' || hs === 'permission_denied') {
+      return {
+        configured: false,
+        ready: false,
+        state: 'permission_denied',
+        legacyHealth: 'auth_failed',
+        code: 'BEISEN_PROXY_ACCESS_DENIED',
+        message: defaultProxyHealthMessage('permission_denied'),
+        userName: fallbackUserName,
+        checkedAt,
+        verified: false
+      }
+    }
+    if (code === 'BEISEN_PROXY_UNAVAILABLE' || err.status === 503 || hs === 'connector_disabled') {
+      return {
+        configured: false,
+        ready: false,
+        state: 'connector_disabled',
+        legacyHealth: 'error',
+        code: 'BEISEN_PROXY_UNAVAILABLE',
+        message: defaultProxyHealthMessage('connector_disabled'),
+        userName: null,
+        checkedAt,
+        verified: false
+      }
+    }
+    if (code === 'BEISEN_TOKEN_REJECTED' || hs === 'upstream_401') {
+      return {
+        configured: true,
+        ready: false,
+        state: 'upstream_401',
+        legacyHealth: 'auth_failed',
+        code: 'BEISEN_TOKEN_REJECTED',
+        message: defaultProxyHealthMessage('upstream_401'),
+        userName: fallbackUserName,
+        checkedAt,
+        verified: false
+      }
+    }
+    if (code === 'BEISEN_UPSTREAM_UNAUTHORIZED' || hs === 'upstream_403_ip_or_perm') {
+      const is401 =
+        hs !== 'upstream_403_ip_or_perm' &&
+        err.reason !== 'CHECK_TRUSTED_IP' &&
+        /(?:^|[\s(（])401(?:$|[\s)）])/.test(err.message) &&
+        !/403/.test(err.message)
+      if (is401) {
+        return {
+          configured: true,
+          ready: false,
+          state: 'upstream_401',
+          legacyHealth: 'auth_failed',
+          code: 'BEISEN_TOKEN_REJECTED',
+          message: defaultProxyHealthMessage('upstream_401'),
+          userName: fallbackUserName,
+          checkedAt,
+          verified: false
+        }
+      }
+      const errCode = err.reason || 'CHECK_INTERFACE_AUTHORIZATION'
+      return {
+        configured: true,
+        ready: false,
+        state: 'upstream_403_ip_or_perm',
+        legacyHealth: mapProxyHealthStateToLegacy('upstream_403_ip_or_perm', errCode),
+        code: errCode,
+        message: defaultProxyHealthMessage('upstream_403_ip_or_perm'),
+        userName: fallbackUserName,
+        checkedAt,
+        verified: false
+      }
+    }
+    if (code === 'BEISEN_PROXY_UNREACHABLE' || code === 'ZHIYU_NETWORK_ERROR' || hs === 'unreachable') {
+      return {
+        configured: false,
+        ready: false,
+        state: 'unreachable',
+        legacyHealth: 'error',
+        code: 'BEISEN_PROXY_UNREACHABLE',
+        message: defaultProxyHealthMessage('unreachable'),
+        userName: fallbackUserName,
+        checkedAt,
+        verified: false
+      }
+    }
+    return {
+      configured: false,
+      ready: false,
+      state: 'error',
+      legacyHealth: 'error',
+      code: code || 'BEISEN_PROXY_ERROR',
+      message: sanitizeBeisenProxyErrorText(err.message) || defaultProxyHealthMessage('error'),
+      userName: fallbackUserName,
+      checkedAt,
+      verified: false
+    }
+  }
+  return {
+    configured: false,
+    ready: false,
+    state: 'unreachable',
+    legacyHealth: 'error',
+    code: 'BEISEN_PROXY_UNREACHABLE',
+    message: defaultProxyHealthMessage('unreachable'),
+    userName: fallbackUserName,
+    checkedAt,
+    verified: false
+  }
+}
+
 const TRUSTED_IP_ERR_RE = /ip|白名单|受信|whitelist|trusted_ip/i
 const LOCAL_ARG_VALIDATION_ERR_RE =
   /^(?:UNKNOWN_FIELD:|UNKNOWN_QUERY:|REQUIRED:|OBJECT:|ARRAY:|ARRAY_REQUIRED:|ARRAY_LIMIT:|INTEGER:|NUMBER:|BOOLEAN:|STRING:|GUID:|DATE:|ENUM:|NULL:|MIN_ITEMS:|MAX_ITEMS:|TIME_RANGE|FIELD_SELECTION_REQUIRED|FIELD_SCOPE|MODULE_SCOPE|SEARCH_IDENTIFIER_REQUIRED|USER_SCOPE:|BATCH_LIMIT:|WRITE_NOT_AUTHORIZED|PURPOSE_REQUIRED|OFFICIAL_HOST_REQUIRED|BASE_URL:|BEISEN_INVALID_ARGS|BEISEN_PURPOSE_REQUIRED|BEISEN_VIDEO_|BEISEN_CALENDAR_|BEISEN_TENCENT_MEETING_|BEISEN_CUSTOM_VIDEO_|UNKNOWN_BEISEN_ACTION)/
@@ -846,6 +1155,8 @@ export function resolveBeisenAssetsDir(overrideDir?: string): string {
 
 export class BeisenWorkflowService {
   private readonly configStore: ConfigStore
+  private readonly zhiyuClient?: ZhiyuClient
+  private readonly beisenOpenApiModeOverride?: BeisenOpenApiMode
   private readonly envFilePath: string
   private readonly assetsDir: string
   private readonly envOverride?: NodeJS.ProcessEnv
@@ -854,6 +1165,10 @@ export class BeisenWorkflowService {
   private workflowModPromise: Promise<WorkflowApiModule> | null = null
   private recruitmentModPromise: Promise<RecruitmentApiModule> | null = null
   private readonly statusListeners = new Set<(payload: BeisenStatusSsePayload) => void>()
+  private readonly unsubscribeConfigChange: () => void
+  private readonly localOnlyStatusStorage = new AsyncLocalStorage<boolean>()
+  private lastObservedBeisenMode: BeisenOpenApiMode
+  private lastObservedZhiyuOrigin: string | null
   private openApiHealthState: BeisenOpenApiHealthSnapshot = {
     fingerprint: null,
     health: 'unknown',
@@ -861,17 +1176,69 @@ export class BeisenWorkflowService {
     lastErrorSummary: null,
     lastCheckedAt: null
   }
+  private proxyHealthState: BeisenProxyHealthSnapshot = {
+    configured: false,
+    ready: false,
+    state: 'unknown',
+    legacyHealth: 'unknown',
+    code: null,
+    message: null,
+    userName: null,
+    checkedAt: null,
+    verified: false
+  }
   readonly webProtocol: BeisenWebProtocolService
   readonly offerWeb: BeisenOfferProtocolService
   readonly interviewReadback: BeisenInterviewReadbackService
 
   constructor(options: BeisenServiceOptions) {
     this.configStore = options.configStore
+    this.zhiyuClient = options.zhiyuClient
+    this.beisenOpenApiModeOverride = options.beisenOpenApiMode
     this.envFilePath =
       options.envFilePath ?? path.join(this.configStore.getWorkbenchDir(), 'beisen-openapi.env')
     this.assetsDir = resolveBeisenAssetsDir(options.assetsDir)
     this.envOverride = options.envOverride
     this.fetchImpl = options.fetchImpl
+    this.lastObservedBeisenMode = this.configStore.getBeisenOpenApiModeSync()
+    this.lastObservedZhiyuOrigin =
+      (
+        typeof this.configStore.getZhiyuOriginSync === 'function'
+          ? this.configStore.getZhiyuOriginSync()
+          : this.zhiyuClient?.getOrigin()
+      )
+        ?.trim()
+        .replace(/\/+$/, '') || null
+    this.unsubscribeConfigChange = this.configStore.onConfigChange((cfg) => {
+      const nextMode: BeisenOpenApiMode =
+        cfg.beisenOpenApiMode === 'direct' ? 'direct' : 'proxy'
+      const nextOrigin =
+        typeof cfg.zhiyuOrigin === 'string' && cfg.zhiyuOrigin.trim()
+          ? cfg.zhiyuOrigin.trim().replace(/\/+$/, '')
+          : null
+      const modeChanged = nextMode !== this.lastObservedBeisenMode
+      const originChanged =
+        this.lastObservedZhiyuOrigin !== null &&
+        nextOrigin !== null &&
+        nextOrigin !== this.lastObservedZhiyuOrigin
+      this.lastObservedBeisenMode = nextMode
+      if (nextOrigin !== null) {
+        this.lastObservedZhiyuOrigin = nextOrigin
+      }
+      if (modeChanged || originChanged) {
+        this.proxyHealthState = {
+          configured: false,
+          ready: false,
+          state: 'unknown',
+          legacyHealth: 'unknown',
+          code: null,
+          message: null,
+          userName: null,
+          checkedAt: null,
+          verified: false
+        }
+      }
+    })
     const workbenchDir = this.configStore.getWorkbenchDir()
     const isTempWorkspace = path
       .resolve(workbenchDir)
@@ -898,6 +1265,19 @@ export class BeisenWorkflowService {
         options.watchesFilePath ??
         defaultBeisenInterviewWatchesPath(this.configStore.getWorkbenchDir())
     })
+  }
+
+  getTransportMode(): BeisenOpenApiMode {
+    if (this.beisenOpenApiModeOverride) {
+      return this.beisenOpenApiModeOverride
+    }
+    if (this.configStore.hasExplicitBeisenOpenApiModeSync()) {
+      return this.configStore.getBeisenOpenApiModeSync()
+    }
+    if (this.zhiyuClient) {
+      return this.configStore.getBeisenOpenApiModeSync()
+    }
+    return 'direct'
   }
 
   private getEffectiveOpenApiHealth(env: NodeJS.ProcessEnv): {
@@ -945,6 +1325,107 @@ export class BeisenWorkflowService {
     }
   }
 
+  private toProxyHealthDetail(snap: BeisenProxyHealthSnapshot): BeisenOpenApiHealthDetail {
+    return {
+      state: snap.state,
+      code: snap.code,
+      message: snap.message,
+      checkedAt: snap.checkedAt,
+      verified: snap.verified
+    }
+  }
+
+  private proxyErrorSummaryOf(snap: BeisenProxyHealthSnapshot): string | null {
+    return snap.state === 'healthy' || snap.state === 'unknown' ? null : snap.message
+  }
+
+  private recordProxyHealth(snap: BeisenProxyHealthSnapshot): void {
+    this.proxyHealthState = snap
+    this.emitStatusPayload({
+      personalWeb: this.webProtocol.getStatus(),
+      openApiConfigured: snap.configured,
+      transportMode: 'proxy',
+      openApiHealth: snap.legacyHealth,
+      openApiHealthDetail: this.toProxyHealthDetail(snap),
+      proxyUserName: snap.userName,
+      openApiLastErrorCode: snap.code,
+      openApiLastErrorSummary: this.proxyErrorSummaryOf(snap),
+      openApiLastCheckedAt: snap.checkedAt,
+      updatedAt: snap.checkedAt ?? new Date().toISOString()
+    })
+  }
+
+  private async refreshProxyHealth(options: { probe?: boolean; localOnly?: boolean } = {}): Promise<BeisenProxyHealthSnapshot> {
+    const checkedAt = new Date().toISOString()
+    if (!this.zhiyuClient) {
+      const disabled: BeisenProxyHealthSnapshot = {
+        configured: false,
+        ready: false,
+        state: 'connector_disabled',
+        legacyHealth: 'error',
+        code: 'BEISEN_PROXY_UNAVAILABLE',
+        message: defaultProxyHealthMessage('connector_disabled'),
+        userName: null,
+        checkedAt,
+        verified: false
+      }
+      if (!options.localOnly) {
+        this.recordProxyHealth(disabled)
+      }
+      return disabled
+    }
+
+    const auth = await this.zhiyuClient.getAuthStatus(false)
+    if (!auth.authenticated) {
+      const authReq: BeisenProxyHealthSnapshot = {
+        configured: false,
+        ready: false,
+        state: 'auth_required',
+        legacyHealth: 'auth_failed',
+        code: 'BEISEN_PROXY_AUTH_REQUIRED',
+        message: defaultProxyHealthMessage('auth_required'),
+        userName: null,
+        checkedAt,
+        verified: false
+      }
+      if (!options.localOnly) {
+        this.recordProxyHealth(authReq)
+      }
+      return authReq
+    }
+
+    if (options.localOnly) {
+      if (this.proxyHealthState.checkedAt) {
+        return {
+          ...this.proxyHealthState,
+          userName: this.proxyHealthState.userName ?? auth.userName ?? null
+        }
+      }
+      return {
+        configured: false,
+        ready: false,
+        state: 'unknown',
+        legacyHealth: 'unknown',
+        code: null,
+        message: defaultProxyHealthMessage('unknown'),
+        userName: auth.userName ?? null,
+        checkedAt: null,
+        verified: false
+      }
+    }
+
+    try {
+      const res = await this.zhiyuClient.getBeisenProxyStatus({ probe: options.probe === true })
+      const snap = mapProxyStatusResponseToSnapshot(res, checkedAt)
+      this.recordProxyHealth(snap)
+      return snap
+    } catch (err) {
+      const snap = classifyProxyHealthFromError(err, checkedAt, auth.userName ?? null)
+      this.recordProxyHealth(snap)
+      return snap
+    }
+  }
+
   private recordOpenApiHealth(
     env: NodeJS.ProcessEnv,
     update: {
@@ -965,7 +1446,16 @@ export class BeisenWorkflowService {
     this.emitStatusPayload({
       personalWeb: this.webProtocol.getStatus(),
       openApiConfigured: Boolean(fp),
+      transportMode: 'direct',
       openApiHealth: this.openApiHealthState.health,
+      openApiHealthDetail: {
+        state: this.openApiHealthState.health,
+        code: this.openApiHealthState.lastErrorCode,
+        message: this.openApiHealthState.lastErrorSummary,
+        checkedAt: this.openApiHealthState.lastCheckedAt,
+        verified: this.openApiHealthState.health === 'healthy'
+      },
+      proxyUserName: null,
       openApiLastErrorCode: this.openApiHealthState.lastErrorCode,
       openApiLastErrorSummary: this.openApiHealthState.lastErrorSummary,
       openApiLastCheckedAt: this.openApiHealthState.lastCheckedAt,
@@ -976,13 +1466,39 @@ export class BeisenWorkflowService {
   subscribeWebStatus(listener: (payload: BeisenStatusSsePayload) => void): () => void {
     this.statusListeners.add(listener)
     const unsubscribeWeb = this.webProtocol.subscribe((personalWeb: BeisenPersonalWebStatus) => {
+      if (this.getTransportMode() === 'proxy') {
+        // Proxy mode strictly uses cached proxy status and NEVER scans local .env / process.env
+        const snap = this.proxyHealthState
+        listener({
+          personalWeb,
+          openApiConfigured: snap.configured,
+          transportMode: 'proxy',
+          openApiHealth: snap.legacyHealth,
+          openApiHealthDetail: this.toProxyHealthDetail(snap),
+          proxyUserName: snap.userName,
+          openApiLastErrorCode: snap.code,
+          openApiLastErrorSummary: this.proxyErrorSummaryOf(snap),
+          openApiLastCheckedAt: snap.checkedAt,
+          updatedAt: new Date().toISOString()
+        })
+        return
+      }
       void this.resolveCredentialsEnv()
         .then((env) => {
           const oa = this.getEffectiveOpenApiHealth(env)
           listener({
             personalWeb,
             openApiConfigured: oa.configured,
+            transportMode: 'direct',
             openApiHealth: oa.openApiHealth,
+            openApiHealthDetail: {
+              state: oa.openApiHealth,
+              code: oa.openApiLastErrorCode,
+              message: oa.openApiLastErrorSummary,
+              checkedAt: oa.openApiLastCheckedAt,
+              verified: oa.openApiHealth === 'healthy'
+            },
+            proxyUserName: null,
             openApiLastErrorCode: oa.openApiLastErrorCode,
             openApiLastErrorSummary: oa.openApiLastErrorSummary,
             openApiLastCheckedAt: oa.openApiLastCheckedAt,
@@ -993,6 +1509,7 @@ export class BeisenWorkflowService {
           listener({
             personalWeb,
             openApiConfigured: false,
+            transportMode: 'direct',
             openApiHealth: 'unknown',
             openApiLastErrorCode: null,
             openApiLastErrorSummary: null,
@@ -1008,6 +1525,7 @@ export class BeisenWorkflowService {
   }
 
   dispose(): void {
+    this.unsubscribeConfigChange()
     this.interviewReadback.stopScheduler()
   }
 
@@ -1120,8 +1638,9 @@ export class BeisenWorkflowService {
   }
 
   /**
-   * Read-only OAuth client_credentials probe against `POST /token` to verify active credentials
-   * and trusted-IP eligibility without mutating any business records.
+   * Read-only health probe:
+   * - In `proxy` mode: calls Zhiyu `GET /api/beisen-proxy/status?probe=1` without reading local `.env`.
+   * - In `direct` mode: runs OAuth client_credentials probe against `POST /token`.
    */
   async probeOpenApiHealth(): Promise<{
     configured: boolean
@@ -1130,6 +1649,16 @@ export class BeisenWorkflowService {
     openApiLastErrorSummary: string | null
     openApiLastCheckedAt: string | null
   }> {
+    if (this.getTransportMode() === 'proxy') {
+      const snap = await this.refreshProxyHealth({ probe: true })
+      return {
+        configured: snap.configured,
+        openApiHealth: snap.legacyHealth,
+        openApiLastErrorCode: snap.code,
+        openApiLastErrorSummary: this.proxyErrorSummaryOf(snap),
+        openApiLastCheckedAt: snap.checkedAt
+      }
+    }
     const checkedAt = new Date().toISOString()
     const env = await this.resolveCredentialsEnv()
     if (!env.BEISEN_APP_KEY?.trim() || !env.BEISEN_APP_SECRET?.trim()) {
@@ -1167,16 +1696,41 @@ export class BeisenWorkflowService {
     return this.getEffectiveOpenApiHealth(env)
   }
 
+  async getWriteIntentStatus(intentId: string): Promise<ZhiyuBeisenProxyWriteIntentResponse> {
+    if (this.getTransportMode() !== 'proxy' || !this.zhiyuClient) {
+      throw new BeisenProxyCallError(
+        'BEISEN_PROXY_UNAVAILABLE',
+        '当前未启用知遇北森云端托管代理模式，无法查询代理写入意图。',
+        { status: 503, healthState: 'connector_disabled' }
+      )
+    }
+    return this.zhiyuClient.getBeisenProxyWriteStatus(intentId)
+  }
+
+  async getWriteIntentStatusByKey(
+    idempotencyKey: string
+  ): Promise<ZhiyuBeisenProxyWriteIntentResponse> {
+    if (this.getTransportMode() !== 'proxy' || !this.zhiyuClient) {
+      throw new BeisenProxyCallError(
+        'BEISEN_PROXY_UNAVAILABLE',
+        '当前未启用知遇北森云端托管代理模式，无法查询代理写入意图。',
+        { status: 503, healthState: 'connector_disabled' }
+      )
+    }
+    return this.zhiyuClient.getBeisenProxyWriteStatusByKey(idempotencyKey)
+  }
+
+  runLocalOnlyStatus<T>(fn: () => Promise<T>): Promise<T> {
+    return this.localOnlyStatusStorage.run(true, fn)
+  }
+
   async getStatus(options?: {
     verifyWebLive?: boolean
     verifyOpenApiLive?: boolean
+    verifyOpenApi?: boolean
+    localOnly?: boolean
   }): Promise<BeisenStatusSummary> {
     const { ready: registryReady, endpoints } = this.tryLoadEndpointsSync()
-    if (options?.verifyOpenApiLive) {
-      await this.probeOpenApiHealth()
-    }
-    const env = await this.resolveCredentialsEnv()
-    const oaHealth = this.getEffectiveOpenApiHealth(env)
     const workflows: Record<string, number> = {}
     const hardBlockedSet = new Set<string>(HARD_BLOCKED_BEISEN_ACTIONS)
     for (const ep of endpoints) {
@@ -1188,6 +1742,48 @@ export class BeisenWorkflowService {
     const personalWeb = options?.verifyWebLive
       ? (await this.webProtocol.verifyLive()).personalWeb
       : this.webProtocol.getStatus()
+
+    const transportMode = this.getTransportMode()
+    const verifyOpenApi = Boolean(options?.verifyOpenApiLive || options?.verifyOpenApi)
+
+    if (transportMode === 'proxy') {
+      // STRICT PROXY SHIELD: NEVER call resolveCredentialsEnv() or inspect local .env / process.env.BEISEN_*
+      const snap = await this.refreshProxyHealth({
+        probe: verifyOpenApi,
+        localOnly: options?.localOnly === true || this.localOnlyStatusStorage.getStore() === true
+      })
+      return {
+        configured: snap.configured,
+        registryReady,
+        envFilePath: '',
+        baseUrl: 'https://openapi.italent.cn',
+        endpointCount: endpoints.length,
+        workflows,
+        hitlProtectedActions: [...ALWAYS_HITL_BEISEN_ACTIONS].sort(),
+        hardBlockedActions: [...hardBlockedSet].sort(),
+        transportMode: 'proxy',
+        openApiHealth: snap.legacyHealth,
+        openApiHealthDetail: this.toProxyHealthDetail(snap),
+        proxyUserName: snap.userName,
+        openApiLastErrorCode: snap.code,
+        openApiLastErrorSummary: this.proxyErrorSummaryOf(snap),
+        openApiLastCheckedAt: snap.checkedAt,
+        tenantHints: {
+          timezone: 'Asia/Shanghai',
+          dateTimeFormat: 'YYYY-MM-DDTHH:mm:ss',
+          defaultApplicantInterviewTemplateCode: 'ApplicantInterviewInvitation',
+          defaultVideoWay: BEISEN_DEFAULT_TENANT_VIDEO_WAY,
+          defaultVideoWayName: BEISEN_DEFAULT_TENANT_VIDEO_WAY_NAME
+        },
+        personalWeb
+      }
+    }
+
+    if (verifyOpenApi) {
+      await this.probeOpenApiHealth()
+    }
+    const env = await this.resolveCredentialsEnv()
+    const oaHealth = this.getEffectiveOpenApiHealth(env)
     return {
       configured: oaHealth.configured,
       registryReady,
@@ -1197,7 +1793,16 @@ export class BeisenWorkflowService {
       workflows,
       hitlProtectedActions: [...ALWAYS_HITL_BEISEN_ACTIONS].sort(),
       hardBlockedActions: [...hardBlockedSet].sort(),
+      transportMode: 'direct',
       openApiHealth: oaHealth.openApiHealth,
+      openApiHealthDetail: {
+        state: oaHealth.openApiHealth,
+        code: oaHealth.openApiLastErrorCode,
+        message: oaHealth.openApiLastErrorSummary,
+        checkedAt: oaHealth.openApiLastCheckedAt,
+        verified: oaHealth.openApiHealth === 'healthy'
+      },
+      proxyUserName: null,
       openApiLastErrorCode: oaHealth.openApiLastErrorCode,
       openApiLastErrorSummary: oaHealth.openApiLastErrorSummary,
       openApiLastCheckedAt: oaHealth.openApiLastCheckedAt,
@@ -1438,6 +2043,183 @@ export class BeisenWorkflowService {
       )
     }
 
+    const transportMode = this.getTransportMode()
+
+    // =========================================================================
+    // PROXY MODE: Zero local secrets, NEVER reads process.env.BEISEN_* / .env /
+    // token cache, and NEVER silently falls back to direct mode on any error!
+    // =========================================================================
+    if (transportMode === 'proxy') {
+      // Local schema pre-check (0 network requests) before invoking Zhiyu proxy
+      workflowMod.buildRequest(entry, params, {
+        executeWrite: entry.write,
+        purpose,
+        query
+      })
+
+      if (!this.zhiyuClient) {
+        const disabledSnap: BeisenProxyHealthSnapshot = {
+          configured: false,
+          ready: false,
+          state: 'connector_disabled',
+          legacyHealth: 'error',
+          code: 'BEISEN_PROXY_UNAVAILABLE',
+          message: defaultProxyHealthMessage('connector_disabled'),
+          userName: null,
+          checkedAt,
+          verified: false
+        }
+        this.recordProxyHealth(disabledSnap)
+        throw new BeisenProxyCallError(
+          'BEISEN_PROXY_UNAVAILABLE',
+          `BEISEN_PROXY_UNAVAILABLE: ${defaultProxyHealthMessage('connector_disabled')}`,
+          { status: 503, healthState: 'connector_disabled' }
+        )
+      }
+
+      const idempotencyKey = entry.write
+        ? options.idempotencyKey?.trim() || `dsh-bs-${randomUUID()}`
+        : undefined
+
+      try {
+        const proxyRes = await this.zhiyuClient.callBeisenProxy(
+          {
+            action: entry.action,
+            params,
+            query,
+            executeWrite: entry.write,
+            confirmedByUser: options.confirmedByUser === true,
+            purpose,
+            maxBatches: entry.write ? 1 : (options.maxBatches ?? 1)
+          },
+          {
+            isWrite: entry.write,
+            idempotencyKey
+          }
+        )
+
+        const sanitizedSummary = proxyRes.summary ? { ...proxyRes.summary } : undefined
+        if (sanitizedSummary && typeof sanitizedSummary.message === 'string') {
+          sanitizedSummary.message = sanitizeBeisenProxyErrorText(sanitizedSummary.message)
+        }
+        if (sanitizedSummary) {
+          const statusStr = String(sanitizedSummary.status ?? '')
+          if (statusStr === 'AUTHORIZATION_REQUIRED') {
+            const httpNum = Number(sanitizedSummary.http)
+            const bizNum = Number(sanitizedSummary.code ?? sanitizedSummary.businessCode)
+            const is401 = httpNum === 401 || bizNum === 401
+            const errCode = is401
+              ? 'BEISEN_TOKEN_REJECTED'
+              : String(sanitizedSummary.reason || 'CHECK_INTERFACE_AUTHORIZATION')
+            const errState: BeisenOpenApiProxyHealthState = is401
+              ? 'upstream_401'
+              : 'upstream_403_ip_or_perm'
+            this.recordProxyHealth({
+              configured: true,
+              ready: false,
+              state: errState,
+              legacyHealth: mapProxyHealthStateToLegacy(errState, errCode),
+              code: errCode,
+              message: defaultProxyHealthMessage(errState, this.proxyHealthState.userName),
+              userName: this.proxyHealthState.userName,
+              checkedAt,
+              verified: false
+            })
+          } else if (proxyRes.ok) {
+            this.recordProxyHealth({
+              configured: true,
+              ready: true,
+              state: 'healthy',
+              legacyHealth: 'healthy',
+              code: null,
+              message: defaultProxyHealthMessage('healthy', this.proxyHealthState.userName),
+              userName: this.proxyHealthState.userName,
+              checkedAt,
+              verified: true
+            })
+          }
+        } else if (proxyRes.ok) {
+          this.recordProxyHealth({
+            configured: true,
+            ready: true,
+            state: 'healthy',
+            legacyHealth: 'healthy',
+            code: null,
+            message: defaultProxyHealthMessage('healthy', this.proxyHealthState.userName),
+            userName: this.proxyHealthState.userName,
+            checkedAt,
+            verified: true
+          })
+        }
+
+        return {
+          ok: Boolean(proxyRes.ok),
+          mode: proxyRes.mode || (entry.write ? 'executed' : 'read'),
+          action: proxyRes.action || entry.action,
+          name: proxyRes.name || entry.name,
+          workflow: (proxyRes.workflow as BeisenWorkflowGroup) || entry.workflow,
+          write: entry.write,
+          hitlTier: (proxyRes.hitlTier as BeisenHitlTier) || hitl.tier,
+          requiresUserConfirmation: Boolean(proxyRes.requiresUserConfirmation),
+          ...(idempotencyKey ? { idempotencyKey } : {}),
+          intentId: proxyRes.intentId ?? null,
+          replayed: Boolean(proxyRes.replayed),
+          ...(sanitizedSummary ? { summary: sanitizedSummary } : {}),
+          ...(proxyRes.data !== undefined ? { data: proxyRes.data } : {}),
+          ...(proxyRes.rows !== undefined ? { rows: proxyRes.rows } : {}),
+          checkedAt: proxyRes.checkedAt || checkedAt
+        }
+      } catch (err) {
+        if (err instanceof ZhiyuClientError) {
+          const classifiedSnap = PROXY_HEALTH_ERROR_CODES.has(err.code)
+            ? classifyProxyHealthFromError(err, checkedAt, this.proxyHealthState.userName)
+            : null
+          if (classifiedSnap) {
+            this.recordProxyHealth(classifiedSnap)
+          }
+          const safeMsg =
+            err.code === 'BEISEN_PROXY_UNAVAILABLE'
+              ? defaultProxyHealthMessage('connector_disabled')
+              : sanitizeBeisenProxyErrorText(err.message)
+          const formattedMsg =
+            err.code === 'BEISEN_WRITE_OUTCOME_UNKNOWN'
+              ? `BEISEN_WRITE_OUTCOME_UNKNOWN (${entry.action}${idempotencyKey ? `, idempotencyKey=${idempotencyKey}` : ''}${err.intentId ? `, intentId=${err.intentId}` : ''}): ${safeMsg}`
+              : `${err.code}: ${safeMsg}`
+          throw new BeisenProxyCallError(err.code, formattedMsg, {
+            status: err.status,
+            exitCode: err.code === 'BEISEN_WRITE_OUTCOME_UNKNOWN' ? 4 : err.exitCode,
+            idempotencyKey,
+            intentId: err.intentId,
+            healthState: err.healthState ?? classifiedSnap?.state,
+            reason: err.reason,
+            retryAllowed: err.code === 'BEISEN_WRITE_OUTCOME_UNKNOWN' ? false : err.retryAllowed,
+            retryAfterSec: err.retryAfterSec
+          })
+        }
+
+        const safeRaw = sanitizeBeisenProxyErrorText(err instanceof Error ? err.message : String(err))
+        if (entry.write) {
+          throw new BeisenProxyCallError(
+            'BEISEN_WRITE_OUTCOME_UNKNOWN',
+            `BEISEN_WRITE_OUTCOME_UNKNOWN (${entry.action}, idempotencyKey=${idempotencyKey ?? 'unknown'}): ${safeRaw}`,
+            {
+              exitCode: 4,
+              idempotencyKey,
+              retryAllowed: false
+            }
+          )
+        }
+        throw new BeisenProxyCallError(
+          'BEISEN_PROXY_UNREACHABLE',
+          `BEISEN_PROXY_UNREACHABLE (${entry.action}): ${safeRaw}`,
+          { healthState: 'unreachable' }
+        )
+      }
+    }
+
+    // =========================================================================
+    // DIRECT MODE: Legacy rollback path (preserves 100% of Item #576 behavior)
+    // =========================================================================
     const env = await this.resolveCredentialsEnv()
     if (!env.BEISEN_APP_KEY?.trim() || !env.BEISEN_APP_SECRET?.trim()) {
       throw new Error(

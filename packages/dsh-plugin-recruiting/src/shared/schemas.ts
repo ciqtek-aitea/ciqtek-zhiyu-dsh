@@ -513,6 +513,8 @@ export const channelAccountsConfigMapSchema = z
   })
   .optional()
 
+export const beisenOpenApiModeSchema = z.enum(['proxy', 'direct'])
+
 export const recruitingPluginConfigSchema = z.object({
   zhiyuOrigin: z.string().url(),
   hrWorkspace: z.string().min(1),
@@ -528,6 +530,7 @@ export const recruitingPluginConfigSchema = z.object({
   blockerDesktopNotify: z.boolean().default(true),
   disabledPlatforms: z.array(platformIdSchema).default([]),
   autoOpenBotsOnStartup: z.boolean().default(true),
+  beisenOpenApiMode: beisenOpenApiModeSchema.default('proxy'),
   channelAccounts: channelAccountsConfigMapSchema
 })
 
@@ -852,6 +855,26 @@ export const beisenOpenApiHealthStateSchema = z.enum([
   'error'
 ])
 
+export const beisenOpenApiProxyHealthStateSchema = z.enum([
+  'unknown',
+  'healthy',
+  'auth_required',
+  'permission_denied',
+  'connector_disabled',
+  'upstream_401',
+  'upstream_403_ip_or_perm',
+  'unreachable',
+  'error'
+])
+
+export const beisenOpenApiHealthDetailSchema = z.object({
+  state: z.union([beisenOpenApiProxyHealthStateSchema, beisenOpenApiHealthStateSchema]),
+  code: z.string().min(1).nullable().optional(),
+  message: z.string().min(1).nullable().optional(),
+  checkedAt: z.string().min(1).nullable().optional(),
+  verified: z.boolean().optional()
+})
+
 export const beisenDualStatusResponseSchema = z.object({
   configured: z.boolean(),
   registryReady: z.boolean(),
@@ -861,7 +884,10 @@ export const beisenDualStatusResponseSchema = z.object({
   workflows: z.record(z.string(), z.number().int().nonnegative()),
   hitlProtectedActions: z.array(z.string()),
   hardBlockedActions: z.array(z.string()),
+  transportMode: beisenOpenApiModeSchema.optional(),
   openApiHealth: beisenOpenApiHealthStateSchema.optional(),
+  openApiHealthDetail: beisenOpenApiHealthDetailSchema.optional(),
+  proxyUserName: z.string().min(1).nullable().optional(),
   openApiLastErrorCode: z.string().min(1).nullable().optional(),
   openApiLastErrorSummary: z.string().min(1).nullable().optional(),
   openApiLastCheckedAt: z.string().min(1).nullable().optional(),
@@ -889,7 +915,10 @@ export const beisenWebVerifyRequestSchema = z.object({}).passthrough()
 export const beisenStatusSsePayloadSchema = z.object({
   personalWeb: beisenPersonalWebStatusSchema,
   openApiConfigured: z.boolean(),
+  transportMode: beisenOpenApiModeSchema.optional(),
   openApiHealth: beisenOpenApiHealthStateSchema.optional(),
+  openApiHealthDetail: beisenOpenApiHealthDetailSchema.optional(),
+  proxyUserName: z.string().min(1).nullable().optional(),
   openApiLastErrorCode: z.string().min(1).nullable().optional(),
   openApiLastErrorSummary: z.string().min(1).nullable().optional(),
   openApiLastCheckedAt: z.string().min(1).nullable().optional(),

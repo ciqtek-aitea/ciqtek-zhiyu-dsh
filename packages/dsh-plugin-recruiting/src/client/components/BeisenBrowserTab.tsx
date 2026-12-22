@@ -14,7 +14,9 @@ import {
 } from 'lucide-react'
 import { BEISEN_CHANNEL_DESCRIPTOR } from '../../shared/channels.js'
 import type {
+  BeisenOpenApiHealthDetail,
   BeisenOpenApiHealthState,
+  BeisenOpenApiMode,
   BeisenPersonalWebStatus,
   BeisenPhoneCounts,
   BeisenPhoneUpdateSsePayload,
@@ -456,7 +458,10 @@ export function BeisenBrowserTab({
   const personalWebRef = useRef<BeisenPersonalWebStatus | null>(initialStatus)
   const openApiConfiguredRef = useRef(openApiConfigured)
   const openApiHealthMetaRef = useRef<{
+    transportMode?: BeisenOpenApiMode
     openApiHealth?: BeisenOpenApiHealthState
+    openApiHealthDetail?: BeisenOpenApiHealthDetail
+    proxyUserName?: string | null
     openApiLastErrorCode?: string | null
     openApiLastErrorSummary?: string | null
     openApiLastCheckedAt?: string | null
@@ -488,7 +493,10 @@ export function BeisenBrowserTab({
       nextWeb: BeisenPersonalWebStatus,
       nextOpenApiConfigured?: boolean,
       nextOpenApiHealthMeta?: {
+        transportMode?: BeisenOpenApiMode
         openApiHealth?: BeisenOpenApiHealthState
+        openApiHealthDetail?: BeisenOpenApiHealthDetail
+        proxyUserName?: string | null
         openApiLastErrorCode?: string | null
         openApiLastErrorSummary?: string | null
         openApiLastCheckedAt?: string | null
@@ -520,7 +528,10 @@ export function BeisenBrowserTab({
     try {
       const res = await apiClient.getBeisenStatus(false)
       notifyStatus(res.personalWeb, res.configured, {
+        transportMode: res.transportMode,
         openApiHealth: res.openApiHealth,
+        openApiHealthDetail: res.openApiHealthDetail,
+        proxyUserName: res.proxyUserName,
         openApiLastErrorCode: res.openApiLastErrorCode,
         openApiLastErrorSummary: res.openApiLastErrorSummary,
         openApiLastCheckedAt: res.openApiLastCheckedAt
@@ -555,7 +566,12 @@ export function BeisenBrowserTab({
       setOpenApiConfigured(payload.openApiConfigured)
       openApiHealthMetaRef.current = {
         ...openApiHealthMetaRef.current,
+        ...(payload.transportMode !== undefined ? { transportMode: payload.transportMode } : {}),
         ...(payload.openApiHealth !== undefined ? { openApiHealth: payload.openApiHealth } : {}),
+        ...(payload.openApiHealthDetail !== undefined
+          ? { openApiHealthDetail: payload.openApiHealthDetail }
+          : {}),
+        ...(payload.proxyUserName !== undefined ? { proxyUserName: payload.proxyUserName } : {}),
         ...(payload.openApiLastErrorCode !== undefined
           ? { openApiLastErrorCode: payload.openApiLastErrorCode }
           : {}),

@@ -1121,6 +1121,8 @@ export interface RecruitingPluginConfig {
   disabledPlatforms?: PlatformId[]
   /** 客户端冷启动处于空对话页时，是否自动打开 Bots 统一工作台面板一次（默认 true） */
   autoOpenBotsOnStartup?: boolean
+  /** 北森官方 OpenAPI 传输模式：'proxy' 走知遇云端零密钥托管代理（默认），'direct' 仅过渡期本机直连回退 */
+  beisenOpenApiMode?: BeisenOpenApiMode
   /** 四平台多账号槽位配置（缺失时自动无损映射为每平台唯一 default 主槽位） */
   channelAccounts?: ChannelAccountsConfigMap
 }
@@ -2296,12 +2298,33 @@ export interface BeisenPersonalWebStatus {
   remediation: string | null
 }
 
+export type BeisenOpenApiMode = 'proxy' | 'direct'
+
 export type BeisenOpenApiHealthState =
   | 'unknown'
   | 'healthy'
   | 'auth_failed'
   | 'ip_blocked'
   | 'error'
+
+export type BeisenOpenApiProxyHealthState =
+  | 'unknown'
+  | 'healthy'
+  | 'auth_required'
+  | 'permission_denied'
+  | 'connector_disabled'
+  | 'upstream_401'
+  | 'upstream_403_ip_or_perm'
+  | 'unreachable'
+  | 'error'
+
+export interface BeisenOpenApiHealthDetail {
+  state: BeisenOpenApiProxyHealthState | BeisenOpenApiHealthState
+  code?: string | null
+  message?: string | null
+  checkedAt?: string | null
+  verified?: boolean
+}
 
 export interface BeisenDualStatusResponse {
   configured: boolean
@@ -2312,7 +2335,10 @@ export interface BeisenDualStatusResponse {
   workflows: Record<string, number>
   hitlProtectedActions: string[]
   hardBlockedActions: string[]
+  transportMode?: BeisenOpenApiMode
   openApiHealth?: BeisenOpenApiHealthState
+  openApiHealthDetail?: BeisenOpenApiHealthDetail
+  proxyUserName?: string | null
   openApiLastErrorCode?: string | null
   openApiLastErrorSummary?: string | null
   openApiLastCheckedAt?: string | null
@@ -2348,7 +2374,10 @@ export interface BeisenWebVerifyResponse {
 export interface BeisenStatusSsePayload {
   personalWeb: BeisenPersonalWebStatus
   openApiConfigured: boolean
+  transportMode?: BeisenOpenApiMode
   openApiHealth?: BeisenOpenApiHealthState
+  openApiHealthDetail?: BeisenOpenApiHealthDetail
+  proxyUserName?: string | null
   openApiLastErrorCode?: string | null
   openApiLastErrorSummary?: string | null
   openApiLastCheckedAt?: string | null

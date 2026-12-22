@@ -8103,6 +8103,10 @@ export function buildRecruitingDshToolSpecs(
         maxBatches: {
           type: 'integer',
           description: '可选：映射只读查询的最大翻页批次数（默认 1）。'
+        },
+        idempotencyKey: {
+          type: 'string',
+          description: '可选：代理模式写操作幂等键（8-128 位字母/数字/_.:-）；省略时自动生成。'
         }
       },
       output: {
@@ -8146,7 +8150,9 @@ export function buildRecruitingDshToolSpecs(
             executeWrite: args.executeWrite === true,
             confirmedByUser: args.confirmedByUser === true,
             purpose: typeof args.purpose === 'string' ? args.purpose : undefined,
-            maxBatches: typeof args.maxBatches === 'number' ? args.maxBatches : undefined
+            maxBatches: typeof args.maxBatches === 'number' ? args.maxBatches : undefined,
+            idempotencyKey:
+              typeof args.idempotencyKey === 'string' ? args.idempotencyKey : undefined
           })
           return {
             ok: res.ok,
@@ -14103,7 +14109,10 @@ export async function apply(
           `event: beisen_status\ndata: ${JSON.stringify({
             personalWeb: st.personalWeb,
             openApiConfigured: st.configured,
+            ...(st.transportMode ? { transportMode: st.transportMode } : {}),
             openApiHealth: st.openApiHealth ?? 'unknown',
+            ...(st.openApiHealthDetail ? { openApiHealthDetail: st.openApiHealthDetail } : {}),
+            ...(st.proxyUserName !== undefined ? { proxyUserName: st.proxyUserName } : {}),
             openApiLastErrorCode: st.openApiLastErrorCode ?? null,
             openApiLastErrorSummary: st.openApiLastErrorSummary ?? null,
             openApiLastCheckedAt: st.openApiLastCheckedAt ?? null,
