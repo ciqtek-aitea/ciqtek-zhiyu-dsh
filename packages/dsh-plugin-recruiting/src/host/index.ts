@@ -70,6 +70,7 @@ import {
   type CommandExecutor
 } from './services/node-cli-runner.js'
 import { RecruitingMobileBridge } from './services/recruiting-mobile-bridge.js'
+import type { RoleToolApplicationDiagnostic } from './services/role-tool-profile.js'
 import {
   RoundHygieneSupervisor,
   type RoundHygieneSupervisorOptions
@@ -276,6 +277,7 @@ export interface RecruitingHostPlugin {
     args?: Record<string, unknown> | null
   ) => Promise<PreExecuteGuardDecision>
   runDiagnostics: () => ReturnType<typeof runRecruitingDiagnostics>
+  setRoleToolDiagnosticsProvider?: (provider: () => readonly RoleToolApplicationDiagnostic[]) => void
   dispose: () => void
 }
 
@@ -622,6 +624,9 @@ export function createRecruitingHostPlugin(
     now: options.now,
     ...(options.coldStartTurnWatchdogOptions ?? {})
   })
+  let roleToolDiagnosticsProvider: (() => readonly RoleToolApplicationDiagnostic[]) | null = null
+  const getRoleToolDiagnostics = (): readonly RoleToolApplicationDiagnostic[] =>
+    roleToolDiagnosticsProvider ? roleToolDiagnosticsProvider() : []
   const localLedgerAggregator = new LocalLedgerAggregator({
     configStore,
     coordinator,
@@ -694,6 +699,7 @@ export function createRecruitingHostPlugin(
     roundProgressTracker,
     roundHygieneSupervisor,
     coldStartTurnWatchdog,
+    getRoleToolDiagnostics,
     diagnosticsExecutor: options.cliExecutor
   })
 
@@ -711,6 +717,7 @@ export function createRecruitingHostPlugin(
     beisenMavensPhoneService,
     beisenPhonePoller,
     coldStartTurnWatchdog,
+    getRoleToolDiagnostics,
     workbenchDir: options.mobileBridgeWorkbenchDir
   })
 
@@ -761,8 +768,12 @@ export function createRecruitingHostPlugin(
         executor: options.cliExecutor,
         roundProgressTracker,
         blockerWatcher,
-        coldStartTurnWatchdog
+        coldStartTurnWatchdog,
+        getRoleToolDiagnostics
       }),
+    setRoleToolDiagnosticsProvider: (provider) => {
+      roleToolDiagnosticsProvider = provider
+    },
     dispose: () => {
       coldStartTurnWatchdog.dispose()
       accountBotService.dispose()

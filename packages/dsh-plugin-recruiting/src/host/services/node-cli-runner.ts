@@ -5,7 +5,10 @@ import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { ensureBossChatCoexistenceReceiptForSlot } from './boss-coexistence-receipt.js'
+import {
+  ensureBossChatCoexistenceReceiptForSlot,
+  type EnsureBossCoexistenceResult
+} from './boss-coexistence-receipt.js'
 import {
   DEFAULT_ACCOUNT_SLOT_ID,
   PLATFORM_DISABLED_ON_DEVICE_CODE,
@@ -47,6 +50,7 @@ import {
 
 /** Opt-in per-slot isolated operations state directory injected ONLY for non-default secondary accounts. */
 export const RECRUITING_STATE_ROOT_ENV = 'RECRUITING_STATE_ROOT'
+export const RECRUITING_SLOT_KEY_ENV = 'RECRUITING_SLOT_KEY'
 
 /** Forced on all Bot CLI subprocesses to prevent self-clearing risk holds. */
 export const RECRUITING_DISALLOW_BOT_CLEAR_HOLD_ENV = 'RECRUITING_DISALLOW_BOT_CLEAR_HOLD'
@@ -120,6 +124,219 @@ export interface UpgradeActionPacingResult {
     | 'not_legacy_fixed'
     | 'invalid_json'
     | 'platform_preserved'
+}
+
+/**
+ * Item #558 P2-3: Strict BOSS peer `uid` + `friendSource` validator.
+ * Rejects composite session IDs (`800558:1` — never auto-splits!), opaque/encrypted `securityId`s,
+ * Chinese names, `uid` vs `input.uid` conflicts, and `src` vs `input.friendSource` conflicts at 0-HTTP.
+ */
+export function validateBossPeerUidAndFriendSource(params: {
+  topUid?: string | null
+  inputUid?: unknown
+  resolvedUid?: string | null
+  topSrc?: unknown
+  inputFriendSource?: unknown
+  strictNumeric?: boolean
+}):
+  | { ok: true; uid: string; src?: number }
+  | { ok: false; code: 'BOSS_NUMERIC_UID_REQUIRED' | 'BOSS_UID_CONFLICT' | 'BOSS_FRIEND_SOURCE_CONFLICT' | 'INVALID_ARGUMENT'; message: string } {
+  const cleanTopUid = typeof params.topUid === 'string' ? params.topUid.trim() : ''
+  const cleanInputUid =
+    typeof params.inputUid === 'string'
+      ? params.inputUid.trim()
+      : typeof params.inputUid === 'number' && Number.isSafeInteger(params.inputUid)
+        ? String(params.inputUid)
+        : ''
+
+  if (cleanTopUid && cleanInputUid && cleanTopUid !== cleanInputUid) {
+    return {
+      ok: false,
+      code: 'BOSS_UID_CONFLICT',
+      message: `BOSS 参数冲突：顶层 uid (${cleanTopUid}) 与 input.uid (${cleanInputUid}) 不一致，请只传当前会话的原始数字 uid。`
+    }
+  }
+
+  const candidateUid = (params.resolvedUid?.trim() || cleanTopUid || cleanInputUid).trim()
+  const isPureNumericUid = /^[1-9]\d*$/.test(candidateUid)
+  if (!isPureNumericUid) {
+    // Always reject composite session IDs (`800558:1`), encrypted securityIds, CJK names, empty/zero!
+    const isCompositeSessionId = /^\d+:\d+$/.test(candidateUid) || candidateUid.includes(':')
+    const isOpaqueOrInvalidToken =
+      !candidateUid ||
+      candidateUid === '0' ||
+      candidateUid.includes('~') ||
+      /[\s\u4e00-\u9fff]/.test(candidateUid) ||
+      candidateUid.length >= 24
+    if (params.strictNumeric || isCompositeSessionId || isOpaqueOrInvalidToken) {
+      return {
+        ok: false,
+        code: 'BOSS_NUMERIC_UID_REQUIRED',
+        message: isCompositeSessionId
+          ? `BOSS --uid 不接受形如「${candidateUid}」的会话复合标识（禁止自动拆分或猜测），请从 recruit_channel_inbox / recruit_channel_conversations 取同一行的原始数字 uid 和 friendSource 分别传入。`
+          : `BOSS --uid 必须是当前账号会话的原始数字 uid（不能用 sessionId、加密 securityId 或姓名）；同一行的 friendSource 传给 src。`
+      }
+    }
+  }
+
+  const parseSrc = (raw: unknown): { ok: true; value?: number } | { ok: false; reason: string } => {
+    if (raw === undefined || raw === null || raw === '') return { ok: true, value: undefined }
+    if (typeof raw === 'number' && Number.isSafeInteger(raw) && raw >= 0 && raw <= 100) {
+      return { ok: true, value: raw }
+    }
+    if (typeof raw === 'string' && /^\d+$/.test(raw.trim())) {
+      const n = Number(raw.trim())
+      if (Number.isSafeInteger(n) && n >= 0 && n <= 100) return { ok: true, value: n }
+    }
+    return { ok: false, reason: 'src / friendSource 必须是 0–100 的整数' }
+  }
+  const s1 = parseSrc(params.topSrc)
+  if (!s1.ok) return { ok: false, code: 'INVALID_ARGUMENT', message: `BOSS ${s1.reason}。` }
+  const s2 = parseSrc(params.inputFriendSource)
+  if (!s2.ok) return { ok: false, code: 'INVALID_ARGUMENT', message: `BOSS ${s2.reason}。` }
+  if (s1.value !== undefined && s2.value !== undefined && s1.value !== s2.value) {
+    return {
+      ok: false,
+      code: 'BOSS_FRIEND_SOURCE_CONFLICT',
+      message: `BOSS 参数冲突：src (${s1.value}) 与 friendSource (${s2.value}) 不一致。`
+    }
+  }
+  return {
+    ok: true,
+    uid: candidateUid,
+    ...((s1.value ?? s2.value) !== undefined ? { src: s1.value ?? s2.value } : {})
+  }
+}
+
+/**
+ * Item #558 P2-4 / msg_0eb9edec1657: Strict slot-binding & freshness validator for BOSS
+ * `mark-read` `handledEvidence` files — refuses cross-slot, symlink/escaped, wrong-account,
+ * wrong-uid, or stale `throughMessageId` evidence!
+ */
+export async function validateBossHandledEvidenceForSlot(params: {
+  evidencePath: string
+  workspaceDir: string
+  slotKey: ChannelSlotKey
+  expectedWorkspaceId?: string | null
+  expectedUserId?: string | null
+  peerUid?: string | null
+  requiredMinMessageId?: string | null
+}): Promise<
+  | { ok: true; resolvedPath: string; throughMessageId: string }
+  | { ok: false; code: 'BOSS_HANDLED_EVIDENCE_INVALID'; message: string }
+> {
+  const cleanPath = params.evidencePath.trim()
+  if (!cleanPath || cleanPath.includes('\0')) {
+    return {
+      ok: false,
+      code: 'BOSS_HANDLED_EVIDENCE_INVALID',
+      message: 'BOSS handledEvidence 路径无效。'
+    }
+  }
+  const resolvedWs = path.resolve(params.workspaceDir)
+  const candidateAbs = path.isAbsolute(cleanPath)
+    ? path.resolve(cleanPath)
+    : path.resolve(resolvedWs, cleanPath)
+  const rel = path.relative(resolvedWs, candidateAbs)
+  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+    return {
+      ok: false,
+      code: 'BOSS_HANDLED_EVIDENCE_INVALID',
+      message: 'BOSS handledEvidence 越界：证据文件必须位于当前槽位工作区内，严禁跨槽复用其他账号证据。'
+    }
+  }
+  let rawText: string
+  try {
+    const stat = await fs.lstat(candidateAbs)
+    if (stat.isSymbolicLink() || !stat.isFile()) {
+      return {
+        ok: false,
+        code: 'BOSS_HANDLED_EVIDENCE_INVALID',
+        message: 'BOSS handledEvidence 必须为普通文件（禁止符号链接）。'
+      }
+    }
+    rawText = await fs.readFile(candidateAbs, 'utf8')
+  } catch {
+    return {
+      ok: false,
+      code: 'BOSS_HANDLED_EVIDENCE_INVALID',
+      message: 'BOSS handledEvidence 文件不存在或不可读。'
+    }
+  }
+  let parsed: Record<string, unknown>
+  try {
+    const obj = JSON.parse(rawText) as unknown
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+      throw new Error('not object')
+    }
+    parsed = obj as Record<string, unknown>
+  } catch {
+    return {
+      ok: false,
+      code: 'BOSS_HANDLED_EVIDENCE_INVALID',
+      message: 'BOSS handledEvidence JSON 格式无效。'
+    }
+  }
+  const isSecondary = !params.slotKey.endsWith(`:${DEFAULT_ACCOUNT_SLOT_ID}`)
+  const fileSlotKey = typeof parsed.slotKey === 'string' ? parsed.slotKey.trim() : ''
+  if (fileSlotKey && fileSlotKey !== params.slotKey) {
+    return {
+      ok: false,
+      code: 'BOSS_HANDLED_EVIDENCE_INVALID',
+      message: `BOSS handledEvidence 槽位不匹配（文件=${fileSlotKey}，当前槽位=${params.slotKey}），禁止跨槽误用旧证据。`
+    }
+  }
+  if (isSecondary && !fileSlotKey) {
+    return {
+      ok: false,
+      code: 'BOSS_HANDLED_EVIDENCE_INVALID',
+      message: `BOSS 副号槽位（${params.slotKey}）要求 handledEvidence 显式绑定 slotKey，拒绝未绑定槽位的旧证据。`
+    }
+  }
+  const fileWsId = typeof parsed.workspaceId === 'string' ? parsed.workspaceId.trim() : ''
+  if (params.expectedWorkspaceId && fileWsId && fileWsId !== params.expectedWorkspaceId) {
+    return {
+      ok: false,
+      code: 'BOSS_HANDLED_EVIDENCE_INVALID',
+      message: 'BOSS handledEvidence 的 workspaceId 与当前槽位工作区不匹配，禁止复用旧证据。'
+    }
+  }
+  const fileAccId = String(parsed.accountId ?? '').trim()
+  if (params.expectedUserId && fileAccId !== params.expectedUserId) {
+    return {
+      ok: false,
+      code: 'BOSS_HANDLED_EVIDENCE_INVALID',
+      message: 'BOSS handledEvidence 的 accountId 与当前绑定平台账号不一致，禁止跨账号标已读。'
+    }
+  }
+  const fileUid = String(parsed.uid ?? '').trim()
+  if (params.peerUid && fileUid !== params.peerUid) {
+    return {
+      ok: false,
+      code: 'BOSS_HANDLED_EVIDENCE_INVALID',
+      message: 'BOSS handledEvidence 的候选人 uid 与目标会话不一致，禁止误用他人证据。'
+    }
+  }
+  const throughMid = String(parsed.throughMessageId ?? '').trim()
+  if (!/^[1-9]\d*$/.test(throughMid)) {
+    return {
+      ok: false,
+      code: 'BOSS_HANDLED_EVIDENCE_INVALID',
+      message: 'BOSS handledEvidence 缺少有效的数字 throughMessageId。'
+    }
+  }
+  if (
+    params.requiredMinMessageId &&
+    /^[1-9]\d*$/.test(params.requiredMinMessageId) &&
+    BigInt(throughMid) < BigInt(params.requiredMinMessageId)
+  ) {
+    return {
+      ok: false,
+      code: 'BOSS_HANDLED_EVIDENCE_INVALID',
+      message: `BOSS handledEvidence 已过期（证据 throughMessageId=${throughMid} 早于当前消息 ${params.requiredMinMessageId}），禁止误用旧证据标已读。`
+    }
+  }
+  return { ok: true, resolvedPath: candidateAbs, throughMessageId: throughMid }
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -6821,8 +7038,8 @@ export class NodeCliRunner {
 
   private async ensureBossCoexistenceReceiptBeforeSend(
     workspaceDir: string | undefined
-  ): Promise<void> {
-    if (!this.recruitingSkillsPath) return
+  ): Promise<EnsureBossCoexistenceResult | null> {
+    if (!this.recruitingSkillsPath) return null
     const targetWs = this.resolveEffectiveWorkspaceDir('boss', workspaceDir)
     const activeSlot = this.resolveActiveSlot('boss')
     const slotKey = this.resolveActiveSlotKey('boss')
@@ -6849,7 +7066,7 @@ export class NodeCliRunner {
     const isLiveStateDir =
       bossStateRoot === liveStateRoot || bossStateRoot.startsWith(`${liveStateRoot}${path.sep}`)
     if (this.executor !== defaultCommandExecutor && isLiveStateDir) {
-      return
+      return null
     }
 
     let expectedUserId = ''
@@ -6879,15 +7096,16 @@ export class NodeCliRunner {
         // Non-fatal: let recruit-boss send report its own auth/coexistence diagnostic
       }
     }
-    if (!/^[1-9]\d*$/.test(userId)) return
+    if (!/^[1-9]\d*$/.test(userId)) return null
 
-    await ensureBossChatCoexistenceReceiptForSlot({
+    return ensureBossChatCoexistenceReceiptForSlot({
       stateRoot: bossStateRoot,
       userId,
       expectedUserId: expectedUserId || userId,
       recruitingSkillsPath: this.recruitingSkillsPath,
-      slotKey
-    }).catch(() => undefined)
+      slotKey,
+      requireExplicitSlotKey: true
+    }).catch(() => null)
   }
 
   /**
@@ -7946,16 +8164,19 @@ export class NodeCliRunner {
           }
 
           if (workspaceId && expectedUserId && throughMessageId) {
+            const activeSlotKey = this.resolveActiveSlotKey('boss')
+            const slotSafe = activeSlotKey.replace(/[^a-zA-Z0-9._-]+/g, '-').slice(0, 32) || 'boss-default'
             const relDir = path.join(dataRootRel, 'runs', '_dsh-handled-read')
             const absDir = path.resolve(targetWs, relDir)
             await fs.mkdir(absDir, { recursive: true, mode: 0o700 }).catch(() => undefined)
-            const relFile = path.join(relDir, `handled-${peerUid}-${throughMessageId}.json`)
+            const relFile = path.join(relDir, `handled-${slotSafe}-${peerUid}-${throughMessageId}.json`)
             const absFile = path.resolve(targetWs, relFile)
             const reason = String(out.reason ?? '已阅读并处理候选人最新来信').trim() || '已阅读并处理候选人最新来信'
             await fs.writeFile(
               absFile,
               `${JSON.stringify(
                 {
+                  slotKey: activeSlotKey,
                   workspaceId,
                   accountId: expectedUserId,
                   uid: peerUid,
@@ -11999,7 +12220,7 @@ export class NodeCliRunner {
         missingAttachmentFields.push('attachmentId')
       }
       if (missingAttachmentFields.length > 0) {
-        const msg = `智联附件信息查询缺少必需字段（一次列出全部缺项）：${missingAttachmentFields.join(', ')}。请从 recruit_channel_history 附件卡片提取 attachmentIdText/jobNumber/resumeNumber（非纯数字加密简历号）/language 后一次补齐。`
+        const msg = `智联附件信息查询缺少必需字段（一次列出全部缺项）：${missingAttachmentFields.join(', ')}。请先调 recruit_channel_history 核对当前账号会话中候选人发送的 type 177 卡片，取 jobNumber、resumeNumber（非纯数字加密简历号）、language 和原样字符串 attachmentIdText（映射为 attachmentId）后一次补齐；不得用 uid、简历号或在线导出任务号代替。`
         const signal = classifyPlatformSignal(
           'zhilian',
           `INVALID_ARGUMENT: ${msg}`,
@@ -12032,6 +12253,36 @@ export class NodeCliRunner {
           subcommand: 'attachments'
         }
       }
+      const cleanAttachmentIdStr = String(attachmentId).trim()
+      const isInvalidAttachmentId =
+        !/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/.test(cleanAttachmentIdStr) ||
+        /^(?:null|undefined|0+)$/i.test(cleanAttachmentIdStr) ||
+        cleanAttachmentIdStr === resumeNumber ||
+        (params.uid && cleanAttachmentIdStr === params.uid.trim())
+      if (isInvalidAttachmentId) {
+        const msg = `智联 attachmentId 格式无效（不得使用 uid、resumeNumber 或在线导出任务号代替）。请先调 recruit_channel_history 核对候选人 type 177 卡片并原样传递 attachmentIdText 字符串。`
+        const signal = classifyPlatformSignal(
+          'zhilian',
+          `INVALID_ATTACHMENT_ID: ${msg}`,
+          1,
+          { ok: false, error: { code: 'INVALID_ATTACHMENT_ID', message: msg } },
+          'attachments'
+        )
+        return {
+          ok: false,
+          exitCode: 1,
+          category: 'business_error',
+          data: { ok: false, error: { code: 'INVALID_ATTACHMENT_ID', message: msg } },
+          errorCode: 'INVALID_ATTACHMENT_ID',
+          errorMessage: msg,
+          rawStdout: '',
+          rawStderr: msg,
+          signal,
+          durationMs: 0,
+          subcommand: 'attachments'
+        }
+      }
+      payload.attachmentId = cleanAttachmentIdStr
 
       const targetWs = this.resolveEffectiveWorkspaceDir('zhilian', params.workspaceDir)
       const evidenceDir = path.join(targetWs, '招聘档案', 'zhilian', 'runs', '_dsh-evidence')
@@ -12659,16 +12910,40 @@ export class NodeCliRunner {
         [params.uid, rawInp.uid, rawInp.userId, rawCand?.uid, rawConv?.uid],
         [params.candidateRef, rawInp.candidateRef, rawInp.securityId, rawCand?.securityId]
       )
-      const targetUid =
-        resolvedUid ||
-        params.uid?.trim() ||
-        params.candidateRef?.trim() ||
-        (rawInp.uid !== undefined && rawInp.uid !== null ? String(rawInp.uid).trim() : '') ||
-        (rawInp.userId !== undefined && rawInp.userId !== null ? String(rawInp.userId).trim() : '')
+      const uidSrcCheck = validateBossPeerUidAndFriendSource({
+        topUid: params.uid ?? params.candidateRef,
+        inputUid: rawInp.uid ?? rawInp.userId ?? rawCand?.uid ?? rawConv?.uid,
+        resolvedUid,
+        topSrc: rawInp.src,
+        inputFriendSource: rawInp.friendSource ?? rawConv?.friendSource ?? rawCand?.friendSource,
+        strictNumeric: this.executor === defaultCommandExecutor
+      })
+      if (!uidSrcCheck.ok) {
+        const signal = classifyPlatformSignal(
+          'boss',
+          `${uidSrcCheck.code}: ${uidSrcCheck.message}`,
+          1,
+          { ok: false, error: { code: uidSrcCheck.code, message: uidSrcCheck.message } },
+          'history'
+        )
+        return {
+          ok: false,
+          exitCode: 1,
+          category: 'business_error',
+          data: { ok: false, error: { code: uidSrcCheck.code, message: uidSrcCheck.message } },
+          errorCode: uidSrcCheck.code,
+          errorMessage: uidSrcCheck.message,
+          rawStdout: '',
+          rawStderr: uidSrcCheck.message,
+          signal,
+          durationMs: 0,
+          subcommand: 'history'
+        }
+      }
+      const targetUid = uidSrcCheck.uid
       const args = ['history']
       if (targetUid) args.push('--uid', targetUid)
-      const effectiveSrc =
-        rawInp.src ?? rawInp.friendSource ?? rawConv?.friendSource ?? rawCand?.friendSource
+      const effectiveSrc = uidSrcCheck.src
       if (effectiveSrc !== undefined) args.push('--src', String(effectiveSrc))
       if (rawInp.maxPages !== undefined) {
         args.push('--max-pages', String(rawInp.maxPages))
@@ -12800,13 +13075,37 @@ export class NodeCliRunner {
         [params.uid, raw.uid, raw.userId, rawCand?.uid, rawConv?.uid],
         [params.candidateRef, raw.candidateRef, raw.securityId, rawCand?.securityId]
       )
-      const targetUid =
-        resolvedUid ||
-        params.uid?.trim() ||
-        params.candidateRef?.trim() ||
-        (raw.uid !== undefined && raw.uid !== null ? String(raw.uid).trim() : '') ||
-        (typeof raw.candidateRef === 'string' && raw.candidateRef.trim()) ||
-        ''
+      const uidSrcCheck = validateBossPeerUidAndFriendSource({
+        topUid: params.uid ?? params.candidateRef,
+        inputUid: raw.uid ?? raw.userId ?? rawCand?.uid ?? rawConv?.uid,
+        resolvedUid,
+        topSrc: raw.src,
+        inputFriendSource: raw.friendSource ?? rawConv?.friendSource ?? rawCand?.friendSource,
+        strictNumeric: this.executor === defaultCommandExecutor
+      })
+      if (!uidSrcCheck.ok) {
+        const signal = classifyPlatformSignal(
+          'boss',
+          `${uidSrcCheck.code}: ${uidSrcCheck.message}`,
+          1,
+          { ok: false, error: { code: uidSrcCheck.code, message: uidSrcCheck.message } },
+          'download'
+        )
+        return {
+          ok: false,
+          exitCode: 1,
+          category: 'business_error',
+          data: { ok: false, error: { code: uidSrcCheck.code, message: uidSrcCheck.message } },
+          errorCode: uidSrcCheck.code,
+          errorMessage: uidSrcCheck.message,
+          rawStdout: '',
+          rawStderr: uidSrcCheck.message,
+          signal,
+          durationMs: 0,
+          subcommand: 'download'
+        }
+      }
+      const targetUid = uidSrcCheck.uid
       let downloadOut = params.out?.trim() || (typeof raw.downloadOut === 'string' ? raw.downloadOut.trim() : '')
       if (!downloadOut) {
         const outDir = path.join(targetWs, '招聘档案', 'boss', '附件简历', '_dsh')
@@ -12818,8 +13117,7 @@ export class NodeCliRunner {
       }
       const args = ['download']
       if (targetUid) args.push('--uid', targetUid)
-      const effectiveSrc =
-        raw.src ?? raw.friendSource ?? rawConv?.friendSource ?? rawCand?.friendSource
+      const effectiveSrc = uidSrcCheck.src
       if (effectiveSrc !== undefined) args.push('--src', String(effectiveSrc))
       if (raw.maxPages !== undefined) args.push('--max-pages', String(raw.maxPages))
       if (raw.attachmentIndex !== undefined) {
@@ -12862,6 +13160,47 @@ export class NodeCliRunner {
           workspaceDir: params.workspaceDir,
           skipAutoMarkRead: params.skipAutoMarkRead
         })
+      }
+      // Item #558 P2-1: Normalize BOSS missing/out-of-bounds attachment-index into explicit business error
+      // (both upstream `ATTACHMENT_NOT_FOUND` and baseline `INTERNAL_ERROR: 没有对应 attachment-index 的附件`)
+      const errText = `${res.errorCode ?? ''} ${res.errorMessage ?? ''} ${res.rawStderr ?? ''}`
+      if (
+        res.errorCode === 'ATTACHMENT_NOT_FOUND' ||
+        /没有对应\s*--?attachment-index\s*的附件|没有对应\s*attachment-index\s*的附件/i.test(errText)
+      ) {
+        const existingDetails = isPlainRecord(res.data?.details) ? res.data.details : {}
+        const reqIndex =
+          typeof existingDetails.attachmentIndex === 'number'
+            ? existingDetails.attachmentIndex
+            : raw.attachmentIndex !== undefined && Number.isInteger(Number(raw.attachmentIndex))
+              ? Number(raw.attachmentIndex)
+              : 0
+        const attCount =
+          typeof existingDetails.attachmentCount === 'number' ? existingDetails.attachmentCount : undefined
+        const cleanMsg =
+          `当前会话没有对应 attachmentIndex=${reqIndex} 的附件（未下载、未切换候选人）。请先调 recruit_channel_history 核实当前会话实际附件列表与有效索引后再下载。`
+        return {
+          ...res,
+          category: 'business_error',
+          errorCode: 'ATTACHMENT_NOT_FOUND',
+          errorMessage: cleanMsg,
+          data: {
+            ...(res.data ?? {}),
+            ok: false,
+            errorCode: 'ATTACHMENT_NOT_FOUND',
+            attachmentIndex: reqIndex,
+            ...(attCount !== undefined ? { attachmentCount: attCount } : {}),
+            negativeSelfHealAllowed: false
+          },
+          signal: {
+            ...res.signal,
+            category: 'business_error',
+            kind: 'business_error',
+            retryable: false,
+            code: 'ATTACHMENT_NOT_FOUND',
+            chineseReason: cleanMsg
+          }
+        }
       }
       return res
     }
@@ -13619,8 +13958,130 @@ export class NodeCliRunner {
       )
       for (const k of Object.keys(normalizedWriteInput)) delete normalizedWriteInput[k]
       Object.assign(normalizedWriteInput, hydratedBoss)
-      if (subcommand === 'send') {
-        await this.ensureBossCoexistenceReceiptBeforeSend(params.workspaceDir)
+      // Item #558 P2-4 / msg_0eb9edec1657: Enforce BOSS slot-binding on BOTH `send` AND `mark-read`
+      // (including `mark-read` with `handledEvidence`!) — never rewrite mismatched old receipts, never reuse cross-slot/stale handledEvidence!
+      if (subcommand === 'mark-read' && typeof normalizedWriteInput.handledEvidence === 'string' && normalizedWriteInput.handledEvidence.trim()) {
+        const targetWsForEv = this.resolveEffectiveWorkspaceDir('boss', params.workspaceDir)
+        const activeSlotKeyForEv = this.resolveActiveSlotKey('boss')
+        let expectedWsId: string | null = null
+        let expectedBossUserId: string | null = null
+        try {
+          const rawCfg = await fs.readFile(path.join(targetWsForEv, '招聘配置', 'boss', '当前配置.json'), 'utf8')
+          const parsedCfg = JSON.parse(rawCfg) as unknown
+          if (isPlainRecord(parsedCfg)) {
+            if (typeof parsedCfg.workspaceId === 'string' && parsedCfg.workspaceId.trim()) {
+              expectedWsId = parsedCfg.workspaceId.trim()
+            }
+            if (isPlainRecord(parsedCfg.account) && parsedCfg.account.expectedUserId != null) {
+              expectedBossUserId = String(parsedCfg.account.expectedUserId).trim() || null
+            }
+          }
+        } catch {
+          // Non-fatal if workspace config absent in isolated mock unit test
+        }
+        const convObjEv = isPlainRecord(normalizedWriteInput.conversation)
+          ? normalizedWriteInput.conversation
+          : null
+        const peerUidEv =
+          (typeof convObjEv?.uid === 'string' && convObjEv.uid.trim()) ||
+          (typeof normalizedWriteInput.uid === 'string' && normalizedWriteInput.uid.trim()) ||
+          null
+        const reqMids = Array.isArray(normalizedWriteInput.messageIds)
+          ? normalizedWriteInput.messageIds.map((m) => String(m ?? '').trim()).filter((m) => /^[1-9]\d*$/.test(m))
+          : []
+        let requiredMinMid: string | null = reqMids.length > 0
+          ? reqMids.reduce((a, b) => (BigInt(b) > BigInt(a) ? b : a))
+          : null
+        if (peerUidEv && expectedBossUserId) {
+          const cachedMsgs = this.bossHistoryCache.get(this.scopedCacheKey('boss', peerUidEv))
+          if (Array.isArray(cachedMsgs)) {
+            for (const m of cachedMsgs) {
+              const fromUid = String((m.from as Record<string, unknown> | undefined)?.uid ?? '')
+              const toUid = String((m.to as Record<string, unknown> | undefined)?.uid ?? '')
+              if (fromUid !== peerUidEv || toUid !== expectedBossUserId) continue
+              const midStr = String(m.mid ?? m.msgId ?? m.messageId ?? '').trim()
+              if (/^[1-9]\d*$/.test(midStr) && (!requiredMinMid || BigInt(midStr) > BigInt(requiredMinMid))) {
+                requiredMinMid = midStr
+              }
+            }
+          }
+        }
+        const evCheck = await validateBossHandledEvidenceForSlot({
+          evidencePath: normalizedWriteInput.handledEvidence,
+          workspaceDir: targetWsForEv,
+          slotKey: activeSlotKeyForEv,
+          expectedWorkspaceId: expectedWsId,
+          expectedUserId: expectedBossUserId,
+          peerUid: peerUidEv,
+          requiredMinMessageId: requiredMinMid
+        })
+        if (!evCheck.ok) {
+          const signal = classifyPlatformSignal(
+            'boss',
+            `${evCheck.code}: ${evCheck.message}`,
+            1,
+            { ok: false, error: { code: evCheck.code, message: evCheck.message } },
+            subcommand
+          )
+          return {
+            ok: false,
+            exitCode: 1,
+            category: 'business_error',
+            data: { ok: false, error: { code: evCheck.code, message: evCheck.message } },
+            errorCode: evCheck.code,
+            errorMessage: evCheck.message,
+            rawStdout: '',
+            rawStderr: evCheck.message,
+            signal,
+            durationMs: 0,
+            subcommand
+          }
+        }
+      }
+      if (subcommand === 'send' || (subcommand === 'mark-read' && (params.execute === true || params.preflight === true))) {
+        const coexRes = await this.ensureBossCoexistenceReceiptBeforeSend(params.workspaceDir)
+        if (
+          coexRes &&
+          !coexRes.ok &&
+          (coexRes.reason === 'SLOT_KEY_MISMATCH' || coexRes.reason === 'INVALID_SLOT_KEY')
+        ) {
+          const blockMsg =
+            coexRes.detail ??
+            'BOSS 槽位共存收据与当前绑定槽位不匹配，已原样保留旧凭证并安全阻断；请按正规复验流程重新完成该槽位共存核验。'
+          const signal = classifyPlatformSignal(
+            'boss',
+            `BOSS_SLOT_COEXISTENCE_MISMATCH: ${blockMsg}`,
+            1,
+            {
+              ok: false,
+              error: {
+                code: 'BOSS_SLOT_COEXISTENCE_MISMATCH',
+                reason: coexRes.reason,
+                preservedExisting: coexRes.preservedExisting === true,
+                message: blockMsg
+              }
+            },
+            subcommand
+          )
+          return {
+            ok: false,
+            exitCode: 1,
+            category: 'business_error',
+            data: {
+              ok: false,
+              errorCode: 'BOSS_SLOT_COEXISTENCE_MISMATCH',
+              reason: coexRes.reason,
+              preservedExisting: coexRes.preservedExisting === true
+            },
+            errorCode: 'BOSS_SLOT_COEXISTENCE_MISMATCH',
+            errorMessage: blockMsg,
+            rawStdout: '',
+            rawStderr: blockMsg,
+            signal,
+            durationMs: 0,
+            subcommand
+          }
+        }
       }
     }
 
@@ -14268,6 +14729,11 @@ export class NodeCliRunner {
         sessionExtraEnv[RECRUITING_STATE_ROOT_ENV] = activeSlot.stateRoot
       }
       if (platform === 'boss') {
+        // Item #558 P2-4: ALWAYS pass bound RECRUITING_SLOT_KEY=boss:<accountId> and independent
+        // RECRUITING_STATE_ROOT to EVERY BOSS CLI invocation (both primary default and secondary slots!).
+        if (!sessionExtraEnv[RECRUITING_SLOT_KEY_ENV]) {
+          sessionExtraEnv[RECRUITING_SLOT_KEY_ENV] = slotKey
+        }
         let bossSessionPath = explicitPlatformSessionPath
         if (!bossSessionPath && !isSecondarySlot && !process.env.BOSS_SESSION_CACHE) {
           const fallbackBoss = defaultPlatformSessionPath('boss')
@@ -14280,6 +14746,15 @@ export class NodeCliRunner {
         }
         if (bossSessionPath && !sessionExtraEnv.BOSS_SESSION_CACHE) {
           sessionExtraEnv.BOSS_SESSION_CACHE = bossSessionPath
+        }
+        if (!sessionExtraEnv[RECRUITING_STATE_ROOT_ENV]) {
+          const resolvedBossStateRoot =
+            (activeSlot?.stateRoot ? path.resolve(expandHomeDir(activeSlot.stateRoot)) : null) ??
+            (bossSessionPath ? path.dirname(path.resolve(expandHomeDir(bossSessionPath))) : null) ??
+            (this.platformStateRoot
+              ? path.join(path.resolve(expandHomeDir(this.platformStateRoot)), 'boss-operations')
+              : path.dirname(defaultPlatformSessionPath('boss')))
+          sessionExtraEnv[RECRUITING_STATE_ROOT_ENV] = resolvedBossStateRoot
         }
       } else if (platform === 'zhilian' && explicitPlatformSessionPath) {
         if (!sessionExtraEnv.ZHILIAN_SESSION_CACHE) {
@@ -14301,7 +14776,7 @@ export class NodeCliRunner {
             : undefined,
         extraEnv: sessionExtraEnv
       })
-      if (!isSecondarySlot && !options.extraEnv?.[RECRUITING_STATE_ROOT_ENV]) {
+      if (platform !== 'boss' && !isSecondarySlot && !options.extraEnv?.[RECRUITING_STATE_ROOT_ENV]) {
         delete env[RECRUITING_STATE_ROOT_ENV]
       }
 

@@ -26,6 +26,10 @@ import {
   detectDshProfileContention,
   type ProcessContentionReport
 } from './process-contention-guard.js'
+import {
+  redactRoleToolDiagnostics,
+  type RoleToolApplicationDiagnostic
+} from './role-tool-profile.js'
 import type { RoundProgressTracker } from './round-progress-tracker.js'
 import type { SpecialistBlockerWatcher } from './specialist-blocker-watcher.js'
 import type { ZhiyuClient } from './zhiyu-client.js'
@@ -49,6 +53,7 @@ export interface DiagnosticsDependencies {
   blockerWatcher?: SpecialistBlockerWatcher
   coldStartTurnWatchdog?: ColdStartTurnWatchdog
   detectProfileContention?: () => Promise<ProcessContentionReport>
+  getRoleToolDiagnostics?: () => readonly RoleToolApplicationDiagnostic[]
 }
 
 async function detectRecruitingCli(
@@ -461,9 +466,27 @@ export async function runRecruitingDiagnostics(
     })
   }
 
+  const redactedRoleTools = deps.getRoleToolDiagnostics
+    ? redactRoleToolDiagnostics(deps.getRoleToolDiagnostics())
+    : undefined
+  if (redactedRoleTools && redactedRoleTools.length > 0) {
+    const appliedCount = redactedRoleTools.filter((d) => d.applied).length
+    const commissionCount = redactedRoleTools.filter((d) => d.role === 'commission').length
+    const commissionAllApplied = redactedRoleTools
+      .filter((d) => d.role === 'commission')
+      .every((d) => d.applied && d.denyCount >= 59)
+    items.push({
+      id: 'role_tool_diagnostics',
+      label: '角色工具裁剪与隔离诊断（已脱敏）',
+      status: commissionCount > 0 && !commissionAllApplied ? 'warn' : 'pass',
+      summary: `已观测 ${redactedRoleTools.length} 个会话角色（裁剪生效 ${appliedCount}/${redactedRoleTools.length}${commissionCount > 0 ? `，@xs 隔离 ${commissionAllApplied ? '59/59 正常' : '待核查'}` : ''}）`
+    })
+  }
+
   return {
     checkedAt: new Date().toISOString(),
     allPassed: items.every((item) => item.status === 'pass'),
-    items
+    items,
+    ...(redactedRoleTools ? { roleToolDiagnostics: redactedRoleTools } : {})
   }
 }

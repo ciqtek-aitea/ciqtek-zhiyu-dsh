@@ -392,8 +392,24 @@ export const RECRUITING_SCHEDULED_ROUND_SOP_V3 = [
   '2. **站内沟通补证必带原话落盘**：在站内沟通或读取聊天记录中确认到简历未体现的关键实操经历、核心技能/设备工艺、资格证书（如叉车证）、期望薪资、到岗时间、意向城市或在职状态时，调 `recruit_round_save_review` 同步写入 `communicationConfirmations`（必填 `topic`/`label`/`conclusion`/`candidateQuote` 候选人原话摘录，严禁脑补、严禁写手机号/邮箱/微信/身份证）与 `handoffProfile`，推知遇时自动随 `profile + reason` 呈现给面试官；',
   '3. **BOSS 搜索畅聊卡真实查余量 + 零空转请示**：BOSS 搜索池未授权时绝不空翻，调 `recruit_channel_quota({ platform: "boss" })` 查真实 `search-chat` 余量——`0` 张直接走免费推荐池，`>0` 张一次性报出真实余量请示 HR 对话同意（严禁提不存在的「BOSS 页签预算开关」），由 `@zp` 获批后一键解锁不限单轮上限；',
   '4. **跨岗积压主动诉说 & 停招老岗一次性归档**：收到 `crossJobBacklogNotice` / `crossJobBacklogNotices`（含定时进展汇报调用 `recruit_local_ledger_summary`）时，在汇报末尾用 1–2 行业务人话主动告知其他在招岗真实积压，并对未询问过的已下线停招老岗一次性问 HR 是否归档静音；',
-  '5. **定时轮简报与工单汇报通道分离（最高优先级，覆盖旧手册旧语法）**：普通定时寻聘轮（非工单会话）完成后直接在本回合输出精简中文业务简报即可结束，**严禁调用省略 `to` 或携带 `status` 的 `bot_send_message`**；若在非工单定时轮遇到真实阻断卡点（风控验证/登录失效/残留写锁/配额耗尽）确需通知总控介入，**必须覆盖旧手册 `status: "blocked"`（省略 `to`）写法**，改为显式传 `bot_send_message({ to: "zp", message: "..." })` 且省略 `status` 上报，切勿丢弃待报卡点。'
+  '5. **定时轮简报与工单汇报通道分离（最高优先级，覆盖旧手册旧语法）**：普通定时寻聘轮（非工单会话）完成后直接在本回合输出精简中文业务简报即可结束，**严禁调用省略 `to` 或携带 `status` 的 `bot_send_message`**；若在非工单定时轮遇到真实阻断卡点（风控验证/登录失效/残留写锁/配额耗尽）确需通知总控介入，**必须覆盖旧手册 `status: "blocked"`（省略 `to`）写法**，改为显式传 `bot_send_message({ to: "zp", message: "..." })` 且省略 `status` 上报，切勿丢弃待报卡点；',
+  '6. **北京时间（UTC+8 / Asia/Shanghai）统一口径**：面向 HR 输出的所有巡检时间、消息时间、进度时间点一律换算为**北京时间（UTC+8，`YYYY-MM-DD HH:mm` 或 `HH:mm`）**，严禁直接照搬接口或账本中的原始 UTC 时间戳（例如将北京时间 07:09 误写为 23:09）。'
 ].join('\n')
+
+/**
+ * Item #558 P2-3: Formats a deterministic Beijing Time (`Asia/Shanghai`, UTC+8) timestamp string
+ * independent of the host process `TZ` environment variable so scheduled briefings never emit UTC.
+ */
+export function formatBeijingTimeAnchor(nowMs: number = Date.now()): string {
+  const safeMs = Number.isFinite(nowMs) ? nowMs : Date.now()
+  const cstDate = new Date(safeMs + 8 * 3_600_000)
+  const y = cstDate.getUTCFullYear()
+  const m = String(cstDate.getUTCMonth() + 1).padStart(2, '0')
+  const d = String(cstDate.getUTCDate()).padStart(2, '0')
+  const hh = String(cstDate.getUTCHours()).padStart(2, '0')
+  const mm = String(cstDate.getUTCMinutes()).padStart(2, '0')
+  return `${y}-${m}-${d} ${hh}:${mm} (北京时间 UTC+8)`
+}
 
 export const RECRUITING_CALIBRATION_TRUTH_SECTION_NAME = 'recruiting:calibration-truth' as const
 export const RECRUITING_CALIBRATION_TRUTH_SECTION_ORDER = 115 as const
@@ -565,10 +581,12 @@ export function buildCalibrationTruthSection(
 
 export function buildRecruitingScheduledRoundSopV3(options?: {
   readonly disabledPlatforms?: readonly PlatformId[]
+  readonly nowMs?: number
 }): string {
   const disabledPlatforms = normalizeDisabledPlatforms(options?.disabledPlatforms)
+  const timeAnchorLine = `- 当前时间基准：${formatBeijingTimeAnchor(options?.nowMs)}（所有简报时间请统一换算为北京时间 UTC+8）。`
   if (disabledPlatforms.length === 0) {
-    return RECRUITING_SCHEDULED_ROUND_SOP_V3
+    return [RECRUITING_SCHEDULED_ROUND_SOP_V3, timeAnchorLine].join('\n')
   }
   const enabledPlatforms = getEnabledPlatforms(disabledPlatforms)
   const enabledDesc =
@@ -578,6 +596,7 @@ export function buildRecruitingScheduledRoundSopV3(options?: {
   const disabledDesc = disabledPlatforms.map((p) => PLATFORM_DISPLAY_LABELS[p]).join('、')
   return [
     RECRUITING_SCHEDULED_ROUND_SOP_V3,
+    timeAnchorLine,
     `- 本机平台定时范围硬约束：${disabledDesc} 已在本机停用/隐藏，定时轮严格仅执行 ${enabledDesc}，严禁触碰或派单给 ${disabledDesc}。`
   ].join('\n')
 }
@@ -14012,8 +14031,10 @@ export async function apply(
 
     const perAgentDisposers = new Map<string, () => void>()
     const roleToolDiagnostics = new Map<string, RoleToolApplicationDiagnostic>()
+    const readRoleToolDiagnostics = () => [...roleToolDiagnostics.values()]
     ;(host as RecruitingHostPlugin & { getRoleToolDiagnostics?: () => RoleToolApplicationDiagnostic[] }).getRoleToolDiagnostics =
-      () => [...roleToolDiagnostics.values()]
+      readRoleToolDiagnostics
+    host.setRoleToolDiagnosticsProvider?.(readRoleToolDiagnostics)
 
     const getAgentPromptService = (agent: ScopedAgentLike): DshSystemPromptServiceLike | null => {
       const actx = agent?.ctx

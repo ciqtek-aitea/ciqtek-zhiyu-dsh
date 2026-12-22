@@ -6324,7 +6324,7 @@ export function createRecruitingToolRegistry(
   > = {
     name: 'recruit_channel_attachments',
     description:
-      '跨平台只读查询候选人本人附件原件元数据或会话列表（支持 liepin / boss / zhilian / 51job 与可选 account 参数；mode="attachments" 仅限已建会话或有新来信候选人，严禁对未打招呼陌生人轮询，内置零网络门禁自动拦截，传 force=true 可强查；mode="conversations" 查会话列表，严禁扣点索要附件）。',
+      '跨平台只读查询候选人本人附件原件元数据或会话列表（支持 liepin / boss / zhilian / 51job 与可选 account 参数；智联 platform="zhilian" 下本工具按单个已知附件查签名下载元数据，非附件列表工具——必须先调 recruit_channel_history 核对候选人发来的 type 177 卡片，提取 jobNumber、resumeNumber、language 与原样字符串 attachmentIdText 映射为 attachmentId 后传入，严禁用 uid/简历号/在线导出任务号代替；mode="attachments" 仅限已建会话或有新来信候选人，严禁对未打招呼陌生人轮询，内置零网络门禁自动拦截，传 force=true 可强查；mode="conversations" 查会话列表，严禁扣点索要附件）。',
     readOnly: true,
     inputSchema: channelAttachmentsInputSchema,
     execute: async (input) => {
@@ -7685,7 +7685,7 @@ export function createRecruitingToolRegistry(
   > = {
     name: 'recruit_channel_accept_attachment',
     description:
-      'BOSS直聘受控写工具：接受候选人主动发来的附件简历邀请（仅支持 platform: "boss"，其他平台 0 进程返回 BOSS_ONLY_OPERATION；多账号无唯一归属时 0 网络硬拒确认；默认 execute=false 离线预览，传 execute: true 真实执行，接受后立即调用 recruit_channel_download 下载原件入台）。',
+      'BOSS直聘受控写工具：接受候选人主动发来的附件简历邀请（仅支持 platform: "boss"，其他平台 0 进程返回 BOSS_ONLY_OPERATION；多账号无唯一归属时 0 网络硬拒确认；BOSS 长 securityId（约 756 字符）优先由宿主按原始数字 uid + 来源卡片自动托管，如需显式传入必须原样完整拷贝严禁截断或篡改，冲突将触发 BOSS_SECURITY_ID_CONFLICT 硬拒；默认 execute=false 离线预览，传 execute: true 真实执行，接受后立即调用 recruit_channel_download 下载原件入台）。',
     readOnly: false,
     inputSchema: channelAcceptAttachmentInputSchema,
     execute: async (input) => {
@@ -7738,7 +7738,7 @@ export function createRecruitingToolRegistry(
   > = {
     name: 'recruit_channel_send',
     description:
-      '跨平台受控写工具：向沟通中候选人发送消息（支持 liepin / boss / zhilian / 51job 与可选 account 参数；多账号无唯一归属时 0 网络硬拒确认；默认 execute=false 离线预览；严禁站外引流加微信/留电话/用WPS，违者 0 网络返回 OFF_PLATFORM_SOLICITATION_BLOCKED；消息推荐 80 字以内、代码硬上限 140 字，超限 0 网络返回 MESSAGE_TOO_LONG）。',
+      '跨平台受控写工具：向沟通中候选人发送消息（支持 liepin / boss / zhilian / 51job 与可选 account 参数；多账号无唯一归属时 0 网络硬拒确认；BOSS 请传原始数字 uid 与同会话 friendSource，长 securityId（约 756 字符）由宿主按当前槽位自动托管，严禁截断手抄；默认 execute=false 离线预览；严禁站外引流加微信/留电话/用WPS，违者 0 网络返回 OFF_PLATFORM_SOLICITATION_BLOCKED；消息推荐 80 字以内、代码硬上限 140 字，超限 0 网络返回 MESSAGE_TOO_LONG）。',
     readOnly: false,
     inputSchema: channelControlledChatWriteInputSchema,
     execute: async (input) => {
@@ -7803,7 +7803,7 @@ export function createRecruitingToolRegistry(
   > = {
     name: 'recruit_channel_greet',
     description:
-      '跨平台受控写工具：向候选人发起打招呼（支持 liepin / boss / zhilian / 51job 与可选 account 参数；多账号无唯一归属时 0 网络硬拒确认；execute=true 强制先读完整在线简历门禁；严禁站外引流加微信/留电话/用WPS，违者 0 网络返回 OFF_PLATFORM_SOLICITATION_BLOCKED；首聊打招呼语严格控制在 35–60 字、代码硬上限 75 字，超限 0 网络返回 GREETING_TOO_LONG 需精简重写，严禁生硬截断）。',
+      '跨平台受控写工具：向候选人发起打招呼（支持 liepin / boss / zhilian / 51job 与可选 account 参数；多账号无唯一归属时 0 网络硬拒确认；BOSS 长 securityId（约 756 字符）优先由宿主按原始数字 uid + 来源卡片自动托管，若显式传入必须完整原样保留严禁截断，否则触发 BOSS_SECURITY_ID_CONFLICT 硬拒；execute=true 强制先读完整在线简历门禁；严禁站外引流加微信/留电话/用WPS，违者 0 网络返回 OFF_PLATFORM_SOLICITATION_BLOCKED；首聊打招呼语严格控制在 35–60 字、代码硬上限 75 字，超限 0 网络返回 GREETING_TOO_LONG 需精简重写，严禁生硬截断）。',
     readOnly: false,
     inputSchema: channelControlledChatWriteInputSchema,
     execute: async (input) => {

@@ -1062,6 +1062,7 @@ export type DiagnosticCheckId =
   | 'blocker_watcher_epoch_hygiene'
   | 'cold_start_turn_guard'
   | 'process_contention_guard'
+  | 'role_tool_diagnostics'
 
 export interface DiagnosticItem {
   id: DiagnosticCheckId
@@ -1072,10 +1073,23 @@ export interface DiagnosticItem {
   remediation?: string
 }
 
+export interface RedactedRoleToolDiagnostic {
+  readonly sessionHash: string
+  readonly role: string
+  readonly restrictSupported: boolean
+  readonly applied: boolean
+  readonly denyCount: number
+  readonly mergedExistingDenyCount: number
+  readonly reason: string
+  readonly updatedAt: string
+}
+
 export interface DiagnosticReport {
   checkedAt: string
   allPassed: boolean
   items: DiagnosticItem[]
+  /** Item #558 P2-6: Redacted per-role tool pruning diagnostics (short hashed sessionId only, zero PII/credentials). */
+  roleToolDiagnostics?: RedactedRoleToolDiagnostic[]
 }
 
 export interface OpenAttachmentPreview {

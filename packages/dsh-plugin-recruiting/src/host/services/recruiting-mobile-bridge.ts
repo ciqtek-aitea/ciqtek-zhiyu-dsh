@@ -19,6 +19,10 @@ import {
   type HttpResponseLike
 } from '../http-api.js'
 import type { CaptureBatchStore } from './capture-batch-store.js'
+import {
+  redactRoleToolDiagnostics,
+  type RoleToolApplicationDiagnostic
+} from './role-tool-profile.js'
 import type { ColdStartTurnWatchdog } from './cold-start-turn-guard.js'
 import type { ChannelSessionCoordinator } from './channel-coordinator.js'
 import {
@@ -85,6 +89,7 @@ export interface RecruitingMobileBridgeOptions {
   beisenMavensPhoneService?: BeisenMavensPhoneService
   beisenPhonePoller?: BeisenPhoneAutoPoller
   coldStartTurnWatchdog?: ColdStartTurnWatchdog
+  getRoleToolDiagnostics?: () => readonly RoleToolApplicationDiagnostic[]
   workbenchDir?: string
   logger?: {
     info?: (...args: unknown[]) => void
@@ -196,6 +201,7 @@ export class RecruitingMobileBridge {
   private readonly beisenMavensPhoneService?: BeisenMavensPhoneService
   private readonly beisenPhonePoller?: BeisenPhoneAutoPoller
   private readonly coldStartTurnWatchdog?: ColdStartTurnWatchdog
+  private readonly getRoleToolDiagnostics?: () => readonly RoleToolApplicationDiagnostic[]
   private readonly explicitWorkbenchDir?: string
   private readonly logger?: RecruitingMobileBridgeOptions['logger']
 
@@ -235,6 +241,7 @@ export class RecruitingMobileBridge {
     this.beisenMavensPhoneService = options.beisenMavensPhoneService
     this.beisenPhonePoller = options.beisenPhonePoller
     this.coldStartTurnWatchdog = options.coldStartTurnWatchdog
+    this.getRoleToolDiagnostics = options.getRoleToolDiagnostics
     this.explicitWorkbenchDir = options.workbenchDir
     this.logger = options.logger
   }
@@ -451,6 +458,9 @@ export class RecruitingMobileBridge {
             enabledPlatforms: this.configStore.getEnabledPlatformsSync(),
             ...(this.coldStartTurnWatchdog
               ? { coldStartTurnGuard: this.coldStartTurnWatchdog.getDiagnosticsSummary() }
+              : {}),
+            ...(this.getRoleToolDiagnostics
+              ? { roleToolDiagnostics: redactRoleToolDiagnostics(this.getRoleToolDiagnostics()) }
               : {})
           })
         )

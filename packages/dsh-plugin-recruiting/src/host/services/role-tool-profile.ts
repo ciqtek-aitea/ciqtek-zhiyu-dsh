@@ -1,4 +1,5 @@
-import type { PlatformId } from '../../shared/types.js'
+import { createHash } from 'node:crypto'
+import type { PlatformId, RedactedRoleToolDiagnostic } from '../../shared/types.js'
 import { ALL_RECRUITING_TOOL_NAMES } from './commission-isolation.js'
 
 export type RecruitingToolRole =
@@ -117,6 +118,33 @@ export interface RoleToolApplicationDiagnostic {
   readonly mergedExistingDenyCount: number
   readonly reason: string
   readonly updatedAt: string
+}
+
+/**
+ * Item #558 P2-6: Redacts `RoleToolApplicationDiagnostic` for authenticated health endpoints.
+ * Replaces raw `sessionId` with a non-reversible short hash (`sess_<8hex>`) and drops all PII/paths.
+ */
+export function redactRoleToolDiagnostics(
+  entries: readonly RoleToolApplicationDiagnostic[]
+): RedactedRoleToolDiagnostic[] {
+  return entries.map((e) => {
+    const cleanSid = typeof e.sessionId === 'string' ? e.sessionId.trim() : ''
+    const sessionHash = cleanSid
+      ? `sess_${createHash('sha256').update(cleanSid).digest('hex').slice(0, 8)}`
+      : 'sess_empty'
+    return {
+      sessionHash,
+      role: e.role,
+      restrictSupported: Boolean(e.restrictSupported),
+      applied: Boolean(e.applied),
+      denyCount: Number.isFinite(e.denyCount) ? Math.max(0, Math.trunc(e.denyCount)) : 0,
+      mergedExistingDenyCount: Number.isFinite(e.mergedExistingDenyCount)
+        ? Math.max(0, Math.trunc(e.mergedExistingDenyCount))
+        : 0,
+      reason: String(e.reason ?? '').slice(0, 120),
+      updatedAt: String(e.updatedAt ?? '')
+    }
+  })
 }
 
 export interface RoleToolProfileResult {

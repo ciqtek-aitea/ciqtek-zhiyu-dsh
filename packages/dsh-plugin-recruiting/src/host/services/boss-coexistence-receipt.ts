@@ -21,6 +21,8 @@ export const BOSS_CHAT_COEXISTENCE_FILENAME = 'chat-coexistence-verification.jso
 export type BossCoexistenceBlockReason =
   | 'INVALID_USER_ID'
   | 'USER_ID_MISMATCH'
+  | 'INVALID_SLOT_KEY'
+  | 'SLOT_KEY_MISMATCH'
   | 'INVALID_STATE_ROOT'
   | 'PROTOCOL_SOURCE_UNAVAILABLE'
   | 'PROTOCOL_HASH_NOT_ALLOWLISTED'
@@ -31,6 +33,12 @@ export type BossCoexistenceBlockReason =
   | 'RECEIPT_CONCURRENT_MODIFICATION'
   | 'LEGACY_BRIDGE_BASELINE_UNSUPPORTED'
   | 'WRITE_FAILED'
+
+const BOSS_SLOT_KEY_RE = /^boss:[A-Za-z0-9][A-Za-z0-9._-]*$/
+
+export function isValidBossSlotKey(value: unknown): value is string {
+  return typeof value === 'string' && BOSS_SLOT_KEY_RE.test(value)
+}
 
 export interface BossCoexistenceReceiptEvaluation {
   kind: 'live_slot_verified' | 'dsh_protocol_baseline_allowlist' | 'incomplete' | 'invalid'
@@ -74,6 +82,8 @@ export interface EnsureBossCoexistenceParams {
   expectedUserId?: string | null
   recruitingSkillsPath: string
   slotKey?: string
+  /** Item #558 P2-4: When true (required for all DSH host callers), refuses missing or invalid `slotKey` fail-closed. */
+  requireExplicitSlotKey?: boolean
   allowlist?: ReadonlySet<string>
   receiptMode?: 'auto' | 'baseline_allowlist' | 'legacy_compat'
   now?: () => number
@@ -186,7 +196,9 @@ function isValidIsoTimestamp(value: unknown): boolean {
 export function evaluateBossCoexistenceReceipt(
   data: unknown,
   userId: string,
-  protocolSourceSha256: string
+  protocolSourceSha256: string,
+  expectedSlotKey?: string,
+  options?: { strictSlotKey?: boolean }
 ): BossCoexistenceReceiptEvaluation {
   if (!isPlainRecord(data)) {
     return {
@@ -198,6 +210,26 @@ export function evaluateBossCoexistenceReceipt(
       preserveExisting: false,
       preserveOriginal: false,
       missingFields: ['root_object']
+    }
+  }
+  // Item #558 P2-4: 1:1 parity with upstream `bridge.mjs:validateChatCoexistenceReceipt`.
+  // The host owns the slot; never infer a slot from path or silently fall back when slot binding is enforced.
+  // Only legacy standalone installations with NEITHER expectedSlotKey NOR receipt.slotKey bypass slotKey check.
+  const hasReceiptSlotKey = Object.prototype.hasOwnProperty.call(data, 'slotKey')
+  const enforceSlotKey =
+    expectedSlotKey !== undefined || (options?.strictSlotKey === true && hasReceiptSlotKey)
+  if (enforceSlotKey) {
+    if (!isValidBossSlotKey(expectedSlotKey) || data.slotKey !== expectedSlotKey) {
+      return {
+        kind: 'incomplete',
+        allowSend: false,
+        allowMarkRead: false,
+        liveSlotVerified: false,
+        liveSlotSelfTested: false,
+        preserveExisting: true,
+        preserveOriginal: true,
+        missingFields: ['slotKey']
+      }
     }
   }
   // B10: Match upstream `bridge.mjs:validateChatCoexistenceReceipt` 1:1 — NEVER `.trim()`
@@ -360,6 +392,22 @@ export async function ensureBossChatCoexistenceReceiptForSlot(
   if (!isSafeAbsoluteDir(params.stateRoot)) {
     return { ok: false, status: 'blocked', reason: 'INVALID_STATE_ROOT' }
   }
+  if (params.slotKey !== undefined && !isValidBossSlotKey(params.slotKey)) {
+    return {
+      ok: false,
+      status: 'blocked',
+      reason: 'INVALID_SLOT_KEY',
+      detail: `非法 BOSS 槽位标识 slotKey=${String(params.slotKey)}，必须形如 boss:<accountId>（如 boss:default 或 boss:slot-2）。`
+    }
+  }
+  if (params.requireExplicitSlotKey === true && !isValidBossSlotKey(params.slotKey)) {
+    return {
+      ok: false,
+      status: 'blocked',
+      reason: 'INVALID_SLOT_KEY',
+      detail: '缺少显式绑定的 BOSS 槽位标识（RECRUITING_SLOT_KEY=boss:<accountId>），已 fail-closed 拒绝签发或授权共存收据。'
+    }
+  }
   const resolvedStateRoot = path.resolve(params.stateRoot.trim())
   const receiptPath = path.join(resolvedStateRoot, BOSS_CHAT_COEXISTENCE_FILENAME)
 
@@ -448,7 +496,13 @@ export async function ensureBossChatCoexistenceReceiptForSlot(
         try {
           existingRawContent = await fs.readFile(receiptPath, 'utf8')
           const parsed = JSON.parse(existingRawContent) as unknown
-          const evaluation = evaluateBossCoexistenceReceipt(parsed, cleanUserId, hashRes.sha256)
+          const evaluation = evaluateBossCoexistenceReceipt(
+            parsed,
+            cleanUserId,
+            hashRes.sha256,
+            params.slotKey,
+            { strictSlotKey: params.requireExplicitSlotKey === true }
+          )
           if (evaluation.allowSend && evaluation.allowMarkRead && modeOk) {
             // If legacy bridge doesn't recognize baseline_allowlist, only a genuine live_slot_verified receipt passes!
             if (evaluation.kind === 'dsh_protocol_baseline_allowlist' && !bridgeSupportsBaseline) {
@@ -474,6 +528,26 @@ export async function ensureBossChatCoexistenceReceiptForSlot(
               allowSend: evaluation.allowSend,
               allowMarkRead: evaluation.allowMarkRead,
               liveSlotVerified: evaluation.liveSlotVerified
+            }
+          }
+          // Item #558 P2-4: Cross-slot or unilateral missing slotKey mismatch MUST preserve original
+          // receipt on disk and fail closed with actionable remediation (NEVER rewrite old receipt!).
+          if (evaluation.preserveExisting && evaluation.missingFields.includes('slotKey')) {
+            const actualSlot =
+              typeof (parsed as Record<string, unknown>)?.slotKey === 'string'
+                ? String((parsed as Record<string, unknown>).slotKey)
+                : '(未写入 slotKey)'
+            return {
+              ok: false,
+              status: 'blocked',
+              reason: 'SLOT_KEY_MISMATCH',
+              filePath: receiptPath,
+              preservedExisting: true,
+              allowSend: false,
+              allowMarkRead: false,
+              liveSlotVerified: false,
+              missingFields: ['slotKey'],
+              detail: `已有共存收据槽位不匹配（文件记录=${actualSlot}，当前槽位=${params.slotKey ?? '未提供'}），已原样保留旧凭证并安全阻断；严禁改写旧凭证，请确认无风控与写锁后按既有正规复验流程归档旧收据并在当前槽位重新核验。`
             }
           }
           // P1-07: Separate "preserve existing file" from "allow execution":
@@ -585,7 +659,9 @@ export async function ensureBossChatCoexistenceReceiptForSlot(
           const concurrentEval = evaluateBossCoexistenceReceipt(
             JSON.parse(concurrentRaw) as unknown,
             cleanUserId,
-            hashRes.sha256
+            hashRes.sha256,
+            params.slotKey,
+            { strictSlotKey: params.requireExplicitSlotKey === true }
           )
           if (concurrentEval.allowSend && concurrentEval.allowMarkRead && concurrentModeOk) {
             return {

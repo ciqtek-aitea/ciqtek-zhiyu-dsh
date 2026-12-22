@@ -4893,6 +4893,7 @@ export class ChannelSessionCoordinator {
     if (platform === 'boss' && targetDir && configExists) {
       const bossPolicyRes = await this.ensureBossLiveJobWorkspacePolicy(targetDir, undefined, {
         sessionPath: finalSessionPath,
+        slotKey,
         client,
         throwOnLedgerFailure: false
       })
@@ -5044,6 +5045,7 @@ export class ChannelSessionCoordinator {
     identity?: Partial<ExtractedWhoamiIdentity> | null,
     options: {
       sessionPath?: string | null
+      slotKey?: ChannelSlotKey | null
       client?: ChannelProtocolClient
       throwOnLedgerFailure?: boolean
       forceLedgerInit?: boolean
@@ -5160,12 +5162,14 @@ export class ChannelSessionCoordinator {
         (resolvedWs === tmpRoot || resolvedWs.startsWith(`${tmpRoot}${path.sep}`)) &&
         (resolvedStateRoot === liveStateRoot ||
           resolvedStateRoot.startsWith(`${liveStateRoot}${path.sep}`))
-      if (!isTempWsTargetingLiveState) {
+      if (!isTempWsTargetingLiveState && options.slotKey) {
         await ensureBossChatCoexistenceReceiptForSlot({
           stateRoot: resolvedStateRoot,
           userId: effectiveCoexistenceUserId,
           expectedUserId: boundExpectedUserId || effectiveCoexistenceUserId,
-          recruitingSkillsPath: this.recruitingSkillsPath
+          recruitingSkillsPath: this.recruitingSkillsPath,
+          slotKey: options.slotKey,
+          requireExplicitSlotKey: true
         }).catch(() => undefined)
       }
     }
@@ -5211,7 +5215,8 @@ export class ChannelSessionCoordinator {
     workspaceDir: string,
     identity: ExtractedWhoamiIdentity,
     client: ChannelProtocolClient,
-    sessionPathOverride?: string
+    sessionPathOverride?: string,
+    slotKeyOverride?: ChannelSlotKey
   ): Promise<void> {
     const configPath = path.join(workspaceDir, '招聘配置', 'boss', '当前配置.json')
     const config = await readJsonObjectOrNull(configPath)
@@ -5244,6 +5249,7 @@ export class ChannelSessionCoordinator {
 
     await this.ensureBossLiveJobWorkspacePolicy(workspaceDir, identity, {
       sessionPath,
+      slotKey: slotKeyOverride ?? makeChannelSlotKey('boss', DEFAULT_ACCOUNT_SLOT_ID),
       client,
       throwOnLedgerFailure: true,
       forceLedgerInit: !existingExpected
@@ -6522,7 +6528,8 @@ export class ChannelSessionCoordinator {
             slotWorkspace,
             whoamiIdentity,
             client,
-            this.getPlatformSessionPath(slotKey)
+            this.getPlatformSessionPath(slotKey),
+            slotKey
           )
         } else if (platform === 'zhilian') {
           await this.autoBindZhilianWorkspaceAfterWhoami(
