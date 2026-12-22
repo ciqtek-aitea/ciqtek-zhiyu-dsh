@@ -102,6 +102,8 @@ import {
 } from './services/job-prompt-store.js'
 import { IncidentReporter } from './services/incident-reporter.js'
 import type { RoundHygieneSupervisor } from './services/round-hygiene-supervisor.js'
+import type { ColdStartTurnWatchdog } from './services/cold-start-turn-guard.js'
+import type { RoleToolApplicationDiagnostic } from './services/role-tool-profile.js'
 import type { RoundProgressTracker } from './services/round-progress-tracker.js'
 import type { SpecialistBlockerWatcher } from './services/specialist-blocker-watcher.js'
 import { MobileRelayError, MobileRelayService } from './services/mobile-relay-service.js'
@@ -163,6 +165,8 @@ export interface RecruitingHttpRouterDependencies {
   accountBotService?: AccountBotService
   roundProgressTracker?: RoundProgressTracker
   roundHygieneSupervisor?: RoundHygieneSupervisor
+  coldStartTurnWatchdog?: ColdStartTurnWatchdog
+  getRoleToolDiagnostics?: () => readonly RoleToolApplicationDiagnostic[]
   diagnosticsExecutor?: CommandExecutor
   /** Optional local-only override for Sales Commission visibility in HR User Guide. */
   isCommissionVisible?: () => boolean
@@ -1092,6 +1096,8 @@ export function createRecruitingHttpRouter(
             cliRunner,
             roundProgressTracker: deps.roundProgressTracker,
             blockerWatcher: deps.blockerWatcher,
+            coldStartTurnWatchdog: deps.coldStartTurnWatchdog,
+            getRoleToolDiagnostics: deps.getRoleToolDiagnostics,
             executor: diagnosticsExecutor
           })
           return jsonOk({ ok: true, data: report })
@@ -1530,7 +1536,7 @@ export function createRecruitingHttpRouter(
               accountId,
               status.lastSyncedAt
             )
-            if (recoveryIncidentId) {
+            if (recoveryIncidentId && !coordinator.hasOnPlatformRecoveredListener()) {
               deps.blockerWatcher?.markPlatformRecovered(platform, status.slotId ?? accountId, {
                 scope: 'session_stop',
                 incidentId: recoveryIncidentId
@@ -1560,7 +1566,11 @@ export function createRecruitingHttpRouter(
                 : parsed.mode === 'release_human_takeover'
                   ? await coordinator.releaseHumanTakeover(platform, accountId)
                   : await coordinator.switchMode(platform, parsed.mode, accountId)
-          if (parsed.mode === 'resume_after_intervention' || parsed.mode === 'ai_running') {
+          if (
+            (parsed.mode === 'resume_after_intervention' || parsed.mode === 'ai_running') &&
+            status.state === 'ai_running' &&
+            !status.interventionKind
+          ) {
             deps.blockerWatcher?.markPlatformRecovered(platform, status.slotId ?? accountId, {
               scope: 'stop_only'
             })
@@ -1658,6 +1668,40 @@ export function createRecruitingHttpRouter(
             accountId,
             slotKey
           })
+          return jsonOk({ ok: true, data: result })
+        }
+
+        // 4c-3. POST /api/recruiting/channels/boss/reverify-coexistence (audited archive + slot-bound re-verification)
+        if (method === 'POST' && cleanPath === '/api/recruiting/channels/boss/reverify-coexistence') {
+          const disabledRes = rejectIfPlatformDisabled('boss')
+          if (disabledRes) return disabledRes
+          const rawBody =
+            req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+              ? (req.body as Record<string, unknown>)
+              : {}
+          const bodyAccountId = typeof rawBody.accountId === 'string' ? rawBody.accountId.trim() : ''
+          const queryAccountId = query.accountId?.trim() || ''
+          if (bodyAccountId && queryAccountId && bodyAccountId !== queryAccountId) {
+            return jsonError(
+              400,
+              'SLOT_KEY_ACCOUNT_MISMATCH',
+              `请求体 accountId (${bodyAccountId}) 与查询参数 accountId (${queryAccountId}) 不一致。`
+            )
+          }
+          const targetAccountId = bodyAccountId || queryAccountId || undefined
+          const reason = typeof rawBody.reason === 'string' && rawBody.reason.trim() ? rawBody.reason.trim() : undefined
+          const result = await coordinator.reverifyBossSlotCoexistence(targetAccountId, {
+            reason,
+            actor: 'http-api-reverify'
+          })
+          if (!result.ok) {
+            return jsonError(
+              409,
+              result.reason ?? 'BOSS_COEXISTENCE_REVERIFY_BLOCKED',
+              result.detail ?? 'BOSS 槽位共存复验被安全前置门禁阻断，旧收据已原样保留。',
+              result
+            )
+          }
           return jsonOk({ ok: true, data: result })
         }
 
@@ -3169,8 +3213,16 @@ export function createRecruitingHttpRouter(
           if (!deps.beisenService) {
             return jsonError(503, 'BEISEN_SERVICE_UNAVAILABLE', '当前环境未启用北森 OpenAPI 流程服务')
           }
-          const verifyWebLive = req.query?.verify === '1' || req.query?.verify === 'true'
-          const status = await deps.beisenService.getStatus({ verifyWebLive })
+          const verifyParam = req.query?.verify === '1' || req.query?.verify === 'true'
+          const verifyOpenApiParam =
+            req.query?.verifyOpenApi === '1' || req.query?.verifyOpenApi === 'true'
+          const verifyWebLive = verifyParam
+          const verifyOpenApiLive = verifyOpenApiParam || verifyParam
+          const status = await deps.beisenService.getStatus({
+            verifyWebLive,
+            verifyOpenApiLive,
+            verifyOpenApi: verifyOpenApiLive
+          })
           return jsonOk({ ok: true, data: status, ...status })
         }
 
@@ -3471,8 +3523,24 @@ export function createRecruitingHttpRouter(
             if (!deps.beisenService) {
               degradedSubsystems.push('beisen')
             } else {
-              const beisenStatus = await deps.beisenService.getStatus({ verifyWebLive: false })
-              beisenOpenApiReady = Boolean(beisenStatus?.configured)
+              const beisenStatus =
+                typeof deps.beisenService.runLocalOnlyStatus === 'function'
+                  ? await deps.beisenService.runLocalOnlyStatus(() =>
+                      deps.beisenService!.getStatus({ verifyWebLive: false })
+                    )
+                  : await deps.beisenService.getStatus({ verifyWebLive: false })
+              beisenOpenApiReady =
+                beisenStatus?.transportMode === 'proxy'
+                  ? Boolean(
+                      beisenStatus.configured &&
+                        beisenStatus.openApiHealthDetail?.state === 'healthy'
+                    )
+                  : Boolean(
+                      beisenStatus?.configured &&
+                        beisenStatus.openApiHealth !== 'auth_failed' &&
+                        beisenStatus.openApiHealth !== 'ip_blocked' &&
+                        beisenStatus.openApiHealth !== 'error'
+                    )
               beisenPersonalWebState = beisenStatus?.personalWeb?.state ?? 'logged_out'
               beisenPersonalWebReady = beisenPersonalWebState === 'online'
             }

@@ -1410,7 +1410,7 @@ describe('EmbeddedRecruitingSuiteOverlay & 6-tab keep-alive / URL memory / Home 
     }
   })
 
-  it('renders clear restrained cross-device & 24h-cooldown anti-risk notice in ChannelBrowserTab status tip, stop-pause banner, and intervention banner', async () => {
+  it('renders ZERO anti-risk tips, warning badges, stop-pause banners, or intervention banners in ChannelBrowserTab (zero-problem platform UI subtraction)', async () => {
     const { apiClient } = createMockApiClient()
     const { bridge } = createMockBrowserBridge()
 
@@ -1430,18 +1430,16 @@ describe('EmbeddedRecruitingSuiteOverlay & 6-tab keep-alive / URL memory / Home 
     const es = FakeEventSource.instances[FakeEventSource.instances.length - 1]
     expect(es).toBeDefined()
 
-    // 1. Normal connected status -> restrained top status tip + tooltip include the anti-risk notice
-    const statusTip = mountContainer!.querySelector('[data-testid="liepin-anti-risk-status-tip"]')
-    expect(statusTip).not.toBeNull()
-    expect(statusTip?.textContent).toContain('建议一机一号专用')
-    expect(statusTip?.textContent).toContain('切勿在多台电脑短时间切换同一招聘账号')
-    expect(statusTip?.textContent).toContain('24 小时限制')
-    expect(statusTip?.textContent).toContain('切勿反复点重试')
-    expect(
-      mountContainer!.querySelector('[data-testid="liepin-sync-status"]')?.getAttribute('title')
-    ).toContain(ANTI_RISK_DEVICE_HYGIENE_NOTICE)
+    // 1. Normal connected status -> ZERO anti-risk status tip, ZERO sync-status pill, ZERO mode buttons
+    expect(mountContainer!.querySelector('[data-testid="liepin-anti-risk-status-tip"]')).toBeNull()
+    expect(mountContainer!.querySelector('[data-testid="liepin-sync-status"]')).toBeNull()
+    expect(mountContainer!.textContent).not.toContain('防风控提示')
+    expect(mountContainer!.textContent).not.toContain(ANTI_RISK_DEVICE_HYGIENE_NOTICE)
+    expect(mountContainer!.textContent).not.toContain('人工模式')
+    expect(mountContainer!.textContent).not.toContain('交由 AI 托管')
+    expect(mountContainer!.querySelectorAll('webview')).toHaveLength(1)
 
-    // 2. Platform-stop / ACCOUNT_ON_HOLD pause banner -> displays notice inside the pause banner (no duplicate status tip)
+    // 2. Platform-stop / ACCOUNT_ON_HOLD -> ZERO banners or clear-stop buttons on platform page
     await act(async () => {
       es!.emit(
         'status',
@@ -1450,7 +1448,7 @@ describe('EmbeddedRecruitingSuiteOverlay & 6-tab keep-alive / URL memory / Home 
           workspaceWarning: {
             code: 'ACCOUNT_ON_HOLD',
             message: '账号已进入安全暂停保护',
-            remediation: '请确认官网正常后点击解除暂停',
+            remediation: '请确认官网正常后在对话中告诉 @zp 核验恢复',
             canClearStop: true
           }
         })
@@ -1458,13 +1456,12 @@ describe('EmbeddedRecruitingSuiteOverlay & 6-tab keep-alive / URL memory / Home 
       await flushMicrotasks()
     })
     expect(mountContainer!.querySelector('[data-testid="liepin-anti-risk-status-tip"]')).toBeNull()
-    const stopNotice = mountContainer!.querySelector(
-      '[data-testid="liepin-stop-risk-hygiene-notice"]'
-    )
-    expect(stopNotice).not.toBeNull()
-    expect(stopNotice?.textContent).toContain(ANTI_RISK_DEVICE_HYGIENE_NOTICE)
+    expect(mountContainer!.querySelector('[data-testid="liepin-stop-pause-banner"]')).toBeNull()
+    expect(mountContainer!.querySelector('[data-testid="liepin-clear-stop-btn"]')).toBeNull()
+    expect(mountContainer!.textContent).not.toContain('配置待处理')
+    expect(mountContainer!.textContent).not.toContain('安全暂停')
 
-    // 3. Risk intervention banner -> displays notice inside the amber intervention bar
+    // 3. Risk intervention -> ZERO intervention notice, ZERO warning pills, ZERO recovery buttons
     await act(async () => {
       es!.emit(
         'status',
@@ -1478,9 +1475,10 @@ describe('EmbeddedRecruitingSuiteOverlay & 6-tab keep-alive / URL memory / Home 
       await flushMicrotasks()
     })
     expect(mountContainer!.querySelector('[data-testid="liepin-anti-risk-status-tip"]')).toBeNull()
-    const riskNotice = mountContainer!.querySelector('[data-testid="liepin-risk-hygiene-notice"]')
-    expect(riskNotice).not.toBeNull()
-    expect(riskNotice?.textContent).toContain(ANTI_RISK_DEVICE_HYGIENE_NOTICE)
+    expect(mountContainer!.querySelector('[data-testid="liepin-intervention-notice"]')).toBeNull()
+    expect(mountContainer!.querySelector('[data-testid="liepin-intervention-resume-btn"]')).toBeNull()
+    expect(mountContainer!.textContent).not.toContain('风控暂停')
+    expect(mountContainer!.textContent).not.toContain('待人工介入')
   })
 
   it('supports multi-account slot switching with keepalive webviews, auto real-name display, independent AI lock, and confirmed partition cleanup', async () => {
@@ -1743,7 +1741,7 @@ describe('EmbeddedRecruitingSuiteOverlay & 6-tab keep-alive / URL memory / Home 
       expect(mountContainer!.querySelectorAll('webview')).toHaveLength(1)
       expect(setPartitionLocked).toHaveBeenCalledWith(`persist:dsh-recruit-${platform}`, false)
 
-      // 4. For Liepin, also verify LIEPIN_REJECTED upstream risk details + human confirmation checkbox + protective cooldown banner
+      // 4. For Liepin, verify zero-problem UI: LIEPIN_REJECTED and LIEPIN_SAFETY_BUDGET_REACHED render ZERO banners/badges/buttons on platform page
       if (platform === 'liepin') {
         await act(async () => {
           es.emit(
@@ -1764,24 +1762,12 @@ describe('EmbeddedRecruitingSuiteOverlay & 6-tab keep-alive / URL memory / Home 
           )
           await flushMicrotasks()
         })
-        const diagStrip = mountContainer!.querySelector('[data-testid="liepin-upstream-risk-details"]')
-        expect(diagStrip).not.toBeNull()
-        expect(diagStrip?.textContent).toContain('HTTP: 403')
-        expect(diagStrip?.textContent).toContain('api/com.liepin.rpo.resume')
-        expect(diagStrip?.textContent).toContain('SEC_40301')
-        expect(diagStrip?.textContent).toContain('访问受限请验证')
+        expect(mountContainer!.querySelector('[data-testid="liepin-intervention-notice"]')).toBeNull()
+        expect(mountContainer!.querySelector('[data-testid="liepin-intervention-resume-btn"]')).toBeNull()
+        expect(mountContainer!.querySelector('[data-testid="liepin-risk-unlock-confirm-checkbox"]')).toBeNull()
+        expect(mountContainer!.textContent).not.toContain('LIEPIN_REJECTED')
+        expect(mountContainer!.textContent).not.toContain('风控暂停')
 
-        // Button MUST be disabled until HR explicitly checks the human-verified confirmation checkbox!
-        const resumeBtn = mountContainer!.querySelector(
-          '[data-testid="liepin-intervention-resume-btn"]'
-        ) as FakeElement | null
-        const checkbox = mountContainer!.querySelector(
-          '[data-testid="liepin-risk-unlock-confirm-checkbox"]'
-        ) as FakeElement | null
-        expect(resumeBtn?.disabled).toBe(true)
-        expect(checkbox).not.toBeNull()
-
-        // Protective cooldown banner (LIEPIN_SAFETY_BUDGET_REACHED) has NO clear-stop button!
         await act(async () => {
           es.emit(
             'status',
@@ -1799,8 +1785,9 @@ describe('EmbeddedRecruitingSuiteOverlay & 6-tab keep-alive / URL memory / Home 
         })
         expect(
           mountContainer!.querySelector('[data-testid="liepin-protective-cooldown-banner"]')
-        ).not.toBeNull()
+        ).toBeNull()
         expect(mountContainer!.querySelector('[data-testid="liepin-clear-stop-btn"]')).toBeNull()
+        expect(mountContainer!.textContent).not.toContain('防封冷静保护中')
       }
     }
   })
@@ -1900,7 +1887,7 @@ describe('EmbeddedRecruitingSuiteOverlay & 6-tab keep-alive / URL memory / Home 
     })
     expect(mountContainer!.querySelectorAll('webview')).toHaveLength(1)
 
-    // 5. Surfaces MULTI_DEVICE_COLLISION_SUSPECTED & ZHILIAN_ERROR_CIRCUIT_OPEN banners cleanly
+    // 5. MULTI_DEVICE_COLLISION_SUSPECTED & ZHILIAN_ERROR_CIRCUIT_OPEN render ZERO banners/buttons on platform page (unified in Bot chat)
     await act(async () => {
       es.emit(
         'status',
@@ -1917,7 +1904,11 @@ describe('EmbeddedRecruitingSuiteOverlay & 6-tab keep-alive / URL memory / Home 
     })
     expect(
       mountContainer!.querySelector('[data-testid="zhilian-multi-device-collision-banner"]')
-    ).not.toBeNull()
+    ).toBeNull()
+    expect(
+      mountContainer!.querySelector('[data-testid="zhilian-acknowledge-collision-btn"]')
+    ).toBeNull()
+    expect(mountContainer!.textContent).not.toContain('碰撞预警')
 
     await act(async () => {
       es.emit(
@@ -1936,7 +1927,830 @@ describe('EmbeddedRecruitingSuiteOverlay & 6-tab keep-alive / URL memory / Home 
     })
     expect(
       mountContainer!.querySelector('[data-testid="zhilian-protective-cooldown-banner"]')
-    ).not.toBeNull()
+    ).toBeNull()
     expect(mountContainer!.querySelector('[data-testid="zhilian-clear-stop-btn"]')).toBeNull()
+    expect(mountContainer!.textContent).not.toContain('配置待处理')
+  })
+
+  it('Item #558 e6457: real ChannelBrowserTab BOSS button click enforces single-click single-whoami, missing-snapshot fail-closed, double-click dedup, refreshChannels consistency & stale SSE immunity', async () => {
+    const fsMod = await import('node:fs/promises')
+    const osMod = await import('node:os')
+    const pathMod = await import('node:path')
+    const cryptoMod = await import('node:crypto')
+    const { createRecruitingHostPlugin } = await import('../src/host/index.js')
+
+    const tmpRoot = await fsMod.mkdtemp(pathMod.join(osMod.tmpdir(), 'e6457-dom-'))
+    const stateRoot = pathMod.join(tmpRoot, 'state')
+    const bossDir = pathMod.join(stateRoot, 'boss-operations')
+    const sessionPath = pathMod.join(bossDir, 'session.json')
+    const stopPath = pathMod.join(bossDir, 'platform-stop.json')
+    const observedAt = '2026-12-22T01:00:00.000Z'
+
+    await fsMod.mkdir(pathMod.join(tmpRoot, '招聘配置', 'boss'), { recursive: true })
+    await fsMod.mkdir(bossDir, { recursive: true })
+    await fsMod.writeFile(
+      pathMod.join(tmpRoot, '招聘配置', 'boss', '当前配置.json'),
+      JSON.stringify({ workspaceId: 'ws-e6457', account: { expectedUserId: '777771' }, runtime: { sessionCache: sessionPath } })
+    )
+    await fsMod.writeFile(
+      sessionPath,
+      JSON.stringify({ source: 'dsh-browser-oneway-sync', updatedAt: '2026-12-21T23:00:00.000Z', cookie: 'wt2=old; zp_stoken=old', userAgent: 'Mozilla/5.0' }),
+      { mode: 0o600 }
+    )
+    const stopRaw = `${JSON.stringify({ signal: 'BOSS_SESSION_INVALID', source: 'api', observedAt, reviewAfter: null, automaticResume: false, recoveryAction: 'relogin-qr-required' })}\n`
+    await fsMod.writeFile(stopPath, stopRaw, { mode: 0o600 })
+    const stopHash = cryptoMod.createHash('sha256').update(stopRaw).digest('hex')
+
+    let whoamiCount = 0
+    let switchModeCount = 0
+    let releaseProbe: (() => void) | null = null
+    const host = createRecruitingHostPlugin({
+      hrWorkspace: tmpRoot,
+      platformStateRoot: stateRoot,
+      platformSessionPaths: { boss: sessionPath },
+      recruitingSkillsPath: pathMod.join(tmpRoot, 'skills'),
+      secretStoreOptions: { mode: 'memory' },
+      skipMobileBridge: true,
+      handoverCooldownRangeMs: [0, 0],
+      isPidAlive: () => false,
+      commissionOptions: { homeDir: tmpRoot },
+      cliExecutor: async ({ args, env }) => {
+        if (args[1] === 'whoami') {
+          whoamiCount += 1
+          await new Promise<void>((resolve) => {
+            releaseProbe = resolve
+          })
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              ok: true,
+              data: {
+                identity: { userId: '777771', userName: '朱鹏测试' },
+                accountName: '朱鹏测试',
+                probedSessionStop: true,
+                platformStopPreserved: true,
+                stopCategory: 'session_expired',
+                observedStopHash: stopHash,
+                stopFileFingerprint: stopHash,
+                observedRecordedAt: observedAt,
+                slotKey: 'boss:default',
+                stateRoot: env.RECRUITING_STATE_ROOT
+              }
+            }),
+            stderr: ''
+          }
+        }
+        return { exitCode: 0, stdout: JSON.stringify({ ok: true, data: {} }), stderr: '' }
+      }
+    })
+
+    try {
+      await host.coordinator.hydrateFromExistingSession('boss')
+      const staleHydratedStatus = { ...host.coordinator.getStatus('boss') }
+
+      const wiredApiClient: RecruitingApiClient = {
+        getChannels: async () => {
+          const r = await host.httpRouter.handleRequest({ method: 'GET', path: '/api/recruiting/channels' })
+          return (r.body as { data: ReturnType<RecruitingApiClient['getChannels']> extends Promise<infer T> ? T : never }).data
+        },
+        listChannelAccounts: async () => {
+          const r = await host.httpRouter.handleRequest({ method: 'GET', path: '/api/recruiting/channels/accounts' })
+          return (r.body as { data: NonNullable<RecruitingApiClient['listChannelAccounts']> extends (...a: never[]) => Promise<infer T> ? T : never }).data
+        },
+        syncChannelSnapshot: async (platform, snapshot, accountId, opts) => {
+          const r = await host.httpRouter.handleRequest({
+            method: 'POST',
+            path: `/api/recruiting/channels/${platform}/sync-snapshot`,
+            query: opts?.mode ? { mode: opts.mode } : undefined,
+            body: { ...snapshot, ...(accountId ? { accountId } : {}) }
+          })
+          if (r.status >= 400) {
+            throw new Error((r.body as { error?: { message?: string } })?.error?.message || `HTTP ${r.status}`)
+          }
+          return (r.body as { data: ChannelSessionStatus }).data
+        },
+        switchChannelMode: async (platform, mode, reason, accountId) => {
+          switchModeCount += 1
+          const r = await host.httpRouter.handleRequest({
+            method: 'POST',
+            path: `/api/recruiting/channels/${platform}/mode`,
+            body: { mode, reason, ...(accountId ? { accountId } : {}) }
+          })
+          return (r.body as { data: ChannelSessionStatus }).data
+        },
+        getChannelEventsUrl: () => '/api/recruiting/channels/events'
+      } as unknown as RecruitingApiClient
+
+      let provideSnapshot = false
+      const { bridge } = createMockBrowserBridge()
+      bridge.readSessionSnapshot = vi.fn(async () => {
+        if (!provideSnapshot) throw new Error('snapshot unavailable')
+        return {
+          url: 'https://www.zhipin.com/web/chat/index',
+          userAgent: 'Mozilla/5.0 Chrome/134',
+          cookies: [
+            { name: 'wt2', value: 'fresh-wt2', domain: '.zhipin.com', path: '/' },
+            { name: 'zp_stoken', value: 'fresh-stoken', domain: '.zhipin.com', path: '/' }
+          ]
+        }
+      })
+
+      await act(async () => {
+        root = createRoot(mountContainer as unknown as Element)
+        root.render(
+          createElement(ChannelBrowserTab, {
+            apiClient: wiredApiClient,
+            browserBridge: bridge,
+            isActive: true,
+            singlePlatform: 'boss'
+          })
+        )
+        await flushMicrotasks()
+      })
+      const mountDeadline = Date.now() + 1000
+      while (!mountContainer!.querySelector('webview') && Date.now() < mountDeadline) {
+        await act(async () => {
+          await new Promise((r) => setTimeout(r, 15))
+          await flushMicrotasks()
+        })
+      }
+
+      const es = FakeEventSource.instances[FakeEventSource.instances.length - 1]!
+      // Owner zero-problem UI subtraction: ZERO error banners, ZERO status badges, ZERO recovery buttons on platform page!
+      expect(host.coordinator.getStatus('boss').state).toBe('intervention_required')
+      expect(mountContainer!.querySelector('[data-testid="boss-intervention-notice"]')).toBeNull()
+      expect(mountContainer!.querySelector('[data-testid="boss-intervention-resume-btn"]')).toBeNull()
+      expect(mountContainer!.querySelector('[data-testid="boss-clear-stop-btn"]')).toBeNull()
+      expect(mountContainer!.textContent).not.toContain('处理完成，继续 AI')
+      expect(mountContainer!.textContent).not.toContain('已登录，重新核验')
+      expect(mountContainer!.textContent).not.toContain('登录失效')
+      expect(mountContainer!.textContent).not.toContain('风控暂停')
+      expect(mountContainer!.textContent).not.toContain('recruit-boss')
+      expect(mountContainer!.textContent).not.toContain('配置待处理')
+
+      // Recovery happens via Bot chat (`verify_and_recover`) without any page click; UI updates via SSE!
+      provideSnapshot = true
+      const recoverPromise = host.toolRegistry.invokeTool(
+        'recruit_channel_handover_control',
+        {
+          action: 'verify_and_recover',
+          platform: 'boss',
+          confirmedByUser: true,
+          userCommandQuote: '恢复 BOSS',
+          reason: 'HR 在对话中明确指令恢复 BOSS'
+        },
+        { callerBotHandle: 'zp', sessionId: 'hr-main', isAutomatedTurn: false }
+      )
+      const probeDeadline = Date.now() + 1000
+      while (whoamiCount === 0 && Date.now() < probeDeadline) {
+        await new Promise((r) => setTimeout(r, 15))
+      }
+      expect(whoamiCount).toBe(1)
+      expect(switchModeCount).toBe(0)
+
+      releaseProbe?.()
+      const recoverRes = (await recoverPromise) as { ok?: boolean; recovered?: boolean }
+      expect(recoverRes.ok).toBe(true)
+      expect(recoverRes.recovered).toBe(true)
+      await act(async () => {
+        es.emit('status', host.coordinator.getStatus('boss'))
+        await flushMicrotasks()
+      })
+      expect(whoamiCount).toBe(1)
+      expect(switchModeCount).toBe(0)
+      expect(host.coordinator.getStatus('boss').state).toBe('human_gui')
+      expect(mountContainer!.querySelector('[data-testid="boss-intervention-notice"]')).toBeNull()
+      expect(mountContainer!.textContent).not.toContain('登录失效')
+
+      // Delayed stale SSE event (older statusVersion) MUST NOT roll back host/UI state or render any banner!
+      await act(async () => {
+        es.emit('status', staleHydratedStatus)
+        await flushMicrotasks()
+      })
+      expect(mountContainer!.querySelector('[data-testid="boss-intervention-notice"]')).toBeNull()
+      expect(mountContainer!.textContent).not.toContain('登录失效')
+    } finally {
+      host.dispose()
+      await fsMod.rm(tmpRoot, { recursive: true, force: true }).catch(() => undefined)
+    }
+  })
+
+  it('Item #558 BOSS coexistence UI entry: hydrates BOSS_SLOT_COEXISTENCE_MISMATCH visibly, refuses under lock without overwriting receipt, and recovers cleanly on single click with double-click dedup', async () => {
+    const fsMod = await import('node:fs/promises')
+    const osMod = await import('node:os')
+    const pathMod = await import('node:path')
+    const { createRecruitingHostPlugin } = await import('../src/host/index.js')
+    const { VERIFIED_BOSS_CHAT_MQTT_SHA256_ALLOWLIST, computeBossChatMqttProtocolHash } =
+      await import('../src/host/services/boss-coexistence-receipt.js')
+
+    const tmpRoot = await fsMod.mkdtemp(pathMod.join(osMod.tmpdir(), 'item558-coex-ui-'))
+    const skillsDir = pathMod.join(tmpRoot, 'skills')
+    const mqttPath = pathMod.join(skillsDir, 'packages', 'boss', 'protocol', 'scripts', 'boss', 'lib', 'chat-mqtt.mjs')
+    const bridgePath = pathMod.join(skillsDir, 'packages', 'boss', 'scripts', 'bridge.mjs')
+    await fsMod.mkdir(pathMod.dirname(mqttPath), { recursive: true })
+    await fsMod.mkdir(pathMod.dirname(bridgePath), { recursive: true })
+    await fsMod.writeFile(mqttPath, '// synthetic-coex-ui-protocol\n', 'utf8')
+    await fsMod.writeFile(bridgePath, '// dsh_protocol_baseline_allowlist\n', 'utf8')
+    const { sha256: protoSha } = await computeBossChatMqttProtocolHash(skillsDir)
+    const allowlistMut = VERIFIED_BOSS_CHAT_MQTT_SHA256_ALLOWLIST as Set<string>
+    const hadProto = allowlistMut.has(protoSha!)
+    allowlistMut.add(protoSha!)
+
+    const seenCli: string[] = []
+    let reverifyCalls = 0
+    const host = createRecruitingHostPlugin({
+      hrWorkspace: tmpRoot,
+      platformStateRoot: pathMod.join(tmpRoot, 'state'),
+      recruitingSkillsPath: skillsDir,
+      secretStoreOptions: { mode: 'memory' },
+      skipMobileBridge: true,
+      isPidAlive: (pid) => pid === process.pid,
+      sleep: async () => {},
+      cliExecutor: async ({ args, env }) => {
+        seenCli.push(args[1] ?? '')
+        const isDefaultSlot = env?.RECRUITING_SLOT_KEY === 'boss:default'
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            ok: true,
+            data: isDefaultSlot
+              ? { accountId: '100001', accountName: '主号HR' }
+              : { accountId: '200002', accountName: '副号HR' }
+          }),
+          stderr: ''
+        }
+      }
+    })
+    try {
+      const slot2 = await host.configStore.addChannelAccountSlot('boss', {
+        accountId: 'slot-2',
+        label: '副号'
+      })
+      host.coordinator.registerAccountSlot(slot2)
+
+      // Seed boss:default with legacy receipt MISSING slotKey (matches Supplychain primary slot)
+      const ws1 = host.coordinator.getSlotWorkspaceDir('boss:default')
+      const sd1 = host.coordinator.getSlotStateDir('boss:default')
+      const sess1 = host.coordinator.getPlatformSessionPath('boss:default')
+      await fsMod.mkdir(pathMod.join(ws1, '招聘配置', 'boss'), { recursive: true })
+      await fsMod.mkdir(sd1, { recursive: true })
+      await fsMod.writeFile(
+        pathMod.join(ws1, '招聘配置', 'boss', '当前配置.json'),
+        JSON.stringify({
+          workspaceId: 'ws-default',
+          account: { expectedUserId: '100001' },
+          runtime: { sessionCache: sess1 }
+        }),
+        'utf8'
+      )
+      await fsMod.writeFile(
+        sess1,
+        JSON.stringify({ source: 'dsh-browser-oneway-sync', updatedAt: new Date().toISOString(), cookie: 'wt2=a1; zp_stoken=b1', userAgent: 'Mozilla/5.0' }),
+        'utf8'
+      )
+      const receipt1Path = pathMod.join(sd1, 'chat-coexistence-verification.json')
+      const badReceipt1Bytes = JSON.stringify({
+        schemaVersion: 1,
+        userId: '100001',
+        protocolSha256: protoSha
+      })
+      await fsMod.writeFile(receipt1Path, badReceipt1Bytes, 'utf8')
+
+      // Seed boss:slot-2 with legacy receipt WRONGLY tagged slotKey='boss:default' (matches Supplychain secondary slot)
+      const ws2 = host.coordinator.getSlotWorkspaceDir('boss:slot-2')
+      const sd2 = host.coordinator.getSlotStateDir('boss:slot-2')
+      const sess2 = host.coordinator.getPlatformSessionPath('boss:slot-2')
+      await fsMod.mkdir(pathMod.join(ws2, '招聘配置', 'boss'), { recursive: true })
+      await fsMod.mkdir(sd2, { recursive: true })
+      await fsMod.writeFile(
+        pathMod.join(ws2, '招聘配置', 'boss', '当前配置.json'),
+        JSON.stringify({
+          workspaceId: 'ws-slot-2',
+          account: { expectedUserId: '200002' },
+          runtime: { sessionCache: sess2 }
+        }),
+        'utf8'
+      )
+      await fsMod.writeFile(
+        sess2,
+        JSON.stringify({ source: 'dsh-browser-oneway-sync', updatedAt: new Date().toISOString(), cookie: 'wt2=a; zp_stoken=b', userAgent: 'Mozilla/5.0' }),
+        'utf8'
+      )
+      const receiptPath = pathMod.join(sd2, 'chat-coexistence-verification.json')
+      const badReceiptBytes = JSON.stringify({
+        schemaVersion: 1,
+        slotKey: 'boss:default',
+        userId: '200002',
+        protocolSha256: protoSha
+      })
+      await fsMod.writeFile(receiptPath, badReceiptBytes, 'utf8')
+
+      // Hydrate must detect mismatch read-only on BOTH slots and leave both receipts untouched
+      await host.coordinator.hydrateFromExistingSession('boss:default')
+      await host.coordinator.hydrateFromExistingSession('boss:slot-2')
+      expect(host.coordinator.getStatus('boss:default').workspaceWarning?.code).toBe(
+        'BOSS_SLOT_COEXISTENCE_MISMATCH'
+      )
+      expect(host.coordinator.getStatus('boss:slot-2').workspaceWarning?.code).toBe(
+        'BOSS_SLOT_COEXISTENCE_MISMATCH'
+      )
+      expect(await fsMod.readFile(receipt1Path, 'utf8')).toBe(badReceipt1Bytes)
+      expect(await fsMod.readFile(receiptPath, 'utf8')).toBe(badReceiptBytes)
+
+      const lockPath = pathMod.join(sd2, 'account.lock')
+
+      const wiredApiClient = {
+        getChannels: async () => {
+          const r = await host.httpRouter.handleRequest({ method: 'GET', path: '/api/recruiting/channels' })
+          return (r.body as { data: ChannelListResponse }).data
+        },
+        listChannelAccounts: async () => {
+          const r = await host.httpRouter.handleRequest({
+            method: 'GET',
+            path: '/api/recruiting/channels/accounts'
+          })
+          return (r.body as { data: unknown }).data
+        },
+        reverifyBossCoexistence: async (options = {}) => {
+          reverifyCalls += 1
+          const r = await host.httpRouter.handleRequest({
+            method: 'POST',
+            path: '/api/recruiting/channels/boss/reverify-coexistence',
+            body: options
+          })
+          if (r.status >= 400) {
+            throw new Error(
+              (r.body as { error?: { message?: string } })?.error?.message || `HTTP ${r.status}`
+            )
+          }
+          return (r.body as { data: { ok: boolean } }).data
+        },
+        getChannelEventsUrl: () => '/api/recruiting/channels/events'
+      } as unknown as RecruitingApiClient
+
+      const { bridge } = createMockBrowserBridge()
+      await act(async () => {
+        root = createRoot(mountContainer as unknown as Element)
+        root.render(
+          createElement(ChannelBrowserTab, {
+            apiClient: wiredApiClient,
+            browserBridge: bridge,
+            isActive: true,
+            singlePlatform: 'boss'
+          })
+        )
+        await flushMicrotasks()
+      })
+      const slotDeadline = Date.now() + 1000
+      while (
+        !mountContainer!.querySelector('[data-testid="channel-account-pill-boss:slot-2"]') &&
+        Date.now() < slotDeadline
+      ) {
+        await act(async () => {
+          await new Promise((r) => setTimeout(r, 15))
+          await flushMicrotasks()
+        })
+      }
+
+      // Owner zero-problem UI subtraction: backend preserves full coexistence protection & receipt untouched,
+      // while platform page renders ZERO coexistence banners or recovery buttons; recovery runs via `@zp` chat!
+      expect(mountContainer!.querySelector('[data-testid="boss-coexistence-mismatch-banner"]')).toBeNull()
+      expect(mountContainer!.querySelector('[data-testid="boss-reverify-coexistence-btn"]')).toBeNull()
+      expect(mountContainer!.textContent).not.toContain('BOSS_SLOT_COEXISTENCE_MISMATCH')
+      expect(mountContainer!.textContent).not.toContain('配置待处理')
+
+      const defaultRecover = (await host.toolRegistry.invokeTool(
+        'recruit_channel_handover_control',
+        {
+          action: 'verify_and_recover',
+          platform: 'boss',
+          account: 'default',
+          confirmedByUser: true,
+          userCommandQuote: '恢复 BOSS 主账号',
+          reason: 'HR 明确要求恢复 BOSS 主账号共存状态'
+        },
+        { callerBotHandle: 'zp', sessionId: 'hr-main', isAutomatedTurn: false }
+      )) as { ok?: boolean; recovered?: boolean }
+      expect(defaultRecover.ok, JSON.stringify(defaultRecover)).toBe(true)
+      expect(defaultRecover.recovered).toBe(true)
+      const updatedReceipt1 = JSON.parse(await fsMod.readFile(receipt1Path, 'utf8')) as Record<string, unknown>
+      expect(updatedReceipt1.slotKey).toBe('boss:default')
+      expect(updatedReceipt1.userId).toBe('100001')
+      expect(await fsMod.readFile(receiptPath, 'utf8')).toBe(badReceiptBytes)
+
+      const slot2Pill = mountContainer!.querySelector(
+        '[data-testid="channel-account-pill-boss:slot-2"]'
+      ) as FakeElement | null
+      expect(Boolean(slot2Pill)).toBe(true)
+      await act(async () => {
+        slot2Pill!.dispatchEvent(new FakeEvent('click', { bubbles: true }))
+        await flushMicrotasks()
+      })
+
+      expect(mountContainer!.querySelector('[data-testid="boss-coexistence-mismatch-banner"]')).toBeNull()
+      expect(mountContainer!.querySelector('[data-testid="boss-reverify-coexistence-btn"]')).toBeNull()
+
+      // 1. Concurrent active account.lock arrives -> chat recovery refuses, receipt untouched, 0 business sends
+      await fsMod.writeFile(lockPath, JSON.stringify({ pid: process.pid, phase: 'write' }), 'utf8')
+      const lockBlocked = (await host.toolRegistry.invokeTool(
+        'recruit_channel_handover_control',
+        {
+          action: 'verify_and_recover',
+          platform: 'boss',
+          account: 'slot-2',
+          confirmedByUser: true,
+          userCommandQuote: '恢复 BOSS 副号',
+          reason: 'HR 明确要求恢复 BOSS 副号'
+        },
+        { callerBotHandle: 'zp', sessionId: 'hr-main', isAutomatedTurn: false }
+      )) as { ok?: boolean; code?: string }
+      expect(lockBlocked.ok).toBe(false)
+      expect(lockBlocked.code).toBe('ACCOUNT_LOCK_ACTIVE_PID')
+      expect(await fsMod.readFile(receiptPath, 'utf8')).toBe(badReceiptBytes)
+
+      // 2. Remove lock -> chat recovery succeeds for slot-2, writes boss:slot-2 receipt, 0 business sends!
+      await fsMod.unlink(lockPath)
+      const slot2Recover = (await host.toolRegistry.invokeTool(
+        'recruit_channel_handover_control',
+        {
+          action: 'verify_and_recover',
+          platform: 'boss',
+          account: 'slot-2',
+          confirmedByUser: true,
+          userCommandQuote: '恢复 BOSS 副号',
+          reason: 'HR 明确要求恢复 BOSS 副号'
+        },
+        { callerBotHandle: 'zp', sessionId: 'hr-main', isAutomatedTurn: false }
+      )) as { ok?: boolean; recovered?: boolean }
+      expect(slot2Recover.ok).toBe(true)
+      expect(slot2Recover.recovered).toBe(true)
+      expect(reverifyCalls).toBe(0)
+      await act(async () => {
+        await wiredApiClient.getChannels()
+        await flushMicrotasks()
+      })
+      const updatedReceipt = JSON.parse(await fsMod.readFile(receiptPath, 'utf8')) as Record<string, unknown>
+      expect(updatedReceipt.slotKey).toBe('boss:slot-2')
+      expect(updatedReceipt.userId).toBe('200002')
+      expect(seenCli).toEqual(['whoami', 'whoami'])
+      expect(seenCli.filter((c) => c === 'send' || c === 'greet')).toEqual([])
+    } finally {
+      if (!hadProto && protoSha) allowlistMut.delete(protoSha)
+      host.dispose()
+      await fsMod.rm(tmpRoot, { recursive: true, force: true }).catch(() => undefined)
+    }
+  })
+
+  it('zero-problem channel UI subtraction: renders 0 alert banners, 0 recovery/clear-lock buttons, 0 pending-config badges, 0 anti-risk tips, and 0 requestId text under UNRESOLVED_REQUESTS, deadLock, intervention_required, workspaceWarning, and coexistence mismatch across all 4 platforms', async () => {
+    const platforms: readonly PlatformId[] = ['zhilian', 'boss', 'liepin', '51job']
+    const forbiddenTestIds = (p: PlatformId) => [
+      `${p}-sync-status`,
+      'liepin-sync-status',
+      `${p}-intervention-notice`,
+      `${p}-post-clear-cooldown-banner`,
+      `${p}-protective-cooldown-banner`,
+      `${p}-multi-device-collision-banner`,
+      'boss-coexistence-mismatch-banner',
+      `${p}-stop-pause-banner`,
+      `${p}-stale-lock-banner`,
+      `${p}-reconcile-lock-hint`,
+      `${p}-reconcile-unresolved-list`,
+      `${p}-anti-risk-status-tip`,
+      `${p}-auto-sync-hint`,
+      'bot-provision-error-banner',
+      `${p}-reconcile-stale-lock-btn`,
+      `${p}-one-click-recovery-confirm`,
+      `${p}-confirm-one-click-recovery-btn`,
+      `${p}-acknowledge-collision-btn`,
+      `${p}-clear-stop-btn`,
+      `${p}-intervention-resume-btn`,
+      'boss-reverify-coexistence-btn',
+      `${p}-confirm-settle-not-sent-btn`,
+      `${p}-confirm-settle-sent-btn`,
+      `${p}-confirm-settle-abandoned-btn`
+    ]
+    const forbiddenTextSnippets = [
+      '配置待处理',
+      'UNRESOLVED_REQUESTS',
+      'STALE_WRITE_LOCK_DEAD_PID',
+      'BOSS_SLOT_COEXISTENCE_MISMATCH',
+      '一键安全恢复',
+      '确认恢复（不重发）',
+      '待处理未决记录清单',
+      'requestId',
+      'req-zhilian-unresolved-001',
+      'req-deadlock-002',
+      'hasSubmission',
+      '防风控提示',
+      '建议一机一号专用',
+      '风控暂停',
+      '登录失效',
+      '安全暂停',
+      '碰撞预警',
+      '待人工介入',
+      '待人工处理',
+      '人工模式',
+      '人工接管中',
+      '交由 AI 托管',
+      '恢复 AI 可用',
+      '勾选核验并解除暂停',
+      '核对并安全清理残留锁',
+      '核对历史未决记录'
+    ]
+
+    for (const platform of platforms) {
+      const { apiClient } = createMockApiClient()
+      apiClient.reconcileStaleLock = vi.fn() as unknown as RecruitingApiClient['reconcileStaleLock']
+      apiClient.acknowledgeChannelCollision = vi.fn() as unknown as RecruitingApiClient['acknowledgeChannelCollision']
+      apiClient.clearChannelStop = vi.fn() as unknown as RecruitingApiClient['clearChannelStop']
+      const { bridge } = createMockBrowserBridge()
+
+      if (root) {
+        await act(async () => {
+          root!.unmount()
+        })
+        root = null
+      }
+
+      await act(async () => {
+        root = createRoot(mountContainer as unknown as Element)
+        root.render(
+          createElement(ChannelBrowserTab, {
+            apiClient,
+            browserBridge: bridge,
+            isActive: true,
+            singlePlatform: platform
+          })
+        )
+        await flushMicrotasks()
+      })
+
+      const es = FakeEventSource.instances[FakeEventSource.instances.length - 1]!
+      expect(es).toBeDefined()
+
+      const faultScenarios: readonly Partial<ChannelSessionStatus>[] = [
+        // 1. UNRESOLVED_REQUESTS + unresolvedSummary with requestId / hasSubmission
+        {
+          state: 'human_gui',
+          workspaceWarning: {
+            code: 'UNRESOLVED_REQUESTS',
+            message: '存在 2 条未决写入记录（requestId=req-zhilian-unresolved-001）',
+            remediation: '已暂停后续写入',
+            canReconcileStaleLock: true,
+            lockOperation: 'greet',
+            lockRequestId: 'req-zhilian-unresolved-001',
+            lockPidAlive: false,
+            lockHasSubmission: false,
+            unresolvedCount: 2,
+            hasActiveLockFile: false,
+            unresolvedSummary: [
+              {
+                requestId: 'req-zhilian-unresolved-001',
+                operation: 'greet',
+                startedAt: '2026-12-22T01:00:00Z',
+                hasSubmission: false,
+                status: 'prepared'
+              }
+            ]
+          }
+        },
+        // 2. deadLock (STALE_WRITE_LOCK_DEAD_PID)
+        {
+          state: 'human_gui',
+          workspaceWarning: {
+            code: 'STALE_WRITE_LOCK_DEAD_PID',
+            message: '检测到已退出进程残留写锁（requestId=req-deadlock-002）',
+            canReconcileStaleLock: true,
+            lockOperation: 'send',
+            lockRequestId: 'req-deadlock-002',
+            lockPidAlive: false,
+            lockHasSubmission: false,
+            hasActiveLockFile: true
+          }
+        },
+        // 3. intervention_required (risk hold + lock code + auth expiry)
+        {
+          state: 'intervention_required',
+          interventionKind: 'risk_or_auth',
+          interventionCode: 'UNRESOLVED_REQUESTS',
+          interventionReason: '存在未决写入或安全验证暂停，请核查'
+        },
+        {
+          state: 'intervention_required',
+          interventionKind: 'risk_or_auth',
+          interventionCode: 'BOSS_SESSION_INVALID',
+          interventionReason: '登录态已失效，请重新扫码'
+        },
+        // 4. workspaceWarning (platform stop + multi-device collision + protective cooldown + postClearCooldown)
+        {
+          state: 'human_gui',
+          postClearCooldownUntil: '2099-01-01T00:00:30.000Z',
+          workspaceWarning: {
+            code: 'ACCOUNT_ON_HOLD',
+            message: '触发风控安全暂停',
+            canClearStop: true,
+            isRiskHold: true
+          }
+        },
+        {
+          state: 'human_gui',
+          workspaceWarning: {
+            code: 'MULTI_DEVICE_COLLISION_SUSPECTED',
+            message: '检测到多设备同号登录冲突',
+            canClearStop: false
+          }
+        },
+        // 5. BOSS coexistence mismatch + manual_human_takeover
+        {
+          state: 'human_gui',
+          lockMode: 'manual_human_takeover',
+          workspaceWarning: {
+            code: 'BOSS_SLOT_COEXISTENCE_MISMATCH',
+            message: 'BOSS 共存收据与当前槽位不匹配',
+            canClearStop: false
+          }
+        }
+      ]
+
+      let ver = 10
+      for (const scenario of faultScenarios) {
+        ver += 1
+        await act(async () => {
+          es.emit('status', makeChannelStatus(platform, { ...scenario, statusVersion: ver }))
+          await flushMicrotasks()
+        })
+
+        // 0 alert banners, 0 recovery/clear-lock buttons, 0 pending-config badges, 0 anti-risk tips
+        for (const testId of forbiddenTestIds(platform)) {
+          expect(
+            mountContainer!.querySelector(`[data-testid="${testId}"]`),
+            `${platform} scenario v${ver} must NOT render [data-testid="${testId}"]`
+          ).toBeNull()
+        }
+
+        // 0 warning/danger styled banners inside the page
+        const allDivs = mountContainer!.querySelectorAll('div')
+        const alertStyledBanners = allDivs.filter((el) => {
+          const cls = el.className
+          return cls.includes('bg-status-warning') || cls.includes('bg-status-danger')
+        })
+        expect(
+          alertStyledBanners,
+          `${platform} scenario v${ver} must render 0 yellow/red banners`
+        ).toHaveLength(0)
+
+        // 0 forbidden text (配置待处理 / 一键安全恢复 / requestId / hasSubmission / 防风控提示 / 人工模式 / 交由 AI 托管 ...)
+        const text = mountContainer!.textContent
+        for (const forbidden of forbiddenTextSnippets) {
+          expect(
+            text,
+            `${platform} scenario v${ver} must NOT contain "${forbidden}"`
+          ).not.toContain(forbidden)
+        }
+
+        // Clean top bar + nav controls + home + one-way sync + multi-account switcher + live webview MUST remain!
+        expect(mountContainer!.querySelector(`[data-testid="channel-single-header-${platform}"]`)).not.toBeNull()
+        expect(mountContainer!.querySelector(`[data-testid="${platform}-back-btn"]`)).not.toBeNull()
+        expect(mountContainer!.querySelector(`[data-testid="${platform}-forward-btn"]`)).not.toBeNull()
+        expect(mountContainer!.querySelector(`[data-testid="${platform}-reload-btn"]`)).not.toBeNull()
+        expect(mountContainer!.querySelector(`[data-testid="${platform}-zoom-btn"]`)).not.toBeNull()
+        expect(mountContainer!.querySelector(`[data-testid="${platform}-fullwidth-btn"]`)).not.toBeNull()
+        expect(mountContainer!.querySelector(`[data-testid="${platform}-home-btn"]`)).not.toBeNull()
+        expect(mountContainer!.querySelector(`[data-testid="${platform}-account-switcher"]`)).not.toBeNull()
+        expect(text).toContain('单向同步登录态')
+        expect(mountContainer!.querySelectorAll('webview')).toHaveLength(1)
+      }
+
+      // Only when AI is actively running -> minimal manual takeover remains & webview physically unmounts
+      ver += 1
+      await act(async () => {
+        es.emit(
+          'status',
+          makeChannelStatus(platform, {
+            state: 'ai_running',
+            officialViewLocked: true,
+            sessionTurnActive: false,
+            statusVersion: ver
+          })
+        )
+        await flushMicrotasks()
+      })
+      expect(mountContainer!.querySelectorAll('webview')).toHaveLength(0)
+      expect(mountContainer!.textContent).toContain('立即人工接管')
+      expect(mountContainer!.textContent).not.toContain('交由 AI 托管')
+      expect(mountContainer!.textContent).not.toContain('人工模式')
+    }
+
+    // Also verify multi-platform mode (non-singlePlatform) renders 0 error/mode badges & 0 banners
+    if (root) {
+      await act(async () => {
+        root!.unmount()
+      })
+      root = null
+    }
+    const { apiClient: multiApi } = createMockApiClient({
+      channelStatuses: {
+        zhilian: makeChannelStatus('zhilian', {
+          state: 'human_gui',
+          workspaceWarning: {
+            code: 'UNRESOLVED_REQUESTS',
+            message: '存在未决写入（requestId=req-multi-001）',
+            canReconcileStaleLock: true,
+            lockRequestId: 'req-multi-001',
+            lockHasSubmission: false
+          }
+        }),
+        boss: makeChannelStatus('boss', {
+          state: 'intervention_required',
+          interventionCode: 'BOSS_RISK_BLOCKED',
+          interventionReason: '触发风控暂停'
+        })
+      }
+    })
+    const { bridge: multiBridge } = createMockBrowserBridge()
+    await act(async () => {
+      root = createRoot(mountContainer as unknown as Element)
+      root.render(
+        createElement(ChannelBrowserTab, {
+          apiClient: multiApi,
+          browserBridge: multiBridge,
+          isActive: true,
+          initialPlatform: 'zhilian'
+        })
+      )
+      await flushMicrotasks()
+    })
+    expect(mountContainer!.textContent).not.toContain('配置待处理')
+    expect(mountContainer!.textContent).not.toContain('UNRESOLVED_REQUESTS')
+    expect(mountContainer!.textContent).not.toContain('req-multi-001')
+    expect(mountContainer!.textContent).not.toContain('人工模式')
+    expect(mountContainer!.textContent).not.toContain('待人工介入')
+    expect(mountContainer!.textContent).not.toContain('交由 AI 托管')
+    expect(mountContainer!.textContent).not.toContain('一键安全恢复')
+    expect(mountContainer!.textContent).not.toContain('防风控提示')
+
+    // Verify real host risk-hold & lock remediation copy no longer instructs clicking platform-page buttons/checkboxes
+    const fsMod = await import('node:fs/promises')
+    const osMod = await import('node:os')
+    const pathMod = await import('node:path')
+    const { createRecruitingHostPlugin } = await import('../src/host/index.js')
+    const tmpRoot = await fsMod.mkdtemp(pathMod.join(osMod.tmpdir(), 'zero-ui-copy-'))
+    const stateRoot = pathMod.join(tmpRoot, 'state')
+    const bossDir = pathMod.join(stateRoot, 'boss-operations')
+    const bossSession = pathMod.join(bossDir, 'session.json')
+    try {
+      await fsMod.mkdir(pathMod.join(tmpRoot, '招聘配置', 'boss'), { recursive: true })
+      await fsMod.mkdir(bossDir, { recursive: true })
+      await fsMod.writeFile(
+        pathMod.join(tmpRoot, '招聘配置', 'boss', '当前配置.json'),
+        JSON.stringify({ workspaceId: 'ws-zero-ui', runtime: { sessionCache: bossSession } }),
+        'utf8'
+      )
+      await fsMod.writeFile(
+        bossSession,
+        JSON.stringify({
+          source: 'dsh-browser-oneway-sync',
+          updatedAt: new Date().toISOString(),
+          cookie: 'wt2=abc; zp_stoken=def',
+          userAgent: 'Mozilla/5.0'
+        }),
+        'utf8'
+      )
+      await fsMod.writeFile(
+        pathMod.join(bossDir, 'platform-stop.json'),
+        JSON.stringify({
+          signal: 'BOSS_RISK_BLOCKED',
+          source: 'api',
+          observedAt: '2026-12-22T02:00:00.000Z',
+          automaticResume: false
+        }),
+        'utf8'
+      )
+      const host = createRecruitingHostPlugin({
+        hrWorkspace: tmpRoot,
+        platformStateRoot: stateRoot,
+        platformSessionPaths: { boss: bossSession },
+        recruitingSkillsPath: pathMod.join(tmpRoot, 'skills'),
+        secretStoreOptions: { mode: 'memory' },
+        skipMobileBridge: true,
+        isPidAlive: () => false,
+        commissionOptions: { homeDir: tmpRoot }
+      })
+      try {
+        await host.coordinator.hydrateFromExistingSession('boss')
+        const st = host.coordinator.getStatus('boss')
+        expect(st.state).toBe('intervention_required')
+        expect(st.workspaceWarning?.isRiskHold).toBe(true)
+        const combinedCopy = `${st.interventionReason ?? ''} ${st.workspaceWarning?.message ?? ''} ${st.workspaceWarning?.remediation ?? ''}`
+        expect(combinedCopy).not.toContain('勾选核验并解除暂停')
+        expect(combinedCopy).not.toContain('一键安全恢复')
+        expect(combinedCopy).not.toContain('核对并安全清理残留锁')
+        expect(combinedCopy).toContain('@zp')
+      } finally {
+        host.dispose()
+      }
+    } finally {
+      await fsMod.rm(tmpRoot, { recursive: true, force: true }).catch(() => undefined)
+    }
   })
 })

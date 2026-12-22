@@ -10,6 +10,7 @@ import '../core/tasks.dart';
 import '../core/timeline.dart';
 import '../transport/link.dart';
 import 'providers.dart';
+import 'recruiting_state.dart';
 
 /// Reading a page of the Host on and on: at once, again when the event stream says something changed there
 /// ([wants]), on its own pace without the stream ([pollEvery]), and with the stream only while it waits on something
@@ -189,6 +190,14 @@ class ChatNotifier extends Notifier<ChatData> with Reading<ChatData> {
     if (next.length != state.local.length) state = state.copyWith(local: next);
   }
 
+  Future<Map<String, Object?>> _start(Link link, String action, Map<String, Object?> body) async {
+    final bot = ref.read(botsProvider).state?.bot(botId);
+    if (bot != null && !bot.needsRecruitingStartGuard) return link.api.post(action, body);
+    final guarded = ref.read(recruitingApiProvider);
+    if (guarded == null || bot == null) return {'ok': false};
+    return guarded.startAction(action, body);
+  }
+
   /// Sends [text] to the chat, or with [replyTo] into a thread ([root]: the thread's root, when known). It shows at
   /// once as queued, the Host's copy replaces it, and a failure stays with a way to send it again.
   Future<SendResult> send(String text, {String replyTo = '', String root = '', List<ChatImage> images = const [], List<String> files = const [], String again = ''}) async {
@@ -217,7 +226,7 @@ class ChatNotifier extends Notifier<ChatData> with Reading<ChatData> {
     state = state.copyWith(local: [...state.local.where((m) => m.id != id), row]);
     if (link == null) return _sendFailed(id, topic, '');
     try {
-      final r = await link.api.post('send', {
+      final r = await _start(link, 'send', {
         'to': botId,
         'text': text,
         if (replyTo.isNotEmpty) 'replyTo': replyTo,
@@ -262,7 +271,7 @@ class ChatNotifier extends Notifier<ChatData> with Reading<ChatData> {
     final link = this.link;
     if (link == null) return '';
     try {
-      final r = await link.api.post('topic/new', {'id': botId});
+      final r = await _start(link, 'topic/new', {'id': botId});
       if (r['ok'] == true) {
         unawaited(reload());
         unawaited(ref.read(botsProvider.notifier).refreshState());

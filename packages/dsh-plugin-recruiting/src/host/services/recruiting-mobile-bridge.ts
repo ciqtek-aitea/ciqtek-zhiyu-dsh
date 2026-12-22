@@ -1,3 +1,4 @@
+import type { RoundHygieneSupervisor } from './round-hygiene-supervisor.js'
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import fsSync from 'node:fs'
 import fs from 'node:fs/promises'
@@ -19,6 +20,11 @@ import {
   type HttpResponseLike
 } from '../http-api.js'
 import type { CaptureBatchStore } from './capture-batch-store.js'
+import {
+  redactRoleToolDiagnostics,
+  type RoleToolApplicationDiagnostic
+} from './role-tool-profile.js'
+import type { ColdStartTurnWatchdog } from './cold-start-turn-guard.js'
 import type { ChannelSessionCoordinator } from './channel-coordinator.js'
 import {
   buildConfiguredAccountsSnapshot,
@@ -83,6 +89,9 @@ export interface RecruitingMobileBridgeOptions {
   jobPromptStore?: JobPromptStore
   beisenMavensPhoneService?: BeisenMavensPhoneService
   beisenPhonePoller?: BeisenPhoneAutoPoller
+  roundHygieneSupervisor?: RoundHygieneSupervisor
+  coldStartTurnWatchdog?: ColdStartTurnWatchdog
+  getRoleToolDiagnostics?: () => readonly RoleToolApplicationDiagnostic[]
   workbenchDir?: string
   logger?: {
     info?: (...args: unknown[]) => void
@@ -193,6 +202,9 @@ export class RecruitingMobileBridge {
   private readonly jobPromptStore: JobPromptStore
   private readonly beisenMavensPhoneService?: BeisenMavensPhoneService
   private readonly beisenPhonePoller?: BeisenPhoneAutoPoller
+  private readonly roundHygieneSupervisor?: RoundHygieneSupervisor
+  private readonly coldStartTurnWatchdog?: ColdStartTurnWatchdog
+  private readonly getRoleToolDiagnostics?: () => readonly RoleToolApplicationDiagnostic[]
   private readonly explicitWorkbenchDir?: string
   private readonly logger?: RecruitingMobileBridgeOptions['logger']
 
@@ -231,6 +243,9 @@ export class RecruitingMobileBridge {
     this.jobPromptStore = options.jobPromptStore ?? new JobPromptStore({ configStore: options.configStore })
     this.beisenMavensPhoneService = options.beisenMavensPhoneService
     this.beisenPhonePoller = options.beisenPhonePoller
+    this.roundHygieneSupervisor = options.roundHygieneSupervisor
+    this.coldStartTurnWatchdog = options.coldStartTurnWatchdog
+    this.getRoleToolDiagnostics = options.getRoleToolDiagnostics
     this.explicitWorkbenchDir = options.workbenchDir
     this.logger = options.logger
   }
@@ -435,16 +450,43 @@ export class RecruitingMobileBridge {
       const deviceId = readSingleHeader(req, 'x-recruiting-device-id')
       const actorSub = readSingleHeader(req, 'x-ciqtek-oneid-sub')
 
+      const action = /^\/recruiting-mobile\/(topic\/new|send|schedules\/run)$/.exec(cleanPath)?.[1]
+      if (method === 'POST' && action && this.roundHygieneSupervisor) {
+        const body = await readJsonBodyWithLimit(req, MAX_JSON_BODY_BYTES)
+        if (!deviceId || !body || typeof body !== 'object' || Array.isArray(body)) {
+          writeHttpResponseLike(res, jsonError(400, 'INVALID_MOBILE_ACTION', '缺少设备或任务信息。'))
+          return
+        }
+        const reply = await this.roundHygieneSupervisor.runMobileAction(action, body as Record<string, unknown>)
+        writeHttpResponseLike(res, jsonOk(reply))
+        return
+      }
+
       // Route 1: GET /recruiting-mobile/health
       if (method === 'GET' && cleanPath === '/recruiting-mobile/health') {
+        const coldStartSummary = this.coldStartTurnWatchdog?.getDiagnosticsSummary()
+        const hasColdStartSignal = Boolean(
+          coldStartSummary &&
+            (coldStartSummary.activePreStepTurns > 0 ||
+              coldStartSummary.timedOutCount > 0 ||
+              coldStartSummary.tccBlockedCount > 0 ||
+              coldStartSummary.concurrentInitDeduplicatedCount > 0 ||
+              coldStartSummary.suppressedDuplicateRetries > 0 ||
+              coldStartSummary.recentIncidents.length > 0)
+        )
+        const redactedRoleTools = this.getRoleToolDiagnostics
+          ? redactRoleToolDiagnostics(this.getRoleToolDiagnostics())
+          : []
         writeHttpResponseLike(
           res,
           jsonOk({
             ok: true,
             bridgeVersion: BRIDGE_VERSION,
-            features: [...BRIDGE_FEATURES],
+            features: [...BRIDGE_FEATURES, ...(this.roundHygieneSupervisor ? ['guarded_start'] : [])],
             disabledPlatforms: this.configStore.getDisabledPlatformsSync(),
-            enabledPlatforms: this.configStore.getEnabledPlatformsSync()
+            enabledPlatforms: this.configStore.getEnabledPlatformsSync(),
+            ...(hasColdStartSignal && coldStartSummary ? { coldStartTurnGuard: coldStartSummary } : {}),
+            ...(redactedRoleTools.length > 0 ? { roleToolDiagnostics: redactedRoleTools } : {})
           })
         )
         return

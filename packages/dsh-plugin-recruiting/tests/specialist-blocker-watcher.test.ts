@@ -500,9 +500,10 @@ describe('Item #192: SpecialistBlockerWatcher (100% Zero-Patch host fallback)', 
     expect(delivered).toHaveLength(0)
 
     await vi.advanceTimersByTimeAsync(3_100)
-    expect(delivered).toHaveLength(2)
-    expect(delivered.map((d) => d.source).sort()).toEqual(['platform_stop', 'write_lock_stuck'])
-    expect(watcher.listActiveAlerts()).toHaveLength(2)
+    // Only real platform-stop.json escalates urgently; dead-PID account.lock is non-blocking
+    expect(delivered).toHaveLength(1)
+    expect(delivered.map((d) => d.source)).toEqual(['platform_stop'])
+    expect(watcher.listActiveAlerts()).toHaveLength(1)
 
     // Remove both files -> auto-resolve immediately & reset cooldown!
     await fs.unlink(path.join(bossDir, 'platform-stop.json'))
@@ -511,7 +512,7 @@ describe('Item #192: SpecialistBlockerWatcher (100% Zero-Patch host fallback)', 
     await watcher.scanPlatformFilesOnce()
 
     expect(watcher.listActiveAlerts()).toHaveLength(0)
-    expect(events.filter((e) => e.type === 'blocker_resolved')).toHaveLength(2)
+    expect(events.filter((e) => e.type === 'blocker_resolved')).toHaveLength(1)
 
     // Because cooldown was reset on recovery, a new stop 20s later triggers immediately after grace!
     clock += 20_000
@@ -521,7 +522,7 @@ describe('Item #192: SpecialistBlockerWatcher (100% Zero-Patch host fallback)', 
     })
     await watcher.scanPlatformFilesOnce()
     await vi.advanceTimersByTimeAsync(3_100)
-    expect(delivered).toHaveLength(3)
+    expect(delivered).toHaveLength(2)
     watcher.dispose()
   })
 

@@ -6,8 +6,10 @@ import path from 'node:path'
 import type { PlatformId } from '../../shared/types.js'
 import type { ConfigStore } from './config-store.js'
 import {
+  CANDIDATE_PRIOR_ACTION_SKIP_CODES,
   MULTI_ACCOUNT_STATE_DIR_COLLISION_CODE,
   MULTI_DEVICE_COLLISION_SUSPECTED_CODE,
+  NON_BLOCKING_DOCTOR_WARNING_CODES,
   autoHealZhilianFreeGreetFalseAlarmStop,
   computeBossAccountJournalHash,
   computePlatformAccountSessionHash,
@@ -202,6 +204,13 @@ const PLATFORM_STOP_SESSION_EXPIRY_RE =
  *   `FORBIDDEN_ZHIYU_WRITE_TOOL`, `FORBIDDEN_REVERSE_COOKIE_WRITE`
  */
 export const EXPECTED_BUSINESS_SKIP_CODES: ReadonlySet<string> = new Set([
+  // --- Cross-platform single-candidate / single-job non-blocking skip codes (recruiting-skills@611fc2d2+) ---
+  'CANDIDATE_PRIOR_ACTION_UNKNOWN_SKIP',
+  'JOB_PRIOR_ACTION_UNKNOWN_SKIP',
+  'CANDIDATE_UNRESOLVED_HISTORY_SKIPPED',
+  'CANDIDATE_UNRESOLVED_SKIPPED',
+  'STALE_LOCK_AUTO_ARCHIVABLE',
+  'CORRUPT_REQUEST_RECORD_AUTO_ARCHIVABLE',
   // --- Zhilian (packages/zhilian) ---
   'CANDIDATE_NOT_OPEN_FOR_SOCIAL_ROLE',
   'ALREADY_CONTACTED_OR_DECLINED',
@@ -301,6 +310,7 @@ export const EXPECTED_BUSINESS_SKIP_CODES: ReadonlySet<string> = new Set([
 
 /** Normal policy guards, busy waits, expected business skips, and expected auth/404 statuses that must NEVER spam alerts. */
 export const BENIGN_NON_FAULT_CODES: ReadonlySet<string> = new Set([
+  'CANDIDATE_UNRESOLVED_HISTORY_SKIPPED',
   'PLATFORM_DISABLED_ON_DEVICE',
   'BOT_JOB_WRITE_DISABLED',
   'CHANNEL_CONFLICT_ACTIVE_TASK',
@@ -353,7 +363,7 @@ export const BENIGN_NON_FAULT_CODES: ReadonlySet<string> = new Set([
 ])
 
 const BENIGN_NON_FAULT_RE =
-  /FULL_RESUME_REQUIRED_BEFORE_GREET|BOT_JOB_WRITE_DISABLED|CHANNEL_CONFLICT_ACTIVE_TASK|ACCOUNT_DISAMBIGUATION_REQUIRED|GREETING_TOO_LONG|MESSAGE_TOO_LONG|OFF_PLATFORM_SOLICITATION_BLOCKED/i
+  /CANDIDATE_PRIOR_ACTION_UNKNOWN_SKIP|JOB_PRIOR_ACTION_UNKNOWN_SKIP|CANDIDATE_UNRESOLVED_HISTORY_SKIPPED|CANDIDATE_UNRESOLVED_SKIPPED|STALE_LOCK_AUTO_ARCHIVABLE|CORRUPT_REQUEST_RECORD_AUTO_ARCHIVABLE|FULL_RESUME_REQUIRED_BEFORE_GREET|BOT_JOB_WRITE_DISABLED|CHANNEL_CONFLICT_ACTIVE_TASK|ACCOUNT_DISAMBIGUATION_REQUIRED|GREETING_TOO_LONG|MESSAGE_TOO_LONG|OFF_PLATFORM_SOLICITATION_BLOCKED/i
 
 const STRUCTURED_CODE_LEAF_KEYS = new Set([
   'code',
@@ -813,6 +823,47 @@ function buildSanitizedCliErrorContext(params: {
   return Object.keys(ctx).length > 0 ? ctx : undefined
 }
 
+function hasCandidateSkipFlagInDetails(details: unknown): boolean {
+  if (!details || typeof details !== 'object' || Array.isArray(details)) return false
+  const rec = details as Record<string, unknown>
+  if (rec.skipCandidate === true && rec.accountBlocked === false) return true
+  const nestedCandidates = [
+    rec.details,
+    rec.skipDetails,
+    (rec.error as Record<string, unknown> | undefined)?.details
+  ]
+  for (const child of nestedCandidates) {
+    if (
+      child &&
+      typeof child === 'object' &&
+      !Array.isArray(child) &&
+      (child as Record<string, unknown>).skipCandidate === true &&
+      (child as Record<string, unknown>).accountBlocked === false
+    ) {
+      return true
+    }
+  }
+  return false
+}
+
+function isCandidateScopedSkipOrDoctorWarning(
+  normCode: string,
+  errorMeta?: CliErrorMeta | null,
+  details?: unknown
+): boolean {
+  if (
+    normCode &&
+    (CANDIDATE_PRIOR_ACTION_SKIP_CODES.has(normCode) ||
+      NON_BLOCKING_DOCTOR_WARNING_CODES.has(normCode))
+  ) {
+    return true
+  }
+  if (errorMeta?.skipCandidate === true && errorMeta?.accountBlocked === false) {
+    return true
+  }
+  return hasCandidateSkipFlagInDetails(details)
+}
+
 export function isBenignNonFaultError(
   code?: string | null,
   message?: string | null,
@@ -822,6 +873,11 @@ export function isBenignNonFaultError(
   const rawCode = String(code ?? '').trim()
   const normCode = normalizeErrorCodeToken(rawCode) || rawCode.toUpperCase()
   const msg = String(message ?? '')
+
+  // Candidate-scoped unknown-history skips & read-only doctor warnings are NEVER faults
+  if (isCandidateScopedSkipOrDoctorWarning(normCode, errorMeta, details)) {
+    return true
+  }
 
   // Explicit genuine fault / write-lock codes must never be swallowed by benign text in messages or details
   if (isExplicitGenuineFaultOrLockCode(normCode)) {
@@ -934,11 +990,13 @@ export function classifyToolOrCliFault(params: {
     }
   }
 
-  // Item #293: dead-PID self-healing pacing mutexes (`request-pacing, pidAlive=false` / `STALE_PACING_LOCK_AUTO_RECLAIMABLE`)
-  // are auto-reclaimed on the next CLI call and must NEVER fire false `write_lock_stuck` auto-incidents.
+  // Item #293 + recruiting-skills@611fc2d2: dead-PID self-healing pacing mutexes, non-blocking
+  // doctor warnings, and single-candidate unknown-history skips (`CANDIDATE_PRIOR_ACTION_UNKNOWN_SKIP`,
+  // `skipCandidate=true && accountBlocked=false`) must NEVER fire P0/P1 alerts or write_lock_stuck incidents.
   if (
     upperCode === 'STALE_PACING_LOCK_AUTO_RECLAIMABLE' ||
-    isSelfHealingPacingLockReport(rawCode, rawMsg)
+    isSelfHealingPacingLockReport(rawCode, rawMsg) ||
+    isCandidateScopedSkipOrDoctorWarning(upperCode, params.errorMeta, params.details)
   ) {
     return null
   }

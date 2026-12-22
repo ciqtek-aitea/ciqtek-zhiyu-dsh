@@ -525,6 +525,21 @@ export interface ChannelAccountsListResponse {
 }
 
 /** Read-only configured account slot projection shared across Desktop APIs and Mobile Bridge. */
+export type ConfiguredAccountLoginState = 'logged_in' | 'logged_out' | 'unknown'
+export type ConfiguredAccountWriteBlockKind =
+  | 'stale_lock'
+  | 'active_lock'
+  | 'unresolved_intent'
+  | 'unknown_read_error'
+  | 'risk_hold'
+  | 'none'
+export type ConfiguredAccountHealthStatus =
+  | 'healthy'
+  | 'write_blocked'
+  | 'risk_hold'
+  | 'logged_out'
+  | 'unknown'
+
 export interface ConfiguredAccountProjection {
   platform: PlatformId
   accountId: string
@@ -535,6 +550,18 @@ export interface ConfiguredAccountProjection {
   displayName: string
   isDefault: boolean
   state: ChannelControlState
+  /** Item #558 P1-4: Strictly separates login state from schedulability & write-lock blocks. */
+  loginState?: ConfiguredAccountLoginState
+  /** Item #558 P1-4: True ONLY when logged in with zero risk holds and zero write blocks. */
+  schedulable?: boolean
+  riskHold?: boolean
+  riskCode?: string | null
+  writeBlocked?: boolean
+  writeBlockKind?: ConfiguredAccountWriteBlockKind
+  writeBlockCode?: string | null
+  writeBlockReason?: string | null
+  requiresManualReview?: boolean
+  healthStatus?: ConfiguredAccountHealthStatus
 }
 
 export type ConfiguredAccountsByPlatform = Partial<Record<PlatformId, ConfiguredAccountProjection[]>>
@@ -1048,6 +1075,9 @@ export type DiagnosticCheckId =
   | '51job'
   | 'round_efficiency_telemetry'
   | 'blocker_watcher_epoch_hygiene'
+  | 'cold_start_turn_guard'
+  | 'process_contention_guard'
+  | 'role_tool_diagnostics'
 
 export interface DiagnosticItem {
   id: DiagnosticCheckId
@@ -1058,10 +1088,23 @@ export interface DiagnosticItem {
   remediation?: string
 }
 
+export interface RedactedRoleToolDiagnostic {
+  readonly sessionHash: string
+  readonly role: string
+  readonly restrictSupported: boolean
+  readonly applied: boolean
+  readonly denyCount: number
+  readonly mergedExistingDenyCount: number
+  readonly reason: string
+  readonly updatedAt: string
+}
+
 export interface DiagnosticReport {
   checkedAt: string
   allPassed: boolean
   items: DiagnosticItem[]
+  /** Item #558 P2-6: Redacted per-role tool pruning diagnostics (short hashed sessionId only, zero PII/credentials). */
+  roleToolDiagnostics?: RedactedRoleToolDiagnostic[]
 }
 
 export interface OpenAttachmentPreview {
@@ -1092,6 +1135,8 @@ export interface RecruitingPluginConfig {
   disabledPlatforms?: PlatformId[]
   /** 客户端冷启动处于空对话页时，是否自动打开 Bots 统一工作台面板一次（默认 true） */
   autoOpenBotsOnStartup?: boolean
+  /** 北森官方 OpenAPI 传输模式：'proxy' 走知遇云端零密钥托管代理（默认），'direct' 仅过渡期本机直连回退 */
+  beisenOpenApiMode?: BeisenOpenApiMode
   /** 四平台多账号槽位配置（缺失时自动无损映射为每平台唯一 default 主槽位） */
   channelAccounts?: ChannelAccountsConfigMap
 }
@@ -2343,6 +2388,34 @@ export interface BeisenPersonalWebStatus {
   remediation: string | null
 }
 
+export type BeisenOpenApiMode = 'proxy' | 'direct'
+
+export type BeisenOpenApiHealthState =
+  | 'unknown'
+  | 'healthy'
+  | 'auth_failed'
+  | 'ip_blocked'
+  | 'error'
+
+export type BeisenOpenApiProxyHealthState =
+  | 'unknown'
+  | 'healthy'
+  | 'auth_required'
+  | 'permission_denied'
+  | 'connector_disabled'
+  | 'upstream_401'
+  | 'upstream_403_ip_or_perm'
+  | 'unreachable'
+  | 'error'
+
+export interface BeisenOpenApiHealthDetail {
+  state: BeisenOpenApiProxyHealthState | BeisenOpenApiHealthState
+  code?: string | null
+  message?: string | null
+  checkedAt?: string | null
+  verified?: boolean
+}
+
 export interface BeisenDualStatusResponse {
   configured: boolean
   registryReady: boolean
@@ -2352,6 +2425,13 @@ export interface BeisenDualStatusResponse {
   workflows: Record<string, number>
   hitlProtectedActions: string[]
   hardBlockedActions: string[]
+  transportMode?: BeisenOpenApiMode
+  openApiHealth?: BeisenOpenApiHealthState
+  openApiHealthDetail?: BeisenOpenApiHealthDetail
+  proxyUserName?: string | null
+  openApiLastErrorCode?: string | null
+  openApiLastErrorSummary?: string | null
+  openApiLastCheckedAt?: string | null
   tenantHints: {
     timezone: string
     dateTimeFormat: string
@@ -2384,6 +2464,13 @@ export interface BeisenWebVerifyResponse {
 export interface BeisenStatusSsePayload {
   personalWeb: BeisenPersonalWebStatus
   openApiConfigured: boolean
+  transportMode?: BeisenOpenApiMode
+  openApiHealth?: BeisenOpenApiHealthState
+  openApiHealthDetail?: BeisenOpenApiHealthDetail
+  proxyUserName?: string | null
+  openApiLastErrorCode?: string | null
+  openApiLastErrorSummary?: string | null
+  openApiLastCheckedAt?: string | null
   updatedAt: string
 }
 

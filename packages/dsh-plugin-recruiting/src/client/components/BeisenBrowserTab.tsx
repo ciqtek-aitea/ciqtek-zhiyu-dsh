@@ -14,6 +14,9 @@ import {
 } from 'lucide-react'
 import { BEISEN_CHANNEL_DESCRIPTOR } from '../../shared/channels.js'
 import type {
+  BeisenOpenApiHealthDetail,
+  BeisenOpenApiHealthState,
+  BeisenOpenApiMode,
   BeisenPersonalWebStatus,
   BeisenPhoneCounts,
   BeisenPhoneUpdateSsePayload,
@@ -454,6 +457,15 @@ export function BeisenBrowserTab({
   const wasActiveRef = useRef(isActive)
   const personalWebRef = useRef<BeisenPersonalWebStatus | null>(initialStatus)
   const openApiConfiguredRef = useRef(openApiConfigured)
+  const openApiHealthMetaRef = useRef<{
+    transportMode?: BeisenOpenApiMode
+    openApiHealth?: BeisenOpenApiHealthState
+    openApiHealthDetail?: BeisenOpenApiHealthDetail
+    proxyUserName?: string | null
+    openApiLastErrorCode?: string | null
+    openApiLastErrorSummary?: string | null
+    openApiLastCheckedAt?: string | null
+  }>({})
   const prevStateRef = useRef<BeisenPersonalWebStatus['state'] | null>(initialStatus?.state ?? null)
   const redirectedForExpiredRef = useRef(false)
   const onBeisenStatusChangedRef = useRef(onBeisenStatusChanged)
@@ -477,15 +489,34 @@ export function BeisenBrowserTab({
   const isBusy = Boolean(personalWeb?.busy)
 
   const notifyStatus = useCallback(
-    (nextWeb: BeisenPersonalWebStatus, nextOpenApiConfigured?: boolean) => {
+    (
+      nextWeb: BeisenPersonalWebStatus,
+      nextOpenApiConfigured?: boolean,
+      nextOpenApiHealthMeta?: {
+        transportMode?: BeisenOpenApiMode
+        openApiHealth?: BeisenOpenApiHealthState
+        openApiHealthDetail?: BeisenOpenApiHealthDetail
+        proxyUserName?: string | null
+        openApiLastErrorCode?: string | null
+        openApiLastErrorSummary?: string | null
+        openApiLastCheckedAt?: string | null
+      }
+    ) => {
       const openApi = nextOpenApiConfigured ?? openApiConfiguredRef.current
       if (nextOpenApiConfigured !== undefined) {
         setOpenApiConfigured(nextOpenApiConfigured)
+      }
+      if (nextOpenApiHealthMeta) {
+        openApiHealthMetaRef.current = {
+          ...openApiHealthMetaRef.current,
+          ...nextOpenApiHealthMeta
+        }
       }
       setPersonalWeb(nextWeb)
       onBeisenStatusChangedRef.current?.({
         personalWeb: nextWeb,
         openApiConfigured: openApi,
+        ...openApiHealthMetaRef.current,
         updatedAt: new Date().toISOString()
       })
     },
@@ -496,7 +527,15 @@ export function BeisenBrowserTab({
     if (!apiClient.getBeisenStatus) return
     try {
       const res = await apiClient.getBeisenStatus(false)
-      notifyStatus(res.personalWeb, res.configured)
+      notifyStatus(res.personalWeb, res.configured, {
+        transportMode: res.transportMode,
+        openApiHealth: res.openApiHealth,
+        openApiHealthDetail: res.openApiHealthDetail,
+        proxyUserName: res.proxyUserName,
+        openApiLastErrorCode: res.openApiLastErrorCode,
+        openApiLastErrorSummary: res.openApiLastErrorSummary,
+        openApiLastCheckedAt: res.openApiLastCheckedAt
+      })
     } catch {
       // Non-fatal in preview or offline mode
     }
@@ -525,6 +564,24 @@ export function BeisenBrowserTab({
       const payload = parseBeisenStatusSsePayload(String(event.data || '{}'))
       if (!payload) return
       setOpenApiConfigured(payload.openApiConfigured)
+      openApiHealthMetaRef.current = {
+        ...openApiHealthMetaRef.current,
+        ...(payload.transportMode !== undefined ? { transportMode: payload.transportMode } : {}),
+        ...(payload.openApiHealth !== undefined ? { openApiHealth: payload.openApiHealth } : {}),
+        ...(payload.openApiHealthDetail !== undefined
+          ? { openApiHealthDetail: payload.openApiHealthDetail }
+          : {}),
+        ...(payload.proxyUserName !== undefined ? { proxyUserName: payload.proxyUserName } : {}),
+        ...(payload.openApiLastErrorCode !== undefined
+          ? { openApiLastErrorCode: payload.openApiLastErrorCode }
+          : {}),
+        ...(payload.openApiLastErrorSummary !== undefined
+          ? { openApiLastErrorSummary: payload.openApiLastErrorSummary }
+          : {}),
+        ...(payload.openApiLastCheckedAt !== undefined
+          ? { openApiLastCheckedAt: payload.openApiLastCheckedAt }
+          : {})
+      }
       setPersonalWeb(payload.personalWeb)
       onBeisenStatusChangedRef.current?.(payload)
     }

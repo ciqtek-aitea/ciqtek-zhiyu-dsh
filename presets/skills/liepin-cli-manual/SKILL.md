@@ -13,7 +13,7 @@ description: 猎聘（liepin）27 原生工具与 recruit-liepin CLI 精确参�
 
 1. **核验身份与商业额度**：
 1. **查账号与核验身份**：多账号场景先零网络调 `recruit_channel_accounts({ platform: "liepin" })` 核对各槽位备注名/实名与在线态；所有 `recruit_channel_*` / `recruit_liepin_*` 工具均支持可选 `account` 参数（槽位 ID、备注名或实名，省略时单账号自动走 `default`，多账号按岗位/候选人自动归属，写操作存在歧义时返回 `ACCOUNT_DISAMBIGUATION_REQUIRED` 需向 HR 确认）。
-   - **账号状态判读铁律**：`recruit_channel_accounts` 返回 `state: "human_gui"` 且 `aiCanExecute: true` 时表示**正常空闲就绪**（非人工接管阻塞），直接调用 `search`/`recommend`/`resume`/`greet` 等寻聘工具即可自动托管，**严禁谎报“人工接管/AI 未接管”或催 HR 点「处理完成，继续 AI」**！只有 `aiCanExecute: false` 时才按 `blockedReason` 汇报真卡点。
+   - **账号状态判读铁律**：`recruit_channel_accounts` 返回 `state: "human_gui"` 且 `aiCanExecute: true` 时表示**正常空闲就绪**（非人工接管阻塞），直接调用 `search`/`recommend`/`resume`/`greet` 等寻聘工具即可自动托管，**严禁谎报“人工接管/AI 未接管”或催 HR 去页面点恢复按钮**！平台内嵌页零告警横幅与排障按钮，严禁引导 HR 去页面看黄条/红条或点「一键安全恢复 / 核对并安全清理残留锁 / 交由 AI 托管 / 勾选核验并解除暂停」；只有 `aiCanExecute: false` 时才按 `blockedReason` 汇报真卡点，所有异常说明与恢复/清锁统一收口到 Bot 对话由 `@zp` 以业务人话处理。
    - `recruit_channel_whoami({ platform: "liepin" })`（掉线/风控 0 重试秒停，指路 **Bots 左下角「猎聘」** 重新扫码，单号故障不影响同平台其他在线账号）。
    - `recruit_channel_quota({ platform: "liepin" })`（**猎聘看完整简历会消耗商业额度，每次开始前必查余额**）。
 2. **定位职位与主画像**：
@@ -131,7 +131,7 @@ description: 猎聘（liepin）27 原生工具与 recruit-liepin CLI 精确参�
   - **严禁对尚未打招呼/未建会话的陌生人调用 `recruit_channel_attachments`**（宿主机已内置零网络预检拦截，未建聊或 25 分钟内无新来信将自动 0ms 跳过，仅必要人工复核传 `force: true`）；
   - `recruit_channel_whoami` 自动 120 秒内零耗时复用已核身份（需强制重验传 `forceFresh: true`），每轮最多调 1 次；严格跟随工具返回的 `[本轮进度]` / `[本轮达标]` 提示条在商业额度范围内稳步推进。
 - **`WORKSPACE_NOT_INITIALIZED` / 授权缺失**：按工作区或授权缺项如实上报，不误报为风控。
-- **退出码 4（结果未知）**：保留原 `requestId` 上报总控只读对账，**绝不换 `requestId` 重发**。
+- **退出码 4 / 历史不明跳过（`CANDIDATE_PRIOR_ACTION_UNKNOWN_SKIP`）**：绝不换 `requestId` 重发打扰该候选人，**直接跳过该候选人继续处理下一位**，无需停整轮、无需上报 `blocked`，不影响本账号后续任务。
 - **知遇推送**：严禁静默调用知遇上传接口；全部候选人归档「校准台」由 HR 核验原件后手动确认推送。
-- **卡点即时上报铁律（绝不静默停摆）**：凡遇风控/安全验证（`-1701`/403/429/验证码）、登录态失效、残留写锁 `account.lock`/未决写入、商业额度耗尽、网络/工具报错或多账号归属歧义等需用户处理/决策的情况，**立即 0 重试停手并第一时间调用 `bot_send_message`（省略 `to`，必传 `status: "blocked"` 或 `status: "question"`）向 `@zp` 汇报**（写清：哪账号卡在哪 / 已完成进度保底 / 需 HR 做什么）；工单会话纯文本任何人都看不到，严禁只吐普通文本结束回合！
+- **卡点即时上报铁律（绝不静默停摆）**：凡遇真实账号级阻断（风控/安全验证 `-1701`/403/429/验证码、登录态失效、活跃进程并发锁冲突、商业额度耗尽或多账号归属歧义）等需用户处理/决策的情况，**立即 0 重试停手并第一时间调用 `bot_send_message`（省略 `to`，必传 `status: "blocked"` 或 `status: "question"`）向 `@zp` 汇报**（写清：哪账号卡在哪 / 已完成进度保底 / 需 HR 做什么）；单笔候选人结果不明或命中 `CANDIDATE_PRIOR_ACTION_UNKNOWN_SKIP` 直接跳过继续下一位，严禁停整轮或报 `blocked`！工单会话纯文本任何人都看不到，严禁只吐普通文本结束回合！
 - **严禁「待命续命」空转烧 Token**：完成本轮任务或遇到需 HR 确认/放行事项（如企业主体切换、风控验证、人工决策、额度耗尽）时，**必须立即用 `status: "done"` 或 `status: "blocked"` 结单退出**，绝对禁止保持工单打开反复发 `progress` 说「待命中 / 继续待命 / 等您放行」触发 25 分钟空转唤醒。

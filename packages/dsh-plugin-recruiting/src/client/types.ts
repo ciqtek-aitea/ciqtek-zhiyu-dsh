@@ -1,6 +1,10 @@
 import type {
   AccountSlotBotSummary,
   BeisenDualStatusResponse,
+  BeisenOpenApiHealthDetail,
+  BeisenOpenApiHealthState,
+  BeisenOpenApiMode,
+  BeisenOpenApiProxyHealthState,
   BeisenPersonalWebStatus,
   BeisenPhoneApplicantsPreflightResponse,
   BeisenPhoneCallActionResponse,
@@ -415,6 +419,16 @@ export interface RecruitingApiClient {
     diagnosticsPath: string
     status: ChannelSessionStatus
   }>
+  reverifyBossCoexistence?: (options?: {
+    accountId?: string
+    reason?: string
+  }) => Promise<{
+    ok: boolean
+    slotKey?: ChannelSlotKey
+    archivedPath?: string | null
+    reason?: string
+    detail?: string
+  }>
   getChannelEventsUrl?: () => string
   getZhiyuAuth: (verifyRemote?: boolean) => Promise<ZhiyuAuthStatus>
   startZhiyuDeviceAuth: (deviceName?: string) => Promise<ZhiyuDeviceAuthStartResult>
@@ -600,6 +614,67 @@ export function parseBeisenStatusSsePayload(raw: string): BeisenStatusSsePayload
     ) {
       return null
     }
+    const validOpenApiHealth: BeisenOpenApiHealthState | undefined =
+      parsed.openApiHealth === 'unknown' ||
+      parsed.openApiHealth === 'healthy' ||
+      parsed.openApiHealth === 'auth_failed' ||
+      parsed.openApiHealth === 'ip_blocked' ||
+      parsed.openApiHealth === 'error'
+        ? parsed.openApiHealth
+        : undefined
+    const validTransportMode: BeisenOpenApiMode | undefined =
+      parsed.transportMode === 'proxy' || parsed.transportMode === 'direct'
+        ? parsed.transportMode
+        : undefined
+    const rawDetail = parsed.openApiHealthDetail as Partial<BeisenOpenApiHealthDetail> | undefined
+    const validDetailStates = new Set<string>([
+      'unknown',
+      'healthy',
+      'auth_failed',
+      'ip_blocked',
+      'error',
+      'auth_required',
+      'permission_denied',
+      'connector_disabled',
+      'upstream_401',
+      'upstream_403_ip_or_perm',
+      'unreachable'
+    ])
+    const validOpenApiHealthDetail: BeisenOpenApiHealthDetail | undefined =
+      rawDetail &&
+      typeof rawDetail === 'object' &&
+      !Array.isArray(rawDetail) &&
+      typeof rawDetail.state === 'string' &&
+      validDetailStates.has(rawDetail.state)
+        ? {
+            state: rawDetail.state as BeisenOpenApiProxyHealthState | BeisenOpenApiHealthState,
+            ...(rawDetail.code !== undefined
+              ? {
+                  code:
+                    typeof rawDetail.code === 'string' && rawDetail.code.trim()
+                      ? rawDetail.code.trim()
+                      : null
+                }
+              : {}),
+            ...(rawDetail.message !== undefined
+              ? {
+                  message:
+                    typeof rawDetail.message === 'string' && rawDetail.message.trim()
+                      ? rawDetail.message.trim()
+                      : null
+                }
+              : {}),
+            ...(rawDetail.checkedAt !== undefined
+              ? {
+                  checkedAt:
+                    typeof rawDetail.checkedAt === 'string' && rawDetail.checkedAt.trim()
+                      ? rawDetail.checkedAt.trim()
+                      : null
+                }
+              : {}),
+            ...(typeof rawDetail.verified === 'boolean' ? { verified: rawDetail.verified } : {})
+          }
+        : undefined
     return {
       personalWeb: {
         state: pw.state,
@@ -615,6 +690,43 @@ export function parseBeisenStatusSsePayload(raw: string): BeisenStatusSsePayload
         remediation: typeof pw.remediation === 'string' ? pw.remediation : null
       },
       openApiConfigured: Boolean(parsed.openApiConfigured),
+      ...(validTransportMode !== undefined ? { transportMode: validTransportMode } : {}),
+      ...(validOpenApiHealth !== undefined ? { openApiHealth: validOpenApiHealth } : {}),
+      ...(validOpenApiHealthDetail !== undefined
+        ? { openApiHealthDetail: validOpenApiHealthDetail }
+        : {}),
+      ...(parsed.proxyUserName !== undefined
+        ? {
+            proxyUserName:
+              typeof parsed.proxyUserName === 'string' && parsed.proxyUserName.trim()
+                ? parsed.proxyUserName.trim()
+                : null
+          }
+        : {}),
+      ...(parsed.openApiLastErrorCode !== undefined
+        ? {
+            openApiLastErrorCode:
+              typeof parsed.openApiLastErrorCode === 'string' && parsed.openApiLastErrorCode.trim()
+                ? parsed.openApiLastErrorCode.trim()
+                : null
+          }
+        : {}),
+      ...(parsed.openApiLastErrorSummary !== undefined
+        ? {
+            openApiLastErrorSummary:
+              typeof parsed.openApiLastErrorSummary === 'string' && parsed.openApiLastErrorSummary.trim()
+                ? parsed.openApiLastErrorSummary.trim()
+                : null
+          }
+        : {}),
+      ...(parsed.openApiLastCheckedAt !== undefined
+        ? {
+            openApiLastCheckedAt:
+              typeof parsed.openApiLastCheckedAt === 'string' && parsed.openApiLastCheckedAt.trim()
+                ? parsed.openApiLastCheckedAt.trim()
+                : null
+          }
+        : {}),
       updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString()
     }
   } catch {
@@ -991,6 +1103,17 @@ export function createFetchRecruitingApiClient(
           body: JSON.stringify(options)
         }
       ),
+    reverifyBossCoexistence: (options = {}) =>
+      fetchJsonEnvelope<{
+        ok: boolean
+        slotKey?: ChannelSlotKey
+        archivedPath?: string | null
+        reason?: string
+        detail?: string
+      }>(fetchImpl, `${prefix}/api/recruiting/channels/boss/reverify-coexistence`, {
+        method: 'POST',
+        body: JSON.stringify(options)
+      }),
     getChannelEventsUrl: () => `${prefix}/api/recruiting/channels/events`,
     getZhiyuAuth: (verifyRemote = false) =>
       fetchJsonEnvelope<ZhiyuAuthStatus>(

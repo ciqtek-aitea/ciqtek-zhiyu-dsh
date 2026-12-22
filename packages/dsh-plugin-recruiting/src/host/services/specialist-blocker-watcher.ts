@@ -17,15 +17,19 @@ import {
 import type { ConfigStore } from './config-store.js'
 import type { DshAgentsServiceLike } from './job-prompt-generator.js'
 import {
+  CANDIDATE_PRIOR_ACTION_SKIP_CODES,
+  NON_BLOCKING_DOCTOR_WARNING_CODES,
   autoHealZeroSideEffectSlotLocks,
   autoHealZhilianFreeGreetFalseAlarmStop,
   formatLockTelemetrySummary,
   inspectSlotLocksAndIntents,
+  isActiveLiveLockError,
   isIdempotentReadStateOperation,
   isSelfHealingPacingLockReport,
+  isWriteLockErrorCode,
   type InspectedLockRecord
 } from './lock-inspector.js'
-import type { CliLockDetails } from './node-cli-runner.js'
+import type { CliErrorMeta, CliLockDetails } from './node-cli-runner.js'
 
 export const BLOCKER_MESSAGE_ID_PREFIX = 'bots:report:recruiting-blocker-'
 export const BLOCKER_ESCALATION_MARKER = '[URGENT_BLOCKER_ESCALATION]'
@@ -92,7 +96,7 @@ const TRANSIENT_TEXT_RE =
   /\b(?:ECONNREFUSED|ECONNRESET|ECONNABORTED|ETIMEDOUT|ESOCKETTIMEDOUT|EPIPE|EAI_AGAIN|ENETDOWN|ENETUNREACH|EHOSTUNREACH|UND_ERR_[A-Z_]+)\b|connection (?:was )?(?:refused|reset|closed|aborted|timed out)|socket hang up|\btimed out\b|\btimeout\b|rate.?limit|too many requests|overloaded|service unavailable|bad gateway|gateway time-?out|internal server error|temporarily unavailable|fetch failed|network error|premature close|\b(?:408|429|500|502|503|504)\b/i
 
 const BENIGN_NON_BLOCKER_CODE_RE =
-  /^(?:PLATFORM_DISABLED_ON_DEVICE|BOT_JOB_WRITE_DISABLED|CHANNEL_CONFLICT_ACTIVE_TASK|GREETING_TOO_LONG|MESSAGE_TOO_LONG|OFF_PLATFORM_SOLICITATION_BLOCKED|ZHILIAN_SAFETY_BUDGET_REACHED|ZHILIAN_TRANSPORT_COOLDOWN|ZHILIAN_ERROR_CIRCUIT_OPEN|LIEPIN_SAFETY_BUDGET_REACHED|LIEPIN_TRANSPORT_COOLDOWN|BEISEN_OFFER_WRITE_HARD_BLOCKED|BEISEN_OFFER_TIER2_CONFIRM_REQUIRED|BEISEN_OFFER_CONFIRM_HASH_MISMATCH|BEISEN_OFFER_APPROVAL_NOT_PASSED|BEISEN_OFFER_SCHOOL_FK_INVALID|BEISEN_OFFER_DELETE_NON_DRAFT_BLOCKED|DISPATCHER_SUMMARY_ONLY_REQUIRES_REPORT_TO_ME|DISPATCHER_DIRECT_REPLY_FORBIDS_REPORT_TO_ME|ZP_RECEIPT_TICKET_FORBIDDEN|SPECIALIST_RECEIPT_MUST_USE_DONE|DINGTALK_HM_ZHIYU_FORBIDDEN|DINGTALK_HM_BEISEN_FORBIDDEN|COMMISSION_CROSS_DOMAIN_FORBIDDEN|ZP_ONLY_TOOL_FORBIDDEN|SCHEDULE_CLEAR_LOCK_FORBIDDEN|EXTERNAL_SESSION_FORBIDDEN|BOT_CLEAR_HOLD_FORBIDDEN|USER_CONFIRMATION_REQUIRED|STALE_PACING_LOCK_AUTO_RECLAIMABLE|.*_FULL_RESUME_REQUIRED_BEFORE_GREET)$/i
+  /^(?:CANDIDATE_PRIOR_ACTION_UNKNOWN_SKIP|JOB_PRIOR_ACTION_UNKNOWN_SKIP|CANDIDATE_UNRESOLVED_HISTORY_SKIPPED|CANDIDATE_UNRESOLVED_SKIPPED|STALE_LOCK_AUTO_ARCHIVABLE|CORRUPT_REQUEST_RECORD_AUTO_ARCHIVABLE|PLATFORM_DISABLED_ON_DEVICE|BOT_JOB_WRITE_DISABLED|CHANNEL_CONFLICT_ACTIVE_TASK|GREETING_TOO_LONG|MESSAGE_TOO_LONG|OFF_PLATFORM_SOLICITATION_BLOCKED|ZHILIAN_SAFETY_BUDGET_REACHED|ZHILIAN_TRANSPORT_COOLDOWN|ZHILIAN_ERROR_CIRCUIT_OPEN|LIEPIN_SAFETY_BUDGET_REACHED|LIEPIN_TRANSPORT_COOLDOWN|BEISEN_OFFER_WRITE_HARD_BLOCKED|BEISEN_OFFER_TIER2_CONFIRM_REQUIRED|BEISEN_OFFER_CONFIRM_HASH_MISMATCH|BEISEN_OFFER_APPROVAL_NOT_PASSED|BEISEN_OFFER_SCHOOL_FK_INVALID|BEISEN_OFFER_DELETE_NON_DRAFT_BLOCKED|DISPATCHER_SUMMARY_ONLY_REQUIRES_REPORT_TO_ME|DISPATCHER_DIRECT_REPLY_FORBIDS_REPORT_TO_ME|ZP_RECEIPT_TICKET_FORBIDDEN|SPECIALIST_RECEIPT_MUST_USE_DONE|DINGTALK_HM_ZHIYU_FORBIDDEN|DINGTALK_HM_BEISEN_FORBIDDEN|COMMISSION_CROSS_DOMAIN_FORBIDDEN|ZP_ONLY_TOOL_FORBIDDEN|SCHEDULE_CLEAR_LOCK_FORBIDDEN|EXTERNAL_SESSION_FORBIDDEN|BOT_CLEAR_HOLD_FORBIDDEN|USER_CONFIRMATION_REQUIRED|STALE_PACING_LOCK_AUTO_RECLAIMABLE|.*_FULL_RESUME_REQUIRED_BEFORE_GREET)$/i
 
 const RECEIPT_BLOCKED_TICKET_RE =
   /^(?:【[^】]{1,24}】\s*)?(?:已)?(?:收到|已知悉|批复|确认(?:收到|知悉)|维持(?:暂停|blocked|等待)|保持(?:暂停|blocked|等待))/i
@@ -119,6 +123,9 @@ export interface DshWakeableAgentLike {
 }
 
 export interface DshSessionControllerLike {
+  cancel?: (request: { sessionId: string }) => { accepted: boolean }
+  abortTurn?: (sessionId: string, turnId: string) => unknown
+  abort?: (sessionId: string, turnId: string) => unknown
   resolveAgent?: (
     sessionId: string
   ) => Promise<{ agent?: DshWakeableAgentLike; error?: unknown } | null | undefined>
@@ -508,8 +515,8 @@ function classifyStopReason(parsed: Record<string, unknown> | null): {
     isSessionExpiryOnly,
     title: isSessionExpiryOnly ? '登录态失效已暂停' : '触发安全验证/风控暂停',
     recommendedAction: isSessionExpiryOnly
-      ? '请前往左侧对应平台页重新扫码登录，确认恢复后点击「处理完成，继续 AI」。'
-      : '请前往左侧对应平台页完成安全验证或核查页面状态，确认正常后点击「处理完成，继续 AI」。'
+      ? '请在官方平台页重新扫码登录当前账号，完成后直接在对话中告诉 @zp 核验恢复。'
+      : '请在官方平台页完成安全验证或核查页面状态，确认正常后直接在对话中告诉 @zp 核验恢复。'
   }
 }
 
@@ -1889,57 +1896,11 @@ export class SpecialistBlockerWatcher {
         )
       }
 
-      // 2. account.lock / stuck lock detection
-      const lock = await this.inspectStaleLock(slot.dir, slot.platform, slot.workspaceDir)
+      // 2. Historical dead write locks (`pidAlive !== true`) are handled per-candidate and NEVER
+      //    escalated as account-wide urgent blockers (only real platform risk/ban/captcha/auth stops escalate).
       const wasLockStuck = this.staleLockPresent.get(slotKey) ?? false
-      this.staleLockPresent.set(slotKey, lock.stuck)
-
-      if (!wasLockStuck && lock.stuck) {
-        const fingerprint = `platform:${slotKey}:write_lock`
-        const primary = lock.primaryLock
-        const telemetryText = primary
-          ? formatLockTelemetrySummary(primary)
-          : `lockFiles=${lock.lockFiles.join(',')}`
-        const canSafeOfflineSettle = Boolean(
-          primary &&
-            primary.pidAlive === false &&
-            !primary.hasSubmission &&
-            (isIdempotentReadStateOperation(primary.operation) ||
-              primary.definitiveNoEffect ||
-              primary.intentStatus === 'prepared')
-        )
-        const recommendedAction = canSafeOfflineSettle
-          ? `如果确认不要重发，可直接回复 @zp「清掉」由 @zp 离线归档清锁（不重发）；也可前往左侧「${platformLabel(slot.platform)}」页点击「核对并安全清理残留锁」。`
-          : `如果确认不要重发，可直接回复 @zp「清掉」由 @zp 按不重发离线归档清锁；或前往左侧「${platformLabel(slot.platform)}」页点击「核对并安全清理残留锁」核实后处理，切勿换号重发。`
-        this.scheduleGraceEscalation(
-          `grace:lock:${slotKey}`,
-          slot.platform,
-          () => ({
-            alertId: `blk_${randomUUID().replace(/-/g, '').slice(0, 12)}`,
-            fingerprint,
-            source: 'write_lock_stuck',
-            severity: 'urgent',
-            platform: slot.platform,
-            accountSlotId: slot.accountId,
-            accountLabel: slot.label || null,
-            specialistHandle:
-              this.resolveBotHandleForSlot?.(slot.platform, slot.accountId) ??
-              (slot.platform === '51job' ? 'job51' : slot.platform),
-            ticketId: null,
-            errorCode: lock.deadPid ? 'STALE_WRITE_LOCK_DEAD_PID' : 'ACCOUNT_LOCK_PRESENT',
-            title: `${platformLabel(slot.platform)}出现残留写锁`,
-            summary: `${platformLabel(slot.platform)}${slot.label ? `（${slot.label}）` : ''}检测到未释放写锁（${telemetryText}），后续写入操作已被暂停以防重复操作。`,
-            recommendedAction,
-            targetView: slot.platform,
-            occurredAt: new Date(nowMs).toISOString(),
-            acknowledgedAt: null,
-            resolvedAt: null,
-            zpNotifiedAt: null,
-            zpDeliveryMode: 'pending'
-          }),
-          { slotKey, category: 'lock' }
-        )
-      } else if (wasLockStuck && !lock.stuck) {
+      if (wasLockStuck) {
+        this.staleLockPresent.set(slotKey, false)
         this.bumpIncidentEpoch(slotKey, 'lock')
         const entry = this.graceTimers.get(`grace:lock:${slotKey}`)
         if (entry) {
@@ -1971,9 +1932,21 @@ export class SpecialistBlockerWatcher {
     errorMessage?: string | null
     isAutoMarkRead?: boolean
     lockDetails?: CliLockDetails | null
+    errorMeta?: CliErrorMeta | null
   }): void {
     if (this.disposed) return
     if (params.isAutoMarkRead === true) return
+    if (params.errorMeta?.skipCandidate === true && params.errorMeta?.accountBlocked === false) {
+      return
+    }
+    const upperParamCode = (params.errorCode ?? '').trim().toUpperCase()
+    if (
+      upperParamCode &&
+      (CANDIDATE_PRIOR_ACTION_SKIP_CODES.has(upperParamCode) ||
+        NON_BLOCKING_DOCTOR_WARNING_CODES.has(upperParamCode))
+    ) {
+      return
+    }
     if (
       params.platform &&
       isKnownPlatformId(params.platform) &&
@@ -2005,6 +1978,17 @@ export class SpecialistBlockerWatcher {
 
     const detectedCode = (rawCode || matched[0]).toUpperCase()
     if (BENIGN_NON_BLOCKER_CODE_RE.test(detectedCode)) return
+    // Pure historical unresolved/unknown single-candidate write results NEVER trigger urgent
+    // account-wide blocker escalations (only active live-PID contention or real platform risk/auth/quota).
+    if (
+      /WRITE_UNKNOWN|UNKNOWN_WRITE_STATE|EXTERNAL_ACTION_UNKNOWN|UNRESOLVED_REQUESTS|UNRESOLVED_REQUEST_INTENT|ACCOUNT_ACTION_UNRESOLVED/i.test(
+        detectedCode
+      ) ||
+      (isWriteLockErrorCode(detectedCode, rawMessage) &&
+        !isActiveLiveLockError(detectedCode, rawMessage, params.lockDetails))
+    ) {
+      return
+    }
 
     const inferredPlatform: PlatformId | 'beisen' | 'zhiyu' | null =
       params.platform ??
@@ -2084,10 +2068,10 @@ export class SpecialistBlockerWatcher {
       : isAuthIssue
         ? `请前往左侧「${platName}」页重新扫码登录或授权，完成后告诉 @zp 继续。`
         : isLockIssue
-          ? `请前往左侧「${platName}」页点击「核对并安全清理残留锁」执行只读对账（reconcile）或安全结案，确认无重复发送后继续。`
+          ? '如果确认不要重发，可直接回复 @zp「清掉」，由 @zp 按不重发离线归档清锁，切勿换号重发。'
           : isQuotaIssue
             ? `请切回 @zp 确认额度状态或调整推进策略。`
-            : `请前往左侧「${platName}」页完成安全验证后点击「处理完成，继续 AI」。`
+            : `请在「${platName}」官方页完成安全验证或核查状态，确认正常后直接在对话中告诉 @zp 核验恢复。`
 
     const lockTelemetrySuffix =
       isLockIssue && params.lockDetails && Object.keys(params.lockDetails).length > 0

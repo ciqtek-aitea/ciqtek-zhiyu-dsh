@@ -212,31 +212,41 @@ describe('Item #315: Idle human_gui readiness & anti-misread protection', () => 
       expect(byWarning.blockedReason).toBe('BOSS_PLATFORM_PAUSED')
     })
 
-    it('classifies hasStaleLock and write-lock workspaceWarning as aiCanExecute=false, blockedByHuman=true', () => {
+    it('keeps dead hasStaleLock non-blocking while blocking active live-PID lock warnings as aiCanExecute=false, blockedByHuman=true', () => {
       const byFlag = computeSlotAiReadiness({
         state: 'human_gui',
         lockMode: 'idle',
         hasStaleLock: true
       })
-      expect(byFlag.aiCanExecute).toBe(false)
-      expect(byFlag.aiReadyToTakeover).toBe(false)
-      expect(byFlag.blockedByHuman).toBe(true)
-      expect(byFlag.blockedReason).toBe('STALE_WRITE_LOCK')
-      expect(byFlag.stateMeaning).toContain('存在残留写锁待一键恢复')
+      expect(byFlag.aiCanExecute).toBe(true)
+      expect(byFlag.aiReadyToTakeover).toBe(true)
+      expect(byFlag.blockedByHuman).toBe(false)
 
-      const byWarning = computeSlotAiReadiness({
+      const byDeadWarning = computeSlotAiReadiness({
         state: 'human_gui',
         lockMode: 'idle',
         workspaceWarning: {
           code: 'WRITE_LOCK_PRESENT',
-          message: '检测到未释放写锁',
-          canReconcileStaleLock: true
+          message: '检测到历史未决写锁（pidAlive=false）',
+          canReconcileStaleLock: true,
+          lockPidAlive: false
         }
       })
-      expect(byWarning.aiCanExecute).toBe(false)
-      expect(byWarning.blockedByHuman).toBe(true)
-      expect(byWarning.blockedReason).toBe('WRITE_LOCK_PRESENT')
-      expect(byWarning.stateMeaning).toContain('存在残留写锁待一键恢复')
+      expect(byDeadWarning.aiCanExecute).toBe(true)
+      expect(byDeadWarning.blockedByHuman).toBe(false)
+
+      const byLiveWarning = computeSlotAiReadiness({
+        state: 'human_gui',
+        lockMode: 'idle',
+        workspaceWarning: {
+          code: 'ACCOUNT_LOCK_ACTIVE_PID',
+          message: '当前存在活跃写进程锁（pidAlive=true）',
+          lockPidAlive: true
+        }
+      })
+      expect(byLiveWarning.aiCanExecute).toBe(false)
+      expect(byLiveWarning.blockedByHuman).toBe(false)
+      expect(byLiveWarning.blockedReason).toBe('ACCOUNT_LOCK_ACTIVE_PID')
     })
 
     it('classifies platformDisabled as aiCanExecute=false, blockedByHuman=false', () => {

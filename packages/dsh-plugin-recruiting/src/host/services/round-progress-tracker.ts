@@ -188,6 +188,7 @@ export type RoundProgressEvent =
       unknownUnreadSessions?: number | null
       pendingHistoryChecks?: number
       backstopCount?: number
+      isPartialOrIncomplete?: boolean
     }
   | { kind: 'history_checked' }
   | { kind: 'reply_handled' }
@@ -929,7 +930,9 @@ export class RoundProgressTracker {
       case 'review_saved':
         break
       case 'inbox_reconciled':
-        state.inboxReconciledAtMs = state.lastEventAtMs
+        if (event.isPartialOrIncomplete !== true) {
+          state.inboxReconciledAtMs = state.lastEventAtMs
+        }
         state.pendingAttachmentsRemaining = Math.max(0, Math.trunc(event.pendingAttachments ?? 0))
         state.pendingRepliesRemaining = Math.max(0, Math.trunc(event.pendingReplies ?? 0))
         state.inboxUnreadState = event.unreadState ?? 'verified'

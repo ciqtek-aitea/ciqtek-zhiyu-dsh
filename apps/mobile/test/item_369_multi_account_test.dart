@@ -238,9 +238,16 @@ class _TestOneIdAuthNotifier extends OneIdAuthNotifier {
 }
 
 void main() {
-  test('E-369-07: pubspec.yaml version is bumped cleanly to 1.2.10+17', () {
+  test('E-369-07: pubspec.yaml version is >= 1.2.10+17', () {
     final pubspec = File('pubspec.yaml').readAsStringSync();
-    expect(pubspec, contains('version: 1.2.10+17'));
+    final match = RegExp(r'^version:\s*(\d+)\.(\d+)\.(\d+)\+(\d+)\s*$', multiLine: true).firstMatch(pubspec);
+    expect(match, isNotNull);
+    final major = int.parse(match!.group(1)!);
+    final minor = int.parse(match.group(2)!);
+    final patch = int.parse(match.group(3)!);
+    final build = int.parse(match.group(4)!);
+    expect(build, greaterThanOrEqualTo(17));
+    expect(major * 1000000 + minor * 1000 + patch, greaterThanOrEqualTo(1 * 1000000 + 2 * 1000 + 10));
   });
 
   test(

@@ -1,0 +1,1393 @@
+{
+  "version": 1,
+  "reviewedAt": "2026-10-13",
+  "source": "https://open.italent.cn/#/open-document?menu=document-center",
+  "endpoints": [
+    {
+      "capability": "pools.list",
+      "interface_id": "da4723ff-039a-4b42-b0d8-ddc84dada893",
+      "interface_name": "分批次获取人才库列表",
+      "http_method": "GET",
+      "interface_url": "openapi.italent.cn/RecruitV6/api/v1/TalentPool/GetTalentPoolByBatch",
+      "limit_desc": "20次/秒/企业 1000次/分钟/企业",
+      "scene": "分批次获取人才库列表",
+      "warning": "",
+      "tips": "每批次返回1000条数据；",
+      "modified_time": "2022/4/9 0:46:14",
+      "parameters": [
+        {
+          "name": "batchId",
+          "in": "query",
+          "description": "批次Id，首次查询传空，之后传上次返回结果中的NextBatchId，示例：\"MTYyMjg5OTMzNjAwMA==_LTkyMDQ1NTk3NTQ0ODg1MjE2NDk=\"",
+          "required": false,
+          "type": "string",
+          "schema": {}
+        }
+      ],
+      "readonlyReviewed": true,
+      "path": "/RecruitV6/api/v1/TalentPool/GetTalentPoolByBatch"
+    },
+    {
+      "capability": "pools.members",
+      "interface_id": "caac6066-8415-4409-a20a-684e662f78c7",
+      "interface_name": "获取指定人才库下的应聘者Id列表",
+      "http_method": "GET",
+      "interface_url": "openapi.italent.cn/RecruitV6/api/v1/TalentPool/GetApplicantIdsByTalentPoolId",
+      "limit_desc": "20次/秒/企业 1000次/分钟/企业",
+      "scene": "获取指定人才库下的应聘者Id列表",
+      "warning": "",
+      "tips": "",
+      "modified_time": "2022/4/9 0:46:14",
+      "parameters": [
+        {
+          "name": "talentPoolId",
+          "in": "query",
+          "description": "人才库Id，示例：\"da4723ff-039a-4b42-b0d8-ddc84dada893\"",
+          "required": true,
+          "type": "string",
+          "format": "guid",
+          "schema": {}
+        },
+        {
+          "name": "batchId",
+          "in": "query",
+          "description": "批次Id，首次查询传空，之后传上次返回结果中的NextBatchId，示例：\"MTYyMjg5OTMzNjAwMA==_LTkyMDQ1NTk3NTQ0ODg1MjE2NDk=\"",
+          "required": false,
+          "type": "string",
+          "schema": {}
+        }
+      ],
+      "readonlyReviewed": true,
+      "path": "/RecruitV6/api/v1/TalentPool/GetApplicantIdsByTalentPoolId"
+    },
+    {
+      "capability": "pools.changed",
+      "interface_id": "9bfdd452-f000-4067-aa73-399c2e40e207",
+      "interface_name": "获取某时间段内指定人才库下新增或更新的应聘者Id列表",
+      "http_method": "GET",
+      "interface_url": "openapi.italent.cn/RecruitV6/api/v1/TalentPool/GetUpdatedApplicantByStartEndTime",
+      "limit_desc": "20次/秒/企业 1000次/分钟/企业",
+      "scene": "获取某时间段内指定人才库下新增或更新的应聘者Id列表",
+      "warning": "",
+      "tips": "",
+      "modified_time": "2022/4/9 0:46:14",
+      "parameters": [
+        {
+          "name": "talentPoolId",
+          "in": "query",
+          "description": "人才库Id，示例：\"da4723ff-039a-4b42-b0d8-ddc84dada893\"",
+          "required": true,
+          "type": "string",
+          "format": "guid",
+          "schema": {}
+        },
+        {
+          "name": "startTime",
+          "in": "query",
+          "description": "开始时间，示例：\"2021-08-31T21:00:00\"",
+          "required": true,
+          "type": "string",
+          "format": "date-time",
+          "schema": {}
+        },
+        {
+          "name": "endTime",
+          "in": "query",
+          "description": "结束时间，示例：\"2021-08-31T22:00:00\"",
+          "required": true,
+          "type": "string",
+          "format": "date-time",
+          "schema": {}
+        },
+        {
+          "name": "batchId",
+          "in": "query",
+          "description": "批次Id，首次查询传空，之后传上次返回结果中的NextBatchId，示例：\"MTYyMjg5OTMzNjAwMA==_LTkyMDQ1NTk3NTQ0ODg1MjE2NDk=\"",
+          "required": false,
+          "type": "string",
+          "schema": {}
+        }
+      ],
+      "readonlyReviewed": true,
+      "path": "/RecruitV6/api/v1/TalentPool/GetUpdatedApplicantByStartEndTime"
+    },
+    {
+      "capability": "demands.search",
+      "interface_id": "0a753ad3-30a4-4089-b523-1901e1b08605",
+      "interface_name": "按条件获取招聘需求",
+      "http_method": "POST",
+      "interface_url": "openapi.italent.cn/RecruitV6/api/v1/Requirement/GetRequirementWithCondition",
+      "limit_desc": "20次/秒/企业 1000次/分钟/企业",
+      "scene": "客户系统中的招聘需求，希望对接至招聘系统",
+      "warning": "",
+      "tips": "每批次返回1000条数据；条件之间是\"and\"的关系，可均为空",
+      "modified_time": "2026/1/16 22:19:17",
+      "parameters": [
+        {
+          "name": "body",
+          "in": "body",
+          "description": "招聘需求查询条件",
+          "schema": {
+            "type": "object",
+            "properties": {
+              "requirementStatus": {
+                "type": "integer",
+                "description": "需求状态，示例：10\r\n            <a class='view-more-options' target='_blank' href = '/#/datasource-options?fieldName=RequirementStatus&metaName=Recruitment.RecruitRequirement'>查看可用选项</a>",
+                "format": "int32",
+                "nullable": true
+              },
+              "departmentId": {
+                "type": "integer",
+                "description": "需求部门Id，示例：0",
+                "format": "int32",
+                "nullable": true
+              },
+              "dutyUser": {
+                "type": "integer",
+                "description": "需求负责人，北森UserId，示例：115806224",
+                "format": "int32",
+                "nullable": true
+              },
+              "batchId": {
+                "type": "string",
+                "description": "批次Id，首次查询传空，之后传上次返回结果中的NextBatchId，示例：\"MTYyMjg5OTMzNjAwMA==_LTkyMDQ1NTk3NTQ0ODg1MjE2NDk=\""
+              },
+              "createdTimeBegin": {
+                "type": "string",
+                "description": "创建时间搜索开始时间，示例：2021-08-31T21:00:00",
+                "format": "date-time",
+                "nullable": true
+              },
+              "createdTimeEnd": {
+                "type": "string",
+                "description": "创建时间搜索结束时间，示例：2021-08-31T22:00:00",
+                "format": "date-time",
+                "nullable": true
+              }
+            },
+            "description": "招聘需求查询条件",
+            "required": [
+              "createdTimeBegin",
+              "createdTimeEnd"
+            ]
+          }
+        }
+      ],
+      "readonlyReviewed": true,
+      "path": "/RecruitV6/api/v1/Requirement/GetRequirementWithCondition"
+    },
+    {
+      "capability": "demands.details",
+      "interface_id": "5aec1af8-f4fe-45da-a0e9-fc6038805914",
+      "interface_name": "根据招聘需求ID获取招聘需求",
+      "http_method": "POST",
+      "interface_url": "openapi.italent.cn/RecruitV6/api/v1/Requirement/GetRequirements",
+      "limit_desc": "50次/秒/企业 1500次/分钟/企业",
+      "scene": "客户系统中的招聘需求，希望对接至招聘系统",
+      "warning": "查询数量不超过1000，用于查询的招聘需求ID不为空",
+      "tips": "",
+      "modified_time": "2026/1/16 22:19:18",
+      "parameters": [
+        {
+          "name": "body",
+          "in": "body",
+          "description": "招聘需求ID集合。示例:[\"aac5bd43-f6f4-4587-9947-f4a8182a5ab6\",\"882ac6a3-3145-4443-8f18-9f40ef953852\"]",
+          "schema": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "format": "guid"
+            },
+            "description": "招聘需求ID集合。示例:[\"aac5bd43-f6f4-4587-9947-f4a8182a5ab6\",\"882ac6a3-3145-4443-8f18-9f40ef953852\"]"
+          }
+        }
+      ],
+      "readonlyReviewed": true,
+      "path": "/RecruitV6/api/v1/Requirement/GetRequirements"
+    },
+    {
+      "capability": "demands.jobs",
+      "interface_id": "fc5e6d60-f7af-4db5-8b36-f685b72dd507",
+      "interface_name": "根据招聘需求ID获取关联的职位ID",
+      "http_method": "POST",
+      "interface_url": "openapi.italent.cn/RecruitV6/api/v1/Requirement/GetRelateJobsRequirementId",
+      "limit_desc": "50次/秒/企业 1500次/分钟/企业",
+      "scene": "接口，获取招聘需求关联的职位GUID",
+      "warning": "查询数量不超过1000，用于查询的招聘需求ID不为空",
+      "tips": "返回数据包括招聘需求ID以及对应的职位ID",
+      "modified_time": "2025/6/6 22:14:39",
+      "parameters": [
+        {
+          "name": "body",
+          "in": "body",
+          "description": "招聘需求ID集合。示例:[\"aac5bd43-f6f4-4587-9947-f4a8182a5ab6\",\"882ac6a3-3145-4443-8f18-9f40ef953852\"]",
+          "schema": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "format": "guid",
+              "description": "招聘需求ID集合。示例:[\"aac5bd43-f6f4-4587-9947-f4a8182a5ab6\",\"882ac6a3-3145-4443-8f18-9f40ef953852\"]",
+              "required": [
+                "items"
+              ]
+            },
+            "description": "招聘需求ID集合。示例:[\"aac5bd43-f6f4-4587-9947-f4a8182a5ab6\",\"882ac6a3-3145-4443-8f18-9f40ef953852\"]"
+          }
+        }
+      ],
+      "readonlyReviewed": true,
+      "path": "/RecruitV6/api/v1/Requirement/GetRelateJobsRequirementId"
+    },
+    {
+      "capability": "jobs.search",
+      "interface_id": "92e6d653-5cdd-4f4c-979e-5fcf772441a6",
+      "interface_name": "根据条件获取职位列表",
+      "http_method": "POST",
+      "interface_url": "openapi.italent.cn/RecruitV6/api/v1/Job/GetJobList",
+      "limit_desc": "30次/秒/企业 200次/分钟/企业",
+      "scene": "客户从招聘系统中批量获取一段时间内更新的职位信息，同步到自有系统中进行审批、数据存档等",
+      "warning": "",
+      "tips": "每批次返回1000条数据；",
+      "modified_time": "2023/4/7 22:40:38",
+      "parameters": [
+        {
+          "name": "body",
+          "in": "body",
+          "description": "职位查询条件",
+          "schema": {
+            "required": [
+              "startTime",
+              "endTime"
+            ],
+            "type": "object",
+            "properties": {
+              "status": {
+                "type": "integer",
+                "description": "职位状态，示例：1\r\n            <a class='view-more-options' target='_blank' href = '/#/datasource-options?fieldName=Status&metaName=Recruitment.Job'>查看可用选项</a>",
+                "format": "int32",
+                "nullable": true
+              },
+              "orgId": {
+                "type": "integer",
+                "description": "需求部门Id，示例：0",
+                "format": "int32",
+                "nullable": true
+              },
+              "kind": {
+                "type": "integer",
+                "description": "工作性质，示例：1\r\n            <a class='view-more-options' target='_blank' href = '/#/datasource-options?fieldName=Kind&metaName=Recruitment.Job'>查看可用选项</a>",
+                "format": "int32",
+                "nullable": true
+              },
+              "category": {
+                "type": "integer",
+                "description": "招聘类别，示例：1\r\n            <a class='view-more-options' target='_blank' href = '/#/datasource-options?fieldName=Category&metaName=Recruitment.Job'>查看可用选项</a>",
+                "format": "int32",
+                "nullable": true
+              },
+              "startTime": {
+                "type": "string",
+                "description": "开始时间(职位更新时间,精度到秒级)，示例：\"2021-08-31T23:00:00\"",
+                "format": "date-time"
+              },
+              "endTime": {
+                "type": "string",
+                "description": "结束时间(职位更新时间,精度到秒级)，示例：\"2022-08-31T23:00:00\"",
+                "format": "date-time"
+              },
+              "batchId": {
+                "type": "string",
+                "description": "批次Id，首次查询传空，之后传上次返回结果中的NextBatchId，示例：\"MTYyMjg5OTMzNjAwMA==_LTkyMDQ1NTk3NTQ0ODg1MjE2NDk=\""
+              }
+            },
+            "description": "职位"
+          }
+        }
+      ],
+      "readonlyReviewed": true,
+      "path": "/RecruitV6/api/v1/Job/GetJobList"
+    },
+    {
+      "capability": "jobs.details",
+      "interface_id": "2b8d0a24-a7bc-40ab-99c4-dc57fdcca1ca",
+      "interface_name": "根据职位Id获取职位列表",
+      "http_method": "POST",
+      "interface_url": "openapi.italent.cn/RecruitV6/api/v1/Job/GetJobListByIds",
+      "limit_desc": "20次/秒/企业 800次/分钟/企业",
+      "scene": "客户在自有系统中审批通过后，将职位信息同步给招聘系统",
+      "warning": "每次查询数量不能超过100",
+      "tips": "1、返回数据中增加 面试官维护模式 jobOfficerBindType与 评价表维护模式 jinterviewEvaluationBindType；\r\n2、【统一设置】的评价表与面试官，将返回 面试评价表Guid(启用的) interviewEvaluationGuids 与面试官用户Id job_Officers；【按面试类型设置】维护的评价表与面试官，则返回 面试评价表绑定职位数据 interviewEvaluationBindData 与 面试官用户IdjobOfficers；注：若企业在系统中【按面试类型设置】，接口仍然获取 面试评价表Guid(启用的) interviewEvaluationGuids 或 面试官用户Id job_Officers，将做一层特殊兼容，把按面试类型维护的所有评价表和面试官填充至interviewEvaluationGuids 与 job_Officers；\r\n3、返回数据中增加1、校园大使悬赏规则字段；\r\n4、返回数据中职位按面试类型维护面试官与评价表。",
+      "modified_time": "2025/6/6 22:14:39",
+      "parameters": [
+        {
+          "name": "body",
+          "in": "body",
+          "description": "职位Id列表，示例：[\"9f081531-f6f4-4f37-91e6-d086491263eb\", \"e343167b-95e7-4594-a426-b3265d8dc4a9\"]",
+          "schema": {
+            "required": [
+              "jobIds",
+              "jobIds"
+            ],
+            "type": "object",
+            "properties": {
+              "jobIds": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "format": "guid"
+                },
+                "description": "<p>职位Id列表（<span style=\"font-family:monospace\">最多100个</span>），示例：[&quot;9f081531-f6f4-4f37-91e6-d086491263eb&quot;, &quot;e343167b-95e7-4594-a426-b3265d8dc4a9&quot;]</p>"
+              }
+            },
+            "description": "职位Id列表"
+          }
+        }
+      ],
+      "readonlyReviewed": true,
+      "path": "/RecruitV6/api/v1/Job/GetJobListByIds"
+    },
+    {
+      "capability": "jobs.codes",
+      "interface_id": "cba19398-626f-4ac7-9e3e-f08ff7d72b9e",
+      "interface_name": "根据职位编码获取职位列表",
+      "http_method": "POST",
+      "interface_url": "openapi.italent.cn/RecruitV6/api/v1/Job/GetJobListByCodes",
+      "limit_desc": "20次/秒/企业 1000次/分钟/企业",
+      "scene": "客户在自有系统中审批通过后，将职位信息同步给招聘系统",
+      "warning": "每次查询数量不能超过100",
+      "tips": "1、返回数据中增加 面试官维护模式 jobOfficerBindType与 评价表维护模式 jinterviewEvaluationBindType；\r\n2、【统一设置】的评价表与面试官，将返回 面试评价表Guid(启用的) interviewEvaluationGuids 与面试官用户Id job_Officers；【按面试类型设置】维护的评价表与面试官，则返回 面试评价表绑定职位数据 interviewEvaluationBindData 与 面试官用户IdjobOfficers；注：若企业在系统中【按面试类型设置】，接口仍然获取 面试评价表Guid(启用的) interviewEvaluationGuids 或 面试官用户Id job_Officers，将做一层特殊兼容，把按面试类型维护的所有评价表和面试官填充至interviewEvaluationGuids 与 job_Officers；\r\n3、返回数据中增加1、校园大使悬赏规则字段；\r\n4、返回数据中职位按面试类型维护面试官与评价表；",
+      "modified_time": "2025/6/6 22:14:39",
+      "parameters": [
+        {
+          "name": "body",
+          "in": "body",
+          "description": "职位编码列表，示例：[\"J1102\", \"J1203\"]",
+          "schema": {
+            "required": [
+              "jobCodes",
+              "jobCodes"
+            ],
+            "type": "object",
+            "properties": {
+              "jobCodes": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "<p>职位编码列表（最多100个），示例：[&quot;J1102&quot;, &quot;J1203&quot;]</p>"
+              }
+            },
+            "description": "职位编码列表"
+          }
+        }
+      ],
+      "readonlyReviewed": true,
+      "path": "/RecruitV6/api/v1/Job/GetJobListByCodes"
+    },
+    {
+      "capability": "applicants.profile",
+      "interface_id": "3c845231-1cca-437f-b04a-cfa910cf6513",
+      "interface_name": "批量获取应聘者个人信息",
+      "http_method": "POST",
+      "interface_url": "openapi.italent.cn/RecruitV6/api/v1/Applicant/GetPersonProfileList",
+      "limit_desc": "20次/秒/企业 500次/分钟/企业",
+      "scene": "第三方系统,希望根据应聘者Id能够批量获取个人信息",
+      "warning": "应聘者Id最多支持100个",
+      "tips": "fieldNames参数如果不传，则返回应聘者全部有值字段",
+      "modified_time": "2024/8/9 22:21:26",
+      "parameters": [
+        {
+          "name": "body",
+          "in": "body",
+          "description": "查询条件",
+          "schema": {
+            "required": [
+              "applicantIds"
+            ],
+            "type": "object",
+            "properties": {
+              "applicantIds": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "format": "guid"
+                },
+                "description": "应聘者Ids，示例：[\"048a82cb-8400-4a71-96b4-220c0f6382f7\", \"07d90507-2084-4858-b396-62e09817c49f\"]\r\n            最大100个"
+              },
+              "fieldNames": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "需要查询的个人信息字段名称列表，示例：[\"Name\", \"Email\"]\r\n            <a class='view-more-options' target='_blank' href = '/#/metaobject-options?metaName=Recruitment.PersonProfile'>查看可用字段</a>"
+              }
+            },
+            "description": "个人信息查询条件"
+          }
+        }
+      ],
+      "readonlyReviewed": true,
+      "path": "/RecruitV6/api/v1/Applicant/GetPersonProfileList"
+    },
+    {
+      "capability": "applicants.modules",
+      "interface_id": "5296e625-90e2-4393-b3eb-5b50748ae4f2",
+      "interface_name": "批量获取简历模块信息",
+      "http_method": "POST",
+      "interface_url": "openapi.italent.cn/RecruitV6/api/v1/Applicant/GetResumeModuleList",
+      "limit_desc": "20次/秒/企业 1000次/分钟/企业",
+      "scene": "客户EHR系统定时同步招聘系统中的应聘者简历信息",
+      "warning": "一次最多支持查100个",
+      "tips": "fieldNames参数如果不传，则返回该简历模块的全部有值字段",
+      "modified_time": "2024/8/9 22:21:27",
+      "parameters": [
+        {
+          "name": "body",
+          "in": "body",
+          "description": "查询条件",
+          "schema": {
+            "required": [
+              "applicantIds",
+              "moduleCode"
+            ],
+            "type": "object",
+            "properties": {
+              "applicantIds": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "format": "guid"
+                },
+                "description": "应聘者Ids，示例：[\"e3b66e0e-d84e-4461-a965-a8e9258a1d6e\",\"faa66e0e-d84e-4461-a965-a8e9258a1ee2\"]"
+              },
+              "moduleCode": {
+                "type": "string",
+                "description": "模块编码，示例：\"SchoolPractice\"\r\n            求职意向：ApplicantObjective  <a class='view-more-options' target='_blank' href = '/#/metaobject-options?metaName=Recruitment.ApplicantObjective'>查看可用字段</a>\r\n            教育经历：ApplicantEducation <a class='view-more-options' target='_blank' href = '/#/metaobject-options?metaName=Recruitment.ApplicantEducation'>查看可用字段</a>\r\n            工作经历：ApplicantWorkExperience <a class='view-more-options' target='_blank' href = '/#/metaobject-options?metaName=Recruitment.ApplicantWorkExperience'>查看可用字段</a>\r\n            项目经历：ApplicantProject <a class='view-more-options' target='_blank' href = '/#/metaobject-options?metaName=Recruitment.ApplicantProject'>查看可用字段</a>\r\n            实习经历：ApplicantInternship <a class='view-more-options' target='_blank' href = '/#/metaobject-options?metaName=Recruitment.ApplicantInternship'>查看可用字段</a>\r\n            培训经历：Train <a class='view-more-options' target='_blank' href = '/#/metaobject-options?metaName=Recruitment.Train'>查看可用字段</a>\r\n            在校职务：SchoolCadre <a class='view-more-options' target='_blank' href = '/#/metaobject-options?metaName=Recruitment.SchoolCadre'>查看可用字段</a>\r\n            在校实践：SchoolPractice <a class='view-more-options' target='_blank' href = '/#/metaobject-options?metaName=Recruitment.SchoolPractice'>查看可用字段</a>\r\n            附加信息：ApplicantAdditionalInfo <a class='view-more-options' target='_blank' href = '/#/metaobject-options?metaName=Recruitment.ApplicantAdditionalInfo'>查看可用字段</a>\r\n            论文/专著：Writings <a class='view-more-options' target='_blank' href = '/#/metaobject-options?metaName=Recruitment.Writings'>查看可用字段</a>\r\n            亲属声明：RelativesDeclaration <a class='view-more-options' target='_blank' href = '/#/metaobject-options?metaName=Recruitment.RelativesDeclaration'>查看可用字段</a>\r\n            工资卡信息：PayCardInfo <a class='view-more-options' target='_blank' href = '/#/metaobject-options?metaName=Recruitment.PayCardInfo'>查看可用字段</a>\r\n            技能：Skill <a class='view-more-options' target='_blank' href = '/#/metaobject-options?metaName=Recruitment.Skill'>查看可用字段</a>\r\n            获奖情况：Awards <a class='view-more-options' target='_blank' href = '/#/metaobject-options?metaName=Recruitment.Awards'>查看可用字段</a>\r\n            通讯地址：AddressInfo <a class='view-more-options' target='_blank' href = '/#/metaobject-options?metaName=Recruitment.AddressInfo'>查看可用字段</a>\r\n            证件信息：CredentialsInfo <a class='view-more-options' target='_blank' href = '/#/metaobject-options?metaName=Recruitment.CredentialsInfo'>查看可用字段</a>\r\n            语言能力：Lang <a class='view-more-options' target='_blank' href = '/#/metaobject-options?metaName=Recruitment.Lang'>查看可用字段</a>\r\n            家庭情况：Family <a class='view-more-options' target='_blank' href = '/#/metaobject-options?metaName=Recruitment.Family'>查看可用字段</a>\r\n            团队管理经验：TeamManager <a class='view-more-options' target='_blank' href = '/#/metaobject-options?metaName=Recruitment.TeamManager'>查看可用字段</a>\r\n            证书：Certificate <a class='view-more-options' target='_blank' href = '/#/metaobject-options?metaName=Recruitment.Certificate'>查看可用字段</a>\r\n            简历附件：ResumeFile <a class='view-more-options' target='_blank' href = '/#/metaobject-options?metaName=Recruitment.ResumeFile'>查看可用字段</a>\r\n            附件：Attachments <a class='view-more-options' target='_blank' href = '/#/metaobject-options?metaName=Recruitment.Attachments'>查看可用字段</a>\r\n            附加问题：Question <a class='view-more-options' target='_blank' href = '/#/metaobject-options?metaName=Recruitment.Question'>查看可用字段</a>\r\n            预置单行区块1：PresetSingleSection1 <a class='view-more-options' target='_blank' href = '/#/metaobject-options?metaName=Recruitment.PresetSingleSection1'>查看可用字段</a>\r\n            预置单行区块2：PresetSingleSection1 <a class='view-more-options' target='_blank' href = '/#/metaobject-options?metaName=Recruitment.PresetSingleSection2'>查看可用字段</a>\r\n            预置单行区块3：PresetSingleSection2 <a class='view-more-options' target='_blank' href = '/#/metaobject-options?metaName=Recruitment.PresetSingleSection3'>查看可用字段</a>\r\n            预置单行区块4：PresetSingleSection2 <a class='view-more-options' target='_blank' href = '/#/metaobject-options?metaName=Recruitment.PresetSingleSection4'>查看可用字段</a>\r\n            预置单行区块5：PresetSingleSection3 <a class='view-more-options' target='_blank' href = '/#/metaobject-options?metaName=Recruitment.PresetSingleSection5'>查看可用字段</a>\r\n            预置多行区块1：PresetMultiSection1 <a class='view-more-options' target='_blank' href = '/#/metaobject-options?metaName=Recruitment.PresetMultiSection1'>查看可用字段</a>\r\n            预置多行区块2：PresetMultiSection2 <a class='view-more-options' target='_blank' href = '/#/metaobject-options?metaName=Recruitment.PresetMultiSection2'>查看可用字段</a>\r\n            预置多行区块3：PresetMultiSection3 <a class='view-more-options' target='_blank' href = '/#/metaobject-options?metaName=Recruitment.PresetMultiSection3'>查看可用字段</a>\r\n            预置多行区块4：PresetMultiSection4 <a class='view-more-options' target='_blank' href = '/#/metaobject-options?metaName=Recruitment.PresetMultiSection4'>查看可用字段</a>\r\n            预置多行区块5：PresetMultiSection5 <a class='view-more-options' target='_blank' href = '/#/metaobject-options?metaName=Recruitment.PresetMultiSection5'>查看可用字段</a>"
+              },
+              "fieldNames": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "需要查询的字段名列表，示例：[\"PracticeStartDateTime\",\"PracticeEndDateTime\"]"
+              }
+            },
+            "description": "标准简历模块查询条件"
+          }
+        }
+      ],
+      "readonlyReviewed": true,
+      "path": "/RecruitV6/api/v1/Applicant/GetResumeModuleList"
+    },
+    {
+      "capability": "applicants.search",
+      "interface_id": "1053bc3a-9f5b-460e-93cf-4afe6a46bb97",
+      "interface_name": "根据搜索条件获取应聘者Id·",
+      "http_method": "POST",
+      "interface_url": "openapi.italent.cn/RecruitV6/api/v1/Applicant/GetApplicantIds",
+      "limit_desc": "20次/秒/企业 1000次/分钟/企业",
+      "scene": "第三方系统，希望根据手机号或身份证号，获取招聘系统的应聘者，回写第三方系统的相关信息，如测评结果，黑名单标识等；",
+      "warning": "<p>条件之间是&quot;and&quot;的关系，不返回已删除的应聘者</p>",
+      "tips": "<p>推荐第三方系统保存下来应聘者Id，方便调用其他查询接口</p>",
+      "modified_time": "2025/1/17 22:13:29",
+      "parameters": [
+        {
+          "name": "body",
+          "in": "body",
+          "description": "同步Id集合",
+          "schema": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string",
+                "description": "应聘者姓名，非必填，示例：\"张三\""
+              },
+              "email": {
+                "type": "string",
+                "description": "应聘者邮箱，非必填，当candidateId为空时，email、mobile、certificateNumber至少填一个；当candidateId非空时，email、mobile、certificateNumber可以都为空，示例：\"zhangsan@beisen.com\""
+              },
+              "mobile": {
+                "type": "string",
+                "description": "手机号，非必填，当candidateId为空时，email、mobile、certificateNumber至少填一个；当candidateId非空时，email、mobile、certificateNumber可以都为空，但当应聘者Cid为空时，email、mobile、certificateNumber至少填一个，示例：\"18500000000\""
+              },
+              "certificateNumber": {
+                "type": "string",
+                "description": "证件号码，非必填，当candidateId为空时，email、mobile、certificateNumber至少填一个；当candidateId非空时，email、mobile、certificateNumber可以都为空，但当应聘者Cid为空时，email、mobile、certificateNumber至少填一个，示例：\"370000000000000000\""
+              },
+              "candidateId": {
+                "type": "string",
+                "description": "应聘者Cid，非必填，当candidateId为空时，email、mobile、certificateNumber至少填一个；当candidateId非空时，email、mobile、certificateNumber可以都为空，但当应聘者Cid为空时，email、mobile、certificateNumber至少填一个，示例：\"C3213\""
+              },
+              "isBlack": {
+                "type": "boolean",
+                "description": "<p>搜索拉黑的应聘者,传false返回未拉黑的应聘者，传true返回已拉黑的应聘者</p>"
+              }
+            },
+            "description": "应聘者Id查询条件"
+          }
+        }
+      ],
+      "readonlyReviewed": true,
+      "path": "/RecruitV6/api/v1/Applicant/GetApplicantIds"
+    },
+    {
+      "capability": "applicants.changed",
+      "interface_id": "9460b320-d330-42d5-bae4-c0525961c380",
+      "interface_name": "获取一段时间内新增或更新的应聘者Id",
+      "http_method": "POST",
+      "interface_url": "openapi.italent.cn/RecruitV6/api/v1/Applicant/GetApplicantIdsByDate",
+      "limit_desc": "20次/秒/企业 1000次/分钟/企业",
+      "scene": "客户希望对接招聘系统中的人才库简历，做简历储备",
+      "warning": "",
+      "tips": "每批次返回1000条数据\r\n根据个人信息上的更新时间增量查询的",
+      "modified_time": "2022/12/23 20:10:24",
+      "parameters": [
+        {
+          "name": "body",
+          "in": "body",
+          "description": "查询条件",
+          "schema": {
+            "required": [
+              "startTime",
+              "endTime"
+            ],
+            "type": "object",
+            "properties": {
+              "startTime": {
+                "type": "string",
+                "description": "开始时间，示例：\"2021-08-31T21:00:00\"",
+                "format": "date-time"
+              },
+              "endTime": {
+                "type": "string",
+                "description": "结束时间，示例：\"2021-08-31T22:00:00\"",
+                "format": "date-time"
+              },
+              "timeType": {
+                "type": "integer",
+                "description": "指定查询的时间 示例：0:更新时间（默认） 1:应聘者简历更新时间  2：创建时间",
+                "format": "int32"
+              },
+              "batchId": {
+                "type": "string",
+                "description": "批次Id，首次查询传空，之后传上次返回结果中的NextBatchId，示例：\"MTYyMjg5OTMzNjAwMA==_LTkyMDQ1NTk3NTQ0ODg1MjE2NDk=\""
+              }
+            },
+            "description": "根据时间戳(更新时间)获取时间段内新增或更新的应聘者Id"
+          }
+        }
+      ],
+      "readonlyReviewed": true,
+      "path": "/RecruitV6/api/v1/Applicant/GetApplicantIdsByDate"
+    },
+    {
+      "capability": "applicants.original",
+      "interface_id": "fa5a5e45-0faf-48b9-babe-3b6d74007495",
+      "interface_name": "获取应聘者原始简历文件",
+      "http_method": "GET",
+      "interface_url": "openapi.italent.cn/RecruitV6/api/v1/Applicant/GetOriginResumeFileUrl",
+      "limit_desc": "20次/秒/企业 600次/分钟/企业",
+      "scene": "OA系统发起Offer审批时，需要将招聘过程中的结构化数据，以文件的形式发送给审批人",
+      "warning": "原始简历文件，同人才详情页看到的原始简历，取得最新投递使用的原始简历文件",
+      "tips": "",
+      "modified_time": "2023/5/10 0:43:20",
+      "parameters": [
+        {
+          "name": "applicantId",
+          "in": "query",
+          "description": "应聘者Id，Guid格式，示例：8b5ad780-6968-476d-b7e8-9226d6d8ff2e",
+          "required": true,
+          "type": "string",
+          "format": "guid",
+          "schema": {}
+        }
+      ],
+      "readonlyReviewed": true,
+      "path": "/RecruitV6/api/v1/Applicant/GetOriginResumeFileUrl"
+    },
+    {
+      "capability": "applicants.standard",
+      "interface_id": "87581329-96c3-4cc6-a387-f080ff7942c7",
+      "interface_name": "获取应聘者标准简历文件",
+      "http_method": "GET",
+      "interface_url": "openapi.italent.cn/RecruitV6/api/v1/Applicant/GetStandardResumeFileUrl",
+      "limit_desc": "20次/秒/企业 400次/分钟/企业",
+      "scene": "OA系统发起Offer审批时，需要将招聘过程中的结构化数据，以文件的形式发送给审批人",
+      "warning": "标准简历文件，同人才详情页标准简历页签点击\"下载简历\"得到的文件\r\n如果应聘者不存在，会返回提示，不会返回简历地址。",
+      "tips": "统一生成pdf文件",
+      "modified_time": "2022/8/13 4:54:10",
+      "parameters": [
+        {
+          "name": "applicantId",
+          "in": "query",
+          "description": "应聘者Id，Guid格式，示例：8b5ad780-6968-476d-b7e8-9226d6d8ff2e",
+          "required": true,
+          "type": "string",
+          "format": "guid",
+          "schema": {}
+        }
+      ],
+      "readonlyReviewed": true,
+      "path": "/RecruitV6/api/v1/Applicant/GetStandardResumeFileUrl"
+    },
+    {
+      "capability": "applications.applicant",
+      "interface_id": "bf16d919-8228-4d3a-b40b-08db62f72c14",
+      "interface_name": "获取应聘者申请对象信息",
+      "http_method": "POST",
+      "interface_url": "openapi.italent.cn/RecruitV6/api/v1/Apply/GetApplyListByApplicantId",
+      "limit_desc": "20次/秒/企业 1000次/分钟/企业",
+      "scene": "客户自己搭建的内推或者内招平台，推荐成功后在招聘系统生成应聘者",
+      "warning": "最多允许查100个",
+      "tips": "fieldNames参数中的字段名，和返回值FieldValues的相对应",
+      "modified_time": "2022/4/9 0:46:14",
+      "parameters": [
+        {
+          "name": "body",
+          "in": "body",
+          "description": "查询条件",
+          "schema": {
+            "required": [
+              "applicantIds"
+            ],
+            "type": "object",
+            "properties": {
+              "applicantIds": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "format": "guid"
+                },
+                "description": "应聘者Id，示例：[\"00373ba2-34e6-400d-ac68-d564c863b353\",\"00ea255f-e0c9-4dce-8c82-b0c58cc2598a\",\"01234f06-6a67-4ea2-9626-35ba146332ee\"]"
+              },
+              "jobId": {
+                "type": "string",
+                "description": "职位Id，示例：\"4f1e05b4-6f4a-4202-bd40-4c4ed3af8a71\"",
+                "format": "guid"
+              },
+              "fieldNames": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "需要查询的申请字段名称列表，示例，[\"EntryDate\",\"Name\"]\r\n            <a class='view-more-options' target='_blank' href = '/#/metaobject-options?metaName=Recruitment.Apply'>查看可用字段</a>"
+              }
+            },
+            "description": "根据应聘者Id查询申请"
+          }
+        }
+      ],
+      "readonlyReviewed": true,
+      "path": "/RecruitV6/api/v1/Apply/GetApplyListByApplicantId"
+    },
+    {
+      "capability": "applications.details",
+      "interface_id": "cc373154-4b45-4f39-ab7e-b756b8c74ab1",
+      "interface_name": "根据申请ID获取申请信息",
+      "http_method": "POST",
+      "interface_url": "openapi.italent.cn/RecruitV6/api/v1/Apply/GetApplyListByApplyId",
+      "limit_desc": "20次/秒/企业 1000次/分钟/企业",
+      "scene": "查询当前申请的阶段状态等信息",
+      "warning": "最多允许查100个",
+      "tips": "fieldNames参数中的字段名，和返回值FieldValues的相对应，非必填，不传则返回值FieldValues为空",
+      "modified_time": "2022/4/9 0:46:14",
+      "parameters": [
+        {
+          "name": "body",
+          "in": "body",
+          "description": "查询条件",
+          "schema": {
+            "required": [
+              "applyIds"
+            ],
+            "type": "object",
+            "properties": {
+              "applyIds": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "format": "guid"
+                },
+                "description": "申请Id，示例：[\"00373ba2-34e6-400d-ac68-d564c863b353\",\"00ea255f-e0c9-4dce-8c82-b0c58cc2598a\",\"01234f06-6a67-4ea2-9626-35ba146332ee\"]"
+              },
+              "fieldNames": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "需要查询的申请字段名称列表，示例：[\"ProcessPhaseChangeDate\",\"ProcessStatusChangeDate\"]\r\n            <a class='view-more-options' target='_blank' href = '/#/metaobject-options?metaName=Recruitment.Apply'>查看可用字段</a>"
+              }
+            },
+            "description": "根据申请id查询申请"
+          }
+        }
+      ],
+      "readonlyReviewed": true,
+      "path": "/RecruitV6/api/v1/Apply/GetApplyListByApplyId"
+    },
+    {
+      "capability": "applications.search",
+      "interface_id": "2b7c32ac-b720-472b-b07d-870f0e9fdabe",
+      "interface_name": "根据搜索条件查询应聘者申请信息",
+      "http_method": "POST",
+      "interface_url": "openapi.italent.cn/RecruitV6/api/v1/Apply/GetApplyListByDateAndStatus",
+      "limit_desc": "30次/秒/企业 500次/分钟/企业",
+      "scene": "进入Offer环节的应聘者，OA系统定时获取应聘者简历信息，走Offer审批流程",
+      "warning": "",
+      "tips": "每批次返回1000条数据；\r\n根据申请上的状态转移时间增量查询的",
+      "modified_time": "2022/4/9 0:46:14",
+      "parameters": [
+        {
+          "name": "body",
+          "in": "body",
+          "description": "",
+          "schema": {
+            "required": [
+              "startTime",
+              "endTime",
+              "phaseId",
+              "statusId"
+            ],
+            "type": "object",
+            "properties": {
+              "startTime": {
+                "type": "string",
+                "description": "开始时间，示例：\"2021-08-31T21:00:00\"",
+                "format": "date-time"
+              },
+              "endTime": {
+                "type": "string",
+                "description": "结束时间，示例：\"2021-08-31T23:00:00\"",
+                "format": "date-time"
+              },
+              "phaseId": {
+                "type": "string",
+                "description": "阶段Id，示例：\"4f1e05b4-6f4a-4202-bd40-4c4ed3af8a71\"",
+                "format": "guid"
+              },
+              "statusId": {
+                "type": "string",
+                "description": "状态Id，示例：\"4f1e05b4-6f4a-4202-bd40-4c4ed3af8a71\"",
+                "format": "guid"
+              },
+              "batchId": {
+                "type": "string",
+                "description": "批次Id，首次查询传空，之后传上次返回结果中的NextBatchId，示例：\"MTYyMjg5OTMzNjAwMA==_LTkyMDQ1NTk3NTQ0ODg1MjE2NDk=\""
+              }
+            },
+            "description": "根据转移时间戳增量获取指定阶段状态下的应聘者申请信息"
+          }
+        }
+      ],
+      "readonlyReviewed": true,
+      "path": "/RecruitV6/api/v1/Apply/GetApplyListByDateAndStatus"
+    },
+    {
+      "capability": "screening.search",
+      "interface_id": "d73e436b-6136-4b34-a7a2-d6dadde0d27f",
+      "interface_name": "根据搜索条件获取筛选任务Ids",
+      "http_method": "POST",
+      "interface_url": "openapi.italent.cn/RecruitV6/api/v1/FilterResume/GetFilterResumeTaskIds",
+      "limit_desc": "20次/秒/企业 1000次/分钟/企业",
+      "scene": "当通过接口对某个简历进行转移等操作时，对于在转移前职位发的筛选任务可以通过接口一起取消",
+      "warning": "条件之间是\"and\"的关系，不返回已删除的筛选任务Id",
+      "tips": "applyId必填\r\n如果只填写applyId，就会将该申请下存在的所有筛选对应的筛选任务返回",
+      "modified_time": "2022/4/9 0:46:14",
+      "parameters": [
+        {
+          "name": "body",
+          "in": "body",
+          "description": "查询条件",
+          "schema": {
+            "required": [
+              "applyId"
+            ],
+            "type": "object",
+            "properties": {
+              "applyId": {
+                "type": "string",
+                "description": "申请Id，必填，示例：6f4c6f6f-1757-44a5-ac03-d10a55974549",
+                "format": "guid"
+              },
+              "filterBy": {
+                "type": "integer",
+                "description": "筛选人Id，非必填，使用北森用户Id，示例：101482196",
+                "format": "int32",
+                "nullable": true
+              },
+              "isFinished": {
+                "type": "boolean",
+                "description": "是否任务已完成，非必填，示例：true",
+                "nullable": true
+              },
+              "isExpired": {
+                "type": "boolean",
+                "description": "是否任务已到期，非必填，示例：true",
+                "nullable": true
+              },
+              "todoTaskId": {
+                "type": "Guid",
+                "description": "待办Id，非必填，示例：6f4c6f6f-1757-44a5-ac03-d10a55974549",
+                "nullable": true
+              }
+            },
+            "description": "简历筛选任务Id查询条件"
+          }
+        }
+      ],
+      "readonlyReviewed": true,
+      "path": "/RecruitV6/api/v1/FilterResume/GetFilterResumeTaskIds"
+    },
+    {
+      "capability": "screening.details",
+      "interface_id": "e9656e53-bc7a-4ca0-8b2e-843a98a809c7",
+      "interface_name": "根据筛选任务Id查询筛选任务详情",
+      "http_method": "GET",
+      "interface_url": "openapi.italent.cn/RecruitV6/api/v1/FilterResume/GetFilterResumeTaskById",
+      "limit_desc": "20次/秒/企业 1000次/分钟/企业",
+      "scene": "根据筛选任务Id查询筛选任务详情",
+      "warning": "",
+      "tips": "filterResumeTaskId必填\r\nvalidateDay如果值为4(自定义日期),选择的日期对应expireDate的值",
+      "modified_time": "2022/4/9 0:46:14",
+      "parameters": [
+        {
+          "name": "filterResumeTaskId",
+          "in": "query",
+          "description": "筛选任务Id，必填，示例：f241577b-32e1-457c-916d-3c348c6a9c36",
+          "required": true,
+          "type": "string",
+          "format": "guid",
+          "schema": {}
+        }
+      ],
+      "readonlyReviewed": true,
+      "path": "/RecruitV6/api/v1/FilterResume/GetFilterResumeTaskById"
+    },
+    {
+      "capability": "interviews.date",
+      "interface_id": "50b770ac-2a5e-472a-8d15-ac833c8845db",
+      "interface_name": "根据面试时间获取面试",
+      "http_method": "POST",
+      "interface_url": "openapi.italent.cn/RecruitV6/api/v1/Interview/GetInterviewsByDate",
+      "limit_desc": "20次/秒/企业 1000次/分钟/企业",
+      "scene": "需要查询一段时间内所有面试ID，示例：对接访客系统提前生成访客码",
+      "warning": "每批次最多返回1000条数据。请根据返回值中的 IsLastBatch是否等于true，判断后面是否还有数据。",
+      "tips": "查询时间范围不能超过30天。\r\n返回的是面试开始时间位于指定查询范围内的数据（包含边界）。\r\n可以用GetInterviewsByIds继续获取详细面试信息",
+      "modified_time": "2023/2/4 7:13:51",
+      "parameters": [
+        {
+          "name": "body",
+          "in": "body",
+          "description": "查询请求参数",
+          "schema": {
+            "required": [
+              "start",
+              "end"
+            ],
+            "type": "object",
+            "properties": {
+              "start": {
+                "type": "string",
+                "description": "【必填】查询的开始时间，示例：2021-08-08T01:00:00",
+                "format": "date-time"
+              },
+              "end": {
+                "type": "string",
+                "description": "【必填】查询的结束时间，示例：2021-08-18T01:00:00",
+                "format": "date-time"
+              },
+              "batchId": {
+                "type": "string",
+                "description": "批次Id，首次查询传空，之后传上次返回结果中的NextBatchId，示例：MTYyODI3MTU4OTAwMA==_LTIwOTgyNjU1NTM1MDI3OTIxMDE="
+              },
+              "type": {
+                "type": "integer",
+                "description": "<p>指定查询的时间 示例：0:面试时间（默认） 1:面试创建时间 &nbsp;2：面试更新时间&nbsp; 3：面试评价时间&nbsp; 4：面试评价更新时间</p>",
+                "format": "int32"
+              }
+            },
+            "description": "根据时间获取面试查询"
+          }
+        }
+      ],
+      "readonlyReviewed": true,
+      "path": "/RecruitV6/api/v1/Interview/GetInterviewsByDate"
+    },
+    {
+      "capability": "interviews.applicant",
+      "interface_id": "81971ed4-e402-4043-9c03-0c75bfb217a8",
+      "interface_name": "根据应聘者GUID获取面试信息",
+      "http_method": "GET",
+      "interface_url": "openapi.italent.cn/RecruitV6/api/v1/Interview/GetInterviewsByApplicantId",
+      "limit_desc": "20次/秒/企业 1000次/分钟/企业",
+      "scene": "需要获取应聘者的所有面试信息时，示例：对接offer审批、入职审批",
+      "warning": "不返回被拉黑/删除的应聘者、没有安排面试的申请",
+      "tips": "",
+      "modified_time": "2023/8/5 1:56:58",
+      "parameters": [
+        {
+          "name": "applicantId",
+          "in": "query",
+          "description": "【必填】应聘者ID，Guid格式，示例：1eaa1d0c-10af-4b9f-ae9b-7086ff329089",
+          "required": true,
+          "type": "string",
+          "format": "guid",
+          "schema": {}
+        }
+      ],
+      "readonlyReviewed": true,
+      "path": "/RecruitV6/api/v1/Interview/GetInterviewsByApplicantId"
+    },
+    {
+      "capability": "interviews.apply",
+      "interface_id": "82914b2a-1867-4a69-8263-01e4a74d0a5d",
+      "interface_name": "根据申请ID获取面试信息",
+      "http_method": "GET",
+      "interface_url": "openapi.italent.cn/RecruitV6/api/v1/Interview/GetInterviewsByApplyId",
+      "limit_desc": "20次/秒/企业 1000次/分钟/企业",
+      "scene": "需要获取申请下的所有面试信息时，示例：对接offer审批、入职审批",
+      "warning": "不返回被拉黑/删除的应聘者",
+      "tips": "",
+      "modified_time": "2023/8/5 1:56:58",
+      "parameters": [
+        {
+          "name": "applyId",
+          "in": "query",
+          "description": "【必填】申请ID，Guid格式，示例：1eaa1d0c-10af-4b9f-ae9b-7086ff329089",
+          "required": true,
+          "type": "string",
+          "format": "guid",
+          "schema": {}
+        },
+        {
+          "name": "includeSharedContent",
+          "in": "query",
+          "description": "【非必填】是否包含共享内容，默认不包含。true：包含共享内容，false：不包含共享内容。示例：true",
+          "required": false,
+          "type": "boolean",
+          "schema": {}
+        }
+      ],
+      "readonlyReviewed": true,
+      "path": "/RecruitV6/api/v1/Interview/GetInterviewsByApplyId"
+    },
+    {
+      "capability": "interviews.details",
+      "interface_id": "2086ed9b-457b-4a64-916a-2688af4af869",
+      "interface_name": "根据面试ID获取面试信息",
+      "http_method": "POST",
+      "interface_url": "openapi.italent.cn/RecruitV6/api/v1/Interview/GetInterviewsByIds",
+      "limit_desc": "20次/秒/企业 1000次/分钟/企业",
+      "scene": "需要获取面试信息时，示例：根据日期查询到面试ID后，查询面试详情",
+      "warning": "",
+      "tips": "面试ID数量不能超过100",
+      "modified_time": "2023/8/5 1:56:58",
+      "parameters": [
+        {
+          "name": "body",
+          "in": "body",
+          "description": "面试ID集合，不能超过100，示例：[\"ee2d5992-8336-419e-9828-11a6d482751a\",\"fe2d5992-8336-419e-9828-11a6d482751b\"]",
+          "schema": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "format": "guid"
+            },
+            "description": "面试ID集合，不能超过100，示例：[\"ee2d5992-8336-419e-9828-11a6d482751a\",\"fe2d5992-8336-419e-9828-11a6d482751b\"]"
+          }
+        }
+      ],
+      "readonlyReviewed": true,
+      "path": "/RecruitV6/api/v1/Interview/GetInterviewsByIds"
+    },
+    {
+      "capability": "interviews.evaluations",
+      "interface_id": "d6527e69-b35f-47e0-8c7a-17c5689a48ed",
+      "interface_name": "根据面试ID获取评价详情",
+      "http_method": "GET",
+      "interface_url": "openapi.italent.cn/RecruitV6/api/v1/Interview/GetEvaluationsByInterviewId",
+      "limit_desc": "20次/秒/企业 1000次/分钟/企业",
+      "scene": "查询评价表信息、或面试官评价信息时使用，示例：在企业自建系统内展示面试评价表、或同步应聘者的面试评价信息",
+      "warning": "（1）请使用评价得分（score）前，先判断是否有得分（hasScore），没有得分的情况有：1、该评价为快速淘汰；2、评价表没有开启总分；3、评价表开启了总分，但无法计算出得分，比如：没有计分题目（此时得分为负数）；\r\n（2）迁移租户请注意，2022年4月1日之前迁移过的租户，目前正在逐步补迁历史面试评价数据，如果无法查询到迁移前的面试评价，请联系实施顾问反馈需求，尽量优先安排补迁；",
+      "tips": "会返回面试下所有面试官的评价，即使还未做出评价。",
+      "modified_time": "2025/8/8 22:47:22",
+      "parameters": [
+        {
+          "name": "interviewId",
+          "in": "query",
+          "description": "【必填】面试ID，Guid格式，示例：1eaa1d0c-10af-4b9f-ae9b-7086ff329089",
+          "required": true,
+          "type": "string",
+          "format": "guid",
+          "schema": {}
+        }
+      ],
+      "readonlyReviewed": true,
+      "path": "/RecruitV6/api/v1/Interview/GetEvaluationsByInterviewId"
+    },
+    {
+      "capability": "interviewers.search",
+      "interface_id": "61642784-d661-43b6-ba37-bd7ed22961af",
+      "interface_name": "查询面试官信息",
+      "http_method": "POST",
+      "interface_url": "openapi.italent.cn/RecruitV6/api/v1/Interviewer/GetInterviewers",
+      "limit_desc": "50次/秒/企业 1500次/分钟/企业",
+      "scene": "<p><span style=\"font-family: -apple-system, &quot;system-ui&quot;, &quot;Segoe UI&quot;, &quot;PingFang SC&quot;, &quot;Hiragino Sans GB&quot;, STHeitiSC, Helvetica, &quot;Helvetica Neue&quot;, &quot;Microsoft YaHei&quot;, Tahoma; white-space: pre-line; background-color: rgba(41, 184, 255, 0.05);\">开通面试运营系统的租户，</span>根据面试官姓名，邮箱，手机号查询面试官详情</p>",
+      "warning": "<p>开通面试运营系统租户可查询</p>",
+      "tips": "",
+      "modified_time": "2025/2/21 20:01:31",
+      "parameters": [
+        {
+          "name": "body",
+          "in": "body",
+          "description": "面试官查询实体",
+          "schema": {
+            "required": [
+              "name"
+            ],
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string",
+                "description": "姓名，示例：\"张三\""
+              },
+              "email": {
+                "type": "string",
+                "description": "<p>邮箱，示例：&quot;z****n@beisen.com&quot;</p>"
+              },
+              "phone": {
+                "type": "string",
+                "description": "<p>手机号，示例：&quot;130*****000&quot;</p>"
+              }
+            }
+          }
+        }
+      ],
+      "readonlyReviewed": true,
+      "path": "/RecruitV6/api/v1/Interviewer/GetInterviewers"
+    },
+    {
+      "capability": "calendar.search",
+      "interface_id": "467f0027-f6c0-4b85-b94d-8dae63948095",
+      "interface_name": "查询日历事件",
+      "http_method": "POST",
+      "interface_url": "openapi.italent.cn/RecruitV6/api/v1/Calendar/GetByOwnerAndTime",
+      "limit_desc": "20次/秒/企业 1000次/分钟/企业",
+      "scene": "获取某一日程系统下指定时间范围，多个人的日程",
+      "warning": "时间跨度小于30天，且查询开始时间不能晚于结束时间\r\n一次查询最多50人",
+      "tips": "查询未删除的日程，结果按照创建时间倒序排列。",
+      "modified_time": "2022/4/9 0:46:14",
+      "parameters": [
+        {
+          "name": "body",
+          "in": "body",
+          "description": "",
+          "schema": {
+            "required": [
+              "eventType",
+              "ownerIds",
+              "start",
+              "end"
+            ],
+            "type": "object",
+            "properties": {
+              "eventType": {
+                "type": "integer",
+                "description": "日历系统类型。1：Office365；2：钉钉；3：企业微信；4：飞书；100及以后的编号：企业自建日程系统",
+                "format": "int32"
+              },
+              "ownerIds": {
+                "type": "array",
+                "items": {
+                  "type": "integer",
+                  "format": "int32"
+                },
+                "description": "要查询的事件所属人UserId(正整数)数组，示例：[116347665,116347666]。"
+              },
+              "start": {
+                "type": "string",
+                "description": "查询开始时间，示例：2021-06-10T01:00:00",
+                "format": "date-time"
+              },
+              "end": {
+                "type": "string",
+                "description": "查询结束时间，示例：2021-06-12T01:00:00",
+                "format": "date-time"
+              }
+            },
+            "description": "查询参数"
+          }
+        }
+      ],
+      "readonlyReviewed": true,
+      "path": "/RecruitV6/api/v1/Calendar/GetByOwnerAndTime"
+    },
+    {
+      "capability": "hunters.companies",
+      "interface_id": "edc67d08-123c-4cf9-a6d6-a7dcd27a820d",
+      "interface_name": "获取有权限的猎头/RPO公司列表",
+      "http_method": "POST",
+      "interface_url": "openapi.italent.cn/RecruitV6/api/v1/JobAd/GetAuthorizedHunterCompanyList",
+      "limit_desc": "50次/秒/企业 1500次/分钟/企业",
+      "scene": "创建/更新猎头/RPO广告时需要作为参数传递",
+      "warning": "",
+      "tips": "每批次返回1000条数据；",
+      "modified_time": "2024/8/9 22:21:26",
+      "parameters": [
+        {
+          "name": "body",
+          "in": "body",
+          "description": "查询条件",
+          "schema": {
+            "required": [
+              "userId"
+            ],
+            "type": "object",
+            "properties": {
+              "userId": {
+                "type": "integer",
+                "description": "查询用户ID，将根据该用户Id对应的数据权限获取对应的猎头/RPO公司，传入10000表示最大权限，示例：108371187\r\n            可以通过【获取员工信息】接口根据员工外部标识（员工id）、邮箱、工号、手机号获得北森用户Id（userId）",
+                "format": "int32"
+              },
+              "status": {
+                "type": "integer",
+                "description": "猎头公司状态，示例：null（全部） 或 1（启用）。空表示全部。<a class='view-more-options' target='_blank' href = '/#/datasource-options?fieldName=Status&metaName=HunterApp.HunterCompany'>查看可用选项</a>",
+                "format": "int32",
+                "nullable": true
+              },
+              "batchId": {
+                "type": "string",
+                "description": "批次Id，首次查询传空，之后传上次返回结果中的NextBatchId，示例：\"MTYyMjg5OTMzNjAwMA==_LTkyMDQ1NTk3NTQ0ODg1MjE2NDk=\""
+              }
+            },
+            "description": "猎头公司查询条件"
+          }
+        }
+      ],
+      "readonlyReviewed": true,
+      "path": "/RecruitV6/api/v1/JobAd/GetAuthorizedHunterCompanyList"
+    },
+    {
+      "capability": "hunters.accounts",
+      "interface_id": "1c745e07-ad54-4f80-ae3d-7760a192000a",
+      "interface_name": "获取猎头/RPO顾问账号列表",
+      "http_method": "POST",
+      "interface_url": "openapi.italent.cn/RecruitV6/api/v1/JobAd/GetAuthorizedHunterAccountList",
+      "limit_desc": "50次/秒/企业 1500次/分钟/企业",
+      "scene": "创建/更新猎头/RPO广告时需要作为参数传递",
+      "warning": "",
+      "tips": "每批次返回1000条数据；",
+      "modified_time": "2024/8/9 22:21:26",
+      "parameters": [
+        {
+          "name": "body",
+          "in": "body",
+          "description": "查询条件",
+          "schema": {
+            "required": [
+              "userId",
+              "channelIds"
+            ],
+            "type": "object",
+            "properties": {
+              "userId": {
+                "type": "integer",
+                "description": "查询用户ID，将根据该用户Id对应的数据权限获取对应的猎头/RPO公司，传入10000表示最大权限，示例：108371187\r\n            可以通过【获取员工信息】接口根据员工外部标识（员工id）、邮箱、工号、手机号获得北森用户Id（userId）",
+                "format": "int32"
+              },
+              "channelIds": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "猎头/RPO公司ID，一次最多300，示例：[\"ffefb6c4-b89e-45fe-9179-eac376c5c0ce\",\"467d49d6-1ee7-4d08-92cc-a3b4fe8adda2\"]"
+              },
+              "batchId": {
+                "type": "string",
+                "description": "批次Id，首次查询传空，之后传上次返回结果中的NextBatchId，示例：\"MTYyMjg5OTMzNjAwMA==_LTkyMDQ1NTk3NTQ0ODg1MjE2NDk=\""
+              }
+            },
+            "description": "猎头/RPO顾问账号查询条件"
+          }
+        }
+      ],
+      "readonlyReviewed": true,
+      "path": "/RecruitV6/api/v1/JobAd/GetAuthorizedHunterAccountList"
+    },
+    {
+      "capability": "settings.processes",
+      "interface_id": "2bf88865-7c62-4c76-be76-03890a34278b",
+      "interface_name": "获取流程列表",
+      "http_method": "GET",
+      "interface_url": "openapi.italent.cn/RecruitV6/api/v1/Setting/GetProcessList",
+      "limit_desc": "20次/秒/企业 1000次/分钟/企业",
+      "scene": "获取流程列表",
+      "warning": "",
+      "tips": "获取包含启用和停用的数据",
+      "modified_time": "2022/4/9 0:46:14",
+      "parameters": [],
+      "readonlyReviewed": true,
+      "path": "/RecruitV6/api/v1/Setting/GetProcessList"
+    },
+    {
+      "capability": "settings.process",
+      "interface_id": "b37da6a4-d266-4bbf-a2ec-08af32fc19ef",
+      "interface_name": "根据流程id获取流程及其包含阶段状态内容",
+      "http_method": "GET",
+      "interface_url": "openapi.italent.cn/RecruitV6/api/v1/Setting/GetProcessConfigById",
+      "limit_desc": "20次/秒/企业 1000次/分钟/企业",
+      "scene": "根据流程id获取流程及其包含阶段状态内容",
+      "warning": "",
+      "tips": "",
+      "modified_time": "2023/3/2 22:03:10",
+      "parameters": [
+        {
+          "name": "processId",
+          "in": "query",
+          "description": "流程Id，示例：\"4f1e05b4-6f4a-4202-bd40-4c4ed3af8a71\"",
+          "required": true,
+          "type": "string",
+          "format": "guid",
+          "schema": {}
+        }
+      ],
+      "readonlyReviewed": true,
+      "path": "/RecruitV6/api/v1/Setting/GetProcessConfigById"
+    },
+    {
+      "capability": "settings.sources",
+      "interface_id": "91ecfb09-dff9-4269-bf52-6fe0cf842d98",
+      "interface_name": "获取数据源信息",
+      "http_method": "GET",
+      "interface_url": "openapi.italent.cn/RecruitV6/api/v1/Setting/GetDataSource",
+      "limit_desc": "50次/秒/企业 1500次/分钟/企业",
+      "scene": "根据类型分批次返回数据源信息",
+      "warning": "",
+      "tips": "支持的type：1,获取面试官拒绝原因（当前仅支持传1）\r\n每批次返回300条数据",
+      "modified_time": "2025/5/9 22:08:34",
+      "parameters": [
+        {
+          "name": "type",
+          "in": "query",
+          "description": "数据源类型：1，面试官拒绝原因，示例：1（当前仅支持传1）",
+          "required": true,
+          "type": "integer",
+          "format": "int32",
+          "schema": {}
+        },
+        {
+          "name": "batchId",
+          "in": "query",
+          "description": "批次Id，首次查询传空，之后传上次返回结果中的NextBatchId，示例：\"MTYyMjg5OTMzNjAwMA==_LTkyMDQ1NTk3NTQ0ODg1MjE2NDk=\"",
+          "required": false,
+          "type": "string",
+          "schema": {}
+        }
+      ],
+      "readonlyReviewed": true,
+      "path": "/RecruitV6/api/v1/Setting/GetDataSource"
+    },
+    {
+      "capability": "channels.search",
+      "interface_id": "8bb7126a-9248-4385-b868-684b2deb3b40",
+      "interface_name": "根据条件获取渠道列表",
+      "http_method": "POST",
+      "interface_url": "openapi.italent.cn/RecruitV6/api/v1/Channel/GetChannelList",
+      "limit_desc": "20次/秒/企业 1000次/分钟/企业",
+      "scene": "在创建应聘者和应聘者投递简历等场景上，需要传递渠道相关内容",
+      "warning": "",
+      "tips": "每批次返回1000条数据；条件之间是\"and\"的关系，均为非必填",
+      "modified_time": "2022/4/9 0:46:14",
+      "parameters": [
+        {
+          "name": "body",
+          "in": "body",
+          "description": "渠道查询条件",
+          "schema": {
+            "type": "object",
+            "properties": {
+              "channelName": {
+                "type": "string",
+                "description": "渠道名称，示例：\"智联招聘\""
+              },
+              "channelType": {
+                "type": "integer",
+                "description": "渠道类型，示例：2\r\n            <a class='view-more-options' target='_blank' href = '/#/datasource-options?fieldName=ChannelType&metaName=Recruitment.ChannelSource'>查看可用选项</a>",
+                "format": "int32",
+                "nullable": true
+              },
+              "channelSourceState": {
+                "type": "integer",
+                "description": "渠道状态，示例：1\r\n            <a class='view-more-options' target='_blank' href = '/#/datasource-options?fieldName=ChannelSourceState&metaName=Recruitment.ChannelSource'>查看可用选项</a>",
+                "format": "int32",
+                "nullable": true
+              },
+              "isSystem": {
+                "type": "integer",
+                "description": "渠道属性，示例：0\r\n            <a class='view-more-options' target='_blank' href = '/#/datasource-options?fieldName=IsSystem&metaName=Recruitment.ChannelSource'>查看可用选项</a>",
+                "format": "int32",
+                "nullable": true
+              },
+              "channelId": {
+                "type": "integer",
+                "description": "渠道Int Id，数据库中的主键Id，示例：170",
+                "format": "int32",
+                "nullable": true
+              },
+              "batchId": {
+                "type": "string",
+                "description": "批次Id，首次查询传空，之后传上次返回结果中的NextBatchId，示例：\"MTYyMjg5OTMzNjAwMA==_LTkyMDQ1NTk3NTQ0ODg1MjE2NDk=\""
+              }
+            },
+            "description": "渠道查询条件"
+          }
+        }
+      ],
+      "readonlyReviewed": true,
+      "path": "/RecruitV6/api/v1/Channel/GetChannelList"
+    },
+    {
+      "capability": "blacklist.query",
+      "interface_id": "1feed290-94d1-4917-89aa-96c8a4abf6f2",
+      "interface_name": "查询黑名单相关信息",
+      "http_method": "POST",
+      "interface_url": "openapi.italent.cn/RecruitV6/api/v1/RecruitmentBlackList/GetBlackListData",
+      "limit_desc": "20次/秒/企业 1000次/分钟/企业",
+      "scene": "EHR系统中的黑名单与招聘系统同步；增量或者全量查询黑名单库",
+      "warning": "",
+      "tips": "",
+      "modified_time": "2025/6/6 22:14:39",
+      "parameters": [
+        {
+          "name": "body",
+          "in": "body",
+          "description": "查询黑名单相关信息入参",
+          "schema": {
+            "required": [
+              "startTime",
+              "endTime"
+            ],
+            "type": "object",
+            "properties": {
+              "startTime": {
+                "type": "string",
+                "description": "进入黑名单时间起，示例：2021-12-08 12:23"
+              },
+              "endTime": {
+                "type": "string",
+                "description": "进入黑名单时间止，示例：2021-12-08 12:23"
+              },
+              "batchId": {
+                "type": "string",
+                "description": "批次Id，首次查询传空，之后传上次返回结果中IsLastBatch为False时的NextBatchId，示例：\"MTYyMjg5OTMzNjAwMA==_LTkyMDQ1NTk3NTQ0ODg1MjE2NDk=\""
+              }
+            },
+            "description": "黑名单查询信息入参"
+          }
+        }
+      ],
+      "readonlyReviewed": true,
+      "path": "/RecruitV6/api/v1/RecruitmentBlackList/GetBlackListData"
+    }
+  ]
+}

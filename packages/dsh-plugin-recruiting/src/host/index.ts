@@ -1,5 +1,5 @@
 import path from 'node:path'
-import type { PreExecuteGuardDecision } from '../shared/types.js'
+import type { BeisenOpenApiMode, PreExecuteGuardDecision } from '../shared/types.js'
 import { evaluatePreExecuteGuard } from './guard-policy.js'
 import {
   createNodeHttpHandler,
@@ -42,6 +42,10 @@ import {
   CommissionRuntimeManager,
   type CommissionRuntimeManagerOptions
 } from './services/commission-runtime.js'
+import {
+  ColdStartTurnWatchdog,
+  type ColdStartTurnWatchdogOptions
+} from './services/cold-start-turn-guard.js'
 import { ConfigStore } from './services/config-store.js'
 import { runRecruitingDiagnostics } from './services/diagnostics.js'
 import {
@@ -66,6 +70,7 @@ import {
   type CommandExecutor
 } from './services/node-cli-runner.js'
 import { RecruitingMobileBridge } from './services/recruiting-mobile-bridge.js'
+import type { RoleToolApplicationDiagnostic } from './services/role-tool-profile.js'
 import {
   RoundHygieneSupervisor,
   type RoundHygieneSupervisorOptions
@@ -107,6 +112,7 @@ export * from './services/cli-runtime-manager.js'
 export * from './services/commission-isolation.js'
 export * from './services/commission-runtime.js'
 export * from './services/beisen-service.js'
+export * from './services/json-tool-arg.js'
 export * from './services/beisen-mavens-phone-service.js'
 export * from './services/beisen-phone-preflight-service.js'
 export * from './services/beisen-phone-poller.js'
@@ -155,6 +161,8 @@ export * from './services/local-ledger-aggregator.js'
 export * from './services/calibration-manage-service.js'
 export * from './services/zhiyu-query-service.js'
 export * from './services/boss-coexistence-receipt.js'
+export * from './services/cold-start-turn-guard.js'
+export * from './services/process-contention-guard.js'
 export * from './services/role-tool-profile.js'
 
 export interface CreateRecruitingHostPluginOptions {
@@ -224,6 +232,10 @@ export interface CreateRecruitingHostPluginOptions {
   beisenPhonePreflightOptions?: Partial<Omit<BeisenPhonePreflightServiceOptions, 'beisenService' | 'phoneService'>>
   /** Optional overrides for BeisenPhoneAutoPoller (e.g. short poll interval / mock deliverToBeisen in tests). */
   beisenPhonePollerOptions?: Partial<Omit<BeisenPhoneAutoPollerOptions, 'phoneService'>>
+  /** Optional overrides for ColdStartTurnWatchdog (Item #558 P0-1). */
+  coldStartTurnWatchdogOptions?: ColdStartTurnWatchdogOptions
+  /** Optional explicit override for Beisen OpenAPI transport mode ('proxy' | 'direct'). */
+  beisenOpenApiMode?: BeisenOpenApiMode
 }
 
 export interface RecruitingHostPlugin {
@@ -250,6 +262,7 @@ export interface RecruitingHostPlugin {
   readonly roundProgressTracker: RoundProgressTracker
   readonly inboxReconcileStore: InboxReconcileStore
   readonly roundHygieneSupervisor: RoundHygieneSupervisor
+  readonly coldStartTurnWatchdog: ColdStartTurnWatchdog
   readonly mobileBridge: RecruitingMobileBridge
   readonly coordinator: ChannelSessionCoordinator
   readonly zhiyuClient: ZhiyuClient
@@ -267,6 +280,7 @@ export interface RecruitingHostPlugin {
     args?: Record<string, unknown> | null
   ) => Promise<PreExecuteGuardDecision>
   runDiagnostics: () => ReturnType<typeof runRecruitingDiagnostics>
+  setRoleToolDiagnosticsProvider?: (provider: () => readonly RoleToolApplicationDiagnostic[]) => void
   dispose: () => void
 }
 
@@ -373,8 +387,17 @@ export function createRecruitingHostPlugin(
     ...(options.commissionOptions ?? {})
   })
 
+  const zhiyuClient = new ZhiyuClient({
+    origin: options.zhiyuOrigin ?? defaults.zhiyuOrigin,
+    secretStore,
+    configStore,
+    fetchImpl: options.fetchImpl
+  })
+
   const beisenService = new BeisenWorkflowService({
     configStore,
+    zhiyuClient,
+    ...(options.beisenOpenApiMode ? { beisenOpenApiMode: options.beisenOpenApiMode } : {}),
     fetchImpl: options.fetchImpl
   })
 
@@ -533,13 +556,6 @@ export function createRecruitingHostPlugin(
     }
   )
 
-  const zhiyuClient = new ZhiyuClient({
-    origin: options.zhiyuOrigin ?? defaults.zhiyuOrigin,
-    secretStore,
-    configStore,
-    fetchImpl: options.fetchImpl
-  })
-
   const talentPoolStore = new TalentPoolStore({ configStore })
   const captureBatchStore = new CaptureBatchStore({ configStore, talentPoolStore })
   const jobPromptStore = new JobPromptStore({ configStore })
@@ -595,6 +611,17 @@ export function createRecruitingHostPlugin(
     coordinator,
     workbenchDir: configStore.getWorkbenchDir(),
     fetchImpl: options.fetchImpl,
+    validScheduleBinding: ({ id, handle }, platform, accountId) => {
+      const bindings = Object.values(accountBotService.readBindingsSync().bindings)
+        .filter(row => row.state === 'active' && (row.botId === id || row.handle === handle ||
+          (row.platform === platform && row.accountId === accountId)))
+      if (bindings.length > 1) return false
+      const bound = bindings[0]
+      if (bound && (bound.botId !== id || bound.handle !== handle ||
+          bound.platform !== platform || bound.accountId !== accountId)) return false
+      if ((handle === 'boss' || handle === 'zhilian') && (platform !== handle || accountId !== 'default')) return false
+      return !platform || coordinator.getPlatformAccountSlots(platform).some(slot => slot.accountId === accountId)
+    },
     getLastCliActivityAt: (p) => cliRunner.getLastCliActivityAt(p),
     getActiveCliCount: (p) => cliRunner.getActiveCliCount(p),
     resolveAccountBot: (bot) => {
@@ -609,6 +636,14 @@ export function createRecruitingHostPlugin(
     ...(options.roundHygieneOptions ?? {})
   })
 
+  const coldStartTurnWatchdog = new ColdStartTurnWatchdog({
+    now: options.now,
+    ...(options.coldStartTurnWatchdogOptions ?? {})
+  })
+  cliRunner.onDuplicateOutbound = () => coldStartTurnWatchdog.noteDuplicateOutbound()
+  let roleToolDiagnosticsProvider: (() => readonly RoleToolApplicationDiagnostic[]) | null = null
+  const getRoleToolDiagnostics = (): readonly RoleToolApplicationDiagnostic[] =>
+    roleToolDiagnosticsProvider ? roleToolDiagnosticsProvider() : []
   const localLedgerAggregator = new LocalLedgerAggregator({
     configStore,
     coordinator,
@@ -632,6 +667,7 @@ export function createRecruitingHostPlugin(
   })
 
   const toolRegistry = createRecruitingToolRegistry({
+    turnIsolation: coldStartTurnWatchdog.isolation,
     cliRunner,
     coordinator,
     configStore,
@@ -680,12 +716,15 @@ export function createRecruitingHostPlugin(
     accountBotService,
     roundProgressTracker,
     roundHygieneSupervisor,
+    coldStartTurnWatchdog,
+    getRoleToolDiagnostics,
     diagnosticsExecutor: options.cliExecutor
   })
 
   const nodeHttpHandler = createNodeHttpHandler(httpRouter)
 
   const mobileBridge = new RecruitingMobileBridge({
+    roundHygieneSupervisor,
     configStore,
     talentPoolStore,
     captureBatchStore,
@@ -696,6 +735,8 @@ export function createRecruitingHostPlugin(
     jobPromptStore,
     beisenMavensPhoneService,
     beisenPhonePoller,
+    coldStartTurnWatchdog,
+    getRoleToolDiagnostics,
     workbenchDir: options.mobileBridgeWorkbenchDir
   })
 
@@ -723,6 +764,7 @@ export function createRecruitingHostPlugin(
     roundProgressTracker,
     inboxReconcileStore,
     roundHygieneSupervisor,
+    coldStartTurnWatchdog,
     mobileBridge,
     coordinator,
     zhiyuClient,
@@ -744,9 +786,15 @@ export function createRecruitingHostPlugin(
         cliRunner,
         executor: options.cliExecutor,
         roundProgressTracker,
-        blockerWatcher
+        blockerWatcher,
+        coldStartTurnWatchdog,
+        getRoleToolDiagnostics
       }),
+    setRoleToolDiagnosticsProvider: (provider) => {
+      roleToolDiagnosticsProvider = provider
+    },
     dispose: () => {
+      coldStartTurnWatchdog.dispose()
       accountBotService.dispose()
       beisenPhonePoller.dispose()
       roundHygieneSupervisor.dispose()

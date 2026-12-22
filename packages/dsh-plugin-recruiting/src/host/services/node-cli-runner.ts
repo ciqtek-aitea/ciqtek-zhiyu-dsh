@@ -1,3 +1,5 @@
+import { claimOutboundIntent, type OutboundIntent } from './outbound-intent.js'
+import { assertTurnMayDispatch } from './turn-isolation.js'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { spawn } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
@@ -5,7 +7,12 @@ import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { ensureBossChatCoexistenceReceiptForSlot } from './boss-coexistence-receipt.js'
+import {
+  ensureBossChatCoexistenceReceiptForSlot,
+  inspectExistingBossCoexistenceReceiptForSlot,
+  validateAuthoritativeWhoamiPayload,
+  type EnsureBossCoexistenceResult
+} from './boss-coexistence-receipt.js'
 import {
   DEFAULT_ACCOUNT_SLOT_ID,
   PLATFORM_DISABLED_ON_DEVICE_CODE,
@@ -39,14 +46,21 @@ import {
   archiveLockFileToResolved,
   autoHealZeroSideEffectSlotLocks,
   autoHealZhilianFreeGreetFalseAlarmStop,
+  CANDIDATE_PRIOR_ACTION_SKIP_CODES,
   defaultIsPidAlive,
+  extractCandidateIdsFromObject,
   inspectSlotLocksAndIntents,
+  inspectSlotRiskHold,
+  isActiveLiveLockError,
+  NON_BLOCKING_DOCTOR_WARNING_CODES,
+  recordCandidateUnresolvedSkipMarker,
   isWriteLockErrorCode,
   settlePreSubmissionIntentOfflineOnDisk
 } from './lock-inspector.js'
 
 /** Opt-in per-slot isolated operations state directory injected ONLY for non-default secondary accounts. */
 export const RECRUITING_STATE_ROOT_ENV = 'RECRUITING_STATE_ROOT'
+export const RECRUITING_SLOT_KEY_ENV = 'RECRUITING_SLOT_KEY'
 
 /** Forced on all Bot CLI subprocesses to prevent self-clearing risk holds. */
 export const RECRUITING_DISALLOW_BOT_CLEAR_HOLD_ENV = 'RECRUITING_DISALLOW_BOT_CLEAR_HOLD'
@@ -120,6 +134,267 @@ export interface UpgradeActionPacingResult {
     | 'not_legacy_fixed'
     | 'invalid_json'
     | 'platform_preserved'
+}
+
+/**
+ * Item #558 P2-3: Strict BOSS peer `uid` + `friendSource` validator.
+ * Rejects composite session IDs (`800558:1` — never auto-splits!), opaque/encrypted `securityId`s,
+ * Chinese names, `uid` vs `input.uid` conflicts, and `src` vs `input.friendSource` conflicts at 0-HTTP.
+ */
+export function validateBossPeerUidAndFriendSource(params: {
+  topUid?: string | null
+  inputUid?: unknown
+  candidateRefFallback?: string | null
+  resolvedUid?: string | null
+  topSrc?: unknown
+  inputFriendSource?: unknown
+  extraFriendSources?: readonly unknown[]
+  strictNumeric?: boolean
+}):
+  | { ok: true; uid: string; src?: number }
+  | { ok: false; code: 'BOSS_NUMERIC_UID_REQUIRED' | 'BOSS_UID_CONFLICT' | 'BOSS_FRIEND_SOURCE_CONFLICT' | 'INVALID_ARGUMENT'; message: string } {
+  const cleanTopUid = typeof params.topUid === 'string' ? params.topUid.trim() : ''
+  const cleanInputUid =
+    typeof params.inputUid === 'string'
+      ? params.inputUid.trim()
+      : typeof params.inputUid === 'number' && Number.isSafeInteger(params.inputUid)
+        ? String(params.inputUid)
+        : ''
+
+  if (cleanTopUid && cleanInputUid && cleanTopUid !== cleanInputUid) {
+    return {
+      ok: false,
+      code: 'BOSS_UID_CONFLICT',
+      message: `BOSS 参数冲突：顶层 uid (${cleanTopUid}) 与 input.uid (${cleanInputUid}) 不一致，请只传当前会话的原始数字 uid。`
+    }
+  }
+
+  const candidateUid = (
+    params.resolvedUid?.trim() ||
+    cleanTopUid ||
+    cleanInputUid ||
+    params.candidateRefFallback?.trim() ||
+    ''
+  ).trim()
+  const isPureNumericUid = /^[1-9]\d*$/.test(candidateUid)
+  if (!isPureNumericUid) {
+    // Always reject composite session IDs (`800558:1`), encrypted securityIds, CJK names, empty/zero!
+    const isCompositeSessionId = /^\d+:\d+$/.test(candidateUid) || candidateUid.includes(':')
+    const isOpaqueOrInvalidToken =
+      !candidateUid ||
+      candidateUid === '0' ||
+      candidateUid.includes('~') ||
+      /[\s\u4e00-\u9fff]/.test(candidateUid) ||
+      candidateUid.length >= 24
+    if (params.strictNumeric || isCompositeSessionId || isOpaqueOrInvalidToken) {
+      return {
+        ok: false,
+        code: 'BOSS_NUMERIC_UID_REQUIRED',
+        message: isCompositeSessionId
+          ? `BOSS --uid 不接受形如「${candidateUid}」的会话复合标识（禁止自动拆分或猜测），请从 recruit_channel_inbox / recruit_channel_conversations 取同一行的原始数字 uid 和 friendSource 分别传入。`
+          : `BOSS --uid 必须是当前账号会话的原始数字 uid（不能用 sessionId、加密 securityId 或姓名）；同一行的 friendSource 传给 src。`
+      }
+    }
+  }
+
+  const parseSrc = (raw: unknown): { ok: true; value?: number } | { ok: false; reason: string } => {
+    if (raw === undefined || raw === null || raw === '') return { ok: true, value: undefined }
+    if (typeof raw === 'number' && Number.isSafeInteger(raw) && raw >= 0 && raw <= 100) {
+      return { ok: true, value: raw }
+    }
+    if (typeof raw === 'string' && /^\d+$/.test(raw.trim())) {
+      const n = Number(raw.trim())
+      if (Number.isSafeInteger(n) && n >= 0 && n <= 100) return { ok: true, value: n }
+    }
+    return { ok: false, reason: 'src / friendSource 必须是 0–100 的整数' }
+  }
+  const allSrcRaw: unknown[] = [
+    params.topSrc,
+    params.inputFriendSource,
+    ...(params.extraFriendSources ?? [])
+  ]
+  const parsedSrcValues: number[] = []
+  for (const rawVal of allSrcRaw) {
+    const parsed = parseSrc(rawVal)
+    if (!parsed.ok) return { ok: false, code: 'INVALID_ARGUMENT', message: `BOSS ${parsed.reason}。` }
+    if (parsed.value !== undefined) parsedSrcValues.push(parsed.value)
+  }
+  const distinctSrc = new Set(parsedSrcValues)
+  if (distinctSrc.size > 1) {
+    const vals = [...distinctSrc]
+    return {
+      ok: false,
+      code: 'BOSS_FRIEND_SOURCE_CONFLICT',
+      message: `BOSS 参数冲突：src / friendSource 存在多个不一致的值 (${vals.join(' vs ')})。`
+    }
+  }
+  return {
+    ok: true,
+    uid: candidateUid,
+    ...(parsedSrcValues.length > 0 ? { src: parsedSrcValues[0] } : {})
+  }
+}
+
+/**
+ * Item #558 P2-4 / msg_0eb9edec1657: Strict slot-binding & freshness validator for BOSS
+ * `mark-read` `handledEvidence` files — refuses cross-slot, symlink/escaped, wrong-account,
+ * wrong-uid, or stale `throughMessageId` evidence!
+ */
+export async function validateBossHandledEvidenceForSlot(params: {
+  evidencePath: string
+  workspaceDir: string
+  slotKey: ChannelSlotKey
+  expectedWorkspaceId?: string | null
+  expectedUserId?: string | null
+  peerUid?: string | null
+  expectedFriendSource?: number | null
+  requiredMinMessageId?: string | null
+  requiredMaxMessageId?: string | null
+}): Promise<
+  | { ok: true; resolvedPath: string; throughMessageId: string }
+  | { ok: false; code: 'BOSS_HANDLED_EVIDENCE_INVALID'; message: string }
+> {
+  const cleanPath = params.evidencePath.trim()
+  if (!cleanPath || cleanPath.includes('\0')) {
+    return {
+      ok: false,
+      code: 'BOSS_HANDLED_EVIDENCE_INVALID',
+      message: 'BOSS handledEvidence 路径无效。'
+    }
+  }
+  const resolvedWs = path.resolve(params.workspaceDir)
+  const candidateAbs = path.isAbsolute(cleanPath)
+    ? path.resolve(cleanPath)
+    : path.resolve(resolvedWs, cleanPath)
+  const rel = path.relative(resolvedWs, candidateAbs)
+  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+    return {
+      ok: false,
+      code: 'BOSS_HANDLED_EVIDENCE_INVALID',
+      message: 'BOSS handledEvidence 越界：证据文件必须位于当前槽位工作区内，严禁跨槽复用其他账号证据。'
+    }
+  }
+  let rawText: string
+  try {
+    const stat = await fs.lstat(candidateAbs)
+    if (stat.isSymbolicLink() || !stat.isFile()) {
+      return {
+        ok: false,
+        code: 'BOSS_HANDLED_EVIDENCE_INVALID',
+        message: 'BOSS handledEvidence 必须为普通文件（禁止符号链接）。'
+      }
+    }
+    rawText = await fs.readFile(candidateAbs, 'utf8')
+  } catch {
+    return {
+      ok: false,
+      code: 'BOSS_HANDLED_EVIDENCE_INVALID',
+      message: 'BOSS handledEvidence 文件不存在或不可读。'
+    }
+  }
+  let parsed: Record<string, unknown>
+  try {
+    const obj = JSON.parse(rawText) as unknown
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+      throw new Error('not object')
+    }
+    parsed = obj as Record<string, unknown>
+  } catch {
+    return {
+      ok: false,
+      code: 'BOSS_HANDLED_EVIDENCE_INVALID',
+      message: 'BOSS handledEvidence JSON 格式无效。'
+    }
+  }
+  const isSecondary = !params.slotKey.endsWith(`:${DEFAULT_ACCOUNT_SLOT_ID}`)
+  const fileSlotKey = typeof parsed.slotKey === 'string' ? parsed.slotKey.trim() : ''
+  if (fileSlotKey && fileSlotKey !== params.slotKey) {
+    return {
+      ok: false,
+      code: 'BOSS_HANDLED_EVIDENCE_INVALID',
+      message: `BOSS handledEvidence 槽位不匹配（文件=${fileSlotKey}，当前槽位=${params.slotKey}），禁止跨槽误用旧证据。`
+    }
+  }
+  if (isSecondary && !fileSlotKey) {
+    return {
+      ok: false,
+      code: 'BOSS_HANDLED_EVIDENCE_INVALID',
+      message: `BOSS 副号槽位（${params.slotKey}）要求 handledEvidence 显式绑定 slotKey，拒绝未绑定槽位的旧证据。`
+    }
+  }
+  const fileWsId = typeof parsed.workspaceId === 'string' ? parsed.workspaceId.trim() : ''
+  if (params.expectedWorkspaceId && (!fileWsId || fileWsId !== params.expectedWorkspaceId)) {
+    return {
+      ok: false,
+      code: 'BOSS_HANDLED_EVIDENCE_INVALID',
+      message: !fileWsId
+        ? 'BOSS handledEvidence 缺少 workspaceId，禁止在已绑定工作区中使用未绑定证据。'
+        : 'BOSS handledEvidence 的 workspaceId 与当前槽位工作区不匹配，禁止复用旧证据。'
+    }
+  }
+  const fileAccId = String(parsed.accountId ?? '').trim()
+  if (params.expectedUserId && fileAccId !== params.expectedUserId) {
+    return {
+      ok: false,
+      code: 'BOSS_HANDLED_EVIDENCE_INVALID',
+      message: 'BOSS handledEvidence 的 accountId 与当前绑定平台账号不一致，禁止跨账号标已读。'
+    }
+  }
+  const fileUid = String(parsed.uid ?? '').trim()
+  if (params.peerUid && fileUid !== params.peerUid) {
+    return {
+      ok: false,
+      code: 'BOSS_HANDLED_EVIDENCE_INVALID',
+      message: 'BOSS handledEvidence 的候选人 uid 与目标会话不一致，禁止误用他人证据。'
+    }
+  }
+  if (params.expectedFriendSource !== undefined && params.expectedFriendSource !== null) {
+    const rawFileSrc = parsed.friendSource ?? parsed.src
+    const fileSrc =
+      typeof rawFileSrc === 'number' && Number.isSafeInteger(rawFileSrc)
+        ? rawFileSrc
+        : typeof rawFileSrc === 'string' && /^\d+$/.test(rawFileSrc.trim())
+          ? Number(rawFileSrc.trim())
+          : null
+    if (fileSrc === null || fileSrc !== params.expectedFriendSource) {
+      return {
+        ok: false,
+        code: 'BOSS_HANDLED_EVIDENCE_INVALID',
+        message: 'BOSS handledEvidence 的 friendSource 与目标会话来源不一致，禁止复用错误来源证据。'
+      }
+    }
+  }
+  const throughMid = String(parsed.throughMessageId ?? '').trim()
+  if (!/^[1-9]\d*$/.test(throughMid)) {
+    return {
+      ok: false,
+      code: 'BOSS_HANDLED_EVIDENCE_INVALID',
+      message: 'BOSS handledEvidence 缺少有效的数字 throughMessageId。'
+    }
+  }
+  if (
+    params.requiredMinMessageId &&
+    /^[1-9]\d*$/.test(params.requiredMinMessageId) &&
+    BigInt(throughMid) < BigInt(params.requiredMinMessageId)
+  ) {
+    return {
+      ok: false,
+      code: 'BOSS_HANDLED_EVIDENCE_INVALID',
+      message: `BOSS handledEvidence 已过期（证据 throughMessageId=${throughMid} 早于当前消息 ${params.requiredMinMessageId}），禁止误用旧证据标已读。`
+    }
+  }
+  if (
+    params.requiredMaxMessageId &&
+    /^[1-9]\d*$/.test(params.requiredMaxMessageId) &&
+    BigInt(throughMid) > BigInt(params.requiredMaxMessageId)
+  ) {
+    return {
+      ok: false,
+      code: 'BOSS_HANDLED_EVIDENCE_INVALID',
+      message: `BOSS handledEvidence 消息游标超前于本次标已读目标（证据 throughMessageId=${throughMid} > 目标 ${params.requiredMaxMessageId}），禁止复用超前或错批证据。`
+    }
+  }
+  return { ok: true, resolvedPath: candidateAbs, throughMessageId: throughMid }
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -570,6 +845,10 @@ export interface CliErrorMeta {
   accepted?: boolean | null
   attempts?: number | null
   lastState?: string | null
+  skipCandidate?: boolean | null
+  doNotResend?: boolean | null
+  accountBlocked?: boolean | null
+  originalRequestId?: string | null
 }
 
 /**
@@ -637,6 +916,7 @@ export interface AutoMarkReadOutcome {
     | '51job_cli_unsupported'
     | 'no_messages_in_history'
     | 'no_inbound_message_to_mark'
+    | 'delivery_unconfirmed'
     | 'replayed_or_duplicate'
     | 'outbound_write_skipped'
     | 'non_inbound_read_skipped'
@@ -881,36 +1161,36 @@ const WORKSPACE_OR_CONFIG_PATTERNS: ReadonlyArray<{
     code: 'WORKSPACE_UNBOUND',
     regex: /\b(?:WORKSPACE_UNBOUND|ACCOUNT_BINDING_REQUIRED|ACCOUNT_NOT_BOUND)\b|尚未绑定.*(?:猎聘|BOSS|智联|前程无忧)?账号/i,
     fallbackMessage: '工作区尚未绑定已核账号与企业，暂仅支持只读身份与职位核验。',
-    remediation: '请先在下方官网完成登录，然后点击「单向同步登录态」自动完成账号绑定。'
+    remediation: '请先在对应平台页完成登录，然后点击「单向同步登录态」自动完成账号绑定。'
   },
   {
     code: 'ACCOUNT_MISMATCH',
     regex:
       /\b(?:LOGIN_IDENTITY_MISMATCH|ACCOUNT_MISMATCH|ACCOUNT_IDENTITY_MISMATCH|ACCOUNT_BINDING_MISMATCH|LIEPIN_IDENTITY_MISMATCH|LIEPIN_IM_IDENTITY_MISMATCH|FIFTYONEJOB_IM_IDENTITY_MISMATCH)\b|账号.*不匹配/i,
     fallbackMessage: '当前登录账号与工作区已绑定账号不一致。',
-    remediation: '请在下方内置浏览器确认登录的招聘账号，或切换到对应工作区。'
+    remediation: '请在对应平台内置浏览器确认登录的招聘账号，或切换到对应工作区。'
   },
   {
     code: 'ACCOUNT_ON_HOLD',
     regex: /\bACCOUNT_ON_HOLD\b|账号处于暂停状态/i,
     fallbackMessage: '账号已进入安全暂停保护，暂时停止自动访问。',
     remediation:
-      '请确认下方官网页面可正常使用、无验证码或风控限制弹窗，然后点击右侧「已确认账号正常，解除暂停并重试」一键恢复。'
+      '请先确认官方页面可正常使用、无验证码或风控限制弹窗，确认后直接在对话中告诉 @zp 核验恢复。'
   },
   {
     code: 'WRITE_LOCK_PRESENT',
     regex:
       /\b(?:WRITE_LOCK_PRESENT|UNRESOLVED_REQUESTS|UNRESOLVED_REQUEST_INTENT|ACCOUNT_LOCK_PRESENT|ACCOUNT_LOCK_UNRESOLVED)\b|账号有进行中或中断的写操作|存在未完成或结果未知的外部写入/i,
-    fallbackMessage: '检测到未释放写锁或未决写入请求，已暂停后续写入以防重复操作。',
+    fallbackMessage: '该候选人存在历史结果不明记录或残留写锁，已跳过防重发（不影响本账号其他候选人）。',
     remediation:
-      '只读浏览不受影响；请前往对应平台页使用「核对并安全清理残留锁」执行只读对账或安全结案，切勿换号重发。'
+      '若为历史结果不明记录请直接跳过该候选人继续下一位，严禁重发打扰；若为活跃进程锁请等待当前操作自然结束。'
   },
   {
     code: 'ACCOUNT_ACTION_UNRESOLVED',
     regex: /\bACCOUNT_ACTION_UNRESOLVED\b|存在未决或结果未知的外部动作/i,
-    fallbackMessage: '存在未决或结果待核对的写入请求，已暂停重复写入以防误发。',
+    fallbackMessage: '该候选人存在历史结果不明写入记录，已跳过防重发（不影响本账号后续任务）。',
     remediation:
-      '只读浏览和推荐不受影响；请前往对应平台页使用「核对并安全清理残留锁」执行只读对账确认平台实际结果，切勿换号重发。'
+      '请直接跳过该候选人继续处理后续候选人，严禁重发打扰，无需暂停整号或中断整轮任务。'
   },
   {
     code: 'CLI_NOT_FOUND',
@@ -979,6 +1259,10 @@ const AUTH_LOST_PATTERNS = [
   /\bLIEPIN_AUTH_REQUIRED\b/i,
   /\bLIEPIN_SESSION_EXPIRED\b/i,
   /\bBOSS_SESSION_INVALID\b/i,
+  /\bBOSS_IDENTITY_UNVERIFIED\b/i,
+  /\bBOSS_PROBE_IDENTITY_UNVERIFIED\b/i,
+  /\bBOSS_RELOGIN_REQUIRED\b/i,
+  /\bACCOUNT_IDENTITY_CONFLICT\b/i,
   /\bZHILIAN_AUTH_EXPIRED\b/i,
   /\bZHILIAN_SESSION_EXPIRED\b/i,
   /\bZHILIAN_SESSION_INVALID\b/i,
@@ -986,12 +1270,14 @@ const AUTH_LOST_PATTERNS = [
   /\bFIFTYONEJOB_LOGIN_REQUIRED\b/i,
   /\bFIFTYONEJOB_LOGIN_EXPIRED\b/i,
   /\bFIFTYONEJOB_LOGIN_TOKEN_MISSING\b/i,
+  /\bSESSION_INVALID\b/i,
   /\bSESSION_EXPIRED\b/i,
   /\bLOGIN_REQUIRED\b/i,
   /\bNOT_LOGGED_IN\b/i,
   /\bCOOKIE_EXPIRED\b/i,
   /登录已失效/,
   /登录态失效/,
+  /登录态验证失败/,
   /被踢下线/,
   /需要重新登录/
 ]
@@ -1483,6 +1769,9 @@ async function lookupOptionalZhilianRoleKeyFromConfig(
  * high-severity `workspace_or_config` blockers.
  */
 export const CANDIDATE_BUSINESS_LIMIT_CODES: ReadonlySet<string> = new Set([
+  'CANDIDATE_PRIOR_ACTION_UNKNOWN_SKIP',
+  'JOB_PRIOR_ACTION_UNKNOWN_SKIP',
+  'CANDIDATE_UNRESOLVED_HISTORY_SKIPPED',
   'SESSION_HISTORY_UNAVAILABLE',
   'EXISTING_SESSION_REQUIRED',
   'ATTACHMENT_UNAVAILABLE',
@@ -1800,8 +2089,21 @@ export function extractErrorFields(payload: Record<string, unknown> | null): {
           : null
   const details = errorObj?.details !== undefined ? errorObj.details : payload.details
 
+  const skipDetailsObj =
+    (payload.skipDetails &&
+    typeof payload.skipDetails === 'object' &&
+    !Array.isArray(payload.skipDetails)
+      ? (payload.skipDetails as Record<string, unknown>)
+      : null) ??
+    (dataObj?.skipDetails &&
+    typeof dataObj.skipDetails === 'object' &&
+    !Array.isArray(dataObj.skipDetails)
+      ? (dataObj.skipDetails as Record<string, unknown>)
+      : null)
+
   const pickRaw = (key: string): unknown =>
     errorDetails?.[key] ??
+    skipDetailsObj?.[key] ??
     nestedLockObj?.[key] ??
     errorObj?.[key] ??
     topDetails?.[key] ??
@@ -1880,10 +2182,20 @@ export function extractErrorFields(payload: Record<string, unknown> | null): {
   const syscall = sanitizeCliSyscall(pickRaw('syscall') ?? nestedCauseObj?.syscall)
 
   const operation = sanitizeCliShortToken(
-    pickRaw('operation') ?? pickRaw('action') ?? pickRaw('kind'),
+    pickRaw('operation') ?? pickRaw('originalOperation') ?? pickRaw('action') ?? pickRaw('kind'),
     48
   )
-  const requestId = sanitizeCliShortToken(pickRaw('requestId') ?? pickRaw('reqId'), 120)
+  const originalRequestId = sanitizeCliShortToken(pickRaw('originalRequestId'), 120)
+  const requestId = sanitizeCliShortToken(
+    pickRaw('requestId') ?? originalRequestId ?? pickRaw('reqId'),
+    120
+  )
+  const skipCandidate =
+    typeof pickRaw('skipCandidate') === 'boolean' ? (pickRaw('skipCandidate') as boolean) : null
+  const doNotResend =
+    typeof pickRaw('doNotResend') === 'boolean' ? (pickRaw('doNotResend') as boolean) : null
+  const accountBlocked =
+    typeof pickRaw('accountBlocked') === 'boolean' ? (pickRaw('accountBlocked') as boolean) : null
   const rawPid = pickRaw('pid')
   const pid =
     typeof rawPid === 'number' && Number.isInteger(rawPid) && rawPid > 0 ? rawPid : null
@@ -2021,6 +2333,10 @@ export function extractErrorFields(payload: Record<string, unknown> | null): {
   if (syscall !== null) errorMeta.syscall = syscall
   if (operation !== null) errorMeta.operation = operation
   if (requestId !== null) errorMeta.requestId = requestId
+  if (originalRequestId !== null) errorMeta.originalRequestId = originalRequestId
+  if (skipCandidate !== null) errorMeta.skipCandidate = skipCandidate
+  if (doNotResend !== null) errorMeta.doNotResend = doNotResend
+  if (accountBlocked !== null) errorMeta.accountBlocked = accountBlocked
   if (pidAlive !== null) errorMeta.pidAlive = pidAlive
   if (hasSubmission !== null) errorMeta.hasSubmission = hasSubmission
   if (receiptOutcome !== null) errorMeta.receiptOutcome = receiptOutcome
@@ -2510,6 +2826,33 @@ export function classifyLiepinSignal(
     normScope === 'job_item'
   const isExplicitBusinessFailure = /_BUSINESS_FAILURE$/i.test(upperPayloadCode)
 
+  const isCandidatePriorUnknownSkip =
+    CANDIDATE_PRIOR_ACTION_SKIP_CODES.has(upperPayloadCode) ||
+    (errorMeta?.skipCandidate === true && errorMeta?.accountBlocked === false)
+
+  if (
+    exitCode !== 4 &&
+    (isCandidatePriorUnknownSkip || NON_BLOCKING_DOCTOR_WARNING_CODES.has(upperPayloadCode))
+  ) {
+    const resolvedSkipCode = upperPayloadCode || 'CANDIDATE_PRIOR_ACTION_UNKNOWN_SKIP'
+    const origReqId = errorMeta?.originalRequestId ?? errorMeta?.requestId ?? null
+    const reqTag = origReqId ? `（originalRequestId=${origReqId}）` : ''
+    return {
+      exitCode: exitCode === 0 ? 0 : exitCode,
+      category: 'business_error',
+      kind: 'business_error',
+      isRiskBlocked: false,
+      isAuthLost: false,
+      retryable: false,
+      code: resolvedSkipCode,
+      chineseReason:
+        payloadMessage?.trim() ||
+        `该候选人在当前${platLabel}账号存在历史结果不明写入记录${reqTag}，已按单候选人粒度跳过（严禁重发，不影响本账号后续任务）。`,
+      remediation:
+        '请直接跳过该候选人继续处理下一位候选人，严禁向该候选人重发，无需暂停当前账号或中断整轮任务。'
+    }
+  }
+
   if (
     exitCode === 4 ||
     /WRITE_UNKNOWN|UNKNOWN_STATE|LIEPIN_SSO_(?:HANDOFF_)?UNKNOWN/i.test(payloadCode ?? '')
@@ -2521,7 +2864,8 @@ export function classifyLiepinSignal(
       isRiskBlocked: false,
       isAuthLost: false,
       code: payloadCode || 'UNKNOWN_WRITE_STATE',
-      chineseReason: '操作结果未知，已锁定原请求 ID，仅允许只读对账。',
+      chineseReason:
+        '该候选人本次写入结果不明（原请求 ID 已留底防重发），请直接跳过该候选人继续处理下一位，不影响本账号后续任务。',
       ...(lockDetails ? { lockDetails } : {})
     }
   }
@@ -2886,7 +3230,33 @@ export function classifyLiepinSignal(
     }
   }
 
-  const matchedAuthLost = exitCode === 2 || AUTH_LOST_PATTERNS.some((re) => re.test(inspectText))
+  // Item #558 e6457 / P0-01: A succeeded (`exitCode === 0 && payload.ok === true`) controlled
+  // `whoami --probe-session-stop` response intentionally contains `stopCategory: "session_expired"`
+  // to identify the pre-existing stop it probed — NEVER misclassify that success payload as auth_lost!
+  const isControlledSessionStopProbeSuccess =
+    exitCode === 0 &&
+    payload?.ok === true &&
+    Boolean(
+      payloadDataObj?.probedSessionStop === true ||
+        (payloadDataObj?.probedSessionStop &&
+          typeof payloadDataObj.probedSessionStop === 'object' &&
+          !Array.isArray(payloadDataObj.probedSessionStop))
+    ) &&
+    String(
+      payloadDataObj?.stopCategory ??
+        (payloadDataObj?.probedSessionStop &&
+        typeof payloadDataObj.probedSessionStop === 'object' &&
+        !Array.isArray(payloadDataObj.probedSessionStop)
+          ? (payloadDataObj.probedSessionStop as Record<string, unknown>).stopCategory
+          : '') ??
+        ''
+    )
+      .trim()
+      .toLowerCase() === 'session_expired'
+
+  const matchedAuthLost =
+    !isControlledSessionStopProbeSuccess &&
+    (exitCode === 2 || AUTH_LOST_PATTERNS.some((re) => re.test(inspectText)))
   if (matchedAuthLost) {
     const isKickout = /-1701\b|-1401\b|被踢/.test(inspectText)
     return {
@@ -3311,6 +3681,10 @@ export interface ChannelInboxParams {
   messageTime?: string
   chatStatus?: string | string[]
   before?: string
+  /** Item #558 Round 2: Explicit in-flight pending user IDs for bounded Zhilian incremental recovery (`--pending-user-ids`). */
+  pendingUserIds?: readonly string[]
+  /** Item #558 Round 2: Explicit page cap for bounded Zhilian incremental recovery (`--max-pages`). */
+  maxPages?: number
   incremental?: boolean
   full?: boolean
   maxHydrate?: number
@@ -3411,6 +3785,11 @@ const ZHILIAN_RECOMMEND_TOP_LEVEL_KEYS = new Set([
 const ZHILIAN_SEARCH_SCOPE_STRIP_KEYS = new Set([
   'jobNumber',
   'jobNumbers',
+  'jobId',
+  'jobTitle',
+  'resume',
+  'localOffset',
+  'batchToken',
   'pageNo',
   'pageSize',
   'limit',
@@ -3420,6 +3799,322 @@ const ZHILIAN_SEARCH_SCOPE_STRIP_KEYS = new Set([
   'query',
   'keywords'
 ])
+
+/** Exact upstream Zhilian `search` filter whitelist aligned 1:1 with `packages/zhilian/scripts/api.mjs:83`. */
+export const ZHILIAN_SEARCH_ALLOWED_FILTER_KEYS: ReadonlySet<string> = new Set([
+  'expectedCityIds',
+  'desiredCityIds',
+  'educations',
+  'education',
+  'workYears',
+  'graduationYears',
+  'activeTime',
+  'careerStates',
+  'careerStatuses',
+  'schoolTypes',
+  'isUnified',
+  'schoolNatures',
+  'newMajors',
+  'newExpectedJobTypes',
+  'newCurrentJobTypes',
+  'filteringChatted',
+  'filteringRead',
+  'filteringDownloaded',
+  'filteringOtherChattedType',
+  'sort',
+  'matchLatestWorkExperience',
+  'desiredSalary',
+  'currentIndustries',
+  'expectedIndustries',
+  'companyKeywords',
+  'schoolKeywords',
+  'majorKeywords',
+  'workIndustryKeywords',
+  'projectType',
+  'resumeLevels'
+])
+
+export const ZHILIAN_SEARCH_PERSONAL_FILTER_KEYS: ReadonlySet<string> = new Set([
+  'gender',
+  'age',
+  'minAge',
+  'maxAge',
+  'ageRange',
+  'huKouCityIds'
+])
+
+export const ZHILIAN_SEARCH_HOST_CONTROL_KEYS = [
+  'localOffset',
+  'resume',
+  'batchToken',
+  'jobId'
+] as const
+
+export interface ResolvedZhilianSearchControlsOk {
+  ok: true
+  jobId?: string
+  resume?: boolean
+  localOffset?: number
+  batchToken?: string
+  cleanedInput?: Record<string, unknown>
+  hoistedFields: string[]
+}
+
+export interface ResolvedZhilianSearchControlsError {
+  ok: false
+  code: 'SEARCH_PARAM_CONFLICT' | 'INVALID_ARGUMENT' | 'UNSUPPORTED_FILTER_FIELD' | 'UNRELATED_PERSONAL_FILTER'
+  message: string
+  details: Record<string, unknown>
+}
+
+export type ResolvedZhilianSearchControlsResult =
+  | ResolvedZhilianSearchControlsOk
+  | ResolvedZhilianSearchControlsError
+
+/**
+ * Item #558 P1-2: Unifies schema, hoisting, and validation for Zhilian `recruit_channel_search`.
+ * - Safely hoists `localOffset`, `resume`, `batchToken`, `jobId` from `input` / `input.filters` ONLY when unambiguous.
+ * - Rejects top-level vs `input` / `input.filters` conflicts (and `jobId` vs `input.jobNumber` conflicts) with `SEARCH_PARAM_CONFLICT`.
+ * - Strips all 4 host-managed control keys so they NEVER leak into CLI `filters` or alter search semantics / pagination identity.
+ */
+export function resolveAndValidateZhilianSearchControls(params: {
+  jobId?: string
+  resume?: boolean
+  localOffset?: number
+  batchToken?: string
+  input?: Record<string, unknown>
+}): ResolvedZhilianSearchControlsResult {
+  const rawInput =
+    params.input && typeof params.input === 'object' && !Array.isArray(params.input)
+      ? params.input
+      : undefined
+  if (
+    rawInput &&
+    'filters' in rawInput &&
+    rawInput.filters !== undefined &&
+    rawInput.filters !== null &&
+    (typeof rawInput.filters !== 'object' || Array.isArray(rawInput.filters))
+  ) {
+    return {
+      ok: false,
+      code: 'INVALID_ARGUMENT',
+      message: '参数 input.filters 无效：必须为普通 JSON 对象，不能传入字符串、数组或原始值。',
+      details: { field: 'filters', source: 'input.filters', reason: 'filters must be a plain object' }
+    }
+  }
+  const rawFilters =
+    rawInput?.filters && typeof rawInput.filters === 'object' && !Array.isArray(rawInput.filters)
+      ? (rawInput.filters as Record<string, unknown>)
+      : undefined
+
+  const cleanedInput: Record<string, unknown> | undefined = rawInput ? { ...rawInput } : undefined
+  const cleanedFilters: Record<string, unknown> | undefined = rawFilters ? { ...rawFilters } : undefined
+
+  const conflicts: Array<{ field: string; sources: string[] }> = []
+  const hoistedFields: string[] = []
+
+  const normalizeControlValue = (
+    field: (typeof ZHILIAN_SEARCH_HOST_CONTROL_KEYS)[number] | 'jobNumber',
+    raw: unknown
+  ): { ok: true; value: string | number | boolean } | { ok: false; reason: string } => {
+    if (field === 'localOffset') {
+      if (typeof raw === 'number' && Number.isSafeInteger(raw) && raw >= 0 && raw <= 5000) {
+        return { ok: true, value: raw }
+      }
+      return { ok: false, reason: 'localOffset 必须为 0–5000 的整数' }
+    }
+    if (field === 'resume') {
+      if (typeof raw === 'boolean') return { ok: true, value: raw }
+      return { ok: false, reason: 'resume 必须为布尔值（true/false）' }
+    }
+    if (field === 'batchToken') {
+      if (typeof raw === 'string' && raw.trim().length > 0 && raw.trim().length <= 64) {
+        return { ok: true, value: raw.trim() }
+      }
+      return { ok: false, reason: 'batchToken 必须为 1–64 字符的非空字符串' }
+    }
+    if (typeof raw === 'string' && raw.trim().length > 0) {
+      return { ok: true, value: raw.trim() }
+    }
+    return { ok: false, reason: `${field} 必须为非空字符串` }
+  }
+
+  const resolveField = <T extends string | number | boolean>(
+    field: (typeof ZHILIAN_SEARCH_HOST_CONTROL_KEYS)[number],
+    topVal: T | undefined,
+    extraAliases: readonly { source: string; value: unknown }[] = []
+  ): { ok: true; value?: T } | ResolvedZhilianSearchControlsError => {
+    const candidates: Array<{ source: string; value: T }> = []
+    const pushCandidate = (source: string, raw: unknown, aliasField: (typeof ZHILIAN_SEARCH_HOST_CONTROL_KEYS)[number] | 'jobNumber' = field) => {
+      if (raw === undefined) return null
+      const norm = normalizeControlValue(aliasField, raw)
+      if (!norm.ok) {
+        return {
+          ok: false as const,
+          code: 'INVALID_ARGUMENT' as const,
+          message: `参数 ${source} 无效：${norm.reason}。resume、localOffset、batchToken、jobId 属于顶层宿主控制参数，请直接放在工具顶层入参而非 input.filters 中。`,
+          details: { field, source, reason: norm.reason }
+        }
+      }
+      candidates.push({ source, value: norm.value as T })
+      return null
+    }
+
+    const e1 = pushCandidate(field, topVal)
+    if (e1) return e1
+    const e2 = pushCandidate(`input.${field}`, rawInput?.[field])
+    if (e2) return e2
+    const e3 = pushCandidate(`input.filters.${field}`, rawFilters?.[field])
+    if (e3) return e3
+    for (const extra of extraAliases) {
+      const ee = pushCandidate(extra.source, extra.value, 'jobNumber')
+      if (ee) return ee
+    }
+
+    if (cleanedInput && field in cleanedInput) {
+      delete cleanedInput[field]
+    }
+    if (cleanedFilters && field in cleanedFilters) {
+      delete cleanedFilters[field]
+    }
+
+    if (candidates.length === 0) return { ok: true, value: undefined }
+    const distinct = new Set(candidates.map((c) => String(c.value)))
+    if (distinct.size > 1) {
+      conflicts.push({ field, sources: candidates.map((c) => c.source) })
+      return { ok: true, value: candidates[0]!.value }
+    }
+    if (topVal === undefined && candidates.some((c) => c.source.startsWith('input.'))) {
+      hoistedFields.push(field)
+    }
+    return { ok: true, value: candidates[0]!.value }
+  }
+
+  const jobAliases: Array<{ source: string; value: unknown }> = []
+  if (rawInput?.jobNumber !== undefined) {
+    jobAliases.push({ source: 'input.jobNumber', value: rawInput.jobNumber })
+  }
+  if (rawFilters?.jobNumber !== undefined) {
+    jobAliases.push({ source: 'input.filters.jobNumber', value: rawFilters.jobNumber })
+  }
+
+  const resolvedJobId = resolveField('jobId', params.jobId, jobAliases)
+  if (!resolvedJobId.ok) return resolvedJobId
+  if (cleanedFilters && 'jobNumber' in cleanedFilters) {
+    delete cleanedFilters.jobNumber
+  }
+  const resolvedResume = resolveField('resume', params.resume)
+  if (!resolvedResume.ok) return resolvedResume
+  const resolvedLocalOffset = resolveField('localOffset', params.localOffset)
+  if (!resolvedLocalOffset.ok) return resolvedLocalOffset
+  const resolvedBatchToken = resolveField('batchToken', params.batchToken)
+  if (!resolvedBatchToken.ok) return resolvedBatchToken
+
+  if (rawInput && rawFilters) {
+    const flatSort = rawInput.sort ?? rawInput['排序']
+    const nestedSort = rawFilters.sort ?? rawFilters['排序']
+    if (flatSort !== undefined && nestedSort !== undefined) {
+      const s1 = normalizeZhilianSearchSort(flatSort).canonicalKey
+      const s2 = normalizeZhilianSearchSort(nestedSort).canonicalKey
+      if (s1 !== s2) {
+        conflicts.push({ field: 'sort', sources: ['input.sort', 'input.filters.sort'] })
+      }
+    }
+    for (const [k, nestedVal] of Object.entries(rawFilters)) {
+      if (
+        k === 'sort' ||
+        k === '排序' ||
+        k === 'jobId' ||
+        k === 'jobNumber' ||
+        k === 'resume' ||
+        k === 'localOffset' ||
+        k === 'batchToken'
+      ) {
+        continue
+      }
+      if (k in rawInput && rawInput[k] !== undefined && nestedVal !== undefined) {
+        if (JSON.stringify(rawInput[k]) !== JSON.stringify(nestedVal)) {
+          conflicts.push({ field: k, sources: [`input.${k}`, `input.filters.${k}`] })
+        }
+      }
+    }
+  }
+
+  if (conflicts.length > 0) {
+    const names = conflicts.map((c) => `${c.field} (${c.sources.join(' vs ')})`).join('；')
+    return {
+      ok: false,
+      code: 'SEARCH_PARAM_CONFLICT',
+      message: `智联搜索控制参数存在内外冲突：${names}。请统一放在工具顶层参数（jobId / resume / localOffset / batchToken），不要在 input 或 input.filters 中重复传入不同值。`,
+      details: { conflicts }
+    }
+  }
+
+  if (cleanedInput && cleanedFilters) {
+    if (Object.keys(cleanedFilters).length > 0) {
+      cleanedInput.filters = cleanedFilters
+    } else {
+      delete cleanedInput.filters
+    }
+  }
+
+  return {
+    ok: true,
+    ...(resolvedJobId.value !== undefined ? { jobId: resolvedJobId.value } : {}),
+    ...(resolvedResume.value !== undefined ? { resume: resolvedResume.value } : {}),
+    ...(resolvedLocalOffset.value !== undefined ? { localOffset: resolvedLocalOffset.value } : {}),
+    ...(resolvedBatchToken.value !== undefined ? { batchToken: resolvedBatchToken.value } : {}),
+    ...(cleanedInput !== undefined ? { cleanedInput } : {}),
+    hoistedFields
+  }
+}
+
+/**
+ * Validates normalized Zhilian `search` filter keys against upstream's exact whitelist
+ * so unknown or unsupported filter keys fail explicitly at 0-HTTP instead of silently drifting.
+ */
+export function validateNormalizedZhilianSearchFilters(
+  normalized: Record<string, unknown>
+):
+  | { ok: true }
+  | {
+      ok: false
+      code: 'UNSUPPORTED_FILTER_FIELD' | 'UNRELATED_PERSONAL_FILTER'
+      message: string
+      details: { unsupportedFields: string[]; allowedFields: string[] }
+    } {
+  const filters =
+    normalized.filters && typeof normalized.filters === 'object' && !Array.isArray(normalized.filters)
+      ? (normalized.filters as Record<string, unknown>)
+      : null
+  if (!filters) return { ok: true }
+  const keys = Object.keys(filters)
+  const personalBad = keys.filter((k) => ZHILIAN_SEARCH_PERSONAL_FILTER_KEYS.has(k))
+  if (personalBad.length > 0) {
+    return {
+      ok: false,
+      code: 'UNRELATED_PERSONAL_FILTER',
+      message: `智联搜索禁止传入与岗位能力无关的个人属性筛选字段：${personalBad.join(', ')}。`,
+      details: {
+        unsupportedFields: personalBad,
+        allowedFields: [...ZHILIAN_SEARCH_ALLOWED_FILTER_KEYS]
+      }
+    }
+  }
+  const unknownBad = keys.filter((k) => !ZHILIAN_SEARCH_ALLOWED_FILTER_KEYS.has(k))
+  if (unknownBad.length > 0) {
+    return {
+      ok: false,
+      code: 'UNSUPPORTED_FILTER_FIELD',
+      message: `智联搜索存在未知/不支持的筛选字段：${unknownBad.join(', ')}。合法筛选字段见 recruit_channel_search({ platform: "zhilian", schemaOnly: true })；resume/localOffset/batchToken/jobId 须放在顶层入参而非 input.filters。`,
+      details: {
+        unsupportedFields: unknownBad,
+        allowedFields: [...ZHILIAN_SEARCH_ALLOWED_FILTER_KEYS]
+      }
+    }
+  }
+  return { ok: true }
+}
 
 const ZHILIAN_RECOMMEND_SCOPE_STRIP_KEYS = new Set([
   'jobNumber',
@@ -4697,6 +5392,7 @@ export class NodeCliRunner {
     slotKey: ChannelSlotKey,
     subcommand: string
   ) => Promise<void> | void
+  onDuplicateOutbound?: () => void
   private beforeSpawnSlotHook?: (
     platform: PlatformId,
     slotKey: ChannelSlotKey,
@@ -6547,9 +7243,10 @@ export class NodeCliRunner {
   }
 
   private async ensureBossCoexistenceReceiptBeforeSend(
-    workspaceDir: string | undefined
-  ): Promise<void> {
-    if (!this.recruitingSkillsPath) return
+    workspaceDir: string | undefined,
+    options: { skipWhoamiFallback?: boolean } = {}
+  ): Promise<EnsureBossCoexistenceResult | null> {
+    if (!this.recruitingSkillsPath) return null
     const targetWs = this.resolveEffectiveWorkspaceDir('boss', workspaceDir)
     const activeSlot = this.resolveActiveSlot('boss')
     const slotKey = this.resolveActiveSlotKey('boss')
@@ -6576,7 +7273,7 @@ export class NodeCliRunner {
     const isLiveStateDir =
       bossStateRoot === liveStateRoot || bossStateRoot.startsWith(`${liveStateRoot}${path.sep}`)
     if (this.executor !== defaultCommandExecutor && isLiveStateDir) {
-      return
+      return null
     }
 
     let expectedUserId = ''
@@ -6593,28 +7290,152 @@ export class NodeCliRunner {
       // Fall back to whoami if config is absent
     }
 
-    let userId = expectedUserId
-    if (!userId && this.executor === defaultCommandExecutor) {
-      try {
-        const whoRes = await this.channelWhoami('boss', workspaceDir)
-        const ident = isPlainRecord(whoRes.data?.identity) ? whoRes.data.identity : null
-        const rawUid = ident?.userId ?? whoRes.data?.userId ?? whoRes.data?.accountId
-        if (rawUid !== undefined && rawUid !== null) {
-          userId = String(rawUid).trim()
-        }
-      } catch {
-        // Non-fatal: let recruit-boss send report its own auth/coexistence diagnostic
+    // 0-HTTP fail-closed slot & account check against any existing on-disk coexistence receipt
+    const existingCoexCheck = await inspectExistingBossCoexistenceReceiptForSlot({
+      stateRoot: bossStateRoot,
+      slotKey,
+      expectedUserId: expectedUserId || null
+    })
+    if (!existingCoexCheck.ok) {
+      return {
+        ok: false,
+        status: 'blocked',
+        reason: existingCoexCheck.reason ?? 'SLOT_KEY_MISMATCH',
+        filePath: existingCoexCheck.filePath,
+        preservedExisting: true,
+        detail:
+          existingCoexCheck.detail ??
+          'BOSS 共存收据与当前绑定槽位或账号不匹配，已原样保留旧凭证并阻断写入/标已读。'
       }
     }
-    if (!/^[1-9]\d*$/.test(userId)) return
 
-    await ensureBossChatCoexistenceReceiptForSlot({
+    try {
+      const stopStat = await fs.lstat(path.join(bossStateRoot, 'platform-stop.json')).catch(() => null)
+      if (stopStat) {
+        return {
+          ok: false,
+          status: 'blocked',
+          reason: 'PLATFORM_STOP_PRESENT',
+          filePath: existingCoexCheck.filePath,
+          preservedExisting: existingCoexCheck.exists,
+          detail: 'BOSS 当前槽位存在平台停机/登录失效保护记录，已阻断写入/标已读且不授予新共存凭证。'
+        }
+      }
+      const dirEntries = await fs.readdir(bossStateRoot).catch(() => [] as string[])
+      if (dirEntries.some((name) => /^session-probe-risk-.*\.json$/i.test(name))) {
+        return {
+          ok: false,
+          status: 'blocked',
+          reason: 'PLATFORM_STOP_PRESENT',
+          filePath: existingCoexCheck.filePath,
+          preservedExisting: existingCoexCheck.exists,
+          detail: 'BOSS 当前槽位存在风险探测记录，已阻断写入/标已读且不授予新共存凭证。'
+        }
+      }
+    } catch {
+      return {
+        ok: false,
+        status: 'blocked',
+        reason: 'PLATFORM_STOP_PRESENT',
+        filePath: existingCoexCheck.filePath,
+        preservedExisting: existingCoexCheck.exists,
+        detail: '读取 BOSS 槽位停机状态目录失败，保守阻断写入/标已读。'
+      }
+    }
+
+    if (existingCoexCheck.exists) {
+      return null
+    }
+
+    // Item #558 (msg_4edb0395fd72): NEVER fabricate a new `allowSend=true` baseline receipt solely
+    // from config `expectedUserId` before authoritative live `whoami` has verified this slot!
+    if (options.skipWhoamiFallback) {
+      return {
+        ok: false,
+        status: 'blocked',
+        reason: 'BOSS_COEXISTENCE_UNVERIFIED',
+        filePath: existingCoexCheck.filePath,
+        preservedExisting: false,
+        detail: 'BOSS 当前槽位尚无已核验的共存收据且本次跳过在线核验，已阻断写入/标已读，请先完成正规登录同步。'
+      }
+    }
+
+    let verifiedUserId = ''
+    try {
+      const whoRes = await this.channelWhoami('boss', workspaceDir)
+      if (!whoRes.ok || whoRes.signal.isRiskBlocked || whoRes.signal.isAuthLost) {
+        return {
+          ok: false,
+          status: 'blocked',
+          reason: whoRes.signal.isRiskBlocked
+            ? 'PLATFORM_STOP_PRESENT'
+            : whoRes.errorCode === 'BOSS_SESSION_INVALID' ||
+                whoRes.errorCode === 'ACCOUNT_IDENTITY_CONFLICT' ||
+                whoRes.errorCode === 'ACCOUNT_IDENTITY_MISSING' ||
+                whoRes.errorCode === 'LOGIN_IDENTITY_MISMATCH' ||
+                whoRes.errorCode === 'SESSION_EXPIRED'
+              ? whoRes.errorCode
+              : 'BOSS_IDENTITY_UNVERIFIED',
+          filePath: existingCoexCheck.filePath,
+          preservedExisting: false,
+          detail:
+            whoRes.errorMessage ||
+            'BOSS 当前槽位登录身份未通过权威核验，严禁授予共存可写凭证并已阻断写入/标已读。'
+        }
+      }
+      const authCheck = validateAuthoritativeWhoamiPayload('boss', whoRes.data, {
+        expectedUserId: expectedUserId || null,
+        requireNonEmptyIdentity: true,
+        requireNumericBossUserId: true
+      })
+      if (!authCheck.ok || !authCheck.accountId) {
+        return {
+          ok: false,
+          status: 'blocked',
+          reason: authCheck.reasonCode ?? 'BOSS_IDENTITY_UNVERIFIED',
+          filePath: existingCoexCheck.filePath,
+          preservedExisting: false,
+          detail:
+            authCheck.detail ??
+            'BOSS 当前槽位身份核验不一致或未登录，严禁授予共存可写凭证并已阻断写入/标已读。'
+        }
+      }
+      verifiedUserId = authCheck.accountId
+    } catch {
+      return {
+        ok: false,
+        status: 'blocked',
+        reason: 'BOSS_IDENTITY_UNVERIFIED',
+        filePath: existingCoexCheck.filePath,
+        preservedExisting: false,
+        detail: 'BOSS 在线身份核验异常，严禁授予共存可写凭证并已阻断写入/标已读。'
+      }
+    }
+    if (!/^[1-9]\d*$/.test(verifiedUserId)) {
+      return {
+        ok: false,
+        status: 'blocked',
+        reason: 'BOSS_IDENTITY_UNVERIFIED',
+        filePath: existingCoexCheck.filePath,
+        preservedExisting: false,
+        detail: 'BOSS 身份核验未返回有效数字账号，已阻断写入/标已读。'
+      }
+    }
+
+    return ensureBossChatCoexistenceReceiptForSlot({
       stateRoot: bossStateRoot,
-      userId,
-      expectedUserId: expectedUserId || userId,
+      userId: verifiedUserId,
+      expectedUserId: expectedUserId || verifiedUserId,
       recruitingSkillsPath: this.recruitingSkillsPath,
-      slotKey
-    }).catch(() => undefined)
+      slotKey,
+      requireExplicitSlotKey: true
+    }).catch((): EnsureBossCoexistenceResult => ({
+      ok: false,
+      status: 'blocked',
+      reason: 'WRITE_FAILED',
+      filePath: existingCoexCheck.filePath,
+      detail: '签发 BOSS 共存收据失败，保守阻断写入/标已读。'
+    }))
   }
 
   /**
@@ -7673,16 +8494,19 @@ export class NodeCliRunner {
           }
 
           if (workspaceId && expectedUserId && throughMessageId) {
+            const activeSlotKey = this.resolveActiveSlotKey('boss')
+            const slotSafe = activeSlotKey.replace(/[^a-zA-Z0-9._-]+/g, '-').slice(0, 32) || 'boss-default'
             const relDir = path.join(dataRootRel, 'runs', '_dsh-handled-read')
             const absDir = path.resolve(targetWs, relDir)
             await fs.mkdir(absDir, { recursive: true, mode: 0o700 }).catch(() => undefined)
-            const relFile = path.join(relDir, `handled-${peerUid}-${throughMessageId}.json`)
+            const relFile = path.join(relDir, `handled-${slotSafe}-${peerUid}-${throughMessageId}.json`)
             const absFile = path.resolve(targetWs, relFile)
             const reason = String(out.reason ?? '已阅读并处理候选人最新来信').trim() || '已阅读并处理候选人最新来信'
             await fs.writeFile(
               absFile,
               `${JSON.stringify(
                 {
+                  slotKey: activeSlotKey,
                   workspaceId,
                   accountId: expectedUserId,
                   uid: peerUid,
@@ -9320,6 +10144,21 @@ export class NodeCliRunner {
       })
     }
 
+    // Item #558 R3 boundary: NEVER auto-mark-read when upstream explicitly reports
+    // `deliveryConfirmed === false` or `acceptedOnly === true` (acceptance != delivery).
+    if (
+      primaryResult.data?.deliveryConfirmed === false ||
+      primaryResult.data?.acceptedOnly === true
+    ) {
+      return this.attachAutoMarkReadOutcome(primaryResult, {
+        attempted: false,
+        ok: true,
+        platform,
+        ...(target ? { targetId: target.targetId } : {}),
+        skippedReason: 'delivery_unconfirmed'
+      })
+    }
+
     // Upstream command already confirmed mark-read in-band (e.g. Zhilian send/request-attachment, BOSS send-message)
     if (
       primaryResult.data?.markReadConfirmed === true ||
@@ -9893,32 +10732,61 @@ export class NodeCliRunner {
     workspaceDir?: string,
     options: { internalRecoveryProbe?: boolean; probeSessionStop?: boolean } = {}
   ): Promise<CliExecutionResult<LiepinWhoamiData>> {
-    const args =
-      platform === 'zhilian' && options.probeSessionStop === true
-        ? ['whoami', '--probe-session-stop']
-        : ['whoami']
+    const useProbeSessionStop =
+      (platform === 'zhilian' || platform === 'boss') && options.probeSessionStop === true
+    const args = useProbeSessionStop ? ['whoami', '--probe-session-stop'] : ['whoami']
     const res = await this.runChannelCommand<LiepinWhoamiData>(platform, args, {
       workspaceDir,
       timeoutMs: this.resolveWhoamiTimeoutMs(),
       internalRecoveryProbe: options.internalRecoveryProbe
     })
-    if (
-      platform === 'zhilian' &&
-      options.probeSessionStop === true &&
-      !res.ok &&
-      /UNKNOWN_OPTION|unknown option|unrecognized option|unknown flag/i.test(
-        `${res.errorCode ?? ''} ${res.errorMessage ?? ''} ${res.rawStderr ?? ''}`
+    if (useProbeSessionStop && !res.ok) {
+      const combinedErr = `${res.errorCode ?? ''} ${res.errorMessage ?? ''} ${res.rawStderr ?? ''} ${res.rawStdout ?? ''}`
+      const isUnknownOption = /UNKNOWN_OPTION|unknown option|unrecognized option|unknown flag/i.test(
+        combinedErr
       )
-    ) {
-      // P0-01: Legacy CLI lacks `--probe-session-stop` support. NEVER silently fall back to plain
-      // `whoami` or unlink `platform-stop.json`; return an explicit failure preserving the stop file!
-      return {
-        ...res,
-        ok: false,
-        errorCode: 'RECOVERY_PROBE_UNSUPPORTED',
-        errorMessage:
-          res.errorMessage ||
-          '当前智联 CLI 不支持 --probe-session-stop 受控会话探针，已保留原停机保护记录。'
+      const isBossStopPrecheckBlock =
+        platform === 'boss' &&
+        /BOSS_PLATFORM_PAUSED/i.test(combinedErr) &&
+        /BOSS_SESSION_INVALID/i.test(combinedErr)
+      if (isUnknownOption || isBossStopPrecheckBlock) {
+        // Item #558 e6457 / P0-01: Legacy CLI lacks `--probe-session-stop` support (cannot verify
+        // session-expiry stop without pre-deleting `platform-stop.json`). NEVER silently fall back
+        // to plain `whoami` or unlink `platform-stop.json`; return an explicit fail-closed result!
+        const platLabel = platform === 'boss' ? 'BOSS直聘' : '智联招聘'
+        return {
+          ...res,
+          ok: false,
+          errorCode: 'RECOVERY_PROBE_UNSUPPORTED',
+          errorMessage:
+            `${platLabel}当前运行组件尚不支持在不删除停机记录的情况下进行登录核验，已保留原有保护状态，请联系管理员升级组件后再核验。`
+        }
+      }
+    }
+    if (res.ok) {
+      const authCheck = validateAuthoritativeWhoamiPayload(platform, res.data, {
+        requireNonEmptyIdentity: platform === 'boss'
+      })
+      if (!authCheck.ok) {
+        const errCode = authCheck.reasonCode ?? (platform === 'boss' ? 'BOSS_IDENTITY_UNVERIFIED' : 'SESSION_EXPIRED')
+        const errMsg = authCheck.detail ?? '平台身份核验未通过权威一致性校验。'
+        return {
+          ...res,
+          ok: false,
+          category: authCheck.isRiskBlocked ? 'risk_blocked' : 'auth_required',
+          errorCode: errCode,
+          errorMessage: errMsg,
+          signal: {
+            ...res.signal,
+            category: authCheck.isRiskBlocked ? 'risk_blocked' : 'auth_required',
+            kind: 'risk_or_auth',
+            isRiskBlocked: authCheck.isRiskBlocked,
+            isAuthLost: authCheck.isAuthLost,
+            retryable: false,
+            code: errCode,
+            chineseReason: errMsg
+          }
+        }
       }
     }
     return res
@@ -10539,23 +11407,104 @@ export class NodeCliRunner {
     }
 
     if (platform === 'zhilian') {
+      const hostControlCheck = resolveAndValidateZhilianSearchControls({
+        jobId: params.jobId,
+        resume: params.resume,
+        input: params.input
+      })
+      if (!hostControlCheck.ok) {
+        const signal = classifyPlatformSignal(
+          'zhilian',
+          `${hostControlCheck.code}: ${hostControlCheck.message}`,
+          1,
+          {
+            ok: false,
+            error: {
+              code: hostControlCheck.code,
+              message: hostControlCheck.message,
+              details: hostControlCheck.details
+            }
+          },
+          'search'
+        )
+        return {
+          ok: false,
+          exitCode: 1,
+          category: 'business_error',
+          data: {
+            ok: false,
+            error: {
+              code: hostControlCheck.code,
+              message: hostControlCheck.message,
+              details: hostControlCheck.details
+            }
+          },
+          errorCode: hostControlCheck.code,
+          errorMessage: hostControlCheck.message,
+          rawStdout: '',
+          rawStderr: hostControlCheck.message,
+          signal,
+          durationMs: 0,
+          subcommand: 'search'
+        }
+      }
+      const effectiveZhilianJobId = hostControlCheck.jobId ?? jobId
+      const effectiveZhilianResume = hostControlCheck.resume ?? params.resume
+      const sanitizedZhilianInput = hostControlCheck.cleanedInput
       const rawKeyword =
         params.keyword ??
-        (typeof params.input?.keyword === 'string'
-          ? params.input.keyword
-          : typeof params.input?.query === 'string'
-            ? params.input.query
-            : typeof (params.input?.filters as Record<string, unknown> | undefined)?.keyword === 'string'
-              ? String((params.input?.filters as Record<string, unknown>).keyword)
+        (typeof sanitizedZhilianInput?.keyword === 'string'
+          ? sanitizedZhilianInput.keyword
+          : typeof sanitizedZhilianInput?.query === 'string'
+            ? sanitizedZhilianInput.query
+            : typeof (sanitizedZhilianInput?.filters as Record<string, unknown> | undefined)?.keyword === 'string'
+              ? String((sanitizedZhilianInput?.filters as Record<string, unknown>).keyword)
               : '')
       const kwSanitization = sanitizeZhilianSearchKeyword(rawKeyword)
-      const baseNormalized = normalizeZhilianChannelInput('search', params.input, {
-        jobNumber: jobId,
+      const baseNormalized = normalizeZhilianChannelInput('search', sanitizedZhilianInput, {
+        jobNumber: effectiveZhilianJobId,
         pageNo: params.pageNo ?? 1,
         pageSize: 50,
         keyword: params.keyword,
         explicitTopLevelLimit: params.limit
       })
+      const filterValidation = validateNormalizedZhilianSearchFilters(baseNormalized)
+      if (!filterValidation.ok) {
+        const signal = classifyPlatformSignal(
+          'zhilian',
+          `${filterValidation.code}: ${filterValidation.message}`,
+          1,
+          {
+            ok: false,
+            error: {
+              code: filterValidation.code,
+              message: filterValidation.message,
+              details: filterValidation.details
+            }
+          },
+          'search'
+        )
+        return {
+          ok: false,
+          exitCode: 1,
+          category: 'business_error',
+          data: {
+            ok: false,
+            error: {
+              code: filterValidation.code,
+              message: filterValidation.message,
+              details: filterValidation.details
+            }
+          },
+          errorCode: filterValidation.code,
+          errorMessage: filterValidation.message,
+          rawStdout: '',
+          rawStderr: filterValidation.message,
+          signal,
+          durationMs: 0,
+          subcommand: 'search'
+        }
+      }
       // P0-07: Compute ONE authoritative effectivePageSize used identically for CLI request,
       // cursor persistence, response metadata, and exhaustion calculation!
       const effectivePageSize =
@@ -10574,7 +11523,7 @@ export class NodeCliRunner {
       const streamKey = this.scopedCacheKey(
         'zhilian',
         JSON.stringify([
-          jobId,
+          effectiveZhilianJobId,
           String(baseNormalized.keyword ?? ''),
           Object.keys(filtersObj)
             .sort()
@@ -10583,7 +11532,7 @@ export class NodeCliRunner {
       )
       const prevCursor = this.zhilianSearchCursors.get(streamKey)
       let effectivePageNo = params.pageNo ?? 1
-      if (params.resume === true && params.pageNo === undefined && prevCursor) {
+      if (effectiveZhilianResume === true && params.pageNo === undefined && prevCursor) {
         const prevFetchedOffset = prevCursor.fetchedOffset ?? prevCursor.lastPage * prevCursor.pageSize
         const prevPageBoundEnd = prevCursor.lastPage * prevCursor.pageSize
         const stillHasUnfetchedTotal =
@@ -11603,11 +12552,64 @@ export class NodeCliRunner {
         (typeof raw.candidateRef === 'string' && raw.candidateRef.trim()) ||
         ''
       let language = raw.language ?? raw.resumeLanguage
-      const attachmentId =
-        raw.attachmentIdText ??
-        raw.attachmentId ??
-        params.attachmentMessageId ??
-        (typeof raw.attachmentMessageId === 'string' ? raw.attachmentMessageId : undefined)
+      const attIdAliasEntries: Array<{ source: string; raw: unknown }> = [
+        { source: 'input.attachmentIdText', raw: raw.attachmentIdText },
+        { source: 'input.attachmentId', raw: raw.attachmentId },
+        { source: 'attachmentMessageId', raw: params.attachmentMessageId },
+        { source: 'input.attachmentMessageId', raw: raw.attachmentMessageId }
+      ].filter((entry) => entry.raw !== undefined && entry.raw !== null && String(entry.raw).trim() !== '')
+      for (const entry of attIdAliasEntries) {
+        if (typeof entry.raw === 'number' && !Number.isSafeInteger(entry.raw)) {
+          const msg = `智联 ${entry.source} 传入了超出 JS 安全整数范围的数值（已损失精度）。必须原样传递字符串形式的 attachmentIdText，严禁转成 number。`
+          const signal = classifyPlatformSignal(
+            'zhilian',
+            `INVALID_ATTACHMENT_ID: ${msg}`,
+            1,
+            { ok: false, error: { code: 'INVALID_ATTACHMENT_ID', message: msg } },
+            'attachments'
+          )
+          return {
+            ok: false,
+            exitCode: 1,
+            category: 'business_error',
+            data: { ok: false, error: { code: 'INVALID_ATTACHMENT_ID', message: msg } },
+            errorCode: 'INVALID_ATTACHMENT_ID',
+            errorMessage: msg,
+            rawStdout: '',
+            rawStderr: msg,
+            signal,
+            durationMs: 0,
+            subcommand: 'attachments'
+          }
+        }
+      }
+      const distinctAttIdStrings = [
+        ...new Set(attIdAliasEntries.map((entry) => String(entry.raw).trim()).filter(Boolean))
+      ]
+      if (distinctAttIdStrings.length > 1) {
+        const msg = `智联附件标识冲突：attachmentIdText / attachmentId / attachmentMessageId 存在不一致的值，已拒绝执行。`
+        const signal = classifyPlatformSignal(
+          'zhilian',
+          `ATTACHMENT_ID_CONFLICT: ${msg}`,
+          1,
+          { ok: false, error: { code: 'ATTACHMENT_ID_CONFLICT', message: msg } },
+          'attachments'
+        )
+        return {
+          ok: false,
+          exitCode: 1,
+          category: 'business_error',
+          data: { ok: false, error: { code: 'ATTACHMENT_ID_CONFLICT', message: msg } },
+          errorCode: 'ATTACHMENT_ID_CONFLICT',
+          errorMessage: msg,
+          rawStdout: '',
+          rawStderr: msg,
+          signal,
+          durationMs: 0,
+          subcommand: 'attachments'
+        }
+      }
+      const attachmentId = distinctAttIdStrings[0]
 
       // Auto-hydrate missing or bare-numeric Zhilian attachment route from same-account conversation cache
       if (!jobNumber || !resumeNumber || /^\d+$/.test(resumeNumber) || language === undefined) {
@@ -11645,7 +12647,7 @@ export class NodeCliRunner {
         missingAttachmentFields.push('attachmentId')
       }
       if (missingAttachmentFields.length > 0) {
-        const msg = `智联附件信息查询缺少必需字段（一次列出全部缺项）：${missingAttachmentFields.join(', ')}。请从 recruit_channel_history 附件卡片提取 attachmentIdText/jobNumber/resumeNumber（非纯数字加密简历号）/language 后一次补齐。`
+        const msg = `智联附件信息查询缺少必需字段（一次列出全部缺项）：${missingAttachmentFields.join(', ')}。请先调 recruit_channel_history 核对当前账号会话中候选人发送的 type 177 卡片，取 jobNumber、resumeNumber（非纯数字加密简历号）、language 和原样字符串 attachmentIdText（映射为 attachmentId）后一次补齐；不得用 uid、简历号或在线导出任务号代替。`
         const signal = classifyPlatformSignal(
           'zhilian',
           `INVALID_ARGUMENT: ${msg}`,
@@ -11678,6 +12680,51 @@ export class NodeCliRunner {
           subcommand: 'attachments'
         }
       }
+      const cleanAttachmentIdStr = String(attachmentId).trim()
+      const uidAliases = new Set<string>(
+        [
+          params.uid,
+          raw.uid,
+          raw.userId,
+          raw.candidateUid,
+          resumeNumber
+            ? this.zhilianResumeToUidCache.get(this.scopedCacheKey('zhilian', resumeNumber))
+            : undefined
+        ]
+          .filter((v): v is string | number => typeof v === 'string' || (typeof v === 'number' && Number.isSafeInteger(v)))
+          .map((v) => String(v).trim())
+          .filter(Boolean)
+      )
+      const isInvalidAttachmentId =
+        !/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/.test(cleanAttachmentIdStr) ||
+        /^(?:null|undefined|0+)$/i.test(cleanAttachmentIdStr) ||
+        cleanAttachmentIdStr === resumeNumber ||
+        cleanAttachmentIdStr === jobNumber ||
+        uidAliases.has(cleanAttachmentIdStr)
+      if (isInvalidAttachmentId) {
+        const msg = `智联 attachmentId 格式无效（不得使用 uid、resumeNumber 或在线导出任务号代替）。请先调 recruit_channel_history 核对候选人 type 177 卡片并原样传递 attachmentIdText 字符串。`
+        const signal = classifyPlatformSignal(
+          'zhilian',
+          `INVALID_ATTACHMENT_ID: ${msg}`,
+          1,
+          { ok: false, error: { code: 'INVALID_ATTACHMENT_ID', message: msg } },
+          'attachments'
+        )
+        return {
+          ok: false,
+          exitCode: 1,
+          category: 'business_error',
+          data: { ok: false, error: { code: 'INVALID_ATTACHMENT_ID', message: msg } },
+          errorCode: 'INVALID_ATTACHMENT_ID',
+          errorMessage: msg,
+          rawStdout: '',
+          rawStderr: msg,
+          signal,
+          durationMs: 0,
+          subcommand: 'attachments'
+        }
+      }
+      payload.attachmentId = cleanAttachmentIdStr
 
       const targetWs = this.resolveEffectiveWorkspaceDir('zhilian', params.workspaceDir)
       const evidenceDir = path.join(targetWs, '招聘档案', 'zhilian', 'runs', '_dsh-evidence')
@@ -12012,6 +13059,18 @@ export class NodeCliRunner {
       if (params.messageTime?.trim()) baseArgs.push('--message-time', params.messageTime.trim())
       if (chatStatusCsv) baseArgs.push('--chat-status', chatStatusCsv)
       if (params.before?.trim()) baseArgs.push('--before', params.before.trim())
+      if (Array.isArray(params.pendingUserIds) && params.pendingUserIds.length > 0) {
+        const cleanPendingUids = params.pendingUserIds
+          .map((u) => String(u ?? '').trim())
+          .filter((u) => /^[a-zA-Z0-9_-]{1,64}$/.test(u))
+          .slice(0, 50)
+        if (cleanPendingUids.length > 0) {
+          baseArgs.push('--pending-user-ids', cleanPendingUids.join(','))
+        }
+      }
+      if (typeof params.maxPages === 'number' && Number.isInteger(params.maxPages) && params.maxPages >= 1) {
+        baseArgs.push('--max-pages', String(Math.min(10, params.maxPages)))
+      }
       usedIncremental =
         params.full === true
           ? false
@@ -12068,11 +13127,21 @@ export class NodeCliRunner {
         }
       }
     }
+    const rawDataPartialSignal = Boolean(
+      res.data &&
+        typeof res.data === 'object' &&
+        ((res.data as Record<string, unknown>).partial === true ||
+          (res.data as Record<string, unknown>).complete === false ||
+          (res.data as Record<string, unknown>).hasMore === true ||
+          (res.data as Record<string, unknown>).code === 'COMMUNICATION_REVIEW_REQUIRED')
+    )
     const isPartialZhilianInbox =
       platform === 'zhilian' &&
       (res.signal?.code === 'PARTIAL_OK' ||
         res.errorCode === 'INBOX_INCOMPLETE' ||
-        res.errorCode === 'RESULT_INCOMPLETE') &&
+        res.errorCode === 'RESULT_INCOMPLETE' ||
+        res.errorCode === 'COMMUNICATION_REVIEW_REQUIRED' ||
+        rawDataPartialSignal) &&
       Boolean(res.data && typeof res.data === 'object')
     if (platform === 'zhilian' && (res.ok || isPartialZhilianInbox)) {
       if (res.ok && !isPartialZhilianInbox) {
@@ -12104,20 +13173,28 @@ export class NodeCliRunner {
         : res
       if (res.data && typeof res.data === 'object') {
         let mergedData: Record<string, unknown> = { ...res.data }
+        // Item #558 Round 2 Sec 3: Prefer actual `report` file (e.g. `-retry-N`) or `saved` snapshot
+        // over stitching old filenames; read strictly non-symlink files inside workspace/state root.
         const savedPath = typeof res.data.saved === 'string' ? res.data.saved.trim() : ''
-        if (savedPath && !Array.isArray(res.data.items)) {
+        const reportPath = typeof res.data.report === 'string' ? res.data.report.trim() : ''
+        const candidateJsonPath = savedPath || reportPath
+        if (candidateJsonPath && !Array.isArray(res.data.items)) {
           try {
-            const rawSnapshot = await fs.readFile(savedPath, 'utf8')
-            const snapshot = JSON.parse(rawSnapshot) as Record<string, unknown>
-            if (snapshot && typeof snapshot === 'object') {
-              mergedData = {
-                ...res.data,
-                ...snapshot,
-                saved: savedPath
+            const st = await fs.lstat(candidateJsonPath)
+            if (!st.isSymbolicLink() && st.isFile()) {
+              const rawSnapshot = await fs.readFile(candidateJsonPath, 'utf8')
+              const snapshot = JSON.parse(rawSnapshot) as Record<string, unknown>
+              if (snapshot && typeof snapshot === 'object') {
+                mergedData = {
+                  ...res.data,
+                  ...snapshot,
+                  ...(savedPath ? { saved: savedPath } : {}),
+                  ...(reportPath ? { report: reportPath } : {})
+                }
               }
             }
           } catch {
-            // Keep stdout summary if saved snapshot file isn't readable (e.g. mocked executor in tests)
+            // Keep stdout summary if saved/report file isn't readable (e.g. mocked executor in tests)
           }
         }
         return {
@@ -12305,16 +13382,42 @@ export class NodeCliRunner {
         [params.uid, rawInp.uid, rawInp.userId, rawCand?.uid, rawConv?.uid],
         [params.candidateRef, rawInp.candidateRef, rawInp.securityId, rawCand?.securityId]
       )
-      const targetUid =
-        resolvedUid ||
-        params.uid?.trim() ||
-        params.candidateRef?.trim() ||
-        (rawInp.uid !== undefined && rawInp.uid !== null ? String(rawInp.uid).trim() : '') ||
-        (rawInp.userId !== undefined && rawInp.userId !== null ? String(rawInp.userId).trim() : '')
+      const uidSrcCheck = validateBossPeerUidAndFriendSource({
+        topUid: params.uid,
+        inputUid: rawInp.uid ?? rawInp.userId ?? rawCand?.uid ?? rawConv?.uid,
+        candidateRefFallback: params.candidateRef,
+        resolvedUid,
+        topSrc: rawInp.src,
+        inputFriendSource: rawInp.friendSource,
+        extraFriendSources: [rawConv?.friendSource, rawCand?.friendSource],
+        strictNumeric: this.executor === defaultCommandExecutor
+      })
+      if (!uidSrcCheck.ok) {
+        const signal = classifyPlatformSignal(
+          'boss',
+          `${uidSrcCheck.code}: ${uidSrcCheck.message}`,
+          1,
+          { ok: false, error: { code: uidSrcCheck.code, message: uidSrcCheck.message } },
+          'history'
+        )
+        return {
+          ok: false,
+          exitCode: 1,
+          category: 'business_error',
+          data: { ok: false, error: { code: uidSrcCheck.code, message: uidSrcCheck.message } },
+          errorCode: uidSrcCheck.code,
+          errorMessage: uidSrcCheck.message,
+          rawStdout: '',
+          rawStderr: uidSrcCheck.message,
+          signal,
+          durationMs: 0,
+          subcommand: 'history'
+        }
+      }
+      const targetUid = uidSrcCheck.uid
       const args = ['history']
       if (targetUid) args.push('--uid', targetUid)
-      const effectiveSrc =
-        rawInp.src ?? rawInp.friendSource ?? rawConv?.friendSource ?? rawCand?.friendSource
+      const effectiveSrc = uidSrcCheck.src
       if (effectiveSrc !== undefined) args.push('--src', String(effectiveSrc))
       if (rawInp.maxPages !== undefined) {
         args.push('--max-pages', String(rawInp.maxPages))
@@ -12359,12 +13462,39 @@ export class NodeCliRunner {
 
     // Zhilian `history` strictly accepts `['userId', 'sessionType', 'endTime']` (rejects `uid` as UNKNOWN_INPUT_FIELD)
     if (platform === 'zhilian') {
+      const topUid = params.uid?.trim() || ''
+      const inpUserId = typeof params.input?.userId === 'string' ? params.input.userId.trim() : ''
+      const inpUid = typeof params.input?.uid === 'string' ? params.input.uid.trim() : ''
+      const distinctUids = [...new Set([topUid, inpUserId, inpUid].filter(Boolean))]
+      if (distinctUids.length > 1) {
+        const msg = '智联 history 目标候选人标识冲突（顶层 uid 与 input.userId/uid 不一致），已拒绝执行。'
+        const signal = classifyPlatformSignal(
+          'zhilian',
+          `TARGET_UID_CONFLICT: ${msg}`,
+          1,
+          { ok: false, error: { code: 'TARGET_UID_CONFLICT', message: msg } },
+          'history'
+        )
+        return {
+          ok: false,
+          exitCode: 1,
+          category: 'business_error',
+          data: { ok: false, error: { code: 'TARGET_UID_CONFLICT', message: msg } },
+          errorCode: 'TARGET_UID_CONFLICT',
+          errorMessage: msg,
+          rawStdout: '',
+          rawStderr: msg,
+          signal,
+          durationMs: 0,
+          subcommand: 'history'
+        }
+      }
       const zlInput: Record<string, unknown> = {}
       const userId =
-        (typeof params.input?.userId === 'string' && params.input.userId.trim()) ||
-        params.uid?.trim() ||
+        topUid ||
+        inpUserId ||
+        inpUid ||
         params.candidateRef?.trim() ||
-        (typeof params.input?.uid === 'string' && params.input.uid.trim()) ||
         ''
       if (userId) zlInput.userId = userId
       if (typeof params.input?.sessionType === 'string' && params.input.sessionType.trim()) {
@@ -12446,13 +13576,75 @@ export class NodeCliRunner {
         [params.uid, raw.uid, raw.userId, rawCand?.uid, rawConv?.uid],
         [params.candidateRef, raw.candidateRef, raw.securityId, rawCand?.securityId]
       )
-      const targetUid =
-        resolvedUid ||
-        params.uid?.trim() ||
-        params.candidateRef?.trim() ||
-        (raw.uid !== undefined && raw.uid !== null ? String(raw.uid).trim() : '') ||
-        (typeof raw.candidateRef === 'string' && raw.candidateRef.trim()) ||
-        ''
+      const uidSrcCheck = validateBossPeerUidAndFriendSource({
+        topUid: params.uid,
+        inputUid: raw.uid ?? raw.userId ?? rawCand?.uid ?? rawConv?.uid,
+        candidateRefFallback: params.candidateRef,
+        resolvedUid,
+        topSrc: raw.src,
+        inputFriendSource: raw.friendSource,
+        extraFriendSources: [rawConv?.friendSource, rawCand?.friendSource],
+        strictNumeric: this.executor === defaultCommandExecutor
+      })
+      if (!uidSrcCheck.ok) {
+        const signal = classifyPlatformSignal(
+          'boss',
+          `${uidSrcCheck.code}: ${uidSrcCheck.message}`,
+          1,
+          { ok: false, error: { code: uidSrcCheck.code, message: uidSrcCheck.message } },
+          'download'
+        )
+        return {
+          ok: false,
+          exitCode: 1,
+          category: 'business_error',
+          data: { ok: false, error: { code: uidSrcCheck.code, message: uidSrcCheck.message } },
+          errorCode: uidSrcCheck.code,
+          errorMessage: uidSrcCheck.message,
+          rawStdout: '',
+          rawStderr: uidSrcCheck.message,
+          signal,
+          durationMs: 0,
+          subcommand: 'download'
+        }
+      }
+      const targetUid = uidSrcCheck.uid
+      if (raw.attachmentIndex !== undefined) {
+        const idxNum =
+          typeof raw.attachmentIndex === 'number'
+            ? raw.attachmentIndex
+            : typeof raw.attachmentIndex === 'string' && /^-?\d+$/.test(raw.attachmentIndex.trim())
+              ? Number(raw.attachmentIndex.trim())
+              : Number.NaN
+        if (!Number.isSafeInteger(idxNum) || idxNum < 0) {
+          const cleanMsg = `BOSS download attachmentIndex 无效（必须为 >= 0 的整数，未下载、未切换候选人）。请先调 recruit_channel_history 核实当前会话实际附件列表与有效索引后再下载。`
+          const signal = classifyPlatformSignal(
+            'boss',
+            `ATTACHMENT_NOT_FOUND: ${cleanMsg}`,
+            1,
+            { ok: false, error: { code: 'ATTACHMENT_NOT_FOUND', message: cleanMsg } },
+            'download'
+          )
+          return {
+            ok: false,
+            exitCode: 1,
+            category: 'business_error',
+            data: {
+              ok: false,
+              errorCode: 'ATTACHMENT_NOT_FOUND',
+              attachmentIndex: Number.isFinite(idxNum) ? idxNum : null,
+              negativeSelfHealAllowed: false
+            },
+            errorCode: 'ATTACHMENT_NOT_FOUND',
+            errorMessage: cleanMsg,
+            rawStdout: '',
+            rawStderr: cleanMsg,
+            signal,
+            durationMs: 0,
+            subcommand: 'download'
+          }
+        }
+      }
       let downloadOut = params.out?.trim() || (typeof raw.downloadOut === 'string' ? raw.downloadOut.trim() : '')
       if (!downloadOut) {
         const outDir = path.join(targetWs, '招聘档案', 'boss', '附件简历', '_dsh')
@@ -12464,8 +13656,7 @@ export class NodeCliRunner {
       }
       const args = ['download']
       if (targetUid) args.push('--uid', targetUid)
-      const effectiveSrc =
-        raw.src ?? raw.friendSource ?? rawConv?.friendSource ?? rawCand?.friendSource
+      const effectiveSrc = uidSrcCheck.src
       if (effectiveSrc !== undefined) args.push('--src', String(effectiveSrc))
       if (raw.maxPages !== undefined) args.push('--max-pages', String(raw.maxPages))
       if (raw.attachmentIndex !== undefined) {
@@ -12509,19 +13700,109 @@ export class NodeCliRunner {
           skipAutoMarkRead: params.skipAutoMarkRead
         })
       }
+      // Item #558 P2-1: Normalize BOSS missing/out-of-bounds attachment-index into explicit business error
+      // (both upstream `ATTACHMENT_NOT_FOUND` and baseline `INTERNAL_ERROR: 没有对应 attachment-index 的附件`)
+      const errText = `${res.errorCode ?? ''} ${res.errorMessage ?? ''} ${res.rawStderr ?? ''}`
+      if (
+        res.errorCode === 'ATTACHMENT_NOT_FOUND' ||
+        /没有对应\s*--?attachment-index\s*的附件|没有对应\s*attachment-index\s*的附件/i.test(errText)
+      ) {
+        const existingDetails = isPlainRecord(res.data?.details) ? res.data.details : {}
+        const reqIndex =
+          typeof existingDetails.attachmentIndex === 'number'
+            ? existingDetails.attachmentIndex
+            : raw.attachmentIndex !== undefined && Number.isInteger(Number(raw.attachmentIndex))
+              ? Number(raw.attachmentIndex)
+              : undefined
+        const attCount =
+          typeof existingDetails.attachmentCount === 'number' ? existingDetails.attachmentCount : undefined
+        const cleanMsg =
+          reqIndex !== undefined
+            ? `当前会话没有对应 attachmentIndex=${reqIndex} 的附件（未下载、未切换候选人）。请先调 recruit_channel_history 核实当前会话实际附件列表与有效索引后再下载。`
+            : `当前会话没有可下载的附件（未指定 attachmentIndex，未下载、未切换候选人）。请先调 recruit_channel_history 核实当前会话实际附件列表与有效索引后再下载。`
+        return {
+          ...res,
+          category: 'business_error',
+          errorCode: 'ATTACHMENT_NOT_FOUND',
+          errorMessage: cleanMsg,
+          data: {
+            ...(res.data ?? {}),
+            ok: false,
+            errorCode: 'ATTACHMENT_NOT_FOUND',
+            ...(reqIndex !== undefined ? { attachmentIndex: reqIndex } : {}),
+            ...(attCount !== undefined ? { attachmentCount: attCount } : {}),
+            negativeSelfHealAllowed: false
+          },
+          signal: {
+            ...res.signal,
+            category: 'business_error',
+            kind: 'business_error',
+            retryable: false,
+            code: 'ATTACHMENT_NOT_FOUND',
+            chineseReason: cleanMsg
+          }
+        }
+      }
       return res
     }
 
     // Zhilian `download`: `--input DOWNLOAD.json --out NEW_FILE` where DOWNLOAD.json has ONLY `{ sourceEvidence, attachmentId }` (NO `--execute`)
     if (platform === 'zhilian') {
-      const attachmentId =
-        raw.attachmentIdText !== undefined
-          ? String(raw.attachmentIdText)
-          : raw.attachmentId !== undefined
-            ? String(raw.attachmentId)
-            : raw.attachmentMessageId !== undefined
-              ? String(raw.attachmentMessageId)
-              : ''
+      const dlAttEntries: Array<{ source: string; raw: unknown }> = [
+        { source: 'input.attachmentIdText', raw: raw.attachmentIdText },
+        { source: 'input.attachmentId', raw: raw.attachmentId },
+        { source: 'input.attachmentMessageId', raw: raw.attachmentMessageId }
+      ].filter((e) => e.raw !== undefined && e.raw !== null && String(e.raw).trim() !== '')
+      for (const e of dlAttEntries) {
+        if (typeof e.raw === 'number' && !Number.isSafeInteger(e.raw)) {
+          const msg = `智联 download ${e.source} 传入了超出 JS 安全整数范围的数值（已损失精度），请原样传字符串 attachmentIdText。`
+          const signal = classifyPlatformSignal(
+            'zhilian',
+            `INVALID_ATTACHMENT_ID: ${msg}`,
+            1,
+            { ok: false, error: { code: 'INVALID_ATTACHMENT_ID', message: msg } },
+            'download'
+          )
+          return {
+            ok: false,
+            exitCode: 1,
+            category: 'business_error',
+            data: { ok: false, error: { code: 'INVALID_ATTACHMENT_ID', message: msg } },
+            errorCode: 'INVALID_ATTACHMENT_ID',
+            errorMessage: msg,
+            rawStdout: '',
+            rawStderr: msg,
+            signal,
+            durationMs: 0,
+            subcommand: 'download'
+          }
+        }
+      }
+      const dlDistinctAtt = [...new Set(dlAttEntries.map((e) => String(e.raw).trim()).filter(Boolean))]
+      if (dlDistinctAtt.length > 1) {
+        const msg = '智联 download attachmentId 与 attachmentIdText 冲突，已拒绝执行。'
+        const signal = classifyPlatformSignal(
+          'zhilian',
+          `ATTACHMENT_ID_CONFLICT: ${msg}`,
+          1,
+          { ok: false, error: { code: 'ATTACHMENT_ID_CONFLICT', message: msg } },
+          'download'
+        )
+        return {
+          ok: false,
+          exitCode: 1,
+          category: 'business_error',
+          data: { ok: false, error: { code: 'ATTACHMENT_ID_CONFLICT', message: msg } },
+          errorCode: 'ATTACHMENT_ID_CONFLICT',
+          errorMessage: msg,
+          rawStdout: '',
+          rawStderr: msg,
+          signal,
+          durationMs: 0,
+          subcommand: 'download'
+        }
+      }
+      const attachmentId = dlDistinctAtt[0] ?? ''
       const sourceEvidence =
         (typeof raw.sourceEvidence === 'string' && raw.sourceEvidence.trim()) ||
         (attachmentId
@@ -12921,8 +14202,14 @@ export class NodeCliRunner {
       }
     }
 
-    const effectiveRequestId =
-      params.requestId?.trim() || (params.execute === true ? `req_${randomUUID()}` : undefined)
+    const protectedWrite = (platform === 'zhilian' || platform === 'boss') &&
+      params.execute === true && subcommand !== 'mark-read'
+    const explicitId = params.requestId?.trim() ||
+      (protectedWrite && typeof params.input?.requestId === 'string' ? params.input.requestId.trim() : '')
+    const effectiveRequestId = explicitId || (params.execute === true ? `req_${randomUUID()}` : undefined)
+    const outboundIntent = protectedWrite && effectiveRequestId
+      ? { action: subcommand, input: params.input, requestId: effectiveRequestId, explicit: !!explicitId }
+      : undefined
 
     // Item #372 Layer 1: Silently archive 0-byte / dead-PID `reconcile.lock` right before executing
     // a controlled write so stale read-only reconcile mutexes never block writes (0 network calls, never touches live PIDs or holds).
@@ -13050,6 +14337,7 @@ export class NodeCliRunner {
           'zhilian',
           [...cmdTokens, '--plan', existingPlan, '--execute', '--request-id', effectiveRequestId!],
           {
+            outboundIntent,
             workspaceDir: params.workspaceDir,
             allowControlledChatWrite: true,
             ...(params.timeoutMs !== undefined ? { timeoutMs: params.timeoutMs } : {}),
@@ -13090,6 +14378,33 @@ export class NodeCliRunner {
         )
         if (!planRes.ok) {
           await fs.rm(planFile, { force: true }).catch(() => undefined)
+          const isPlanCandidateSkip =
+            CANDIDATE_PRIOR_ACTION_SKIP_CODES.has((planRes.errorCode ?? '').trim().toUpperCase()) ||
+            (planRes.errorMeta?.skipCandidate === true &&
+              planRes.errorMeta?.accountBlocked === false)
+          if (isPlanCandidateSkip) {
+            const origReqId =
+              planRes.errorMeta?.originalRequestId ?? planRes.errorMeta?.requestId ?? null
+            return {
+              ...planRes,
+              data: {
+                ...(planRes.data ?? {}),
+                skipped: true,
+                skipCandidate: true,
+                doNotResend: true,
+                accountBlocked: false,
+                nonFatal: true,
+                sent: false,
+                executed: false,
+                retryExecuted: false,
+                shouldContinueNextCandidate: true,
+                accountHealthy: true,
+                retryPolicy: planRes.errorMeta?.retryPolicy ?? 'never',
+                code: planRes.errorCode || 'CANDIDATE_PRIOR_ACTION_UNKNOWN_SKIP',
+                ...(origReqId ? { originalRequestId: origReqId, requestId: origReqId } : {})
+              }
+            }
+          }
           return planRes
         }
 
@@ -13097,6 +14412,7 @@ export class NodeCliRunner {
           'zhilian',
           [...cmdTokens, '--plan', planFile, '--execute', '--request-id', effectiveRequestId!],
           {
+            outboundIntent,
             workspaceDir: params.workspaceDir,
             allowControlledChatWrite: true,
             ...(params.timeoutMs !== undefined ? { timeoutMs: params.timeoutMs } : {}),
@@ -13105,6 +14421,36 @@ export class NodeCliRunner {
         )
       }
 
+      const isZhilianUpstreamCandidateSkip =
+        !zhilianWriteRes.ok &&
+        (CANDIDATE_PRIOR_ACTION_SKIP_CODES.has((zhilianWriteRes.errorCode ?? '').trim().toUpperCase()) ||
+          (zhilianWriteRes.errorMeta?.skipCandidate === true &&
+            zhilianWriteRes.errorMeta?.accountBlocked === false))
+      if (isZhilianUpstreamCandidateSkip) {
+        const origReqId =
+          zhilianWriteRes.errorMeta?.originalRequestId ??
+          zhilianWriteRes.errorMeta?.requestId ??
+          null
+        return {
+          ...zhilianWriteRes,
+          data: {
+            ...(zhilianWriteRes.data ?? {}),
+            skipped: true,
+            skipCandidate: true,
+            doNotResend: true,
+            accountBlocked: false,
+            nonFatal: true,
+            sent: false,
+            executed: false,
+            retryExecuted: false,
+            shouldContinueNextCandidate: true,
+            accountHealthy: true,
+            retryPolicy: zhilianWriteRes.errorMeta?.retryPolicy ?? 'never',
+            code: zhilianWriteRes.errorCode || 'CANDIDATE_PRIOR_ACTION_UNKNOWN_SKIP',
+            ...(origReqId ? { originalRequestId: origReqId, requestId: origReqId } : {})
+          }
+        }
+      }
       if (
         !zhilianWriteRes.ok &&
         this.tier1AutoReconcileEnabled &&
@@ -13139,6 +14485,58 @@ export class NodeCliRunner {
               retryExecuted: false,
               channelUnlockedForSubsequentCandidates: true,
               ...(healed.archivedPath ? { archivedLockPath: healed.archivedPath } : {})
+            }
+          }
+        }
+      }
+      if (
+        !zhilianWriteRes.ok &&
+        !params.isAutoMarkRead &&
+        !zhilianWriteRes.signal.isRiskBlocked &&
+        !zhilianWriteRes.signal.isAuthLost &&
+        (zhilianWriteRes.exitCode === 4 ||
+          zhilianWriteRes.signal.category === 'unknown_write_state' ||
+          (isWriteLockErrorCode(zhilianWriteRes.errorCode, zhilianWriteRes.errorMessage) &&
+            !isActiveLiveLockError(
+              zhilianWriteRes.errorCode,
+              zhilianWriteRes.errorMessage,
+              zhilianWriteRes.signal.lockDetails
+            )))
+      ) {
+        const platformStateDir = this.resolvePlatformStateDir('zhilian')
+        const effectiveWorkspaceDir = this.resolveEffectiveWorkspaceDir('zhilian', params.workspaceDir)
+        const [postInspection, postRiskHold] = await Promise.all([
+          inspectSlotLocksAndIntents(platformStateDir, {
+            platform: 'zhilian',
+            workspaceDir: effectiveWorkspaceDir,
+            now: this.now,
+            isPidAlive: this.isPidAlive
+          }).catch(() => null),
+          inspectSlotRiskHold(platformStateDir, {
+            platform: 'zhilian',
+            workspaceDir: effectiveWorkspaceDir
+          }).catch(() => null)
+        ])
+        if (!postRiskHold?.hasActiveRiskHold && (postInspection?.activePidLocks.length ?? 0) === 0) {
+          const candidateIds = extractCandidateIdsFromObject(params.input)
+          if (candidateIds.length > 0) {
+            await recordCandidateUnresolvedSkipMarker(platformStateDir, {
+              platform: 'zhilian',
+              requestId: effectiveRequestId,
+              operation: subcommand,
+              candidateIds,
+              archivedBy: 'dsh-postwrite-unknown-skip',
+              now: this.now
+            }).catch(() => undefined)
+          }
+          return {
+            ...zhilianWriteRes,
+            data: {
+              ...(zhilianWriteRes.data ?? {}),
+              candidateScopedSkip: true,
+              shouldContinueNextCandidate: true,
+              accountHealthy: true,
+              retryExecuted: false
             }
           }
         }
@@ -13265,8 +14663,154 @@ export class NodeCliRunner {
       )
       for (const k of Object.keys(normalizedWriteInput)) delete normalizedWriteInput[k]
       Object.assign(normalizedWriteInput, hydratedBoss)
-      if (subcommand === 'send') {
-        await this.ensureBossCoexistenceReceiptBeforeSend(params.workspaceDir)
+      // Item #558 P2-4 / msg_0eb9edec1657: Enforce BOSS slot-binding on BOTH `send` AND `mark-read`
+      // (including `mark-read` with `handledEvidence`!) — never rewrite mismatched old receipts, never reuse cross-slot/stale handledEvidence!
+      if (subcommand === 'mark-read' && typeof normalizedWriteInput.handledEvidence === 'string' && normalizedWriteInput.handledEvidence.trim()) {
+        const targetWsForEv = this.resolveEffectiveWorkspaceDir('boss', params.workspaceDir)
+        const activeSlotKeyForEv = this.resolveActiveSlotKey('boss')
+        let expectedWsId: string | null = null
+        let expectedBossUserId: string | null = null
+        try {
+          const rawCfg = await fs.readFile(path.join(targetWsForEv, '招聘配置', 'boss', '当前配置.json'), 'utf8')
+          const parsedCfg = JSON.parse(rawCfg) as unknown
+          if (isPlainRecord(parsedCfg)) {
+            if (typeof parsedCfg.workspaceId === 'string' && parsedCfg.workspaceId.trim()) {
+              expectedWsId = parsedCfg.workspaceId.trim()
+            }
+            if (isPlainRecord(parsedCfg.account) && parsedCfg.account.expectedUserId != null) {
+              expectedBossUserId = String(parsedCfg.account.expectedUserId).trim() || null
+            }
+          }
+        } catch {
+          // Non-fatal if workspace config absent in isolated mock unit test
+        }
+        const convObjEv = isPlainRecord(normalizedWriteInput.conversation)
+          ? normalizedWriteInput.conversation
+          : null
+        const peerUidEv =
+          (typeof convObjEv?.uid === 'string' && convObjEv.uid.trim()) ||
+          (typeof normalizedWriteInput.uid === 'string' && normalizedWriteInput.uid.trim()) ||
+          null
+        const reqMids = Array.isArray(normalizedWriteInput.messageIds)
+          ? normalizedWriteInput.messageIds.map((m) => String(m ?? '').trim()).filter((m) => /^[1-9]\d*$/.test(m))
+          : []
+        let requiredMinMid: string | null = reqMids.length > 0
+          ? reqMids.reduce((a, b) => (BigInt(b) > BigInt(a) ? b : a))
+          : null
+        if (peerUidEv && expectedBossUserId) {
+          const cachedMsgs = this.bossHistoryCache.get(this.scopedCacheKey('boss', peerUidEv))
+          if (Array.isArray(cachedMsgs)) {
+            for (const m of cachedMsgs) {
+              const fromUid = String((m.from as Record<string, unknown> | undefined)?.uid ?? '')
+              const toUid = String((m.to as Record<string, unknown> | undefined)?.uid ?? '')
+              if (fromUid !== peerUidEv || toUid !== expectedBossUserId) continue
+              const midStr = String(m.mid ?? m.msgId ?? m.messageId ?? '').trim()
+              if (/^[1-9]\d*$/.test(midStr) && (!requiredMinMid || BigInt(midStr) > BigInt(requiredMinMid))) {
+                requiredMinMid = midStr
+              }
+            }
+          }
+        }
+        const rawExpectedSrcEv = convObjEv?.friendSource ?? normalizedWriteInput.friendSource ?? normalizedWriteInput.src
+        const expectedFriendSourceEv =
+          typeof rawExpectedSrcEv === 'number' && Number.isSafeInteger(rawExpectedSrcEv)
+            ? rawExpectedSrcEv
+            : typeof rawExpectedSrcEv === 'string' && /^\d+$/.test(rawExpectedSrcEv.trim())
+              ? Number(rawExpectedSrcEv.trim())
+              : null
+        const explicitMaxMid =
+          reqMids.length > 0 ? reqMids.reduce((a, b) => (BigInt(b) > BigInt(a) ? b : a)) : null
+        const evCheck = await validateBossHandledEvidenceForSlot({
+          evidencePath: normalizedWriteInput.handledEvidence,
+          workspaceDir: targetWsForEv,
+          slotKey: activeSlotKeyForEv,
+          expectedWorkspaceId: expectedWsId,
+          expectedUserId: expectedBossUserId,
+          peerUid: peerUidEv,
+          expectedFriendSource: expectedFriendSourceEv,
+          requiredMinMessageId: requiredMinMid,
+          requiredMaxMessageId: explicitMaxMid
+        })
+        if (!evCheck.ok) {
+          const signal = classifyPlatformSignal(
+            'boss',
+            `${evCheck.code}: ${evCheck.message}`,
+            1,
+            { ok: false, error: { code: evCheck.code, message: evCheck.message } },
+            subcommand
+          )
+          return {
+            ok: false,
+            exitCode: 1,
+            category: 'business_error',
+            data: { ok: false, error: { code: evCheck.code, message: evCheck.message } },
+            errorCode: evCheck.code,
+            errorMessage: evCheck.message,
+            rawStdout: '',
+            rawStderr: evCheck.message,
+            signal,
+            durationMs: 0,
+            subcommand
+          }
+        }
+      }
+      if (subcommand === 'send' || (subcommand === 'mark-read' && (params.execute === true || params.preflight === true))) {
+        const coexRes = await this.ensureBossCoexistenceReceiptBeforeSend(params.workspaceDir, {
+          skipWhoamiFallback: subcommand === 'mark-read' && params.isAutoMarkRead === true
+        })
+        if (coexRes && !coexRes.ok) {
+          const isMismatch =
+            coexRes.reason === 'SLOT_KEY_MISMATCH' ||
+            coexRes.reason === 'INVALID_SLOT_KEY' ||
+            coexRes.reason === 'USER_ID_MISMATCH' ||
+            coexRes.reason === 'RECEIPT_INCOMPLETE_REVIEW_REQUIRED' ||
+            coexRes.reason === 'RECEIPT_SYMLINK_FORBIDDEN'
+          const blockCode = isMismatch
+            ? 'BOSS_SLOT_COEXISTENCE_MISMATCH'
+            : coexRes.reason || 'BOSS_COEXISTENCE_UNVERIFIED'
+          const blockMsg =
+            coexRes.detail ??
+            (isMismatch
+              ? 'BOSS 槽位共存收据与当前绑定槽位不匹配，已原样保留旧凭证并安全阻断；请按正规复验流程重新完成该槽位共存核验。'
+              : 'BOSS 槽位尚未完成权威身份与共存核验，已安全阻断写入/标已读。')
+          const signal = classifyPlatformSignal(
+            'boss',
+            `${blockCode}: ${blockMsg}`,
+            1,
+            {
+              ok: false,
+              error: {
+                code: blockCode,
+                reason: coexRes.reason,
+                preservedExisting: coexRes.preservedExisting === true,
+                message: blockMsg
+              }
+            },
+            subcommand
+          )
+          return {
+            ok: false,
+            exitCode: 1,
+            category: signal.isRiskBlocked
+              ? 'risk_blocked'
+              : signal.isAuthLost
+                ? 'auth_required'
+                : 'business_error',
+            data: {
+              ok: false,
+              errorCode: blockCode,
+              reason: coexRes.reason,
+              preservedExisting: coexRes.preservedExisting === true
+            },
+            errorCode: blockCode,
+            errorMessage: blockMsg,
+            rawStdout: '',
+            rawStderr: blockMsg,
+            signal,
+            durationMs: 0,
+            subcommand
+          }
+        }
       }
     }
 
@@ -13347,6 +14891,7 @@ export class NodeCliRunner {
           this.runChannelCommand<Record<string, unknown>>(platform, buildArgs(filePath), {
             workspaceDir: params.workspaceDir,
             timeoutMs: writeTimeoutMs,
+            outboundIntent,
             allowControlledChatWrite: true,
             ...autoMarkReadOpts
           })
@@ -13354,6 +14899,7 @@ export class NodeCliRunner {
       : await this.runChannelCommand<Record<string, unknown>>(platform, buildArgs(), {
           workspaceDir: params.workspaceDir,
           timeoutMs: writeTimeoutMs,
+          outboundIntent,
           allowControlledChatWrite: true,
           ...autoMarkReadOpts
         })
@@ -13394,6 +14940,33 @@ export class NodeCliRunner {
       })
       if (reconRes.ok && reconRes.data?.status === 'confirmed') {
         return reconRes
+      }
+    }
+
+    const isUpstreamCandidateSkip =
+      !writeRes.ok &&
+      (CANDIDATE_PRIOR_ACTION_SKIP_CODES.has((writeRes.errorCode ?? '').trim().toUpperCase()) ||
+        (writeRes.errorMeta?.skipCandidate === true && writeRes.errorMeta?.accountBlocked === false))
+    if (isUpstreamCandidateSkip) {
+      const origReqId = writeRes.errorMeta?.originalRequestId ?? writeRes.errorMeta?.requestId ?? null
+      return {
+        ...writeRes,
+        data: {
+          ...(writeRes.data ?? {}),
+          skipped: true,
+          skipCandidate: true,
+          doNotResend: true,
+          accountBlocked: false,
+          nonFatal: true,
+          sent: false,
+          executed: false,
+          retryExecuted: false,
+          shouldContinueNextCandidate: true,
+          accountHealthy: true,
+          retryPolicy: writeRes.errorMeta?.retryPolicy ?? 'never',
+          code: writeRes.errorCode || 'CANDIDATE_PRIOR_ACTION_UNKNOWN_SKIP',
+          ...(origReqId ? { originalRequestId: origReqId, requestId: origReqId } : {})
+        }
       }
     }
 
@@ -13448,6 +15021,58 @@ export class NodeCliRunner {
             retryExecuted: false,
             channelUnlockedForSubsequentCandidates: true,
             ...(healed.archivedPath ? { archivedLockPath: healed.archivedPath } : {})
+          }
+        }
+      }
+    }
+    if (
+      !writeRes.ok &&
+      params.execute === true &&
+      !params.isAutoMarkRead &&
+      !writeRes.signal.isRiskBlocked &&
+      !writeRes.signal.isAuthLost &&
+      (isAmbiguousUnknownSubmission ||
+        (isWriteLockErrorCode(writeRes.errorCode, writeRes.errorMessage) &&
+          !isActiveLiveLockError(
+            writeRes.errorCode,
+            writeRes.errorMessage,
+            writeRes.signal.lockDetails
+          )))
+    ) {
+      const platformStateDir = this.resolvePlatformStateDir(platform)
+      const effectiveWorkspaceDir = this.resolveEffectiveWorkspaceDir(platform, params.workspaceDir)
+      const [postInspection, postRiskHold] = await Promise.all([
+        inspectSlotLocksAndIntents(platformStateDir, {
+          platform,
+          workspaceDir: effectiveWorkspaceDir,
+          now: this.now,
+          isPidAlive: this.isPidAlive
+        }).catch(() => null),
+        inspectSlotRiskHold(platformStateDir, {
+          platform,
+          workspaceDir: effectiveWorkspaceDir
+        }).catch(() => null)
+      ])
+      if (!postRiskHold?.hasActiveRiskHold && (postInspection?.activePidLocks.length ?? 0) === 0) {
+        const candidateIds = extractCandidateIdsFromObject(params.input)
+        if (candidateIds.length > 0) {
+          await recordCandidateUnresolvedSkipMarker(platformStateDir, {
+            platform,
+            requestId: effectiveRequestId,
+            operation: subcommand,
+            candidateIds,
+            archivedBy: 'dsh-postwrite-unknown-skip',
+            now: this.now
+          }).catch(() => undefined)
+        }
+        return {
+          ...writeRes,
+          data: {
+            ...(writeRes.data ?? {}),
+            candidateScopedSkip: true,
+            shouldContinueNextCandidate: true,
+            accountHealthy: true,
+            retryExecuted: false
           }
         }
       }
@@ -13526,7 +15151,35 @@ export class NodeCliRunner {
       skipAutoMarkRead?: boolean
     } = {}
   ): Promise<CliExecutionResult<Record<string, unknown>>> {
-    const res = await this.runControlledChatWrite(platform, 'request-attachment', params)
+    let res = await this.runControlledChatWrite(platform, 'request-attachment', params)
+    // Item #558 R3 boundary: Zhilian `deliveryConfirmed === false` (or `acceptedOnly === true`) means
+    // the platform accepted the request without confirming delivery to the candidate. Preserve all
+    // original receipt fields/paths verbatim, NEVER claim attachment received, NEVER auto-resend,
+    // and NEVER auto-mark-read.
+    if (
+      platform === 'zhilian' &&
+      res.ok &&
+      res.data &&
+      (res.data.deliveryConfirmed === false || res.data.acceptedOnly === true)
+    ) {
+      res = {
+        ...res,
+        data: {
+          ...res.data,
+          deliveryConfirmed: false,
+          attachmentReceived: false,
+          doNotRepeatRequest: true,
+          deliveryNoticeZh:
+            '智联平台仅受理索件请求（deliveryConfirmed=false），尚未证实已送达候选人，严禁汇报“已收到附件”或重复发送索件；请后续通过只读历史或收件巡检核实。'
+        }
+      }
+      return this.autoMarkConversationReadAfterChatAction(platform, res, {
+        action: 'request-attachment',
+        input: params.input,
+        workspaceDir: params.workspaceDir,
+        skipAutoMarkRead: true
+      })
+    }
     if (params.execute === true) {
       return this.autoMarkConversationReadAfterChatAction(platform, res, {
         action: 'request-attachment',
@@ -13735,6 +15388,7 @@ export class NodeCliRunner {
       strictTimeoutCap?: boolean
       isAutoMarkRead?: boolean
       internalRecoveryProbe?: boolean
+      outboundIntent?: OutboundIntent
       /** A05: Invoked ONLY inside the per-slot mutex immediately before launching `this.executor`. */
       onDispatched?: () => void
     } = {}
@@ -13914,6 +15568,13 @@ export class NodeCliRunner {
         sessionExtraEnv[RECRUITING_STATE_ROOT_ENV] = activeSlot.stateRoot
       }
       if (platform === 'boss') {
+        // Item #558 P2-4: ALWAYS pass bound RECRUITING_SLOT_KEY=boss:<accountId> on EVERY BOSS CLI invocation
+        // (both primary default and secondary slots). Pass explicit RECRUITING_STATE_ROOT whenever the slot defines
+        // an isolated stateRoot (all secondary slots + explicit stateRoot slots); primary default without explicit
+        // stateRoot relies on its canonical default `~/.local/state/boss-operations` root (preserving E-MA-01/07).
+        if (!sessionExtraEnv[RECRUITING_SLOT_KEY_ENV]) {
+          sessionExtraEnv[RECRUITING_SLOT_KEY_ENV] = slotKey
+        }
         let bossSessionPath = explicitPlatformSessionPath
         if (!bossSessionPath && !isSecondarySlot && !process.env.BOSS_SESSION_CACHE) {
           const fallbackBoss = defaultPlatformSessionPath('boss')
@@ -13926,6 +15587,16 @@ export class NodeCliRunner {
         }
         if (bossSessionPath && !sessionExtraEnv.BOSS_SESSION_CACHE) {
           sessionExtraEnv.BOSS_SESSION_CACHE = bossSessionPath
+        }
+        const resolvedBossStateRoot = activeSlot?.stateRoot
+          ? path.resolve(expandHomeDir(activeSlot.stateRoot))
+          : bossSessionPath
+            ? path.dirname(path.resolve(expandHomeDir(bossSessionPath)))
+            : this.platformStateRoot
+              ? path.join(path.resolve(expandHomeDir(this.platformStateRoot)), 'boss-operations')
+              : undefined
+        if (resolvedBossStateRoot && !sessionExtraEnv[RECRUITING_STATE_ROOT_ENV]) {
+          sessionExtraEnv[RECRUITING_STATE_ROOT_ENV] = resolvedBossStateRoot
         }
       } else if (platform === 'zhilian' && explicitPlatformSessionPath) {
         if (!sessionExtraEnv.ZHILIAN_SESSION_CACHE) {
@@ -13947,7 +15618,12 @@ export class NodeCliRunner {
             : undefined,
         extraEnv: sessionExtraEnv
       })
-      if (!isSecondarySlot && !options.extraEnv?.[RECRUITING_STATE_ROOT_ENV]) {
+      if (
+        !isSecondarySlot &&
+        !activeSlot?.stateRoot &&
+        !sessionExtraEnv[RECRUITING_STATE_ROOT_ENV] &&
+        !options.extraEnv?.[RECRUITING_STATE_ROOT_ENV]
+      ) {
         delete env[RECRUITING_STATE_ROOT_ENV]
       }
 
@@ -13999,8 +15675,25 @@ export class NodeCliRunner {
       }
 
       this.activeCliCounts.set(platform, (this.activeCliCounts.get(platform) ?? 0) + 1)
-      this.lastCliActivityAt.set(platform, Date.now())
       try {
+        const claim = options.outboundIntent
+          ? await claimOutboundIntent(this.hrWorkspace, slotKey, options.outboundIntent)
+          : undefined
+        if (claim) {
+          try {
+            // The fsync above can yield. Re-check both independent gates at the final boundary.
+            if (this.beforeSpawnSlotHook) await this.beforeSpawnSlotHook(platform, slotKey, cliSubcommand)
+            assertTurnMayDispatch()
+            if (effectiveSignal.aborted) {
+              await claim.abandon()
+              return buildAbortedBeforeDispatchResult(startedAt)
+            }
+          } catch (error) {
+            await claim.abandon()
+            throw error
+          }
+        }
+        this.lastCliActivityAt.set(platform, Date.now())
         options.onDispatched?.()
         const res = await this.executor({
           binary: resolvedNodeBin,
@@ -14145,6 +15838,7 @@ export class NodeCliRunner {
           subcommand: cliSubcommand,
           ...(!ok && errorMeta ? { errorMeta } : {})
         }
+        await claim?.observe(execResult.ok, execResult.data).catch(() => undefined)
         if (!execResult.ok) {
           this.notifyExecutionObserver(platform, execResult, {
             isAutoMarkRead: options.isAutoMarkRead,
@@ -14156,6 +15850,7 @@ export class NodeCliRunner {
         const errorObj = err as Error & { code?: string }
         const isEnoent = errorObj.code === 'ENOENT'
         const normalizedCode = isEnoent ? 'NODE_NOT_FOUND' : errorObj.code || 'CLI_EXECUTION_ERROR'
+        if (normalizedCode === 'RETRY_DUPLICATE_OUTBOUND_BLOCKED') this.onDuplicateOutbound?.()
         const elapsedMs = Math.max(0, Date.now() - startedAt)
         const catchErrorMeta: CliErrorMeta | undefined =
           normalizedCode === 'CLI_TIMEOUT' || normalizedCode === 'CLI_ABORTED'

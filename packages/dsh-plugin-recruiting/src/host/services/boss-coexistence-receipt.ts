@@ -21,6 +21,8 @@ export const BOSS_CHAT_COEXISTENCE_FILENAME = 'chat-coexistence-verification.jso
 export type BossCoexistenceBlockReason =
   | 'INVALID_USER_ID'
   | 'USER_ID_MISMATCH'
+  | 'INVALID_SLOT_KEY'
+  | 'SLOT_KEY_MISMATCH'
   | 'INVALID_STATE_ROOT'
   | 'PROTOCOL_SOURCE_UNAVAILABLE'
   | 'PROTOCOL_HASH_NOT_ALLOWLISTED'
@@ -30,7 +32,22 @@ export type BossCoexistenceBlockReason =
   | 'RECEIPT_INCOMPLETE_REVIEW_REQUIRED'
   | 'RECEIPT_CONCURRENT_MODIFICATION'
   | 'LEGACY_BRIDGE_BASELINE_UNSUPPORTED'
+  | 'WHOAMI_CLIENT_UNAVAILABLE'
+  | 'BOSS_COEXISTENCE_UNVERIFIED'
+  | 'BOSS_IDENTITY_UNVERIFIED'
+  | 'BOSS_SESSION_INVALID'
+  | 'ACCOUNT_IDENTITY_MISSING'
+  | 'ACCOUNT_IDENTITY_CONFLICT'
+  | 'LOGIN_IDENTITY_MISMATCH'
+  | 'SESSION_EXPIRED'
+  | 'BOSS_RISK_CONFIRMATION_REQUIRED'
   | 'WRITE_FAILED'
+
+const BOSS_SLOT_KEY_RE = /^boss:[A-Za-z0-9][A-Za-z0-9._-]*$/
+
+export function isValidBossSlotKey(value: unknown): value is string {
+  return typeof value === 'string' && BOSS_SLOT_KEY_RE.test(value)
+}
 
 export interface BossCoexistenceReceiptEvaluation {
   kind: 'live_slot_verified' | 'dsh_protocol_baseline_allowlist' | 'incomplete' | 'invalid'
@@ -74,6 +91,8 @@ export interface EnsureBossCoexistenceParams {
   expectedUserId?: string | null
   recruitingSkillsPath: string
   slotKey?: string
+  /** Item #558 P2-4: When true (required for all DSH host callers), refuses missing or invalid `slotKey` fail-closed. */
+  requireExplicitSlotKey?: boolean
   allowlist?: ReadonlySet<string>
   receiptMode?: 'auto' | 'baseline_allowlist' | 'legacy_compat'
   now?: () => number
@@ -186,7 +205,9 @@ function isValidIsoTimestamp(value: unknown): boolean {
 export function evaluateBossCoexistenceReceipt(
   data: unknown,
   userId: string,
-  protocolSourceSha256: string
+  protocolSourceSha256: string,
+  expectedSlotKey?: string,
+  options?: { strictSlotKey?: boolean }
 ): BossCoexistenceReceiptEvaluation {
   if (!isPlainRecord(data)) {
     return {
@@ -198,6 +219,26 @@ export function evaluateBossCoexistenceReceipt(
       preserveExisting: false,
       preserveOriginal: false,
       missingFields: ['root_object']
+    }
+  }
+  // Item #558 P2-4: 1:1 parity with upstream `bridge.mjs:validateChatCoexistenceReceipt`.
+  // The host owns the slot; never infer a slot from path or silently fall back when slot binding is enforced.
+  // Only legacy standalone installations with NEITHER expectedSlotKey NOR receipt.slotKey bypass slotKey check.
+  const hasReceiptSlotKey = Object.prototype.hasOwnProperty.call(data, 'slotKey')
+  const enforceSlotKey =
+    expectedSlotKey !== undefined || (options?.strictSlotKey === true && hasReceiptSlotKey)
+  if (enforceSlotKey) {
+    if (!isValidBossSlotKey(expectedSlotKey) || data.slotKey !== expectedSlotKey) {
+      return {
+        kind: 'incomplete',
+        allowSend: false,
+        allowMarkRead: false,
+        liveSlotVerified: false,
+        liveSlotSelfTested: false,
+        preserveExisting: true,
+        preserveOriginal: true,
+        missingFields: ['slotKey']
+      }
     }
   }
   // B10: Match upstream `bridge.mjs:validateChatCoexistenceReceipt` 1:1 — NEVER `.trim()`
@@ -360,6 +401,22 @@ export async function ensureBossChatCoexistenceReceiptForSlot(
   if (!isSafeAbsoluteDir(params.stateRoot)) {
     return { ok: false, status: 'blocked', reason: 'INVALID_STATE_ROOT' }
   }
+  if (params.slotKey !== undefined && !isValidBossSlotKey(params.slotKey)) {
+    return {
+      ok: false,
+      status: 'blocked',
+      reason: 'INVALID_SLOT_KEY',
+      detail: `非法 BOSS 槽位标识 slotKey=${String(params.slotKey)}，必须形如 boss:<accountId>（如 boss:default 或 boss:slot-2）。`
+    }
+  }
+  if (params.requireExplicitSlotKey === true && !isValidBossSlotKey(params.slotKey)) {
+    return {
+      ok: false,
+      status: 'blocked',
+      reason: 'INVALID_SLOT_KEY',
+      detail: '缺少显式绑定的 BOSS 槽位标识（RECRUITING_SLOT_KEY=boss:<accountId>），已 fail-closed 拒绝签发或授权共存收据。'
+    }
+  }
   const resolvedStateRoot = path.resolve(params.stateRoot.trim())
   const receiptPath = path.join(resolvedStateRoot, BOSS_CHAT_COEXISTENCE_FILENAME)
 
@@ -448,7 +505,13 @@ export async function ensureBossChatCoexistenceReceiptForSlot(
         try {
           existingRawContent = await fs.readFile(receiptPath, 'utf8')
           const parsed = JSON.parse(existingRawContent) as unknown
-          const evaluation = evaluateBossCoexistenceReceipt(parsed, cleanUserId, hashRes.sha256)
+          const evaluation = evaluateBossCoexistenceReceipt(
+            parsed,
+            cleanUserId,
+            hashRes.sha256,
+            params.slotKey,
+            { strictSlotKey: params.requireExplicitSlotKey === true }
+          )
           if (evaluation.allowSend && evaluation.allowMarkRead && modeOk) {
             // If legacy bridge doesn't recognize baseline_allowlist, only a genuine live_slot_verified receipt passes!
             if (evaluation.kind === 'dsh_protocol_baseline_allowlist' && !bridgeSupportsBaseline) {
@@ -474,6 +537,26 @@ export async function ensureBossChatCoexistenceReceiptForSlot(
               allowSend: evaluation.allowSend,
               allowMarkRead: evaluation.allowMarkRead,
               liveSlotVerified: evaluation.liveSlotVerified
+            }
+          }
+          // Item #558 P2-4: Cross-slot or unilateral missing slotKey mismatch MUST preserve original
+          // receipt on disk and fail closed with actionable remediation (NEVER rewrite old receipt!).
+          if (evaluation.preserveExisting && evaluation.missingFields.includes('slotKey')) {
+            const actualSlot =
+              typeof (parsed as Record<string, unknown>)?.slotKey === 'string'
+                ? String((parsed as Record<string, unknown>).slotKey)
+                : '(未写入 slotKey)'
+            return {
+              ok: false,
+              status: 'blocked',
+              reason: 'SLOT_KEY_MISMATCH',
+              filePath: receiptPath,
+              preservedExisting: true,
+              allowSend: false,
+              allowMarkRead: false,
+              liveSlotVerified: false,
+              missingFields: ['slotKey'],
+              detail: `已有共存收据槽位不匹配（文件记录=${actualSlot}，当前槽位=${params.slotKey ?? '未提供'}），已原样保留旧凭证并安全阻断；严禁改写旧凭证，请确认无风控与写锁后按既有正规复验流程归档旧收据并在当前槽位重新核验。`
             }
           }
           // P1-07: Separate "preserve existing file" from "allow execution":
@@ -585,7 +668,9 @@ export async function ensureBossChatCoexistenceReceiptForSlot(
           const concurrentEval = evaluateBossCoexistenceReceipt(
             JSON.parse(concurrentRaw) as unknown,
             cleanUserId,
-            hashRes.sha256
+            hashRes.sha256,
+            params.slotKey,
+            { strictSlotKey: params.requireExplicitSlotKey === true }
           )
           if (concurrentEval.allowSend && concurrentEval.allowMarkRead && concurrentModeOk) {
             return {
@@ -680,5 +765,574 @@ export async function ensureBossChatCoexistenceReceiptForSlot(
       filePath: receiptPath,
       detail: err instanceof Error ? err.message : String(err)
     }
+  }
+}
+
+export interface ExistingBossCoexistenceCheck {
+  exists: boolean
+  ok: boolean
+  reason?:
+    | 'SLOT_KEY_MISMATCH'
+    | 'INVALID_SLOT_KEY'
+    | 'USER_ID_MISMATCH'
+    | 'RECEIPT_INCOMPLETE_REVIEW_REQUIRED'
+    | 'RECEIPT_SYMLINK_FORBIDDEN'
+  detail?: string
+  filePath: string
+}
+
+/**
+ * Item #558 Section 5: Pure read-only check of any on-disk `chat-coexistence-verification.json`
+ * for slotKey / userId / symlink / JSON integrity WITHOUT requiring `chat-mqtt.mjs` to be present
+ * and WITHOUT modifying or creating the file.
+ */
+export async function inspectExistingBossCoexistenceReceiptForSlot(params: {
+  stateRoot: string
+  slotKey?: string | null
+  expectedUserId?: string | null
+}): Promise<ExistingBossCoexistenceCheck> {
+  const resolvedStateRoot = path.resolve(params.stateRoot.trim())
+  const receiptPath = path.join(resolvedStateRoot, BOSS_CHAT_COEXISTENCE_FILENAME)
+  const stat = await pathExistsLstat(receiptPath)
+  if (!stat) {
+    return { exists: false, ok: true, filePath: receiptPath }
+  }
+  if (stat.isSymbolicLink() || !stat.isFile()) {
+    return {
+      exists: true,
+      ok: false,
+      reason: 'RECEIPT_SYMLINK_FORBIDDEN',
+      detail: 'BOSS 共存收据文件为符号链接或非普通文件，已阻断运行并保留原件。',
+      filePath: receiptPath
+    }
+  }
+  const cleanSlotKey = typeof params.slotKey === 'string' ? params.slotKey.trim() : ''
+  if (cleanSlotKey && !isValidBossSlotKey(cleanSlotKey)) {
+    return {
+      exists: true,
+      ok: false,
+      reason: 'INVALID_SLOT_KEY',
+      detail: `当前槽位标识无效（${cleanSlotKey}），已保留原共存收据并阻断。`,
+      filePath: receiptPath
+    }
+  }
+  let parsed: Record<string, unknown> | null = null
+  try {
+    const raw = await fs.readFile(receiptPath, 'utf8')
+    const obj = JSON.parse(raw) as unknown
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+      throw new Error('not_object')
+    }
+    parsed = obj as Record<string, unknown>
+  } catch {
+    return {
+      exists: true,
+      ok: false,
+      reason: 'RECEIPT_INCOMPLETE_REVIEW_REQUIRED',
+      detail: '已有 BOSS 共存收据 JSON 损坏，已原样保留并阻断运行。',
+      filePath: receiptPath
+    }
+  }
+  const fileSlotKey = typeof parsed.slotKey === 'string' ? parsed.slotKey.trim() : ''
+  if (cleanSlotKey && (!fileSlotKey || fileSlotKey !== cleanSlotKey)) {
+    return {
+      exists: true,
+      ok: false,
+      reason: 'SLOT_KEY_MISMATCH',
+      detail: `已有 BOSS 共存收据槽位不匹配（文件=${fileSlotKey || '(未写入 slotKey)'}，当前槽位=${cleanSlotKey}），已原样保留旧凭证并阻断；请走正规复验流程重新核验。`,
+      filePath: receiptPath
+    }
+  }
+  const cleanExpectedUserId =
+    params.expectedUserId !== undefined && params.expectedUserId !== null
+      ? String(params.expectedUserId).trim()
+      : ''
+  const fileUserId = parsed.userId != null ? String(parsed.userId).trim() : ''
+  if (cleanExpectedUserId && (!fileUserId || fileUserId !== cleanExpectedUserId)) {
+    return {
+      exists: true,
+      ok: false,
+      reason: 'USER_ID_MISMATCH',
+      detail: `已有 BOSS 共存收据账号归属不匹配，已原样保留旧凭证并阻断运行。`,
+      filePath: receiptPath
+    }
+  }
+  return { exists: true, ok: true, filePath: receiptPath }
+}
+
+export type ReverifyBossCoexistenceResult = EnsureBossCoexistenceResult & {
+  archivedReceiptPath?: string | null
+  auditRecordPath?: string | null
+  previousSlotKey?: string | null
+}
+
+/**
+ * Explicit, audited re-verification entry point for a BOSS slot whose on-disk
+ * `chat-coexistence-verification.json` is mismatched (e.g. legacy missing `slotKey` or
+ * secondary slot mis-bound to `boss:default`).
+ *
+ * Security invariants:
+ * - Ordinary `send`/`mark-read` NEVER call this; only the explicit re-verification flow may invoke it.
+ * - Strictly requires valid explicit `slotKey=boss:<accountId>`, numeric `userId === expectedUserId`,
+ *   allowlisted `chat-mqtt.mjs` SHA-256, baseline-capable bridge, NO symlink, NO `platform-stop.json`,
+ *   and NO `account.lock`.
+ * - Byte-for-byte archives any existing mismatched receipt into `<stateRoot>/resolved/` with 0600
+ *   permissions PLUS an immutable audit record BEFORE issuing the fresh slot-bound receipt.
+ * - NEVER forges `liveSlotSelfTested: true` and NEVER touches sibling slots.
+ */
+export async function reverifyBossChatCoexistenceReceiptForSlot(
+  params: EnsureBossCoexistenceParams & { reason?: string; actor?: string }
+): Promise<ReverifyBossCoexistenceResult> {
+  const cleanUserId = String(params.userId ?? '').trim()
+  if (!isValidNumericBossUserId(cleanUserId)) {
+    return { ok: false, status: 'blocked', reason: 'INVALID_USER_ID' }
+  }
+  const cleanExpected =
+    params.expectedUserId !== undefined && params.expectedUserId !== null
+      ? String(params.expectedUserId).trim()
+      : ''
+  if (cleanExpected && cleanExpected !== cleanUserId) {
+    return {
+      ok: false,
+      status: 'blocked',
+      reason: 'USER_ID_MISMATCH',
+      detail: `expectedUserId=${cleanExpected} !== userId=${cleanUserId}`
+    }
+  }
+  if (!isValidBossSlotKey(params.slotKey)) {
+    return {
+      ok: false,
+      status: 'blocked',
+      reason: 'INVALID_SLOT_KEY',
+      detail: '正规复验必须提供显式合法槽位 RECRUITING_SLOT_KEY=boss:<accountId>。'
+    }
+  }
+  if (!isSafeAbsoluteDir(params.stateRoot)) {
+    return { ok: false, status: 'blocked', reason: 'INVALID_STATE_ROOT' }
+  }
+
+  // First check normal ensure path: if already valid or absent (and all preconditions pass), completes directly!
+  const initial = await ensureBossChatCoexistenceReceiptForSlot({
+    ...params,
+    requireExplicitSlotKey: true
+  })
+  if (initial.ok) {
+    return initial
+  }
+  // Only mismatched/incomplete receipts may proceed to audited archive-and-reverify;
+  // risk holds, locks, symlinks, hash mismatches, and legacy unsupported bridges stay strictly blocked!
+  if (
+    initial.reason !== 'SLOT_KEY_MISMATCH' &&
+    initial.reason !== 'RECEIPT_INCOMPLETE_REVIEW_REQUIRED'
+  ) {
+    return initial
+  }
+
+  const resolvedStateRoot = path.resolve(params.stateRoot.trim())
+  const receiptPath = path.join(resolvedStateRoot, BOSS_CHAT_COEXISTENCE_FILENAME)
+
+  // Verify bridge supports honest baseline allowlist BEFORE archiving the old file!
+  const requestedMode = params.receiptMode ?? 'auto'
+  const bridgeSupportsBaseline =
+    requestedMode === 'baseline_allowlist'
+      ? true
+      : requestedMode === 'legacy_compat'
+        ? false
+        : await supportsProtocolBaselineAllowlistReceipt(params.recruitingSkillsPath)
+  if (!bridgeSupportsBaseline) {
+    return {
+      ok: false,
+      status: 'blocked',
+      reason: 'LEGACY_BRIDGE_BASELINE_UNSUPPORTED',
+      filePath: receiptPath,
+      preservedExisting: true,
+      detail: '当前 BOSS bridge 不支持基准共存收据，已保留旧凭证并拒绝复验替换。'
+    }
+  }
+
+  try {
+    const existingStat = await pathExistsLstat(receiptPath)
+    if (!existingStat || existingStat.isSymbolicLink() || !existingStat.isFile()) {
+      return {
+        ok: false,
+        status: 'blocked',
+        reason: existingStat?.isSymbolicLink() ? 'RECEIPT_SYMLINK_FORBIDDEN' : 'WRITE_FAILED',
+        filePath: receiptPath
+      }
+    }
+    const rawOld = await fs.readFile(receiptPath, 'utf8')
+    let previousSlotKey: string | null = null
+    try {
+      const parsedOld = JSON.parse(rawOld) as Record<string, unknown> | null
+      if (parsedOld && typeof parsedOld.slotKey === 'string' && parsedOld.slotKey.trim()) {
+        previousSlotKey = parsedOld.slotKey.trim()
+      }
+    } catch {
+      previousSlotKey = null
+    }
+
+    const nowIso = (params.now ? new Date(params.now()) : new Date()).toISOString()
+    const stamp = nowIso.replace(/[:.]/g, '-')
+    const resolvedDir = path.join(resolvedStateRoot, 'resolved')
+    await fs.mkdir(resolvedDir, { recursive: true, mode: 0o700 })
+    if (process.platform !== 'win32') {
+      await fs.chmod(resolvedDir, 0o700).catch(() => undefined)
+    }
+    const archivedReceiptPath = path.join(
+      resolvedDir,
+      `chat-coexistence-verification.archived-${stamp}-${randomUUID().slice(0, 6)}.json`
+    )
+    const auditRecordPath = path.join(
+      resolvedDir,
+      `chat-coexistence-reverify-audit-${stamp}-${randomUUID().slice(0, 6)}.json`
+    )
+
+    // Step 1: Byte-for-byte archive original receipt (wx + 0600) BEFORE removing old file
+    await fs.writeFile(archivedReceiptPath, rawOld, { encoding: 'utf8', mode: 0o600, flag: 'wx' })
+    if (process.platform !== 'win32') {
+      await fs.chmod(archivedReceiptPath, 0o600).catch(() => undefined)
+    }
+
+    // Step 2: Remove old mismatched file and invoke canonical ensure path to issue fresh slot-bound receipt
+    await fs.unlink(receiptPath)
+    const reissued = await ensureBossChatCoexistenceReceiptForSlot({
+      ...params,
+      requireExplicitSlotKey: true
+    })
+    if (!reissued.ok) {
+      // Best-effort restore archived original if reissue unexpectedly blocked
+      await fs.writeFile(receiptPath, rawOld, { encoding: 'utf8', mode: 0o600, flag: 'wx' }).catch(() => undefined)
+      return {
+        ...reissued,
+        archivedReceiptPath,
+        previousSlotKey
+      }
+    }
+
+    // Step 3: Write immutable audit record documenting archive + re-verification
+    const auditPayload = {
+      schemaVersion: 1,
+      reverifiedAt: nowIso,
+      actor: params.actor ?? 'dsh-host-reverify',
+      reason: params.reason ?? 'slot_key_mismatch_reverify',
+      slotKey: params.slotKey,
+      previousSlotKey,
+      archivedReceiptPath,
+      newReceiptPath: receiptPath,
+      protocolSourceSha256: reissued.protocolSourceSha256 ?? null,
+      liveSlotVerified: reissued.liveSlotVerified === true
+    }
+    await fs.writeFile(auditRecordPath, `${JSON.stringify(auditPayload, null, 2)}\n`, {
+      encoding: 'utf8',
+      mode: 0o600,
+      flag: 'wx'
+    })
+    if (process.platform !== 'win32') {
+      await fs.chmod(auditRecordPath, 0o600).catch(() => undefined)
+    }
+
+    return {
+      ...reissued,
+      archivedReceiptPath,
+      auditRecordPath,
+      previousSlotKey
+    }
+  } catch (err) {
+    return {
+      ok: false,
+      status: 'blocked',
+      reason: 'WRITE_FAILED',
+      filePath: receiptPath,
+      detail: err instanceof Error ? err.message : String(err)
+    }
+  }
+}
+
+export interface AuthoritativeWhoamiValidationOptions {
+  expectedUserId?: string | null
+  requireNonEmptyIdentity?: boolean
+  requireNumericBossUserId?: boolean
+}
+
+export interface AuthoritativeWhoamiValidationResult {
+  ok: boolean
+  accountId: string | null
+  accountName: string | null
+  companyId: string | null
+  companyName: string | null
+  reasonCode:
+    | 'ACCOUNT_IDENTITY_MISSING'
+    | 'ACCOUNT_IDENTITY_CONFLICT'
+    | 'BOSS_IDENTITY_UNVERIFIED'
+    | 'BOSS_SESSION_INVALID'
+    | 'SESSION_EXPIRED'
+    | 'BOSS_RISK_CONFIRMATION_REQUIRED'
+    | 'LOGIN_IDENTITY_MISMATCH'
+    | null
+  detail: string | null
+  isAuthLost: boolean
+  isRiskBlocked: boolean
+}
+
+function deniesAuthoritativeSuccess(value: unknown): boolean {
+  if (value === false || value === 0) return true
+  if (typeof value === 'string') {
+    const trimmed = value.trim().toLowerCase()
+    if (trimmed === 'false' || trimmed === '0') return true
+  }
+  return false
+}
+
+function hasWhoamiRestrictionFlag(platform: string, obj: Record<string, unknown>): boolean {
+  for (const [key, value] of Object.entries(obj)) {
+    const isRiskKey =
+      /^(?:risk|riskHold|onHold|platformStopPresent)$/i.test(key) ||
+      (platform === 'boss'
+        ? /captcha|challenge|verifyRequired|needVerify|restricted|banned|rateLimited/i.test(key)
+        : /^(?:captcha|challenge|verifyRequired|needVerify|restricted|banned|rateLimited)$/i.test(key))
+    if (!isRiskKey) continue
+    if (
+      value !== false &&
+      value !== 0 &&
+      value !== '0' &&
+      value !== '' &&
+      value !== null &&
+      value !== undefined
+    ) {
+      return true
+    }
+  }
+  return false
+}
+
+function pickFirstStringField(
+  containers: Array<Record<string, unknown>>,
+  keys: readonly string[]
+): string | null {
+  for (const container of containers) {
+    for (const key of keys) {
+      const val = container[key]
+      if (typeof val === 'string' && val.trim().length > 0) return val.trim()
+      if (typeof val === 'number' && Number.isFinite(val)) return String(val)
+    }
+  }
+  return null
+}
+
+/**
+ * Unified fail-closed authoritative `whoami` payload validator shared by CLI runner,
+ * coordinator sync/reverify/AI-entry, and coexistence issuance (Item #558).
+ */
+export function validateAuthoritativeWhoamiPayload(
+  platform: string,
+  rawData: unknown,
+  options: AuthoritativeWhoamiValidationOptions = {}
+): AuthoritativeWhoamiValidationResult {
+  const isBoss = platform === 'boss'
+  const fail = (
+    reasonCode: NonNullable<AuthoritativeWhoamiValidationResult['reasonCode']>,
+    detail: string,
+    flags: { isAuthLost?: boolean; isRiskBlocked?: boolean } = {}
+  ): AuthoritativeWhoamiValidationResult => ({
+    ok: false,
+    accountId: null,
+    accountName: null,
+    companyId: null,
+    companyName: null,
+    reasonCode,
+    detail,
+    isAuthLost: flags.isAuthLost === true,
+    isRiskBlocked: flags.isRiskBlocked === true
+  })
+
+  if (!isPlainRecord(rawData)) {
+    return fail(
+      'ACCOUNT_IDENTITY_MISSING',
+      `${isBoss ? 'BOSS直聘' : '平台'}身份核验返回为空或结构异常，已拒绝本次操作并保留原有状态。`,
+      { isAuthLost: true }
+    )
+  }
+
+  const root = rawData
+  const identitySub = isPlainRecord(root.identity) ? root.identity : null
+  const userSub = isPlainRecord(root.user) ? root.user : null
+  const rawSub = isPlainRecord(root.raw) ? root.raw : null
+  const zpDataSub = isPlainRecord(root.zpData)
+    ? root.zpData
+    : isPlainRecord(rawSub?.zpData)
+      ? (rawSub.zpData as Record<string, unknown>)
+      : null
+  const probedStopSub = isPlainRecord(root.probedSessionStop) ? root.probedSessionStop : null
+
+  const allContainers = [root, identitySub, userSub, rawSub, zpDataSub].filter(
+    (c): c is Record<string, unknown> => Boolean(c)
+  )
+
+  for (const container of allContainers) {
+    if (hasWhoamiRestrictionFlag(platform, container)) {
+      return fail(
+        'BOSS_RISK_CONFIRMATION_REQUIRED',
+        `${isBoss ? 'BOSS直聘' : '平台'}身份核验返回风控/验证限制信号，已拒绝提交并保留暂停状态。`,
+        { isRiskBlocked: true }
+      )
+    }
+  }
+
+  const rawStopCategory = pickFirstStringField(
+    probedStopSub ? [root, probedStopSub] : [root],
+    ['stopCategory']
+  )?.toLowerCase()
+  if (rawStopCategory && rawStopCategory !== 'session_expired') {
+    return fail(
+      'BOSS_RISK_CONFIRMATION_REQUIRED',
+      `${isBoss ? 'BOSS直聘' : '平台'}停机分类为非会话过期（${rawStopCategory}），已拒绝自动恢复并保留暂停状态。`,
+      { isRiskBlocked: true }
+    )
+  }
+
+  for (const container of allContainers) {
+    if (
+      deniesAuthoritativeSuccess(container.isLoggedIn) ||
+      deniesAuthoritativeSuccess(container.loggedIn) ||
+      deniesAuthoritativeSuccess(container.authenticated)
+    ) {
+      return fail(
+        isBoss ? 'BOSS_SESSION_INVALID' : 'SESSION_EXPIRED',
+        `${isBoss ? 'BOSS直聘' : '平台'}身份核验明确返回未登录状态，已拒绝提交或替换既有凭证。`,
+        { isAuthLost: true }
+      )
+    }
+    if (
+      deniesAuthoritativeSuccess(container.success) ||
+      deniesAuthoritativeSuccess(container.isSuccess) ||
+      deniesAuthoritativeSuccess(container.ok) ||
+      deniesAuthoritativeSuccess(container.businessOk) ||
+      container.blocked === true ||
+      (typeof container.status === 'string' && container.status.trim().toLowerCase() === 'blocked')
+    ) {
+      return fail(
+        isBoss ? 'BOSS_IDENTITY_UNVERIFIED' : 'SESSION_EXPIRED',
+        `${isBoss ? 'BOSS直聘' : '平台'}身份核验未通过权威成功校验，已拒绝提交并保留原有状态。`,
+        { isAuthLost: true }
+      )
+    }
+    if (isBoss && container.code !== undefined && container.code !== null && container.code !== '') {
+      const numCode = Number(container.code)
+      if (!Number.isFinite(numCode) || numCode !== 0) {
+        return fail(
+          'BOSS_SESSION_INVALID',
+          `BOSS直聘身份核验业务码异常（code=${String(container.code)}），已拒绝提交并保留原有状态。`,
+          { isAuthLost: true }
+        )
+      }
+    }
+  }
+
+  const idContainers = [root, identitySub, userSub, ...(isBoss && zpDataSub ? [zpDataSub] : [])].filter(
+    (c): c is Record<string, unknown> => Boolean(c)
+  )
+  const idKeys = ['accountId', 'userId', 'id', 'uid', 'hruid'] as const
+  const distinctIds = new Set<string>()
+  let hasExplicitInvalidId = false
+
+  for (const container of idContainers) {
+    for (const key of idKeys) {
+      if (!Object.prototype.hasOwnProperty.call(container, key)) continue
+      const val = container[key]
+      if (val === undefined) continue
+      if (val === null) {
+        if (isBoss) hasExplicitInvalidId = true
+        continue
+      }
+      if (typeof val === 'number') {
+        if (!Number.isFinite(val) || (isBoss && !Number.isSafeInteger(val))) {
+          hasExplicitInvalidId = true
+          continue
+        }
+        distinctIds.add(String(val))
+        continue
+      }
+      if (typeof val === 'string') {
+        const trimmed = val.trim()
+        if (!trimmed) {
+          if (isBoss) hasExplicitInvalidId = true
+          continue
+        }
+        distinctIds.add(trimmed)
+        continue
+      }
+      if (isBoss) hasExplicitInvalidId = true
+    }
+  }
+
+  if (distinctIds.size > 1 || hasExplicitInvalidId) {
+    return fail(
+      'ACCOUNT_IDENTITY_CONFLICT',
+      `${isBoss ? 'BOSS直聘' : '平台'}身份核验返回矛盾或无效的账号标识（id / userId 不一致），已拒绝提交并保留原有凭证与状态。`,
+      { isAuthLost: true }
+    )
+  }
+
+  const accountId = distinctIds.size === 1 ? [...distinctIds][0]! : null
+  const expected =
+    typeof options.expectedUserId === 'string' && options.expectedUserId.trim().length > 0
+      ? options.expectedUserId.trim()
+      : null
+
+  if (options.requireNumericBossUserId && isBoss) {
+    if (!accountId || !isValidNumericBossUserId(accountId)) {
+      return fail(
+        'BOSS_IDENTITY_UNVERIFIED',
+        'BOSS直聘身份核验未返回有效的数字账号标识，已拒绝共存复验并保留原有凭证。',
+        { isAuthLost: true }
+      )
+    }
+  }
+
+  if ((options.requireNonEmptyIdentity || expected) && !accountId) {
+    return fail(
+      'ACCOUNT_IDENTITY_MISSING',
+      `${isBoss ? 'BOSS直聘' : '平台'}身份核验未返回有效账号身份，已拒绝提交并保留原有状态。`,
+      { isAuthLost: true }
+    )
+  }
+
+  if (expected && accountId && accountId !== expected) {
+    return fail(
+      'LOGIN_IDENTITY_MISMATCH',
+      `${isBoss ? 'BOSS直聘' : '平台'}当前核验账号与本槽位绑定账号不一致，已拒绝覆盖本地状态与既有凭证。`,
+      { isAuthLost: false }
+    )
+  }
+
+  const nameContainers = [root, identitySub, userSub, zpDataSub].filter(
+    (c): c is Record<string, unknown> => Boolean(c)
+  )
+  const accountName = pickFirstStringField(nameContainers, [
+    'accountName',
+    'userName',
+    'name',
+    'user',
+    'hruser'
+  ])
+  const companyId = pickFirstStringField(nameContainers, [
+    'companyId',
+    'orgId',
+    'ctmid',
+    'bossComId',
+    'comId'
+  ])
+  const companyName = pickFirstStringField(nameContainers, ['companyName', 'orgName', 'company'])
+
+  return {
+    ok: true,
+    accountId,
+    accountName,
+    companyId,
+    companyName,
+    reasonCode: null,
+    detail: null,
+    isAuthLost: false,
+    isRiskBlocked: false
   }
 }

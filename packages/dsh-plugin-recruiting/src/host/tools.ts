@@ -1,3 +1,4 @@
+import type { TurnIsolation } from './services/turn-isolation.js'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { createHash, randomBytes } from 'node:crypto'
 import fsSync from 'node:fs'
@@ -93,9 +94,15 @@ import { CalibrationManageService } from './services/calibration-manage-service.
 import { BeisenMavensPhoneService } from './services/beisen-mavens-phone-service.js'
 import { LocalLedgerAggregator } from './services/local-ledger-aggregator.js'
 import {
+  CANDIDATE_PRIOR_ACTION_SKIP_CODES,
+  auditAndSkipCorruptOrUnattributableHistory,
   autoHealZhilianFreeGreetFalseAlarmStop,
+  extractCandidateIdsFromObject,
   inspectSlotLocksAndIntents,
-  inspectSlotRiskHold
+  inspectSlotRiskHold,
+  isCorruptOrUnattributableHistoricalIntent,
+  matchCandidateHistoricalUnresolved,
+  mergeSlotLockInspections
 } from './services/lock-inspector.js'
 import type { SpecialistBlockerWatcher } from './services/specialist-blocker-watcher.js'
 import { ZhiyuQueryService } from './services/zhiyu-query-service.js'
@@ -114,6 +121,7 @@ import { CaptureBatchStore } from './services/capture-batch-store.js'
 import {
   computeSlotAiReadiness,
   extractBossQuotaChannels,
+  inspectPlatformStopFile,
   type BossWorkspacePaidSearchInspection,
   type ChannelSessionCoordinator
 } from './services/channel-coordinator.js'
@@ -148,6 +156,9 @@ import {
   loadOptionalZhilianJobRoleKeyMap,
   normalizeZhilianSearchSort,
   sanitizeZhilianSearchKeyword,
+  normalizeZhilianChannelInput,
+  resolveAndValidateZhilianSearchControls,
+  validateNormalizedZhilianSearchFilters,
   type CliExecutionResult,
   type NodeCliRunner
 } from './services/node-cli-runner.js'
@@ -237,6 +248,7 @@ export interface RecruitingToolDefinition<TOutputInput = Record<string, unknown>
 }
 
 export interface RecruitingToolsDependencies {
+  turnIsolation?: TurnIsolation
   cliRunner: NodeCliRunner
   coordinator: ChannelSessionCoordinator
   configStore: ConfigStore
@@ -761,10 +773,16 @@ export const channelSearchInputSchema = z
       const rawInp = val.input
       if (rawInp && typeof rawInp === 'object' && !Array.isArray(rawInp)) {
         const obj = rawInp as Record<string, unknown>
-        for (const key of ['jobId', 'jobNumber', 'encryptJobId', 'positionId', 'jobTitle', 'jobName']) {
-          const v = obj[key]
-          if (typeof v === 'string' && v.trim().length > 0) return true
-          if (typeof v === 'number' && Number.isFinite(v)) return true
+        const nestedFilters =
+          obj.filters && typeof obj.filters === 'object' && !Array.isArray(obj.filters)
+            ? (obj.filters as Record<string, unknown>)
+            : null
+        for (const source of nestedFilters ? [obj, nestedFilters] : [obj]) {
+          for (const key of ['jobId', 'jobNumber', 'encryptJobId', 'positionId', 'jobTitle', 'jobName']) {
+            const v = source[key]
+            if (typeof v === 'string' && v.trim().length > 0) return true
+            if (typeof v === 'number' && Number.isFinite(v)) return true
+          }
         }
       }
       return false
@@ -858,7 +876,9 @@ export const channelInboxInputSchema = z.object({
   maxHydrate: z.number().int().min(1).max(1000).optional(),
   mode: z.enum(['reconcile', 'incremental', 'full']).optional(),
   targetJobIds: z.array(z.string().trim().min(1)).min(1).optional(),
-  includeBackstop: z.boolean().optional()
+  includeBackstop: z.boolean().optional(),
+  pendingUserIds: z.array(z.string().trim().min(1)).min(1).max(50).optional(),
+  maxPages: z.number().int().min(1).max(10).optional()
 })
 
 export const channelConversationsInputSchema = z.object({
@@ -1103,9 +1123,11 @@ export const channelClearDeadLockInputSchema = z.object({
 })
 
 export const channelHandoverControlInputSchema = z.object({
-  action: z.enum(['status', 'takeover_human', 'release_to_ai']),
+  action: z.enum(['status', 'takeover_human', 'release_to_ai', 'verify_and_recover']),
   platform: platformIdSchema.optional(),
   account: optionalAccountField,
+  confirmedByUser: z.boolean().optional(),
+  userCommandQuote: z.string().trim().max(240).optional(),
   reason: z.string().trim().max(200).optional()
 })
 
@@ -1283,6 +1305,8 @@ export interface InvokeToolOptions extends EvaluatePreExecuteGuardOptions {
   deliveryId?: string | null
   /** Turn start timestamp (ms) paired with `deliveryId`. */
   deliveryStartedAtMs?: number | null
+  /** Verbatim raw text of the current human turn when captured at runtime. */
+  currentUserTurnText?: string | null
 }
 
 const ambientInvokeToolOptions = new AsyncLocalStorage<InvokeToolOptions>()
@@ -4106,7 +4130,7 @@ export function createRecruitingToolRegistry(
   const channelAccountsTool: RecruitingToolDefinition<z.infer<typeof channelAccountsInputSchema>> = {
     name: 'recruit_channel_accounts',
     description:
-      '本地零网络只读列出四平台（猎聘 / BOSS / 智联 / 51job）全部已配置账号槽位、备注名、登录人实名、在线状态、AI 可执行就绪态（aiCanExecute / aiReadyToTakeover / blockedByHuman / blockedReason / stateMeaning）、是否默认、AI 占用状态、风控暂停态与已同步在招岗数量。注意：state: "human_gui" 且 aiCanExecute: true 表示正常空闲就绪（非人工接管阻塞），调用任意寻聘工具时会自动托管执行，严禁要求 HR 点击「处理完成，继续 AI」；仅当 aiCanExecute: false 时按 blockedReason / stateMeaning 汇报真实卡点。',
+      '本地零网络只读列出四平台（猎聘 / BOSS / 智联 / 51job）全部已配置账号槽位、备注名、登录人实名、在线状态、AI 可执行就绪态（aiCanExecute / aiReadyToTakeover / blockedByHuman / blockedReason / stateMeaning）、是否默认、AI 占用状态、风控暂停态与已同步在招岗数量。注意：state: "human_gui" 且 aiCanExecute: true 表示正常空闲就绪（非人工接管阻塞），调用任意寻聘工具时会自动托管执行，严禁催 HR 去页面点恢复按钮；仅当 aiCanExecute: false 时按 blockedReason / stateMeaning 汇报真实卡点。',
     readOnly: true,
     inputSchema: channelAccountsInputSchema,
     execute: async (input) => {
@@ -5544,32 +5568,166 @@ export function createRecruitingToolRegistry(
   const channelSearchTool: RecruitingToolDefinition<z.infer<typeof channelSearchInputSchema>> = {
     name: 'recruit_channel_search',
     description:
-      '跨平台只读条件搜索候选人（支持 liepin / boss / zhilian / 51job 与可选 account 参数；自动附带岗位提示词并显式返回标准化 candidateRef/uid/platform 字段）。全岗位通用策略：每次只传 1 个独立特殊经验/核心技术短词（如「低温」「超导」「核磁」「STM32」），严禁多词拼接或混入硕士/校招/27届/工程师等泛词；智联默认全国、不限活跃、每页 50 条、匹配优先（硬见底后补跑综合排序去重，超 1000 切片，绝不因相关性低提前停翻）。传 schemaOnly: true 离线查白名单；传 resume: true 续翻下一页。',
+      '跨平台只读条件搜索候选人（支持 liepin / boss / zhilian / 51job 与可选 account 参数；自动附带岗位提示词并显式返回标准化 candidateRef/uid/platform 字段）。参数边界：jobId、keyword、resume、localOffset、batchToken、limit、pageNo 均为顶层宿主控制参数，禁止放入 input.filters（智联仅在 input 内无歧义时兼容归位，顶层与 input 冲突或未知筛选字段将 0 网络报错）。全岗位通用策略：每次只传 1 个独立特殊经验/核心技术短词（如「低温」「超导」「核磁」「STM32」），严禁多词拼接或混入硕士/校招/27届/工程师等泛词；智联默认全国、不限活跃、每页 50 条、匹配优先（硬见底后补跑综合排序去重，超 1000 切片，绝不因相关性低提前停翻）。传 schemaOnly: true 离线查白名单；传 resume: true 续翻下一页。',
     readOnly: true,
     inputSchema: channelSearchInputSchema,
     execute: async (input) => {
+      let effectiveJobIdParam = input.jobId
+      let effectiveResumeParam = input.resume
+      let effectiveLocalOffsetParam = input.localOffset
+      let effectiveBatchTokenParam = input.batchToken
+      let effectiveRawInput = input.input
+
+      if (input.platform === 'zhilian' && input.schemaOnly !== true) {
+        const ctrl = resolveAndValidateZhilianSearchControls({
+          jobId: input.jobId,
+          resume: input.resume,
+          localOffset: input.localOffset,
+          batchToken: input.batchToken,
+          input: input.input
+        })
+        if (!ctrl.ok) {
+          return formatCliToolResult({
+            ok: false,
+            exitCode: 1,
+            category: 'business_error',
+            data: { ok: false, errorCode: ctrl.code, details: ctrl.details },
+            errorCode: ctrl.code,
+            errorMessage: ctrl.message,
+            rawStdout: '',
+            rawStderr: ctrl.message,
+            signal: {
+              exitCode: 1,
+              category: 'business_error',
+              kind: 'business_error',
+              isRiskBlocked: false,
+              isAuthLost: false,
+              retryable: false,
+              code: ctrl.code,
+              chineseReason: ctrl.message
+            },
+            durationMs: 0
+          })
+        }
+        effectiveJobIdParam = ctrl.jobId ?? input.jobId
+        effectiveResumeParam = ctrl.resume ?? input.resume
+        effectiveLocalOffsetParam = ctrl.localOffset ?? input.localOffset
+        effectiveBatchTokenParam = ctrl.batchToken ?? input.batchToken
+        effectiveRawInput = ctrl.cleanedInput
+      }
+
       const effectiveInputJobId =
-        input.jobId?.trim() ||
-        readFirstNonEmptyString(input.input, ['jobId', 'jobNumber', 'encryptJobId', 'positionId']) ||
+        effectiveJobIdParam?.trim() ||
+        readFirstNonEmptyString(effectiveRawInput, ['jobId', 'jobNumber', 'encryptJobId', 'positionId']) ||
         undefined
       const resolved = await resolveToolAccount({
         platform: input.platform,
         account: input.account,
         jobId: effectiveInputJobId,
-        jobTitle: extractJobTitleHint(input.input),
+        jobTitle: extractJobTitleHint(effectiveRawInput),
         isWriteAction: false
       })
-      const preInputFiltersObj = asPlainObject(input.input?.filters)
+
+      // Item #558 P1-2: Reject explicit account/job mismatch before localOffset continuation or CLI search
+      if (input.platform === 'zhilian' && input.schemaOnly !== true && effectiveInputJobId && jobPromptStore) {
+        const allPlatformSlots = coordinator.getPlatformAccountSlots('zhilian')
+        if (allPlatformSlots.length > 1) {
+          const owningAccounts: string[] = []
+          for (const slot of allPlatformSlots) {
+            const snap = await jobPromptStore
+              .getSlotOnlineJobsSnapshot('zhilian', slot.accountId)
+              .catch(() => null)
+            if (snap?.activeJobIds?.has(effectiveInputJobId)) {
+              owningAccounts.push(slot.accountId)
+            }
+          }
+          if (owningAccounts.length > 0 && !owningAccounts.includes(resolved.accountId)) {
+            const mismatchMsg = `账号与岗位归属冲突：职位 ${effectiveInputJobId} 仅归属于智联账号槽位 [${owningAccounts.join(', ')}]，与当前目标账号槽位 ${resolved.accountId} 不匹配，已拒绝搜索与批次续翻。`
+            return formatAccountCliToolResult(
+              {
+                ok: false,
+                exitCode: 1,
+                category: 'business_error',
+                data: {
+                  ok: false,
+                  errorCode: 'ACCOUNT_JOB_MISMATCH',
+                  jobId: effectiveInputJobId,
+                  targetAccountId: resolved.accountId,
+                  owningAccountIds: owningAccounts
+                },
+                errorCode: 'ACCOUNT_JOB_MISMATCH',
+                errorMessage: mismatchMsg,
+                rawStdout: '',
+                rawStderr: mismatchMsg,
+                signal: {
+                  exitCode: 1,
+                  category: 'business_error',
+                  kind: 'business_error',
+                  isRiskBlocked: false,
+                  isAuthLost: false,
+                  retryable: false,
+                  code: 'ACCOUNT_JOB_MISMATCH',
+                  chineseReason: mismatchMsg
+                },
+                durationMs: 0
+              },
+              resolved
+            )
+          }
+        }
+      }
+
+      let zhilianNormalizedSearchFilters: Record<string, unknown> | null = null
+      if (input.platform === 'zhilian' && input.schemaOnly !== true) {
+        const previewNormalized = normalizeZhilianChannelInput('search', effectiveRawInput, {
+          jobNumber: effectiveInputJobId ?? '',
+          pageNo: input.pageNo ?? 1,
+          pageSize: 50,
+          keyword: input.keyword,
+          explicitTopLevelLimit: input.limit
+        })
+        const filterCheck = validateNormalizedZhilianSearchFilters(previewNormalized)
+        if (!filterCheck.ok) {
+          return formatAccountCliToolResult(
+            {
+              ok: false,
+              exitCode: 1,
+              category: 'business_error',
+              data: { ok: false, errorCode: filterCheck.code, details: filterCheck.details },
+              errorCode: filterCheck.code,
+              errorMessage: filterCheck.message,
+              rawStdout: '',
+              rawStderr: filterCheck.message,
+              signal: {
+                exitCode: 1,
+                category: 'business_error',
+                kind: 'business_error',
+                isRiskBlocked: false,
+                isAuthLost: false,
+                retryable: false,
+                code: filterCheck.code,
+                chineseReason: filterCheck.message
+              },
+              durationMs: 0
+            },
+            resolved
+          )
+        }
+        zhilianNormalizedSearchFilters = asPlainObject(previewNormalized.filters)
+      }
+
+      const preInputFiltersObj =
+        zhilianNormalizedSearchFilters ?? asPlainObject(effectiveRawInput?.filters)
       const preRawSortVal =
-        input.input?.sort ??
+        effectiveRawInput?.sort ??
         preInputFiltersObj?.sort ??
-        input.input?.['排序'] ??
+        effectiveRawInput?.['排序'] ??
         preInputFiltersObj?.['排序'] ??
         ''
       const preSearchSort = normalizeSearchSortMode(preRawSortVal, input.platform)
       const preSearchKeyword =
         input.keyword?.trim() ||
-        readFirstNonEmptyString(input.input, ['keyword', 'keywords', 'query', 'q']) ||
+        readFirstNonEmptyString(effectiveRawInput, ['keyword', 'keywords', 'query', 'q']) ||
         ''
       const activeSessionKey = getAmbientSessionKey()
       const preSearchQueryHash = computeBatchQueryHash({
@@ -5580,15 +5738,15 @@ export function createRecruitingToolRegistry(
       const preSearchBatchScopeKey = `${input.platform}::${resolved.accountId}::${activeSessionKey}::search::${effectiveInputJobId ?? ''}::${preSearchQueryHash}`
       // A06: Local continuation MUST execute FIRST right after account+session resolution —
       // BEFORE inbox guard AND BEFORE BOSS paid-search policy / quota checks (0 quota & 0 platform calls)!
-      if (typeof input.localOffset === 'number' && input.localOffset > 0 && !input.schemaOnly) {
+      if (typeof effectiveLocalOffsetParam === 'number' && effectiveLocalOffsetParam > 0 && !input.schemaOnly) {
         return executeLocalBatchContinuation({
           platform: input.platform,
           mode: 'search',
           resolved,
           jobId: effectiveInputJobId,
           scopeKey: preSearchBatchScopeKey,
-          localOffset: input.localOffset,
-          batchToken: input.batchToken
+          localOffset: effectiveLocalOffsetParam,
+          batchToken: effectiveBatchTokenParam
         })
       }
       const inboxGuard =
@@ -5766,12 +5924,12 @@ export function createRecruitingToolRegistry(
             cliRunner.channelSearch(input.platform, {
               jobId: effectiveInputJobId,
               keyword: input.keyword,
-              input: input.input,
+              input: effectiveRawInput,
               limit: input.limit,
               maxPages: input.maxPages,
               startPage: input.startPage,
               pageNo: input.pageNo,
-              resume: input.resume,
+              resume: effectiveResumeParam,
               schemaOnly: input.schemaOnly
             })
         )
@@ -5831,11 +5989,12 @@ export function createRecruitingToolRegistry(
             jobId: effectiveSearchJobId || undefined,
             batchToken
           })
-          const inputFiltersObj = asPlainObject(input.input?.filters)
+          const inputFiltersObj =
+            zhilianNormalizedSearchFilters ?? asPlainObject(effectiveRawInput?.filters)
           const rawSortVal =
-            input.input?.sort ??
+            effectiveRawInput?.sort ??
             inputFiltersObj?.sort ??
-            input.input?.['排序'] ??
+            effectiveRawInput?.['排序'] ??
             inputFiltersObj?.['排序'] ??
             rawObj.sortMode ??
             ''
@@ -6360,7 +6519,7 @@ export function createRecruitingToolRegistry(
   > = {
     name: 'recruit_channel_attachments',
     description:
-      '跨平台只读查询候选人本人附件原件元数据或会话列表（支持 liepin / boss / zhilian / 51job 与可选 account 参数；mode="attachments" 仅限已建会话或有新来信候选人，严禁对未打招呼陌生人轮询，内置零网络门禁自动拦截，传 force=true 可强查；mode="conversations" 查会话列表，严禁扣点索要附件）。',
+      '跨平台只读查询候选人本人附件原件元数据或会话列表（支持 liepin / boss / zhilian / 51job 与可选 account 参数；智联 platform="zhilian" 下本工具按单个已知附件查签名下载元数据，非附件列表工具——必须先调 recruit_channel_history 核对候选人发来的 type 177 卡片，提取 jobNumber、resumeNumber、language 与原样字符串 attachmentIdText 映射为 attachmentId 后传入，严禁用 uid/简历号/在线导出任务号代替；mode="attachments" 仅限已建会话或有新来信候选人，严禁对未打招呼陌生人轮询，内置零网络门禁自动拦截，传 force=true 可强查；mode="conversations" 查会话列表，严禁扣点索要附件）。',
     readOnly: true,
     inputSchema: channelAttachmentsInputSchema,
     execute: async (input) => {
@@ -6609,7 +6768,9 @@ export function createRecruitingToolRegistry(
               resume: input.resume,
               incremental: input.incremental,
               full: input.full,
-              maxHydrate: input.maxHydrate
+              maxHydrate: input.maxHydrate,
+              pendingUserIds: input.pendingUserIds,
+              maxPages: input.maxPages
             })
         )
         const result = reconcileOutcome.cliResult
@@ -6646,6 +6807,16 @@ export function createRecruitingToolRegistry(
             if (item.resumeNumber) slotInbox.set(item.resumeNumber, meta)
             if (item.conversationId) slotInbox.set(item.conversationId, meta)
           }
+          const isPartialOrIncompleteInbox = Boolean(
+            reconcileOutcome.projected.partial === true ||
+              reconcileOutcome.projected.complete === false ||
+              reconcileOutcome.projected.hasMore === true ||
+              reconcileOutcome.projected.reviewCode === 'COMMUNICATION_REVIEW_REQUIRED' ||
+              reconcileOutcome.projected.requiresOriginalRequestReview === true ||
+              (reconcileOutcome.projected.verifySessionUids?.length ?? 0) > 0 ||
+              (reconcileOutcome.projected.verifyAttachmentUids?.length ?? 0) > 0 ||
+              (reconcileOutcome.projected.pendingEvidenceCount ?? 0) > 0
+          )
           const roundProgress = recordRoundEvent(input.platform, resolved.accountId, {
             kind: 'inbox_reconciled',
             pendingAttachments: reconcileOutcome.pendingAttachmentsCount,
@@ -6654,7 +6825,8 @@ export function createRecruitingToolRegistry(
             unknownUnreadSessions: reconcileOutcome.projected.unknownUnreadSessions,
             pendingHistoryChecks:
               reconcileOutcome.projected.reconcileSummary?.recommendedHistoryChecks?.length ?? 0,
-            backstopCount: reconcileOutcome.projected.reconcileSummary?.backstopCount ?? 0
+            backstopCount: reconcileOutcome.projected.reconcileSummary?.backstopCount ?? 0,
+            isPartialOrIncomplete: isPartialOrIncompleteInbox
           })
           return formatAccountCliToolResult(
             {
@@ -6804,6 +6976,38 @@ export function createRecruitingToolRegistry(
     readOnly: true,
     inputSchema: channelHistoryInputSchema,
     execute: async (input) => {
+      if (input.platform === 'zhilian') {
+        const topUid = input.uid?.trim() || ''
+        const inpUserId = readFirstNonEmptyString(input.input, ['userId']) || ''
+        const inpUid = readFirstNonEmptyString(input.input, ['uid']) || ''
+        const distinctTargetIds = [
+          ...new Set([topUid, inpUserId, inpUid].filter((v): v is string => Boolean(v)))
+        ]
+        if (distinctTargetIds.length > 1) {
+          const msg = `智联 history 目标候选人标识冲突（顶层 uid 与 input.userId/uid 不一致），已拒绝执行且未写回本地状态。`
+          return formatCliToolResult({
+            ok: false,
+            exitCode: 1,
+            category: 'business_error',
+            data: { ok: false, errorCode: 'TARGET_UID_CONFLICT' },
+            errorCode: 'TARGET_UID_CONFLICT',
+            errorMessage: msg,
+            rawStdout: '',
+            rawStderr: msg,
+            signal: {
+              exitCode: 1,
+              category: 'business_error',
+              kind: 'business_error',
+              isRiskBlocked: false,
+              isAuthLost: false,
+              retryable: false,
+              code: 'TARGET_UID_CONFLICT',
+              chineseReason: msg
+            },
+            durationMs: 0
+          })
+        }
+      }
       const resolved = await resolveToolAccount({
         platform: input.platform,
         account: input.account,
@@ -6815,6 +7019,21 @@ export function createRecruitingToolRegistry(
         ],
         isWriteAction: false
       })
+      const histTarget =
+        input.uid ??
+        readFirstNonEmptyString(input.input, ['uid', 'userId']) ??
+        input.candidateRef ??
+        readFirstNonEmptyString(input.input, ['candidateRef', 'resumeNumber'])
+      const preReadThread = histTarget
+        ? await inboxReconcileStore
+            .getThread(input.platform, resolved.accountId, histTarget)
+            .catch(() => null)
+        : null
+      const expectedRecordVersion = preReadThread?.recordVersion ?? 0
+      const expectedLastMsgId = preReadThread ? preReadThread.lastSeenMsgId : null
+      const expectedLastMessageFingerprint = preReadThread
+        ? (preReadThread.lastMessageFingerprint ?? null)
+        : null
       const { result } = await runForResolvedAccount(
         'recruit_channel_history',
         input as unknown as Record<string, unknown>,
@@ -6828,11 +7047,6 @@ export function createRecruitingToolRegistry(
           })
       )
       if (result.ok && result.data) {
-        const histTarget =
-          input.uid ??
-          readFirstNonEmptyString(input.input, ['uid', 'userId']) ??
-          input.candidateRef ??
-          readFirstNonEmptyString(input.input, ['candidateRef', 'resumeNumber'])
         if (histTarget) {
           const histOwnUid = extractPlatformOwnUserId(result.data) ?? resolved.accountId
           const isPartialOrIncompleteHistory = Boolean(
@@ -6847,14 +7061,18 @@ export function createRecruitingToolRegistry(
             histOwnUid,
             {
               isPartialResult: isPartialOrIncompleteHistory,
-              negativeSelfHealAllowed: !isPartialOrIncompleteHistory
+              negativeSelfHealAllowed: !isPartialOrIncompleteHistory,
+              expectedTargetUid: histTarget
             }
           )
           await inboxReconcileStore
             .recordHistoryInspection(input.platform, resolved.accountId, histTarget, {
               ...histSummary,
               candidateRef: histSummary.candidateRef ?? input.candidateRef,
-              sessionId: histSummary.sessionId ?? input.sessionId
+              sessionId: histSummary.sessionId ?? input.sessionId,
+              expectedRecordVersion,
+              expectedLastMsgId,
+              expectedLastMessageFingerprint
             })
             .catch(() => undefined)
         }
@@ -7091,12 +7309,20 @@ export function createRecruitingToolRegistry(
                 verified: archivedRes.attachment.verified
               }
               if (archivedRes.attachment.verified) {
+                const downloadedAttachmentId =
+                  readFirstNonEmptyString(input.input, [
+                    'attachmentIdText',
+                    'attachmentId',
+                    'attachmentMessageId'
+                  ]) ?? null
                 await inboxReconcileStore
                   .markAttachmentVerified(
                     input.platform,
                     resolved.accountId,
                     archivedRes.uid,
-                    archivedRes.attachment.sha256
+                    archivedRes.attachment.sha256,
+                    undefined,
+                    { attachmentId: downloadedAttachmentId }
                   )
                   .catch(() => undefined)
                 recordRoundEvent(input.platform, resolved.accountId, {
@@ -7623,6 +7849,400 @@ export function createRecruitingToolRegistry(
     ]
   }
 
+  /**
+   * Unified candidate-scoped pre-write gate for `recruit_channel_greet`, `recruit_channel_send`,
+   * and `recruit_channel_request_attachment` (`execute === true`).
+   *
+   * Core product principle:
+   * - ONLY real platform ban/risk/captcha/login-expiry (`platform-stop.json`) or an active live
+   *   concurrent process lock (`pidAlive === true`) blocks the account slot.
+   * - Historical unresolved write records are checked strictly at `(same account + same candidate)`
+   *   granularity: matching candidates return a clear non-fatal skip result (`ok: true`, `data.skipped: true`,
+   *   `CANDIDATE_UNRESOLVED_HISTORY_SKIPPED`) instructing the Bot to skip this candidate and continue to
+   *   the next one without resending; ALL other candidates pass with zero interception.
+   * - Corrupt or unattributable historical records (and dead lock files with `pidAlive !== true`)
+   *   are automatically audit-archived to `resolved/` and skipped without freezing the account.
+   */
+  const evaluateCandidatePreWriteGate = async (params: {
+    platform: PlatformId
+    operation: 'greet' | 'send' | 'request-attachment'
+    resolved: ResolvedAccountInfo
+    effectiveInput?: Record<string, unknown>
+    extraCandidateHints?: ReadonlyArray<string | null | undefined>
+  }): Promise<
+    | { action: 'allow' }
+    | { action: 'block' | 'skip_candidate'; result: CliExecutionResult<Record<string, unknown>> }
+  > => {
+    const { platform, operation, resolved, effectiveInput, extraCandidateHints } = params
+    const opLabelZh =
+      operation === 'greet'
+        ? '打招呼'
+        : operation === 'send'
+          ? '发送消息'
+          : '索要附件请求'
+
+    const resolvedDirs = coordinator.resolveEffectiveSlotStateDirs
+      ? await coordinator.resolveEffectiveSlotStateDirs(resolved.slotKey)
+      : {
+          primaryDir: coordinator.getSlotStateDir(resolved.slotKey),
+          allDirs: [coordinator.getSlotStateDir(resolved.slotKey)],
+          bindingError: null
+        }
+    const stateRootOverride = coordinator.getPlatformStateRoot?.() ?? null
+    let diskStop: Awaited<ReturnType<typeof inspectPlatformStopFile>> = null
+    try {
+      for (const dirPath of resolvedDirs.allDirs) {
+        const foundStop = await inspectPlatformStopFile(
+          platform,
+          stateRootOverride,
+          resolved.accountId,
+          dirPath,
+          {
+            boundStateDir: dirPath !== resolved.slot.stateRoot ? dirPath : null,
+            disableAllBindingsScan: true
+          }
+        )
+        if (foundStop) {
+          diskStop = foundStop
+          break
+        }
+      }
+      if (!diskStop) {
+        diskStop = await inspectPlatformStopFile(
+          platform,
+          stateRootOverride,
+          resolved.accountId,
+          resolvedDirs.primaryDir
+        )
+      }
+    } catch (stopErr) {
+      const msg = `只读核查平台停机保护文件失败（${stopErr instanceof Error ? stopErr.message : String(stopErr)}），已保守拦截${opLabelZh}。`
+      return {
+        action: 'block',
+        result: {
+          ok: false,
+          exitCode: 1,
+          category: 'business_error',
+          data: { ok: false, errorCode: 'PLATFORM_STOP_READ_FAILED', operation },
+          errorCode: 'PLATFORM_STOP_READ_FAILED',
+          errorMessage: msg,
+          rawStdout: '',
+          rawStderr: msg,
+          signal: {
+            exitCode: 1,
+            category: 'business_error',
+            kind: 'business_error',
+            isRiskBlocked: false,
+            isAuthLost: false,
+            retryable: false,
+            code: 'PLATFORM_STOP_READ_FAILED',
+            chineseReason: msg
+          },
+          durationMs: 0
+        }
+      }
+    }
+    if (diskStop) {
+      const isAuthExpiry = diskStop.isSessionExpiryOnly === true
+      const stopCode = isAuthExpiry
+        ? platform === 'zhilian'
+          ? 'ZHILIAN_SESSION_INVALID'
+          : platform === 'boss'
+            ? 'BOSS_SESSION_INVALID'
+            : 'SESSION_EXPIRED'
+        : diskStop.code || 'PLATFORM_STOP_PRESENT'
+      const msg = isAuthExpiry
+        ? `磁盘检测到${PLATFORM_DISPLAY_LABELS[platform]}登录态已失效（${diskStop.summary}），严禁在未重新登录核验前下发${opLabelZh}。`
+        : `磁盘检测到${PLATFORM_DISPLAY_LABELS[platform]}平台风控/安全暂停记录（${stopCode}），严禁下发${opLabelZh}。`
+      return {
+        action: 'block',
+        result: {
+          ok: false,
+          exitCode: 2,
+          category: isAuthExpiry ? 'auth_required' : 'risk_blocked',
+          data: { ok: false, errorCode: stopCode, operation },
+          errorCode: stopCode,
+          errorMessage: msg,
+          rawStdout: '',
+          rawStderr: msg,
+          signal: {
+            exitCode: 2,
+            category: isAuthExpiry ? 'auth_required' : 'risk_blocked',
+            kind: 'risk_or_auth',
+            isRiskBlocked: !isAuthExpiry,
+            isAuthLost: isAuthExpiry,
+            retryable: false,
+            code: stopCode,
+            chineseReason: msg
+          },
+          durationMs: 0
+        }
+      }
+    }
+
+    const effectiveIsPidAlive = coordinator.getIsPidAlive?.()
+    let dirInspections: Awaited<ReturnType<typeof inspectSlotLocksAndIntents>>[] = []
+    let lockState: Awaited<ReturnType<typeof inspectSlotLocksAndIntents>> | null = null
+    try {
+      dirInspections = await Promise.all(
+        resolvedDirs.allDirs.map((dirPath) =>
+          inspectSlotLocksAndIntents(dirPath, {
+            platform,
+            workspaceDir: resolved.slot.workspaceDir,
+            isPidAlive: effectiveIsPidAlive
+          })
+        )
+      )
+      lockState =
+        dirInspections.length === 1 ? dirInspections[0]! : mergeSlotLockInspections(dirInspections)
+    } catch {
+      // Non-fatal: do not freeze account on unexpected historical inspection failure
+      return { action: 'allow' }
+    }
+
+    // 1. Live concurrent process lock (`pidAlive === true`) still blocks concurrent writes on this slot
+    const activeLock = lockState.activePidLocks[0] ?? null
+    if (activeLock) {
+      const reqId = activeLock.requestId ?? null
+      const blockMsg = `当前账号槽位有活跃写进程锁（PID=${activeLock.pid ?? '未知'}），严禁并发下发${opLabelZh}，请等待原任务自然结束后继续。`
+      return {
+        action: 'block',
+        result: {
+          ok: false,
+          exitCode: 1,
+          category: 'business_error',
+          data: {
+            ok: false,
+            errorCode: 'ACCOUNT_LOCK_ACTIVE_PID',
+            unresolvedRequestId: reqId,
+            operation: activeLock.operation ?? operation
+          },
+          errorCode: 'ACCOUNT_LOCK_ACTIVE_PID',
+          errorMessage: blockMsg,
+          rawStdout: '',
+          rawStderr: blockMsg,
+          signal: {
+            exitCode: 1,
+            category: 'business_error',
+            kind: 'business_error',
+            isRiskBlocked: false,
+            isAuthLost: false,
+            retryable: false,
+            code: 'ACCOUNT_LOCK_ACTIVE_PID',
+            chineseReason: blockMsg
+          },
+          durationMs: 0
+        }
+      }
+    }
+
+    // 2. Collect ALL candidate identifiers from the incoming write request (plus optional plan JSON)
+    const candidateHints = new Set<string>(extractCandidateIdsFromObject(effectiveInput))
+    for (const h of [...extractWriteCandidateHints(effectiveInput), ...(extraCandidateHints ?? [])]) {
+      if (typeof h === 'string' && h.trim()) candidateHints.add(h.trim())
+    }
+    const planPathRaw =
+      typeof effectiveInput?.plan === 'string' && effectiveInput.plan.trim()
+        ? effectiveInput.plan.trim()
+        : null
+    if (planPathRaw) {
+      try {
+        const planStat = await fs.lstat(planPathRaw)
+        if (!planStat.isSymbolicLink() && planStat.isFile() && planStat.size <= 256 * 1024) {
+          const parsedPlan = JSON.parse(await fs.readFile(planPathRaw, 'utf8')) as unknown
+          for (const cid of extractCandidateIdsFromObject(parsedPlan)) {
+            candidateHints.add(cid)
+          }
+        }
+      } catch {
+        // Non-fatal: plan may be absent or non-JSON in dry tests
+      }
+    }
+
+    // 3. Candidate-scoped historical unresolved check: ONLY skip when `(same account + same candidate)` matches!
+    const matchedUnresolved = matchCandidateHistoricalUnresolved(lockState, [...candidateHints])
+    if (matchedUnresolved) {
+      // Best-effort audit any unattributable corrupt records without disturbing the matched candidate's record
+      await Promise.all(
+        resolvedDirs.allDirs.map((dirPath, idx) =>
+          auditAndSkipCorruptOrUnattributableHistory(dirPath, {
+            platform,
+            workspaceDir: resolved.slot.workspaceDir,
+            isPidAlive: effectiveIsPidAlive,
+            archivedBy: 'dsh-prewrite-corrupt-audit',
+            archiveDeadWriteLocks: false,
+            inspection: dirInspections[idx] ?? null
+          }).catch(() => undefined)
+        )
+      )
+      const reqTag = matchedUnresolved.requestId ? `，requestId=${matchedUnresolved.requestId}` : ''
+      const skipMsg = `候选人（${matchedUnresolved.matchedCandidateId}）在当前${PLATFORM_DISPLAY_LABELS[platform]}账号存在历史结果不明写入记录（操作=${matchedUnresolved.operation ?? operation}${reqTag}），为防重复打扰已自动跳过本次${opLabelZh}（未重发）；账号本身完全正常，请直接跳过该候选人继续处理下一位。`
+      return {
+        action: 'skip_candidate',
+        result: {
+          ok: true,
+          exitCode: 0,
+          category: 'success',
+          data: {
+            ok: true,
+            skipped: true,
+            skippedByGuard: true,
+            nonFatal: true,
+            skipCandidate: true,
+            doNotResend: true,
+            accountBlocked: false,
+            retryPolicy: 'never',
+            scope: 'candidate_item',
+            sent: false,
+            executed: false,
+            retryExecuted: false,
+            shouldContinueNextCandidate: true,
+            accountHealthy: true,
+            code: 'CANDIDATE_PRIOR_ACTION_UNKNOWN_SKIP',
+            reasonCode: 'CANDIDATE_PRIOR_ACTION_UNKNOWN_SKIP',
+            platform,
+            accountId: resolved.accountId,
+            operation,
+            candidateId: matchedUnresolved.matchedCandidateId,
+            requestId: matchedUnresolved.requestId,
+            originalRequestId: matchedUnresolved.requestId,
+            unresolvedRequestId: matchedUnresolved.requestId,
+            unresolvedOperation: matchedUnresolved.operation,
+            unresolvedStatus: matchedUnresolved.status,
+            hasSubmission: matchedUnresolved.hasSubmission,
+            details: {
+              scope: 'candidate_item',
+              skipCandidate: true,
+              doNotResend: true,
+              accountBlocked: false,
+              originalRequestId: matchedUnresolved.requestId,
+              originalOperation: matchedUnresolved.operation ?? operation,
+              originalStatus: matchedUnresolved.status,
+              uid: matchedUnresolved.matchedCandidateId
+            },
+            message: skipMsg,
+            nextStep: '请直接跳过该候选人继续处理下一位候选人，无需暂停当前账号或中断整轮任务，严禁向该候选人重发。'
+          },
+          errorCode: null,
+          errorMessage: null,
+          rawStdout: '',
+          rawStderr: '',
+          signal: {
+            exitCode: 0,
+            category: 'success',
+            kind: 'none',
+            isRiskBlocked: false,
+            isAuthLost: false,
+            retryable: false,
+            code: 'CANDIDATE_PRIOR_ACTION_UNKNOWN_SKIP',
+            chineseReason: skipMsg
+          },
+          durationMs: 0
+        }
+      }
+    }
+
+    // 4. Target candidate did NOT hit any unresolved history -> zero interception!
+    //    Best-effort audit-archive any corrupt unattributable records & dead write lock files on disk
+    //    (while preserving candidate-skip markers for the original candidate) so nothing stalls this write.
+    const needsCorruptOrDeadLockCleanup = Boolean(
+      lockState.sqliteInspectionError ||
+        lockState.staleLocks.length > 0 ||
+        lockState.locks.some((l) => l.pidAlive !== true && !l.suppressedSelfHealing) ||
+        lockState.unresolvedIntents.some((i) => isCorruptOrUnattributableHistoricalIntent(i))
+    )
+    if (needsCorruptOrDeadLockCleanup) {
+      await Promise.all(
+        resolvedDirs.allDirs.map((dirPath, idx) =>
+          auditAndSkipCorruptOrUnattributableHistory(dirPath, {
+            platform,
+            workspaceDir: resolved.slot.workspaceDir,
+            isPidAlive: effectiveIsPidAlive,
+            archivedBy: 'dsh-prewrite-candidate-gate',
+            archiveDeadWriteLocks: true,
+            inspection: dirInspections[idx] ?? null
+          }).catch(() => undefined)
+        )
+      )
+    }
+
+    return { action: 'allow' }
+  }
+
+  /**
+   * Aligns upstream CLI `CANDIDATE_PRIOR_ACTION_UNKNOWN_SKIP` (status=blocked, retryPolicy=never,
+   * details.skipCandidate=true, details.doNotResend=true, details.accountBlocked=false) into the
+   * same unified non-fatal single-candidate skip tool result so the Bot never stalls the round or
+   * triggers post-success bookkeeping (`greeted: true` / `markHandled`).
+   */
+  const normalizeUpstreamCandidateSkipToolResult = (
+    res: CliExecutionResult<Record<string, unknown>>,
+    platform: PlatformId,
+    operation: 'greet' | 'send' | 'request-attachment' | 'accept-attachment',
+    resolved: ResolvedAccountInfo
+  ): { result: CliExecutionResult<Record<string, unknown>>; isCandidateSkip: boolean } => {
+    const upperCode = (res.errorCode ?? res.signal?.code ?? '').trim().toUpperCase()
+    const isSkip =
+      !res.ok &&
+      (CANDIDATE_PRIOR_ACTION_SKIP_CODES.has(upperCode) ||
+        (res.errorMeta?.skipCandidate === true && res.errorMeta?.accountBlocked === false))
+    if (!isSkip) {
+      return { result: res, isCandidateSkip: false }
+    }
+    const origReqId = res.errorMeta?.originalRequestId ?? res.errorMeta?.requestId ?? null
+    const skipCode = upperCode || 'CANDIDATE_PRIOR_ACTION_UNKNOWN_SKIP'
+    const skipMsg =
+      res.errorMessage?.trim() ||
+      res.signal?.chineseReason ||
+      `该候选人在当前${PLATFORM_DISPLAY_LABELS[platform]}账号存在历史结果不明写入记录，已按单候选人粒度跳过（严禁重发，不影响本账号后续任务）。`
+    return {
+      isCandidateSkip: true,
+      result: {
+        ...res,
+        ok: true,
+        exitCode: 0,
+        category: 'success',
+        errorCode: null,
+        errorMessage: null,
+        data: {
+          ...(res.data ?? {}),
+          ok: true,
+          skipped: true,
+          skippedByGuard: true,
+          nonFatal: true,
+          skipCandidate: true,
+          doNotResend: true,
+          accountBlocked: false,
+          retryPolicy: res.errorMeta?.retryPolicy ?? 'never',
+          scope: res.errorMeta?.scope ?? 'candidate_item',
+          sent: false,
+          executed: false,
+          retryExecuted: false,
+          shouldContinueNextCandidate: true,
+          accountHealthy: true,
+          code: skipCode,
+          reasonCode: skipCode,
+          platform,
+          accountId: resolved.accountId,
+          operation,
+          ...(origReqId ? { requestId: origReqId, originalRequestId: origReqId, unresolvedRequestId: origReqId } : {}),
+          message: skipMsg,
+          nextStep: '请直接跳过该候选人继续处理下一位候选人，无需暂停当前账号或中断整轮任务，严禁向该候选人重发。'
+        },
+        signal: {
+          exitCode: 0,
+          category: 'success',
+          kind: 'none',
+          isRiskBlocked: false,
+          isAuthLost: false,
+          retryable: false,
+          code: skipCode,
+          chineseReason: skipMsg
+        }
+      }
+    }
+  }
+
   const channelRequestAttachmentTool: RecruitingToolDefinition<
     z.infer<typeof channelControlledChatWriteInputSchema>
   > = {
@@ -7641,18 +8261,37 @@ export function createRecruitingToolRegistry(
         candidateHints: extractWriteCandidateHints(effectiveInput),
         isWriteAction: true
       })
-      const { result } = await runForResolvedAccount(
-        'recruit_channel_request_attachment',
-        { ...(input as unknown as Record<string, unknown>), input: effectiveInput },
-        resolved,
-        () =>
-          cliRunner.channelRequestAttachment(input.platform, {
-            input: effectiveInput,
-            execute: input.execute,
-            preflight: input.preflight,
-            requestId: input.requestId
+      const { result } = await (async () => {
+        if (input.execute === true) {
+          const gate = await evaluateCandidatePreWriteGate({
+            platform: input.platform,
+            operation: 'request-attachment',
+            resolved,
+            effectiveInput
           })
-      )
+          if (gate.action !== 'allow') {
+            return { result: gate.result }
+          }
+        }
+        const ran = await runForResolvedAccount(
+          'recruit_channel_request_attachment',
+          { ...(input as unknown as Record<string, unknown>), input: effectiveInput },
+          resolved,
+          () =>
+            cliRunner.channelRequestAttachment(input.platform, {
+              input: effectiveInput,
+              execute: input.execute,
+              preflight: input.preflight,
+              requestId: input.requestId
+            })
+        )
+        return normalizeUpstreamCandidateSkipToolResult(
+          ran.result,
+          input.platform,
+          'request-attachment',
+          resolved
+        )
+      })()
       return formatAccountCliToolResult(result, resolved)
     }
   }
@@ -7662,7 +8301,7 @@ export function createRecruitingToolRegistry(
   > = {
     name: 'recruit_channel_accept_attachment',
     description:
-      'BOSS直聘受控写工具：接受候选人主动发来的附件简历邀请（仅支持 platform: "boss"，其他平台 0 进程返回 BOSS_ONLY_OPERATION；多账号无唯一归属时 0 网络硬拒确认；默认 execute=false 离线预览，传 execute: true 真实执行，接受后立即调用 recruit_channel_download 下载原件入台）。',
+      'BOSS直聘受控写工具：接受候选人主动发来的附件简历邀请（仅支持 platform: "boss"，其他平台 0 进程返回 BOSS_ONLY_OPERATION；多账号无唯一归属时 0 网络硬拒确认；BOSS 长 securityId（约 756 字符）优先由宿主按原始数字 uid + 来源卡片自动托管，如需显式传入必须原样完整拷贝严禁截断或篡改，冲突将触发 BOSS_SECURITY_ID_CONFLICT 硬拒；默认 execute=false 离线预览，传 execute: true 真实执行，接受后立即调用 recruit_channel_download 下载原件入台）。',
     readOnly: false,
     inputSchema: channelAcceptAttachmentInputSchema,
     execute: async (input) => {
@@ -7686,7 +8325,7 @@ export function createRecruitingToolRegistry(
         candidateHints: extractWriteCandidateHints(effectiveInput),
         isWriteAction: true
       })
-      const { result } = await runForResolvedAccount(
+      const { result: rawAcceptResult } = await runForResolvedAccount(
         'recruit_channel_accept_attachment',
         { ...(input as unknown as Record<string, unknown>), input: effectiveInput },
         resolved,
@@ -7698,7 +8337,13 @@ export function createRecruitingToolRegistry(
             requestId: input.requestId
           })
       )
-      if (result.ok && input.execute === true) {
+      const { result, isCandidateSkip: acceptSkipped } = normalizeUpstreamCandidateSkipToolResult(
+        rawAcceptResult,
+        'boss',
+        'accept-attachment',
+        resolved
+      )
+      if (result.ok && !acceptSkipped && input.execute === true) {
         const accTarget = extractWriteCandidateHints(effectiveInput)[0]
         if (accTarget) {
           await inboxReconcileStore
@@ -7715,7 +8360,7 @@ export function createRecruitingToolRegistry(
   > = {
     name: 'recruit_channel_send',
     description:
-      '跨平台受控写工具：向沟通中候选人发送消息（支持 liepin / boss / zhilian / 51job 与可选 account 参数；多账号无唯一归属时 0 网络硬拒确认；默认 execute=false 离线预览；严禁站外引流加微信/留电话/用WPS，违者 0 网络返回 OFF_PLATFORM_SOLICITATION_BLOCKED；消息推荐 80 字以内、代码硬上限 140 字，超限 0 网络返回 MESSAGE_TOO_LONG）。',
+      '跨平台受控写工具：向沟通中候选人发送消息（支持 liepin / boss / zhilian / 51job 与可选 account 参数；多账号无唯一归属时 0 网络硬拒确认；BOSS 请传原始数字 uid 与同会话 friendSource，长 securityId（约 756 字符）由宿主按当前槽位自动托管，严禁截断手抄；默认 execute=false 离线预览；严禁站外引流加微信/留电话/用WPS，违者 0 网络返回 OFF_PLATFORM_SOLICITATION_BLOCKED；消息推荐 80 字以内、代码硬上限 140 字，超限 0 网络返回 MESSAGE_TOO_LONG）。',
     readOnly: false,
     inputSchema: channelControlledChatWriteInputSchema,
     execute: async (input) => {
@@ -7741,19 +8386,42 @@ export function createRecruitingToolRegistry(
         candidateHints: extractWriteCandidateHints(effectiveInput),
         isWriteAction: true
       })
-      const { result } = await runForResolvedAccount(
-        'recruit_channel_send',
-        { ...(input as unknown as Record<string, unknown>), input: effectiveInput },
-        resolved,
-        () =>
-          cliRunner.channelSend(input.platform, {
-            input: effectiveInput,
-            execute: input.execute,
-            preflight: input.preflight,
-            requestId: input.requestId
+      const { result, skippedByPreWriteGate } = await (async () => {
+        if (input.execute === true) {
+          const gate = await evaluateCandidatePreWriteGate({
+            platform: input.platform,
+            operation: 'send',
+            resolved,
+            effectiveInput
           })
-      )
-      if (result.ok && input.execute === true) {
+          if (gate.action !== 'allow') {
+            return {
+              result: gate.result,
+              skippedByPreWriteGate: gate.action === 'skip_candidate'
+            }
+          }
+        }
+        const ran = await runForResolvedAccount(
+          'recruit_channel_send',
+          { ...(input as unknown as Record<string, unknown>), input: effectiveInput },
+          resolved,
+          () =>
+            cliRunner.channelSend(input.platform, {
+              input: effectiveInput,
+              execute: input.execute,
+              preflight: input.preflight,
+              requestId: input.requestId
+            })
+        )
+        const normalized = normalizeUpstreamCandidateSkipToolResult(
+          ran.result,
+          input.platform,
+          'send',
+          resolved
+        )
+        return { result: normalized.result, skippedByPreWriteGate: normalized.isCandidateSkip }
+      })()
+      if (result.ok && !skippedByPreWriteGate && input.execute === true) {
         recordRoundEvent(input.platform, resolved.accountId, { kind: 'reply_handled' })
         const sendTarget = extractWriteCandidateHints(effectiveInput)[0]
         if (sendTarget) {
@@ -7780,7 +8448,7 @@ export function createRecruitingToolRegistry(
   > = {
     name: 'recruit_channel_greet',
     description:
-      '跨平台受控写工具：向候选人发起打招呼（支持 liepin / boss / zhilian / 51job 与可选 account 参数；多账号无唯一归属时 0 网络硬拒确认；execute=true 强制先读完整在线简历门禁；严禁站外引流加微信/留电话/用WPS，违者 0 网络返回 OFF_PLATFORM_SOLICITATION_BLOCKED；首聊打招呼语严格控制在 35–60 字、代码硬上限 75 字，超限 0 网络返回 GREETING_TOO_LONG 需精简重写，严禁生硬截断）。',
+      '跨平台受控写工具：向候选人发起打招呼（支持 liepin / boss / zhilian / 51job 与可选 account 参数；多账号无唯一归属时 0 网络硬拒确认；BOSS 长 securityId（约 756 字符）优先由宿主按原始数字 uid + 来源卡片自动托管，若显式传入必须完整原样保留严禁截断，否则触发 BOSS_SECURITY_ID_CONFLICT 硬拒；execute=true 强制先读完整在线简历门禁；严禁站外引流加微信/留电话/用WPS，违者 0 网络返回 OFF_PLATFORM_SOLICITATION_BLOCKED；首聊打招呼语严格控制在 35–60 字、代码硬上限 75 字，超限 0 网络返回 GREETING_TOO_LONG 需精简重写，严禁生硬截断）。',
     readOnly: false,
     inputSchema: channelControlledChatWriteInputSchema,
     execute: async (input) => {
@@ -7823,6 +8491,26 @@ export function createRecruitingToolRegistry(
           : { blocked: false }
       if (greetInboxGuard.blocked && greetInboxGuard.blockedResult) {
         return formatAccountCliToolResult(greetInboxGuard.blockedResult, resolved)
+      }
+      if (input.execute === true) {
+        const greetTargetForGate = extractPlatformGreetExecuteTarget('recruit_channel_greet', effectiveArgs)
+        const extraGreetHints = greetTargetForGate.isGreetExecute
+          ? [
+              ...(greetTargetForGate.candidateRefs ?? []),
+              ...(greetTargetForGate.candidateGroups?.flat() ?? []),
+              greetTargetForGate.candidateRef
+            ]
+          : []
+        const greetGate = await evaluateCandidatePreWriteGate({
+          platform: input.platform,
+          operation: 'greet',
+          resolved,
+          effectiveInput,
+          extraCandidateHints: extraGreetHints
+        })
+        if (greetGate.action !== 'allow') {
+          return formatAccountCliToolResult(greetGate.result, resolved)
+        }
       }
       if (input.execute === true) {
         const errorCode = fullResumeRequiredErrorCode(input.platform)
@@ -7900,7 +8588,7 @@ export function createRecruitingToolRegistry(
             })
           : undefined
       try {
-        const { result } = await runForResolvedAccount(
+        const { result: rawGreetResult } = await runForResolvedAccount(
           'recruit_channel_greet',
           effectiveArgs,
           resolved,
@@ -7912,9 +8600,15 @@ export function createRecruitingToolRegistry(
               requestId: input.requestId
             })
         )
+        const { result, isCandidateSkip: greetSkipped } = normalizeUpstreamCandidateSkipToolResult(
+          rawGreetResult,
+          input.platform,
+          'greet',
+          resolved
+        )
         // Pillar 1 North-Star Promotion: on real greet success, persist `greeted: true` + `greetedAt`
         // in TalentPoolStore and promote immediately into the foreground Calibration Workbench batch.
-        if (input.execute === true && result.ok) {
+        if (input.execute === true && result.ok && !greetSkipped) {
           const nowIso = new Date().toISOString()
           const candObj = greetCandObjHint
         const resData = asPlainObject(result.data)
@@ -8169,13 +8863,106 @@ export function createRecruitingToolRegistry(
         'recruit_channel_mark_read',
         { ...(input as unknown as Record<string, unknown>), input: effectiveInput },
         resolved,
-        () =>
-          cliRunner.channelMarkRead(input.platform, {
+        async () => {
+          const resolvedDirs = coordinator.resolveEffectiveSlotStateDirs
+            ? await coordinator.resolveEffectiveSlotStateDirs(resolved.slotKey)
+            : {
+                primaryDir: coordinator.getSlotStateDir(resolved.slotKey),
+                allDirs: [coordinator.getSlotStateDir(resolved.slotKey)],
+                bindingError: null
+              }
+          const stateRootOverride = coordinator.getPlatformStateRoot?.() ?? null
+          let diskStop: Awaited<ReturnType<typeof inspectPlatformStopFile>> = null
+          try {
+            for (const dirPath of resolvedDirs.allDirs) {
+              const found = await inspectPlatformStopFile(
+                input.platform,
+                stateRootOverride,
+                resolved.accountId,
+                dirPath,
+                {
+                  boundStateDir: dirPath !== resolved.slot.stateRoot ? dirPath : null,
+                  disableAllBindingsScan: true
+                }
+              )
+              if (found) {
+                diskStop = found
+                break
+              }
+            }
+            if (!diskStop) {
+              diskStop = await inspectPlatformStopFile(
+                input.platform,
+                stateRootOverride,
+                resolved.accountId,
+                resolvedDirs.primaryDir
+              )
+            }
+          } catch (stopReadErr) {
+            const msg = `读取${PLATFORM_DISPLAY_LABELS[input.platform]}停机保护文件失败（${stopReadErr instanceof Error ? stopReadErr.message : String(stopReadErr)}），保守拦截标记已读。`
+            return {
+              ok: false,
+              exitCode: 1,
+              category: 'business_error' as const,
+              data: { ok: false, errorCode: 'PLATFORM_STOP_READ_FAILED', operation: 'mark-read' },
+              errorCode: 'PLATFORM_STOP_READ_FAILED',
+              errorMessage: msg,
+              rawStdout: '',
+              rawStderr: msg,
+              signal: {
+                exitCode: 1,
+                category: 'business_error' as const,
+                kind: 'business_error' as const,
+                isRiskBlocked: false,
+                isAuthLost: false,
+                retryable: false,
+                code: 'PLATFORM_STOP_READ_FAILED',
+                chineseReason: msg
+              },
+              durationMs: 0
+            }
+          }
+          if (diskStop) {
+            const isAuthExpiry = diskStop.isSessionExpiryOnly === true
+            const stopCode = isAuthExpiry
+              ? input.platform === 'zhilian'
+                ? 'ZHILIAN_SESSION_INVALID'
+                : input.platform === 'boss'
+                  ? 'BOSS_SESSION_INVALID'
+                  : 'SESSION_EXPIRED'
+              : diskStop.code || 'PLATFORM_STOP_PRESENT'
+            const msg = isAuthExpiry
+              ? `磁盘检测到${PLATFORM_DISPLAY_LABELS[input.platform]}登录态已失效（${diskStop.summary}），严禁在未重新登录核验前标记已读。`
+              : `磁盘检测到${PLATFORM_DISPLAY_LABELS[input.platform]}平台风控/安全暂停记录（${stopCode}），严禁标记已读。`
+            return {
+              ok: false,
+              exitCode: 2,
+              category: isAuthExpiry ? ('auth_required' as const) : ('risk_blocked' as const),
+              data: { ok: false, errorCode: stopCode, operation: 'mark-read' },
+              errorCode: stopCode,
+              errorMessage: msg,
+              rawStdout: '',
+              rawStderr: msg,
+              signal: {
+                exitCode: 2,
+                category: isAuthExpiry ? ('auth_required' as const) : ('risk_blocked' as const),
+                kind: 'risk_or_auth' as const,
+                isRiskBlocked: !isAuthExpiry,
+                isAuthLost: isAuthExpiry,
+                retryable: false,
+                code: stopCode,
+                chineseReason: msg
+              },
+              durationMs: 0
+            }
+          }
+          return cliRunner.channelMarkRead(input.platform, {
             input: effectiveInput,
             execute: input.execute,
             preflight: input.preflight,
             requestId: input.requestId
           })
+        }
       )
       if (result.ok && input.execute === true) {
         const mrTarget = extractWriteCandidateHints(effectiveInput)[0]
@@ -8848,7 +9635,8 @@ export function createRecruitingToolRegistry(
           ? `ticket:${ticketOrigin.via ?? ticketOrigin.requesterKind ?? 'schedule'}`
           : null),
       isTicketSession: ticketOrigin?.isTicketSession === true,
-      isScheduleOriginatedTicket: ticketOrigin?.isScheduleOriginated === true
+      isScheduleOriginatedTicket: ticketOrigin?.isScheduleOriginated === true,
+      currentUserTurnText: ambient?.currentUserTurnText ?? null
     })
     if (!decision.allowed) {
       const err = new Error(decision.reason) as Error & { code?: string }
@@ -8862,10 +9650,18 @@ export function createRecruitingToolRegistry(
   > = {
     name: CHANNEL_HANDOVER_CONTROL_TOOL_NAME,
     description:
-      '【@zp 专属】查看四平台账号托管与人工接管状态（status），或在 HR 本轮直接指令下安全切换人工接管（takeover_human）与归还 AI 就绪态（release_to_ai）。铁律：严禁用于解除风控锁/platform-stop.json/验证码/掉登录（遇风控暂停硬拒 BOT_CLEAR_HOLD_FORBIDDEN）；严禁在定时任务或专员回合执行写操作。',
+      '【@zp 与已启用 BOSS/智联专员受控入口】查看账号状态（status）、切换人工接管/归还 AI（takeover_human / release_to_ai，仅 @zp），或在 HR 本轮直接明确回复肯定恢复指令（如「恢复 BOSS」「智联已经正常了，继续刚才的任务」）时执行本地过期暂停正规核验恢复（verify_and_recover，须传 confirmedByUser: true、原样 userCommandQuote 与 reason）。铁律：仅在同账号同槽经平台正规核验有效且无真实风控/验证码/在途未知写入时解除本地过期暂停，绝不解除真实风控锁、不改绑账号、不自动发起新外联；省略摘录、定时、后台、问状态、否定、引用/转述或模型自发严禁触发。',
     readOnly: false,
     inputSchema: channelHandoverControlInputSchema,
     execute: async (input) => {
+      const ambient = ambientInvokeToolOptions.getStore()
+      const sessionId = ambient?.sessionId ?? null
+      const resolvedBot = sessionId ? domainResolver?.resolveBotForSession(sessionId) ?? null : null
+      const callerHandle =
+        ambient?.callerBotHandle ??
+        (resolvedBot?.handle ? String(resolvedBot.handle).replace(/^@+/, '').toLowerCase() : null) ??
+        null
+
       assertChiefOfStaffAccess(
         CHANNEL_HANDOVER_CONTROL_TOOL_NAME,
         input as unknown as Record<string, unknown>
@@ -8876,6 +9672,100 @@ export function createRecruitingToolRegistry(
           configStore.getDisabledPlatformsSync()
         )
         return { ok: false, action: input.action, code: PLATFORM_DISABLED_ON_DEVICE_CODE, message: reason }
+      }
+
+      if (input.action === 'verify_and_recover') {
+        if (!input.platform) {
+          return {
+            ok: false,
+            action: 'verify_and_recover',
+            code: 'PLATFORM_REQUIRED',
+            message: '核验恢复必须明确指定目标平台（boss 或 zhilian）。'
+          }
+        }
+        if (input.platform !== 'boss' && input.platform !== 'zhilian') {
+          return {
+            ok: false,
+            action: 'verify_and_recover',
+            platform: input.platform,
+            code: 'PLATFORM_CHAT_RECOVERY_UNSUPPORTED',
+            message: `当前对话核验恢复仅支持 BOSS 直聘与智联招聘，未改动或调用${PLATFORM_DISPLAY_LABELS[input.platform]}。`
+          }
+        }
+        const isZpCaller =
+          Boolean(sessionId && domainResolver?.isDispatcherSession(sessionId)) ||
+          callerHandle === 'zp'
+        let targetAccount = input.account?.trim() || undefined
+        const configuredSlots = configStore.listAllAccountSlotsSync()[input.platform] ?? []
+
+        if (!isZpCaller && callerHandle) {
+          const boundByHandle = accountBotService?.getBindingByHandleSync?.(callerHandle) ?? null
+          if (boundByHandle) {
+            if (boundByHandle.platform !== input.platform) {
+              return {
+                ok: false,
+                action: 'verify_and_recover',
+                platform: input.platform,
+                code: 'CROSS_ACCOUNT_RECOVERY_FORBIDDEN',
+                message: '专员仅可核验恢复自身绑定的平台账号，禁止跨平台恢复。'
+              }
+            }
+            if (
+              targetAccount &&
+              targetAccount.toLowerCase() !== boundByHandle.accountId.toLowerCase()
+            ) {
+              return {
+                ok: false,
+                action: 'verify_and_recover',
+                platform: input.platform,
+                code: 'CROSS_ACCOUNT_RECOVERY_FORBIDDEN',
+                message: '专员仅可核验恢复自身绑定的账号槽位，禁止跨账号恢复。'
+              }
+            }
+            targetAccount = boundByHandle.accountId
+          }
+        }
+
+        if (!targetAccount && configuredSlots.length > 1) {
+          return {
+            ok: false,
+            action: 'verify_and_recover',
+            platform: input.platform,
+            code: 'ACCOUNT_DISAMBIGUATION_REQUIRED',
+            message: `${PLATFORM_DISPLAY_LABELS[input.platform]}当前配置了 ${configuredSlots.length} 个账号，请指定需要核验恢复的具体账号（${configuredSlots.map((s) => `${s.label} (${s.accountId})`).join('、')}）。`,
+            slots: configuredSlots.map((s) => ({
+              platform: s.platform,
+              accountId: s.accountId,
+              label: s.label,
+              state: coordinator.getStatus(s.slotKey).state
+            }))
+          }
+        }
+
+        const resolvedAccountId =
+          targetAccount ??
+          configuredSlots[0]?.accountId ??
+          'default'
+        const matchedSlot =
+          configuredSlots.find(
+            (s) =>
+              s.accountId.toLowerCase() === resolvedAccountId.toLowerCase() ||
+              s.label.trim().toLowerCase() === resolvedAccountId.toLowerCase()
+          ) ??
+          configuredSlots.find((s) => {
+            const st = coordinator.getStatus(s.slotKey)
+            return Boolean(
+              st.accountName &&
+                st.accountName.trim().toLowerCase() === resolvedAccountId.toLowerCase()
+            )
+          })
+        const canonicalAccountId = matchedSlot?.accountId ?? resolvedAccountId
+        return coordinator.verifyAndRecoverLocalPauseFromBot(input.platform, {
+          account: canonicalAccountId,
+          reason: input.reason ?? 'HR 明确指令核验恢复',
+          confirmedByUser: input.confirmedByUser === true,
+          callerBotHandle: callerHandle
+        })
       }
 
       if (input.action === 'status') {
@@ -8986,7 +9876,7 @@ export function createRecruitingToolRegistry(
           accountId: resolved.accountId,
           code: 'BOT_CLEAR_HOLD_FORBIDDEN',
           message:
-            '风控安全红线：该账号当前处于平台风控/安全验证暂停态（含 platform-stop.json），机器人严禁自行解除风控锁或覆盖暂停态；请 HR 先在左侧对应平台页完成安全验证确认正常后，手动点击页面上的「解除暂停」。'
+            '该账号当前处于本地暂停保护态；如需在官方页面确认正常后核验恢复，请由 HR 直接发指令并走 verify_and_recover 受控核验恢复链（禁止用 release_to_ai 直接覆盖暂停态）。'
         }
       }
       if (current.state === 'logged_out') {
@@ -9048,8 +9938,9 @@ export function createRecruitingToolRegistry(
       const next = await coordinator.releaseHumanTakeover(input.platform, resolved.accountId)
       const lockInfo = await inspectSlotLocksAndIntents(slotDir, {
         platform: input.platform,
-        workspaceDir: slotWs
-      }).catch(() => ({ staleLocks: [], unresolvedIntents: [] }))
+        workspaceDir: slotWs,
+        isPidAlive: coordinator.getIsPidAlive?.()
+      }).catch(() => ({ activePidLocks: [], staleLocks: [], unresolvedIntents: [] }))
       await roundHygieneSupervisor?.recordGovernanceAudit({
         action: 'handover_release_to_ai',
         targetId: slotKey,
@@ -9068,9 +9959,9 @@ export function createRecruitingToolRegistry(
         lockMode: next.lockMode,
         aiCanExecute: true,
         alreadyAiReady,
-        staleLockCount: lockInfo.staleLocks.length,
-        ...(lockInfo.staleLocks.length > 0
-          ? { warning: 'STALE_LOCK_PRESENT' }
+        staleLockCount: lockInfo.activePidLocks.length,
+        ...(lockInfo.activePidLocks.length > 0
+          ? { warning: 'ACCOUNT_LOCK_ACTIVE_PID' }
           : {}),
         message: alreadyAiReady
           ? `${resolved.label} 本来就是 AI 就绪态，可直接派单执行。`
@@ -9388,12 +10279,17 @@ export function createRecruitingToolRegistry(
               inspectSlotRiskHold(slotDir, { platform: plat, workspaceDir: slotWs }).catch(() => ({
                 hasActiveRiskHold: false
               })),
-              inspectSlotLocksAndIntents(slotDir, { platform: plat, workspaceDir: slotWs }).catch(() => ({
+              inspectSlotLocksAndIntents(slotDir, {
+                platform: plat,
+                workspaceDir: slotWs,
+                isPidAlive: coordinator.getIsPidAlive?.()
+              }).catch(() => ({
+                activePidLocks: [],
                 staleLocks: []
               }))
             ])
             const hasHold = Boolean(s.hasHold || riskHold.hasActiveRiskHold)
-            const staleLockCount = lockInfo.staleLocks.length
+            const staleLockCount = lockInfo.activePidLocks.length
             if (hasHold) slotsWithHold += 1
             if (staleLockCount > 0) slotsWithStaleLock += 1
 
@@ -9854,9 +10750,12 @@ export function createRecruitingToolRegistry(
         ambientInvokeToolOptions.run(options ?? {}, () =>
           runWithPreExecuteGuardOptions(options, runInvocation)
         )
-      return typeof cliRunner?.runWithAbortSignal === 'function'
+      const invoke = () => typeof cliRunner?.runWithAbortSignal === 'function'
         ? cliRunner.runWithAbortSignal(options?.signal, runWithOptions)
         : runWithOptions()
+      return deps.turnIsolation && name.startsWith('recruit_channel_')
+        ? deps.turnIsolation.run(options?.sessionId, options?.deliveryId, invoke)
+        : invoke()
     }
   }
 }

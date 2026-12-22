@@ -1,4 +1,5 @@
-import type { PlatformId } from '../../shared/types.js'
+import { createHash } from 'node:crypto'
+import type { PlatformId, RedactedRoleToolDiagnostic } from '../../shared/types.js'
 import { ALL_RECRUITING_TOOL_NAMES } from './commission-isolation.js'
 
 export type RecruitingToolRole =
@@ -119,6 +120,50 @@ export interface RoleToolApplicationDiagnostic {
   readonly updatedAt: string
 }
 
+const ALLOWED_ROLE_TOOL_DIAGNOSTIC_REASONS: ReadonlySet<string> = new Set([
+  'applied',
+  'role_pruned',
+  'tools.restrict_unavailable',
+  'unknown_role_unrestricted',
+  'empty_deny_list',
+  'restrict_error',
+  'unscoped_session'
+])
+
+/**
+ * Item #558 P2-6: Redacts `RoleToolApplicationDiagnostic` for authenticated health endpoints.
+ * Replaces raw `sessionId` with a non-reversible short hash (`sess_<8hex>`), enforces a strict
+ * static enum whitelist on `reason` (never leaking `err.message` or raw identifiers), and drops all PII/paths.
+ */
+export function redactRoleToolDiagnostics(
+  entries: readonly RoleToolApplicationDiagnostic[]
+): RedactedRoleToolDiagnostic[] {
+  return entries.map((e) => {
+    const cleanSid = typeof e.sessionId === 'string' ? e.sessionId.trim() : ''
+    const sessionHash = cleanSid
+      ? `sess_${createHash('sha256').update(cleanSid).digest('hex').slice(0, 8)}`
+      : 'sess_empty'
+    const rawReason = typeof e.reason === 'string' ? e.reason.trim() : ''
+    const safeReason = ALLOWED_ROLE_TOOL_DIAGNOSTIC_REASONS.has(rawReason)
+      ? rawReason
+      : rawReason.startsWith('restrict_error')
+        ? 'restrict_error'
+        : 'other'
+    return {
+      sessionHash,
+      role: e.role,
+      restrictSupported: Boolean(e.restrictSupported),
+      applied: Boolean(e.applied),
+      denyCount: Number.isFinite(e.denyCount) ? Math.max(0, Math.trunc(e.denyCount)) : 0,
+      mergedExistingDenyCount: Number.isFinite(e.mergedExistingDenyCount)
+        ? Math.max(0, Math.trunc(e.mergedExistingDenyCount))
+        : 0,
+      reason: safeReason,
+      updatedAt: String(e.updatedAt ?? '')
+    }
+  })
+}
+
 export interface RoleToolProfileResult {
   readonly role: RecruitingToolRole
   readonly allowedRecruitingTools: readonly string[]
@@ -164,16 +209,19 @@ export function resolveRoleToolProfile(params: {
   }
 
   let allowedSet: Set<string>
+  const disabled = new Set(params.disabledPlatforms ?? [])
   if (role === 'boss') {
     allowedSet = new Set<string>([
       ...SHARED_SPECIALIST_CHANNEL_TOOLS,
       'recruit_channel_accept_attachment',
-      'recruit_channel_mark_read'
+      'recruit_channel_mark_read',
+      ...(!disabled.has('boss') ? ['recruit_channel_handover_control'] : [])
     ])
   } else if (role === 'zhilian') {
     allowedSet = new Set<string>([
       ...SHARED_SPECIALIST_CHANNEL_TOOLS,
-      'recruit_channel_mark_read'
+      'recruit_channel_mark_read',
+      ...(!disabled.has('zhilian') ? ['recruit_channel_handover_control'] : [])
     ])
   } else if (role === '51job') {
     allowedSet = new Set<string>(SHARED_SPECIALIST_CHANNEL_TOOLS)
@@ -190,7 +238,6 @@ export function resolveRoleToolProfile(params: {
     allowedSet = new Set<string>(
       ALL_RECRUITING_TOOL_NAMES.filter((name) => !LEGACY_LIEPIN_SET.has(name))
     )
-    const disabled = new Set(params.disabledPlatforms ?? [])
     if (disabled.has('boss')) {
       allowedSet.delete('recruit_channel_accept_attachment')
     }

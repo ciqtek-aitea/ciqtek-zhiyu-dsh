@@ -15,7 +15,13 @@ import {
   parseChannelSlotKey
 } from '../../shared/channels.js'
 import { resolveSafeTempDir } from './safe-temp-dir.js'
-import { ensureBossChatCoexistenceReceiptForSlot } from './boss-coexistence-receipt.js'
+import {
+  ensureBossChatCoexistenceReceiptForSlot,
+  inspectExistingBossCoexistenceReceiptForSlot,
+  reverifyBossChatCoexistenceReceiptForSlot,
+  validateAuthoritativeWhoamiPayload,
+  type ReverifyBossCoexistenceResult
+} from './boss-coexistence-receipt.js'
 import { DEFAULT_CHANNEL_REGISTRY, getChannelDescriptor } from '../../shared/schemas.js'
 import type {
   BossPaidSearchApprovalMeta,
@@ -41,9 +47,12 @@ import type {
   StaleLockConfirmDisposition
 } from '../../shared/types.js'
 import {
+  CANDIDATE_PRIOR_ACTION_SKIP_CODES,
   MULTI_DEVICE_COLLISION_SUSPECTED_CODE,
+  NON_BLOCKING_DOCTOR_WARNING_CODES,
   ZHILIAN_ERROR_CIRCUIT_OPEN_CODE,
   archiveLockFileToResolved,
+  auditAndSkipCorruptOrUnattributableHistory,
   autoHealZeroSideEffectSlotLocks,
   autoHealZhilianFreeGreetFalseAlarmStop,
   backupDeadLockArtifacts,
@@ -55,7 +64,9 @@ import {
   inspectSlotLocksAndIntents,
   inspectSlotRiskHold,
   inspectZhilianHealthSignals,
+  isActiveLiveLockError,
   isIdempotentReadStateOperation,
+  isReadOnlyUnresolvedEvidence,
   isSelfHealingPacingLockReport,
   isWriteLockErrorCode,
   normalizeSafeCollisionEventId,
@@ -63,6 +74,7 @@ import {
   settlePlatformSqliteUnresolvedActionsOffline,
   settlePreSubmissionIntentOfflineOnDisk,
   summarizeUnresolvedIntents,
+  verifySqliteIntegrityReadOnly,
   type InspectedLockRecord,
   type InspectedSqliteUnresolvedAction,
   type InspectedUnresolvedIntent,
@@ -302,6 +314,151 @@ const PLATFORM_STOP_RISK_BLOCKLIST_RE =
 const PLATFORM_STOP_SESSION_EXPIRY_RE =
   /BOSS_SESSION_INVALID|ZHILIAN_SESSION_INVALID|SESSION_ROTATED_REIMPORT_REQUIRED|SESSION_INVALID|SESSION_EXPIRED|LOGIN_REQUIRED|AUTH_REQUIRED|AUTH_EXPIRED|UNAUTHORIZED|TOKEN_EXPIRED/i
 
+function formatSessionExpiryInterventionReason(platform: PlatformId): string {
+  const label = platformDisplayName(platform)
+  return `${label}登录状态已失效，请确认已在官方页面登录当前绑定账号，完成后直接在对话中告诉 @zp 核验恢复。`
+}
+
+function sanitizeSessionExpirySummaryForHr(
+  platform: PlatformId,
+  rawSummary: string | null | undefined
+): string {
+  const trimmed = typeof rawSummary === 'string' ? rawSummary.trim() : ''
+  if (
+    !trimmed ||
+    /recruit-(?:boss|zhilian|liepin|51job)|platform-stop\.json|--workspace|--probe-session-stop/i.test(
+      trimmed
+    )
+  ) {
+    return formatSessionExpiryInterventionReason(platform)
+  }
+  return trimmed
+}
+
+export interface BossSessionProbeRiskInspection {
+  riskPresent: boolean
+  unreadable: boolean
+  code: string | null
+  fileName: string | null
+}
+
+/**
+ * Item #558 e6457 / msg_b0dbbfb8f51a: Fail-closed read-only inspection of upstream BOSS
+ * `session-probe-risk-<stopHash>.json` risk records inside a slot's state directory.
+ * Any present, symlinked, or unreadable risk record takes strict precedence over recovery!
+ */
+export async function inspectBossSessionProbeRiskFiles(
+  stateDirs: ReadonlyArray<string | null | undefined>,
+  expectedStopHash?: string | null
+): Promise<BossSessionProbeRiskInspection> {
+  const uniqueDirs: string[] = []
+  const seen = new Set<string>()
+  for (const rawDir of stateDirs) {
+    if (typeof rawDir !== 'string' || !rawDir.trim()) continue
+    const resolved = path.resolve(expandHomeDir(rawDir.trim()))
+    if (seen.has(resolved)) continue
+    seen.add(resolved)
+    uniqueDirs.push(resolved)
+  }
+  const cleanHash = typeof expectedStopHash === 'string' ? expectedStopHash.trim().toLowerCase() : ''
+
+  for (const dir of uniqueDirs) {
+    let entries: fsSync.Dirent[]
+    try {
+      entries = await fs.readdir(dir, { withFileTypes: true })
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') continue
+      return {
+        riskPresent: true,
+        unreadable: true,
+        code: 'BOSS_RISK_CONFIRMATION_REQUIRED',
+        fileName: null
+      }
+    }
+    const riskFiles = entries
+      .filter((e) => /^session-probe-risk-[a-z0-9._-]+\.json$/i.test(e.name))
+      .sort((a, b) => a.name.localeCompare(b.name))
+    if (riskFiles.length === 0) continue
+
+    // Check matching stop hash first if present, then any risk file in the same slot directory
+    const prioritized = cleanHash
+      ? [
+          ...riskFiles.filter((e) => e.name.toLowerCase() === `session-probe-risk-${cleanHash}.json`),
+          ...riskFiles.filter((e) => e.name.toLowerCase() !== `session-probe-risk-${cleanHash}.json`)
+        ]
+      : riskFiles
+
+    for (const entry of prioritized) {
+      const fullPath = path.join(dir, entry.name)
+      try {
+        const st = await fs.lstat(fullPath)
+        if (st.isSymbolicLink() || !st.isFile()) {
+          return {
+            riskPresent: true,
+            unreadable: true,
+            code: 'BOSS_RISK_CONFIRMATION_REQUIRED',
+            fileName: entry.name
+          }
+        }
+        const raw = await fs.readFile(fullPath, 'utf8')
+        const parsed = JSON.parse(raw) as Record<string, unknown> | null
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          return {
+            riskPresent: true,
+            unreadable: true,
+            code: 'BOSS_RISK_CONFIRMATION_REQUIRED',
+            fileName: entry.name
+          }
+        }
+        const rawCode =
+          (typeof parsed.signal === 'string' && parsed.signal.trim()) ||
+          (typeof parsed.code === 'string' && parsed.code.trim()) ||
+          (typeof parsed.riskCode === 'string' && parsed.riskCode.trim()) ||
+          'BOSS_RISK_CONFIRMATION_REQUIRED'
+        return {
+          riskPresent: true,
+          unreadable: false,
+          code: rawCode,
+          fileName: entry.name
+        }
+      } catch {
+        return {
+          riskPresent: true,
+          unreadable: true,
+          code: 'BOSS_RISK_CONFIRMATION_REQUIRED',
+          fileName: entry.name
+        }
+      }
+    }
+  }
+
+  return { riskPresent: false, unreadable: false, code: null, fileName: null }
+}
+
+async function normalizeRealPathOrResolve(p: string): Promise<string> {
+  const abs = path.resolve(expandHomeDir(p))
+  try {
+    return await fs.realpath(abs)
+  } catch {
+    // Walk up to the nearest existing ancestor so macOS `/var` -> `/private/var` symlinks
+    // normalize identically BEFORE and AFTER directory creation!
+    const suffixParts: string[] = []
+    let cur = abs
+    while (true) {
+      const parent = path.dirname(cur)
+      if (parent === cur) return abs
+      suffixParts.unshift(path.basename(cur))
+      cur = parent
+      try {
+        const realAncestor = await fs.realpath(cur)
+        return path.join(realAncestor, ...suffixParts)
+      } catch {
+        // Keep walking up
+      }
+    }
+  }
+}
+
 export interface PlatformStopInspection {
   filePath: string
   archiveDir: string
@@ -395,8 +552,8 @@ export function computeSlotAiReadiness(slot: ComputeSlotAiReadinessInput): SlotA
       blockedByHuman: true,
       blockedReason: interventionCode || 'PAUSED_RISK',
       stateMeaning: interventionReason
-        ? `风险暂停待验证（${interventionReason}；需 HR 在官方页处理后点「处理完成，继续 AI」）`
-        : '风险暂停待验证（触发风控或安全暂停，需 HR 在官方页处理后点「处理完成，继续 AI」）'
+        ? `风险暂停待验证（${interventionReason}；需在官方页处理后由 HR 告诉 @zp 核验恢复）`
+        : '风险暂停待验证（触发风控或安全暂停，需在官方页处理后由 HR 告诉 @zp 核验恢复）'
     }
   }
 
@@ -407,7 +564,7 @@ export function computeSlotAiReadiness(slot: ComputeSlotAiReadinessInput): SlotA
       blockedByHuman: true,
       blockedReason: 'MANUAL_HUMAN_TAKEOVER',
       stateMeaning:
-        'HR 正在人工接管页面（显式人工接管锁生效，需待 HR 点击「交由 AI 托管」或「恢复 AI 可用」后再执行）'
+        'HR 正在人工接管页面（显式人工接管锁生效，请在对话中告诉 @zp 切回 AI 托管后再执行）'
     }
   }
 
@@ -428,22 +585,25 @@ export function computeSlotAiReadiness(slot: ComputeSlotAiReadinessInput): SlotA
       blockedByHuman: true,
       blockedReason: warning?.code || interventionCode || 'ACCOUNT_HOLD',
       stateMeaning:
-        '风险暂停待验证（存在账号/平台安全暂停 hold，需 HR 在官方页处理并解除暂停）'
+        '风险暂停待验证（存在账号/平台安全暂停保护，请先在官方页面确认状态后在对话中告诉 @zp 核验恢复）'
     }
   }
 
-  const hasStaleLock =
-    slot.hasStaleLock === true ||
-    warning?.canReconcileStaleLock === true ||
-    Boolean(warning && isWriteLockErrorCode(warning.code, warning.message))
-  if (hasStaleLock) {
+  // Only an active live-PID concurrent lock pauses account execution; historical dead locks or
+  // unresolved candidate records NEVER lock out the whole account or mark `aiCanExecute = false`.
+  const hasActiveLiveLock = Boolean(
+    warning &&
+      isActiveLiveLockError(warning.code, warning.message, {
+        pidAlive: warning.lockPidAlive ?? null
+      })
+  )
+  if (hasActiveLiveLock) {
     return {
       aiCanExecute: false,
       aiReadyToTakeover: false,
-      blockedByHuman: true,
-      blockedReason: warning?.code || 'STALE_WRITE_LOCK',
-      stateMeaning:
-        '存在残留写锁待一键恢复（请引导 HR 在渠道页核对并安全清理残留写锁后再继续）'
+      blockedByHuman: false,
+      blockedReason: warning?.code || 'ACCOUNT_LOCK_ACTIVE_PID',
+      stateMeaning: '当前有活跃写进程正在执行中（等待自然结束后即可继续，无需人工介入）'
     }
   }
 
@@ -1674,10 +1834,10 @@ const TRANSIENT_WHOAMI_TEXT_RE =
   /\b(?:ACCOUNT_BUSY|ACCOUNT_LOCKED|SQLITE_BUSY|DATABASE_LOCKED|CLI_TIMEOUT|CLI_ABORTED|ETIMEDOUT|ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|EPIPE|EHOSTUNREACH|ENETUNREACH|FETCH_FAILED|NETWORK_ERROR|SOCKET_HANG_UP)\b|fetch failed|socket hang up|network error|timed?\s*out|请求超时|网络(?:异常|错误|超时)|账号锁|锁(?:定|占用)/i
 
 const UNAUTHENTICATED_WHOAMI_CODE_RE =
-  /(?:COOKIES_INCOMPLETE|AUTH_REQUIRED|AUTH_EXPIRED|UNAUTHENTICATED|UNAUTHORIZED|NOT_LOGGED_IN|LOGGED_OUT|LOGIN_REQUIRED|LOGIN_EXPIRED|LOGIN_TOKEN_MISSING|SESSION_EXPIRED|SESSION_INVALID|SESSION_MISSING|SESSION_NOT_FOUND|SESSION_REQUIRED|COOKIE_EXPIRED|COOKIE_INVALID|COOKIE_MISSING|NO_SESSION)/i
+  /(?:COOKIES_INCOMPLETE|AUTH_REQUIRED|AUTH_EXPIRED|UNAUTHENTICATED|UNAUTHORIZED|NOT_LOGGED_IN|LOGGED_OUT|LOGIN_REQUIRED|LOGIN_EXPIRED|LOGIN_TOKEN_MISSING|SESSION_EXPIRED|SESSION_INVALID|SESSION_MISSING|SESSION_NOT_FOUND|SESSION_REQUIRED|COOKIE_EXPIRED|COOKIE_INVALID|COOKIE_MISSING|NO_SESSION|BOSS_IDENTITY_UNVERIFIED|BOSS_PROBE_IDENTITY_UNVERIFIED|BOSS_RELOGIN_REQUIRED|ACCOUNT_IDENTITY_CONFLICT|ACCOUNT_IDENTITY_MISSING)/i
 
 const UNAUTHENTICATED_WHOAMI_TEXT_RE =
-  /未登录|登录(?:态)?(?:已)?(?:失效|过期)|缺少.*(?:核心\s*Cookie|Cookie|会话)|重新登录|扫码登录/i
+  /未登录|登录(?:态)?(?:已)?(?:失效|过期)|登录态验证失败|缺少.*(?:核心\s*Cookie|Cookie|会话)|重新登录|扫码登录/i
 
 function sleep(ms: number): Promise<void> {
   if (ms <= 0) return Promise.resolve()
@@ -2039,10 +2199,24 @@ function buildLockOrUnresolvedWorkspaceWarning(
   fallbackMessage?: string
 ): ChannelWorkspaceWarning {
   const label = platformDisplayName(platform)
+  const activeLock = lockInspection.activePidLocks[0] ?? null
+  if (activeLock) {
+    const telemetry = formatLockTelemetrySummary(activeLock)
+    return {
+      code: 'ACCOUNT_LOCK_ACTIVE_PID',
+      message: `${label}当前有活跃进程持有账号写锁（${telemetry}），等待其自然结束后即可继续。`,
+      remediation: '当前任务执行完成后写锁会自动释放，无需人工清锁。',
+      canReconcileStaleLock: false,
+      lockOperation: activeLock.operation,
+      lockRequestId: activeLock.requestId,
+      lockPidAlive: true,
+      lockHasSubmission: activeLock.hasSubmission,
+      hasActiveLockFile: true
+    }
+  }
   const primaryLock =
     lockInspection.staleLocks[0] ??
     lockInspection.suppressedMarkReadLocks[0] ??
-    lockInspection.activePidLocks[0] ??
     null
   const effectiveUnresolved =
     lockInspection.unresolvedIntents.length > 0
@@ -2076,10 +2250,9 @@ function buildLockOrUnresolvedWorkspaceWarning(
     const firstSuffix = telemetry ? `（首个 ${telemetry}）` : ''
     return {
       code: code || 'UNRESOLVED_REQUESTS',
-      message: `${label}存在 ${unresolvedMeta.unresolvedCount} 条历史未决写入记录（当前无活跃写锁${spanSuffix}），已暂停后续写入以防重复操作${firstSuffix}。`,
-      remediation:
-        '只读浏览不受影响；请点击右侧「核对历史未决记录」查看全部未决清单，并按人工核验结果执行「已核实未发出，确认结算并解锁」或「历史旧账归档结案（永不重发）」。',
-      canReconcileStaleLock: true,
+      message: `${label}存在 ${unresolvedMeta.unresolvedCount} 条历史结果不明记录（当前无活跃写锁${spanSuffix}），后续仅按候选人粒度自动跳过对应人选，不影响账号其他任务${firstSuffix}。`,
+      remediation: '账号保持健康可正常调度；对应候选人已自动防重跳过，无需暂停整号。',
+      canReconcileStaleLock: false,
       lockOperation,
       lockRequestId,
       lockPidAlive: false,
@@ -2094,21 +2267,21 @@ function buildLockOrUnresolvedWorkspaceWarning(
 
   const extraUnresolvedSuffix =
     unresolvedMeta.unresolvedCount > 1
-      ? `（另有共 ${unresolvedMeta.unresolvedCount} 条未决写入记录待处理）`
+      ? `（另有共 ${unresolvedMeta.unresolvedCount} 条历史未决记录将按候选人粒度自动跳过）`
       : ''
   const friendlyMessage = telemetry
-    ? `${label}检测到未释放写锁或未决写入（${telemetry}）${extraUnresolvedSuffix}，已暂停后续写入以防重复操作。`
-    : fallbackMessage || `${label}检测到未释放写锁或未决写入，已暂停后续写入以防重复操作。`
+    ? `${label}存在历史结果不明记录（${telemetry}）${extraUnresolvedSuffix}，后续仅按候选人粒度自动跳过，不影响账号其他任务。`
+    : fallbackMessage || `${label}存在历史结果不明记录，后续仅按候选人粒度自动跳过，不影响账号其他任务。`
   const friendlyRemediation =
-    '只读浏览不受影响；请点击右侧「核对并安全清理残留锁」执行受控核验（仅对死进程 mark-read 或无提交证据的预提交锁自动安全结案；真实外发写操作仅执行只读 reconcile 对账，绝不自动清锁）。'
+    '账号保持健康可正常调度；对应候选人已自动防重跳过，不影响其他候选人与后续定时任务。'
   return {
     code,
     message: friendlyMessage,
     remediation: friendlyRemediation,
-    canReconcileStaleLock: true,
+    canReconcileStaleLock: false,
     lockOperation,
     lockRequestId,
-    lockPidAlive: primaryLock?.pidAlive ?? null,
+    lockPidAlive: primaryLock?.pidAlive ?? false,
     lockHasSubmission,
     ...(unresolvedMeta.unresolvedCount > 0
       ? {
@@ -2649,6 +2822,7 @@ export class ChannelSessionCoordinator {
   private readonly slotHandoverCooldownUntil = new Map<ChannelSlotKey, number>()
   private readonly slotPostClearCooldownUntil = new Map<ChannelSlotKey, number>()
   private readonly slotClearingInProgress = new Set<ChannelSlotKey>()
+  private readonly slotChatRecoveryInFlight = new Set<ChannelSlotKey>()
   private readonly inFlightCollisionAck = new Map<
     ChannelSlotKey,
     Promise<{
@@ -2677,6 +2851,7 @@ export class ChannelSessionCoordinator {
     Promise<CliExecutionResult<LiepinWhoamiData>>
   >()
   private readonly slotSyncEpochs = new Map<ChannelSlotKey, number>()
+  private readonly slotVerificationInFlight = new Set<ChannelSlotKey>()
   private readonly lastRecoveryIncidentBySlot = new Map<
     ChannelSlotKey,
     { incidentId: string; syncedAt: string }
@@ -3226,6 +3401,52 @@ export class ChannelSessionCoordinator {
           explicitSlotStateRoot,
           stopScope
         ).catch(() => null)
+        // Item #558 e6457 / msg_b0dbbfb8f51a: For BOSS, any `session-probe-risk-*.json` on disk takes
+        // strict precedence over plain session expiry across restarts!
+        const hydratedBossProbeRisk =
+          platform === 'boss'
+            ? await inspectBossSessionProbeRiskFiles(
+                [
+                  this.getSlotStateDir(slotKey),
+                  path.dirname(path.resolve(expandHomeDir(candidatePath))),
+                  activeDiskStop ? path.dirname(activeDiskStop.filePath) : null
+                ],
+                activeDiskStop?.rawSha256 ?? null
+              )
+            : null
+        if (hydratedBossProbeRisk?.riskPresent) {
+          const stopCode = hydratedBossProbeRisk.code || 'BOSS_RISK_CONFIRMATION_REQUIRED'
+          const stopWarning = await this.buildEnrichedWorkspaceWarning(
+            slotKey,
+            stopCode,
+            '检测到 BOSS 直聘平台风险或验证限制记录，已保留暂停状态，请在官方客户端核对限制与账号状态。'
+          )
+          const latestBeforeRisk = this.getStatus(slotKey)
+          if (
+            latestBeforeRisk.state !== 'logged_out' ||
+            (latestBeforeRisk.statusVersion ?? 0) !== versionAtStart
+          ) {
+            return true
+          }
+          this.updatePlatformSessionPath(slotKey, candidatePath)
+          this.hydratedDiskSessions.add(slotKey)
+          this.transition(slotKey, {
+            state: 'intervention_required',
+            officialViewLocked: false,
+            protocolAllowed: false,
+            lastSyncedAt: stat.mtime.toISOString(),
+            postClearCooldownUntil,
+            interventionKind: 'risk_or_auth',
+            interventionCode: stopCode,
+            interventionReason: stopWarning.message,
+            workspaceWarning: {
+              ...stopWarning,
+              canClearStop: true,
+              isRiskHold: true
+            }
+          })
+          return true
+        }
         if (activeDiskStop && !activeDiskStop.isSessionExpiryOnly) {
           const stopCode = activeDiskStop.code || activeDiskStop.signal || 'PLATFORM_STOPPED'
           const stopWarning = await this.buildEnrichedWorkspaceWarning(
@@ -3289,8 +3510,7 @@ export class ChannelSessionCoordinator {
             postClearCooldownUntil,
             interventionKind: 'risk_or_auth',
             interventionCode: authCode,
-            interventionReason:
-              activeDiskStop.summary || '历史登录会话已失效（401 / 会话过期），请重新扫码登录。',
+            interventionReason: sanitizeSessionExpirySummaryForHr(platform, activeDiskStop.summary),
             ...(residualWarning ? { workspaceWarning: residualWarning } : {})
           })
           return true
@@ -3405,6 +3625,11 @@ export class ChannelSessionCoordinator {
       return { partition, disconnected: res !== false, mode: 'injected' }
     }
     return disconnectElectronPartitionConnections(partition)
+  }
+
+  /** Exposes the coordinator's PID liveness checker so projections and pre-write gates share one source of truth. */
+  getIsPidAlive(): (pid: number) => boolean {
+    return this.isPidAlive
   }
 
   /** Returns true when a slot is locked by AI, actively executing a CLI/mutex task, or clearing a stop hold. */
@@ -4372,6 +4597,12 @@ export class ChannelSessionCoordinator {
       return this.getStatus(slotKey)
     }
     if (res.ok) {
+      const authCheck = validateAuthoritativeWhoamiPayload(platform, res.data, {
+        requireNonEmptyIdentity: platform === 'boss'
+      })
+      if (!authCheck.ok) {
+        return this.getStatus(slotKey)
+      }
       const identity = extractWhoamiIdentity(res.data ?? {})
       const label = platformDisplayName(platform)
       const resolvedAccountName =
@@ -4419,6 +4650,10 @@ export class ChannelSessionCoordinator {
       | undefined
   ): void {
     this.onPlatformRecovered = handler
+  }
+
+  hasOnPlatformRecoveredListener(): boolean {
+    return Boolean(this.onPlatformRecovered)
   }
 
   private hasInFlightWhoamiProbe(slotKey: ChannelSlotKey): boolean {
@@ -4672,6 +4907,36 @@ export class ChannelSessionCoordinator {
         }
 
         if (whoamiRes.ok) {
+          const authCheck = validateAuthoritativeWhoamiPayload(platform, whoamiRes.data, {
+            requireNonEmptyIdentity: platform === 'boss'
+          })
+          if (!authCheck.ok) {
+            if (authCheck.isRiskBlocked) {
+              this.hydratedDiskSessions.delete(slotKey)
+              this.enterInterventionRequired(
+                slotKey,
+                authCheck.reasonCode ?? 'BOSS_RISK_CONFIRMATION_REQUIRED',
+                authCheck.detail ?? `${platformDisplayName(platform)}触发风控验证，请在平台页完成人工处理`,
+                'risk_or_auth'
+              )
+            } else if (authCheck.isAuthLost) {
+              this.hydratedDiskSessions.delete(slotKey)
+              this.transition(slotKey, {
+                state: 'logged_out',
+                accountName: null,
+                accountId: null,
+                companyName: null,
+                quotaSummary: null,
+                lastSyncedAt: null,
+                interventionKind: 'risk_or_auth',
+                interventionCode: authCheck.reasonCode ?? 'SESSION_INVALID',
+                interventionReason: authCheck.detail ?? `${platformDisplayName(platform)}登录态未通过核验，请重新登录。`,
+                officialViewLocked: false,
+                protocolAllowed: false
+              })
+            }
+            return
+          }
           const identity = extractWhoamiIdentity(whoamiRes.data ?? {})
           const defaultLabel = `${platformDisplayName(platform)}账号`
           const resolvedAccountName =
@@ -4893,6 +5158,7 @@ export class ChannelSessionCoordinator {
     if (platform === 'boss' && targetDir && configExists) {
       const bossPolicyRes = await this.ensureBossLiveJobWorkspacePolicy(targetDir, undefined, {
         sessionPath: finalSessionPath,
+        slotKey,
         client,
         throwOnLedgerFailure: false
       })
@@ -5044,14 +5310,19 @@ export class ChannelSessionCoordinator {
     identity?: Partial<ExtractedWhoamiIdentity> | null,
     options: {
       sessionPath?: string | null
+      slotKey?: ChannelSlotKey | null
       client?: ChannelProtocolClient
       throwOnLedgerFailure?: boolean
       forceLedgerInit?: boolean
     } = {}
-  ): Promise<{ configChanged: boolean; ledgerInitialized: boolean }> {
+  ): Promise<{
+    configChanged: boolean
+    ledgerInitialized: boolean
+    coexistenceWarning: ChannelWorkspaceWarning | null
+  }> {
     const configPath = path.join(workspaceDir, '招聘配置', 'boss', '当前配置.json')
     const config = await readJsonObjectOrNull(configPath)
-    if (!config) return { configChanged: false, ledgerInitialized: false }
+    if (!config) return { configChanged: false, ledgerInitialized: false, coexistenceWarning: null }
 
     let changed = false
 
@@ -5146,10 +5417,11 @@ export class ChannelSessionCoordinator {
         : null
     const boundExpectedUserId = pickNonEmptyString(accountObj?.expectedUserId)
     const verifiedUserId = pickNonEmptyString(identity?.accountId)
-    const effectiveCoexistenceUserId = verifiedUserId || boundExpectedUserId
     const effectiveCoexistenceSessionPath =
       resolvedSessionPath ?? pickNonEmptyString(runtimeObj.sessionCache)
-    if (effectiveCoexistenceUserId && effectiveCoexistenceSessionPath && this.recruitingSkillsPath) {
+    let coexistenceWarning: ChannelWorkspaceWarning | null = null
+    const inspectUserId = verifiedUserId || boundExpectedUserId
+    if (inspectUserId && effectiveCoexistenceSessionPath && this.recruitingSkillsPath) {
       const resolvedStateRoot = path.dirname(
         path.resolve(expandHomeDir(effectiveCoexistenceSessionPath))
       )
@@ -5160,13 +5432,47 @@ export class ChannelSessionCoordinator {
         (resolvedWs === tmpRoot || resolvedWs.startsWith(`${tmpRoot}${path.sep}`)) &&
         (resolvedStateRoot === liveStateRoot ||
           resolvedStateRoot.startsWith(`${liveStateRoot}${path.sep}`))
-      if (!isTempWsTargetingLiveState) {
-        await ensureBossChatCoexistenceReceiptForSlot({
+      if (!isTempWsTargetingLiveState && options.slotKey) {
+        const existingCheck = await inspectExistingBossCoexistenceReceiptForSlot({
           stateRoot: resolvedStateRoot,
-          userId: effectiveCoexistenceUserId,
-          expectedUserId: boundExpectedUserId || effectiveCoexistenceUserId,
-          recruitingSkillsPath: this.recruitingSkillsPath
-        }).catch(() => undefined)
+          slotKey: options.slotKey,
+          expectedUserId: boundExpectedUserId || inspectUserId
+        })
+        if (!existingCheck.ok) {
+          coexistenceWarning = {
+            code: 'BOSS_SLOT_COEXISTENCE_MISMATCH',
+            message:
+              existingCheck.detail ??
+              'BOSS 共存收据与当前槽位或账号不匹配，已原样保留旧凭证并阻断外发，请通过正规共存复验流程重新核验。'
+          }
+        } else if (verifiedUserId) {
+          // Item #558 (msg_4edb0395fd72): ONLY issue a new baseline coexistence receipt AFTER
+          // authoritative `whoami` has confirmed `verifiedUserId` (NEVER during pre-whoami init)!
+          const coexRes = await ensureBossChatCoexistenceReceiptForSlot({
+            stateRoot: resolvedStateRoot,
+            userId: verifiedUserId,
+            expectedUserId: boundExpectedUserId || verifiedUserId,
+            recruitingSkillsPath: this.recruitingSkillsPath,
+            slotKey: options.slotKey,
+            requireExplicitSlotKey: true
+          }).catch(() => undefined)
+          if (
+            coexRes &&
+            !coexRes.ok &&
+            (coexRes.reason === 'SLOT_KEY_MISMATCH' ||
+              coexRes.reason === 'INVALID_SLOT_KEY' ||
+              coexRes.reason === 'USER_ID_MISMATCH' ||
+              coexRes.reason === 'RECEIPT_INCOMPLETE_REVIEW_REQUIRED' ||
+              coexRes.reason === 'RECEIPT_SYMLINK_FORBIDDEN')
+          ) {
+            coexistenceWarning = {
+              code: 'BOSS_SLOT_COEXISTENCE_MISMATCH',
+              message:
+                coexRes.detail ??
+                'BOSS 共存收据与当前槽位或账号不匹配，已原样保留旧凭证并阻断外发，请通过正规共存复验流程重新核验。'
+            }
+          }
+        }
       }
     }
     const client = options.client
@@ -5204,21 +5510,22 @@ export class ChannelSessionCoordinator {
       }
     }
 
-    return { configChanged: changed, ledgerInitialized }
+    return { configChanged: changed, ledgerInitialized, coexistenceWarning }
   }
 
   private async autoBindBossWorkspaceAfterWhoami(
     workspaceDir: string,
     identity: ExtractedWhoamiIdentity,
     client: ChannelProtocolClient,
-    sessionPathOverride?: string
-  ): Promise<void> {
+    sessionPathOverride?: string,
+    slotKeyOverride?: ChannelSlotKey
+  ): Promise<{ coexistenceWarning: ChannelWorkspaceWarning | null }> {
     const configPath = path.join(workspaceDir, '招聘配置', 'boss', '当前配置.json')
     const config = await readJsonObjectOrNull(configPath)
-    if (!config) return
+    if (!config) return { coexistenceWarning: null }
 
     const verifiedUserId = identity.accountId
-    if (!verifiedUserId) return
+    if (!verifiedUserId) return { coexistenceWarning: null }
 
     const accountObj =
       config.account && typeof config.account === 'object' && !Array.isArray(config.account)
@@ -5242,12 +5549,14 @@ export class ChannelSessionCoordinator {
       await writeJsonFileAtomically0600(configPath, config)
     }
 
-    await this.ensureBossLiveJobWorkspacePolicy(workspaceDir, identity, {
+    const policyRes = await this.ensureBossLiveJobWorkspacePolicy(workspaceDir, identity, {
       sessionPath,
+      slotKey: slotKeyOverride ?? makeChannelSlotKey('boss', DEFAULT_ACCOUNT_SLOT_ID),
       client,
       throwOnLedgerFailure: true,
       forceLedgerInit: !existingExpected
     })
+    return { coexistenceWarning: policyRes.coexistenceWarning }
   }
 
   private async ensureZhilianLedgerMigrated(
@@ -5846,7 +6155,6 @@ export class ChannelSessionCoordinator {
     const { platform, slotId, slotKey } = this.resolveSlotTarget(target, accountId)
     this.assertPlatformEnabled(platform)
     this.assertNotLockedByAiSession(slotKey)
-    this.lastSnapshots.set(slotKey, snapshot)
     this.recordWebviewActivity(slotKey)
     return this.syncFromBrowserInHumanMode(platform, snapshot, slotId, options)
   }
@@ -5908,6 +6216,58 @@ export class ChannelSessionCoordinator {
     if (isStaleSync()) return this.getStatus(slotKey)
     const hadSessionExpiryStop = Boolean(preSyncStopInspection?.isSessionExpiryOnly)
 
+    // Item #558 e6457 / msg_ea2ade94aa78: Background auto-refresh / page load MUST NEVER initiate
+    // BOSS session-expiry recovery (must be explicitly user-initiated after normal login!).
+    if (platform === 'boss' && hadSessionExpiryStop && options.background === true) {
+      return this.getStatus(slotKey)
+    }
+
+    // Item #558 e6457 / msg_ea2ade94aa78 / msg_b0dbbfb8f51a: Freeze the 4 scope invariants BEFORE
+    // touching session.json or calling whoami (slotKey, bound expectedUserId, stateRoot, stopHash)
+    // AND execute Checkpoint 1 of `session-probe-risk-*.json` inspection!
+    const readBoundExpectedUserId = async (): Promise<string | null> => {
+      if (!slotWorkspace || platform === 'liepin') return null
+      const cfgObj = await readJsonObjectOrNull(
+        path.join(slotWorkspace, '招聘配置', platform, '当前配置.json')
+      )
+      if (!cfgObj) return null
+      const accObj =
+        cfgObj.account && typeof cfgObj.account === 'object' && !Array.isArray(cfgObj.account)
+          ? (cfgObj.account as Record<string, unknown>)
+          : null
+      return pickNonEmptyString(accObj?.expectedUserId, cfgObj.accountId)
+    }
+    const targetSessionPath = this.getPlatformSessionPath(slotKey)
+    const frozenSlotKey = slotKey
+    const frozenExpectedUserId = await readBoundExpectedUserId()
+    const frozenStateRoot = await normalizeRealPathOrResolve(
+      platform === 'boss'
+        ? path.dirname(path.resolve(expandHomeDir(targetSessionPath)))
+        : this.getSlotStateDir(slotKey)
+    )
+    const frozenStopHash = preSyncStopInspection?.rawSha256?.toLowerCase() ?? null
+    const frozenStopObservedAt = preSyncStopInspection?.observedAt ?? null
+    const frozenStopDir = preSyncStopInspection
+      ? await normalizeRealPathOrResolve(path.dirname(preSyncStopInspection.filePath))
+      : frozenStateRoot
+
+    if (platform === 'boss') {
+      const preRisk = await inspectBossSessionProbeRiskFiles(
+        [frozenStateRoot, frozenStopDir, this.getSlotStateDir(slotKey)],
+        frozenStopHash
+      )
+      if (preRisk.riskPresent) {
+        if (isStaleSync()) return this.getStatus(slotKey)
+        const riskCode = preRisk.code || 'BOSS_RISK_CONFIRMATION_REQUIRED'
+        const riskMsg = preRisk.unreadable
+          ? '读取 BOSS 直聘风险限制证据失败，已保留暂停状态，请在官方客户端核对账号状态。'
+          : '检测到 BOSS 直聘平台风险或验证限制记录，已保留暂停状态，请在官方客户端核对限制与账号状态。'
+        return this.enterInterventionRequired(slotKey, riskCode, riskMsg, 'risk_or_auth', {
+          lastSyncedAt: this.getStatus(slotKey).lastSyncedAt
+        })
+      }
+    }
+
     // Item #540 Round 4 P0-2 Variant 4: Fail closed if reading post-clear-cooldown.json throws non-ENOENT
     const preReadErr = this.getPersistedPostClearReadErrorSync(slotKey)
     if (preReadErr) {
@@ -5955,10 +6315,72 @@ export class ChannelSessionCoordinator {
     }
 
     if (isStaleSync()) return this.getStatus(slotKey)
+
+    // Item #558 e6457 / msg_c523c2114bb1 / msg_7d4eee516eba: Hold per-slot verification barrier &
+    // backup existing `session.json` bytes BEFORE writing candidate cookies so ANY failure, empty
+    // identity, wrong account, late risk, stop change, or stale sync restores disk atomically (`disk=old`)
+    // and NEVER pollutes `this.lastSnapshots` or exposes unverified credentials to AI tasks!
+    let preSessionBackup: { exists: boolean; bytes: Buffer | null; mode: number } = {
+      exists: false,
+      bytes: null,
+      mode: 0o600
+    }
+    try {
+      const st = await fs.lstat(targetSessionPath)
+      if (!st.isSymbolicLink() && st.isFile()) {
+        preSessionBackup = {
+          exists: true,
+          bytes: await fs.readFile(targetSessionPath),
+          mode: st.mode & 0o777
+        }
+      }
+    } catch {
+      preSessionBackup = { exists: false, bytes: null, mode: 0o600 }
+    }
+    let candidateSessionSha256: string | null = null
+    let committedVerifiedSync = false
+    const restoreCandidateSessionIfUncommitted = async (): Promise<void> => {
+      if (committedVerifiedSync || !candidateSessionSha256) return
+      try {
+        const curStat = await fs.lstat(targetSessionPath)
+        if (curStat.isSymbolicLink() || !curStat.isFile()) return
+        const curBytes = await fs.readFile(targetSessionPath)
+        const curSha = createHash('sha256').update(curBytes).digest('hex')
+        if (curSha !== candidateSessionSha256) {
+          // A newer sync already wrote a different file; do NOT clobber newer data!
+          return
+        }
+        if (preSessionBackup.exists && preSessionBackup.bytes) {
+          const tmpRestore = `${targetSessionPath}.restore-${randomUUID().slice(0, 8)}`
+          await fs.writeFile(tmpRestore, preSessionBackup.bytes, { mode: 0o600 })
+          if (process.platform !== 'win32') {
+            await fs.chmod(tmpRestore, preSessionBackup.mode || 0o600).catch(() => undefined)
+          }
+          await fs.rename(tmpRestore, targetSessionPath)
+        } else {
+          await fs.unlink(targetSessionPath).catch(() => undefined)
+        }
+      } catch {
+        // Best-effort atomic restore
+      }
+    }
+
+    this.slotVerificationInFlight.add(slotKey)
+    try {
     const syncedAt = await this.performOneWayBrowserSync(slotKey, directSnapshot, {
       syncEpoch: mySyncGen,
       isCurrentEpoch: isCurrentSyncEpoch
     })
+    try {
+      const afterWriteStat = await fs.lstat(targetSessionPath)
+      if (!afterWriteStat.isSymbolicLink() && afterWriteStat.isFile()) {
+        candidateSessionSha256 = createHash('sha256')
+          .update(await fs.readFile(targetSessionPath))
+          .digest('hex')
+      }
+    } catch {
+      candidateSessionSha256 = null
+    }
     if (isStaleSync()) return this.getStatus(slotKey)
     if (!mySnapshotFingerprint) {
       mySnapshotFingerprint = await this.computeCurrentSlotSessionFingerprint(
@@ -6028,6 +6450,10 @@ export class ChannelSessionCoordinator {
           officialViewLocked: false,
           protocolAllowed: false
         })
+      }
+      committedVerifiedSync = true
+      if (directSnapshot) {
+        this.lastSnapshots.set(slotKey, directSnapshot)
       }
       return this.transition(slotKey, {
         state: 'human_gui',
@@ -6247,32 +6673,57 @@ export class ChannelSessionCoordinator {
       return this.transitionCooldownSnapshotSync(slotKey, syncedAt, untilIso)
     }
     if (!whoamiRes.ok && preSyncStopInspection) {
-      const isStopOrProbeFailure =
-        whoamiRes.errorCode === 'RECOVERY_PROBE_UNSUPPORTED' ||
-        /PLATFORM_PAUSED|PLATFORM_STOPPED/i.test(
-          `${whoamiRes.errorCode ?? ''} ${whoamiRes.signal.code ?? ''}`
-        )
-      if (isStopOrProbeFailure) {
-        return this.enterInterventionRequired(
-          slotKey,
-          whoamiRes.errorCode === 'RECOVERY_PROBE_UNSUPPORTED'
-            ? 'RECOVERY_PROBE_UNSUPPORTED'
-            : preSyncStopInspection.code || whoamiRes.errorCode || 'PLATFORM_STOPPED',
-          whoamiRes.errorCode === 'RECOVERY_PROBE_UNSUPPORTED'
-            ? `${platformDisplayName(platform)}当前 CLI 不支持受控会话停机探针，已保留原停机保护记录，请人工核查或升级运行环境后解除暂停。`
-            : whoamiRes.signal.chineseReason || preSyncStopInspection.summary,
-          'risk_or_auth',
-          { lastSyncedAt: syncedAt, upstreamDetails: sanitizeUpstreamDetails(whoamiRes.errorMeta) }
-        )
+      const lateProbeRiskOnFail =
+        platform === 'boss'
+          ? await inspectBossSessionProbeRiskFiles(
+              [frozenStateRoot, frozenStopDir, this.getSlotStateDir(slotKey)],
+              frozenStopHash
+            )
+          : null
+      if (lateProbeRiskOnFail?.riskPresent) {
+        const riskCode = lateProbeRiskOnFail.code || 'BOSS_RISK_CONFIRMATION_REQUIRED'
+        const riskMsg = lateProbeRiskOnFail.unreadable
+          ? '核验期间读取 BOSS 直聘风险限制证据失败，已保留暂停状态，请在官方客户端核对账号状态。'
+          : '核验期间检测到 BOSS 直聘平台风险或验证限制，已保留暂停状态，请在官方客户端核对限制与账号状态。'
+        return this.enterInterventionRequired(slotKey, riskCode, riskMsg, 'risk_or_auth', {
+          lastSyncedAt: this.getStatus(slotKey).lastSyncedAt
+        })
       }
+      const errCode = whoamiRes.errorCode || whoamiRes.signal.code || preSyncStopInspection.code || 'PLATFORM_STOPPED'
+      const effectiveCode =
+        errCode === 'RECOVERY_PROBE_UNSUPPORTED'
+          ? 'RECOVERY_PROBE_UNSUPPORTED'
+          : whoamiRes.signal.isRiskBlocked
+            ? errCode
+            : preSyncStopInspection.isSessionExpiryOnly &&
+                /^(?:BOSS_PROBE_|BOSS_RELOGIN_REQUIRED|BOSS_SESSION_INVALID|ACCOUNT_IDENTITY_MISMATCH)/i.test(errCode)
+              ? errCode
+              : preSyncStopInspection.code || errCode
+      const effectiveMsg =
+        errCode === 'RECOVERY_PROBE_UNSUPPORTED'
+          ? `${platformDisplayName(platform)}当前运行组件尚不支持在不删除停机记录的情况下核验登录状态，已保留原有保护状态；请勿重复重试，请联系管理员升级组件后再核验。`
+          : whoamiRes.signal.isRiskBlocked
+            ? whoamiRes.signal.chineseReason || preSyncStopInspection.summary
+            : preSyncStopInspection.isSessionExpiryOnly
+              ? sanitizeSessionExpirySummaryForHr(
+                  platform,
+                  whoamiRes.errorMessage || whoamiRes.signal.chineseReason || preSyncStopInspection.summary
+                )
+              : whoamiRes.signal.chineseReason || preSyncStopInspection.summary
+      return this.enterInterventionRequired(slotKey, effectiveCode, effectiveMsg, 'risk_or_auth', {
+        lastSyncedAt: this.getStatus(slotKey).lastSyncedAt,
+        upstreamDetails: sanitizeUpstreamDetails(whoamiRes.errorMeta)
+      })
     }
     if (whoamiRes.signal.isRiskBlocked || whoamiRes.signal.isAuthLost) {
       return this.enterInterventionRequired(
         slotKey,
         whoamiRes.signal.code,
-        whoamiRes.signal.chineseReason,
+        whoamiRes.signal.isAuthLost && !whoamiRes.signal.isRiskBlocked
+          ? sanitizeSessionExpirySummaryForHr(platform, whoamiRes.signal.chineseReason)
+          : whoamiRes.signal.chineseReason,
         'risk_or_auth',
-        { lastSyncedAt: syncedAt, upstreamDetails: sanitizeUpstreamDetails(whoamiRes.errorMeta) }
+        { lastSyncedAt: this.getStatus(slotKey).lastSyncedAt, upstreamDetails: sanitizeUpstreamDetails(whoamiRes.errorMeta) }
       )
     }
     if (isProtectiveCooldownCode(whoamiRes.errorCode || whoamiRes.signal.code)) {
@@ -6298,6 +6749,27 @@ export class ChannelSessionCoordinator {
         protocolAllowed: false
       })
     }
+    if (!whoamiRes.ok && isUnauthenticatedWhoamiFailure(whoamiRes)) {
+      const priorSt = this.getStatus(slotKey)
+      if (priorSt.state === 'intervention_required') {
+        return priorSt
+      }
+      return this.transition(slotKey, {
+        state: 'logged_out',
+        accountName: null,
+        accountId: null,
+        companyName: null,
+        quotaSummary: null,
+        lastSyncedAt: null,
+        interventionKind: null,
+        interventionReason: null,
+        interventionCode: null,
+        workspaceWarning: null,
+        officialViewLocked: false,
+        protocolAllowed: false,
+        sessionTurnActive: false
+      })
+    }
     if (whoamiRes.signal.category === 'workspace_or_config') {
       const warning = await this.buildEnrichedWorkspaceWarning(
         slotKey,
@@ -6305,11 +6777,12 @@ export class ChannelSessionCoordinator {
         whoamiRes.errorMessage || whoamiRes.signal.chineseReason,
         whoamiRes.signal.remediation
       )
+      const priorSt = this.getStatus(slotKey)
       return this.transition(slotKey, {
-        state: 'human_gui',
-        interventionKind: null,
-        interventionReason: null,
-        interventionCode: null,
+        state: priorSt.state === 'logged_out' ? 'logged_out' : priorSt.state === 'intervention_required' ? 'intervention_required' : 'human_gui',
+        interventionKind: priorSt.state === 'intervention_required' ? priorSt.interventionKind : null,
+        interventionReason: priorSt.state === 'intervention_required' ? priorSt.interventionReason : null,
+        interventionCode: priorSt.state === 'intervention_required' ? priorSt.interventionCode : null,
         workspaceWarning: warning,
         aiStartedAt: null,
         officialViewLocked: false,
@@ -6317,23 +6790,6 @@ export class ChannelSessionCoordinator {
       })
     }
     if (!whoamiRes.ok) {
-      if (isUnauthenticatedWhoamiFailure(whoamiRes)) {
-        return this.transition(slotKey, {
-          state: 'logged_out',
-          accountName: null,
-          accountId: null,
-          companyName: null,
-          quotaSummary: null,
-          lastSyncedAt: null,
-          interventionKind: null,
-          interventionReason: null,
-          interventionCode: null,
-          workspaceWarning: null,
-          officialViewLocked: false,
-          protocolAllowed: false,
-          sessionTurnActive: false
-        })
-      }
       const warning = await this.buildEnrichedWorkspaceWarning(
         slotKey,
         whoamiRes.errorCode || whoamiRes.signal.code || 'WHOAMI_FAILED',
@@ -6342,11 +6798,12 @@ export class ChannelSessionCoordinator {
           `${platformDisplayName(platform)}身份核验失败，请稍后重试。`,
         whoamiRes.signal.remediation
       )
+      const priorSt = this.getStatus(slotKey)
       return this.transition(slotKey, {
-        state: 'human_gui',
-        interventionKind: null,
-        interventionReason: null,
-        interventionCode: null,
+        state: priorSt.state === 'logged_out' ? 'logged_out' : priorSt.state === 'intervention_required' ? 'intervention_required' : 'human_gui',
+        interventionKind: priorSt.state === 'intervention_required' ? priorSt.interventionKind : null,
+        interventionReason: priorSt.state === 'intervention_required' ? priorSt.interventionReason : null,
+        interventionCode: priorSt.state === 'intervention_required' ? priorSt.interventionCode : null,
         workspaceWarning: warning,
         aiStartedAt: null,
         officialViewLocked: false,
@@ -6407,40 +6864,181 @@ export class ChannelSessionCoordinator {
         { lastSyncedAt: syncedAt }
       )
     }
-    // A01: For Zhilian session-expiry recovery, ONLY accept an explicit controlled-probe proof
-    // (`probedSessionStop === true` + `stopCategory === 'session_expired'` + `platformStopPreserved === true`
-    //  + matching 64-hex `observedStopHash`/`stopFileFingerprint`). Plain `whoami` responses without
-    // controlled proof MUST NEVER archive `platform-stop.json` or emit recovery!
-    if (platform === 'zhilian' && hadSessionExpiryStop && preSyncStopInspection) {
-      const hasControlledFlag =
-        rawWhoamiData?.probedSessionStop === true || Boolean(probedSessionStopObj)
-      const preservedOk =
-        rawWhoamiData?.platformStopPreserved === true ||
-        (Boolean(probedSessionStopObj) && rawWhoamiData?.platformStopPreserved !== false)
-      const categoryOk = rawStopCategory === 'session_expired'
-      const hashOk = Boolean(
-        probedStopHashEarly &&
-          preSyncStopInspection.rawSha256 &&
-          probedStopHashEarly === preSyncStopInspection.rawSha256.toLowerCase()
+    // Item #558 e6457 / msg_b0dbbfb8f51a: Checkpoint 2 (immediately after consuming probe result) —
+    // re-check `session-probe-risk-*.json` BEFORE touching binding or archiving!
+    if (platform === 'boss') {
+      const postProbeRisk = await inspectBossSessionProbeRiskFiles(
+        [frozenStateRoot, frozenStopDir, this.getSlotStateDir(slotKey)],
+        frozenStopHash
       )
-      if (!hasControlledFlag || !preservedOk || !categoryOk || !hashOk) {
+      if (postProbeRisk.riskPresent) {
+        if (isStaleSync()) return this.getStatus(slotKey)
+        const riskCode = postProbeRisk.code || 'BOSS_RISK_CONFIRMATION_REQUIRED'
+        const riskMsg = postProbeRisk.unreadable
+          ? '核验后读取 BOSS 直聘风险限制证据失败，已保留暂停状态，请在官方客户端核对账号状态。'
+          : '核验期间检测到 BOSS 直聘新风险或平台限制，已优先保留暂停状态，请在官方客户端核对账号状态。'
+        return this.enterInterventionRequired(slotKey, riskCode, riskMsg, 'risk_or_auth', {
+          lastSyncedAt: this.getStatus(slotKey).lastSyncedAt
+        })
+      }
+    }
+
+    // A01 + Item #558 e6457: For BOTH Zhilian and BOSS session-expiry recovery, ONLY accept an
+    // explicit controlled-probe proof matching ALL frozen invariants (probedSessionStop,
+    // platformStopPreserved, stopCategory, BOTH observedStopHash & stopFileFingerprint vs frozenStopHash,
+    // observedRecordedAt, slotKey, stateRoot). Plain sync without controlled proof MUST NOT recover!
+    if ((platform === 'zhilian' || platform === 'boss') && hadSessionExpiryStop && preSyncStopInspection) {
+      const hasControlledFlag =
+        platform === 'boss'
+          ? rawWhoamiData?.probedSessionStop === true
+          : rawWhoamiData?.probedSessionStop === true || Boolean(probedSessionStopObj)
+      const preservedOk =
+        platform === 'boss'
+          ? rawWhoamiData?.platformStopPreserved === true
+          : rawWhoamiData?.platformStopPreserved === true ||
+            (Boolean(probedSessionStopObj) && rawWhoamiData?.platformStopPreserved !== false)
+      const categoryOk = rawStopCategory === 'session_expired'
+      const rawObsHash =
+        typeof rawWhoamiData?.observedStopHash === 'string' && rawWhoamiData.observedStopHash.trim()
+          ? rawWhoamiData.observedStopHash.trim().toLowerCase()
+          : null
+      const rawFpHash = (() => {
+        const fp =
+          typeof rawWhoamiData?.stopFileFingerprint === 'string' &&
+          rawWhoamiData.stopFileFingerprint.trim()
+            ? rawWhoamiData.stopFileFingerprint.trim().toLowerCase()
+            : null
+        return fp ? (fp.startsWith('sha256:') ? fp.slice('sha256:'.length) : fp) : null
+      })()
+      const expectedHash = frozenStopHash
+      const hashOk =
+        platform === 'boss'
+          ? Boolean(
+              expectedHash &&
+                rawObsHash &&
+                rawFpHash &&
+                rawObsHash === expectedHash &&
+                rawFpHash === expectedHash
+            )
+          : Boolean(
+              expectedHash &&
+                probedStopHashEarly &&
+                probedStopHashEarly === expectedHash &&
+                (!rawObsHash || rawObsHash === expectedHash) &&
+                (!rawFpHash || rawFpHash === expectedHash)
+            )
+      const rawSlotKey =
+        typeof rawWhoamiData?.slotKey === 'string' && rawWhoamiData.slotKey.trim()
+          ? rawWhoamiData.slotKey.trim()
+          : null
+      const slotKeyOk = platform === 'boss' ? rawSlotKey === frozenSlotKey : !rawSlotKey || rawSlotKey === frozenSlotKey
+      const rawStateRoot =
+        typeof rawWhoamiData?.stateRoot === 'string' && rawWhoamiData.stateRoot.trim()
+          ? rawWhoamiData.stateRoot.trim()
+          : null
+      const stateRootOk =
+        platform === 'boss'
+          ? Boolean(
+              rawStateRoot &&
+                (await normalizeRealPathOrResolve(rawStateRoot)) === frozenStateRoot
+            )
+          : true
+      const rawObservedAt =
+        typeof rawWhoamiData?.observedRecordedAt === 'string' &&
+        rawWhoamiData.observedRecordedAt.trim()
+          ? rawWhoamiData.observedRecordedAt.trim()
+          : null
+      const observedAtOk =
+        platform === 'boss'
+          ? !frozenStopObservedAt || rawObservedAt === frozenStopObservedAt
+          : !rawObservedAt || !frozenStopObservedAt || rawObservedAt === frozenStopObservedAt
+
+      if (
+        !hasControlledFlag ||
+        !preservedOk ||
+        !categoryOk ||
+        !hashOk ||
+        !slotKeyOk ||
+        !stateRootOk ||
+        !observedAtOk
+      ) {
         return this.enterInterventionRequired(
           slotKey,
           preSyncStopInspection.code || 'RECOVERY_PROBE_PROOF_MISSING',
-          '智联历史过期恢复缺少完整的受控验活凭证（probedSessionStop / stopCategory / stopHash），已保留原停机保护记录并禁止自动归档。',
+          `${platformDisplayName(platform)}登录核验未获得完整的同槽位确认结果，已保留原有暂停状态；请确认已在官方页面完成本账号登录，完成后在对话中告诉 @zp 核验恢复，切勿反复重试。`,
           'risk_or_auth',
-          { lastSyncedAt: syncedAt }
+          { lastSyncedAt: this.getStatus(slotKey).lastSyncedAt }
         )
       }
     }
 
     if (isStaleSync()) return this.getStatus(slotKey)
+    const authoritativeAuthCheck = validateAuthoritativeWhoamiPayload(platform, whoamiRes.data, {
+      expectedUserId: frozenExpectedUserId,
+      requireNonEmptyIdentity:
+        platform === 'boss' || hadSessionExpiryStop || Boolean(frozenExpectedUserId)
+    })
+    if (!authoritativeAuthCheck.ok) {
+      const failCode = authoritativeAuthCheck.reasonCode ?? 'ACCOUNT_IDENTITY_MISSING'
+      const failDetail =
+        authoritativeAuthCheck.detail ??
+        `${platformDisplayName(platform)}身份核验未通过权威校验，已拒绝提交并保留原有状态。`
+      if (authoritativeAuthCheck.isRiskBlocked) {
+        return this.enterInterventionRequired(slotKey, failCode, failDetail, 'risk_or_auth', {
+          lastSyncedAt: this.getStatus(slotKey).lastSyncedAt
+        })
+      }
+      if (failCode === 'LOGIN_IDENTITY_MISMATCH') {
+        throw createCodedError('LOGIN_IDENTITY_MISMATCH', failDetail)
+      }
+      if (hadSessionExpiryStop || this.getStatus(slotKey).state === 'intervention_required') {
+        return this.enterInterventionRequired(slotKey, failCode, failDetail, 'risk_or_auth', {
+          lastSyncedAt: this.getStatus(slotKey).lastSyncedAt
+        })
+      }
+      if (this.getStatus(slotKey).state === 'logged_out') {
+        return this.transition(slotKey, {
+          state: 'logged_out',
+          accountName: null,
+          accountId: null,
+          companyName: null,
+          quotaSummary: null,
+          lastSyncedAt: null,
+          interventionKind: null,
+          interventionReason: null,
+          interventionCode: null,
+          workspaceWarning: {
+            code: failCode,
+            message: failDetail
+          },
+          officialViewLocked: false,
+          protocolAllowed: false,
+          sessionTurnActive: false
+        })
+      }
+      throw createCodedError(failCode, failDetail)
+    }
     const whoamiIdentity = extractWhoamiIdentity(whoamiRes.data ?? {})
 
-    // A01: When recovering a Zhilian session-expiry stop tagged with a specific accountId,
-    // verify the controlled probe's authenticated identity is PRESENT AND matches the stop record's
-    // accountId (missing identity MUST also fail closed — never skipped!).
-    if (platform === 'zhilian' && hadSessionExpiryStop && preSyncStopInspection) {
+    // Item #558 e6457 / msg_c523c2114bb1: Fail closed on empty authoritative identity whenever
+    // recovering a session-expiry stop OR whenever a BOSS workspace already has a bound expectedUserId!
+    if (
+      !whoamiIdentity.accountId &&
+      ((platform === 'boss' && (hadSessionExpiryStop || Boolean(frozenExpectedUserId))) ||
+        (platform === 'zhilian' && hadSessionExpiryStop))
+    ) {
+      return this.enterInterventionRequired(
+        slotKey,
+        'ACCOUNT_IDENTITY_MISSING',
+        `${platformDisplayName(platform)}核验未返回有效账号身份，无法确认登录归属，已保留原有状态；请确认已完成本账号正规登录后再试。`,
+        'risk_or_auth',
+        { lastSyncedAt: this.getStatus(slotKey).lastSyncedAt }
+      )
+    }
+
+    // A01 + Item #558 e6457: Verify authenticated identity matches BOTH stop record accountId AND
+    // frozen bound workspace expectedUserId before allowing recovery!
+    if ((platform === 'zhilian' || platform === 'boss') && hadSessionExpiryStop && preSyncStopInspection) {
       const stopRecordAccountId = extractStopRecordAccountId(preSyncStopInspection.raw)
       if (
         stopRecordAccountId &&
@@ -6450,10 +7048,19 @@ export class ChannelSessionCoordinator {
           slotKey,
           whoamiIdentity.accountId ? 'RECOVERY_ACCOUNT_MISMATCH' : 'RECOVERY_ACCOUNT_IDENTITY_MISSING',
           whoamiIdentity.accountId
-            ? `智联受控验活返回账号（${whoamiIdentity.accountId}）与停机记录归属账号（${stopRecordAccountId}）不一致，已保留原停机保护记录并禁止自动归档。`
-            : `智联受控验活未返回账号身份，无法核验停机记录归属账号（${stopRecordAccountId}），已保留原停机保护记录并禁止自动归档。`,
+            ? `当前页面登录的${platformDisplayName(platform)}账号与本槽位原停机记录归属账号不一致，已阻止跨账号恢复并保留原保护记录。请切回原账号后再核验。`
+            : `${platformDisplayName(platform)}核验未返回账号身份，无法确认是否与原账号一致，已保留原保护记录。`,
           'risk_or_auth',
-          { lastSyncedAt: syncedAt }
+          { lastSyncedAt: this.getStatus(slotKey).lastSyncedAt }
+        )
+      }
+      if (
+        frozenExpectedUserId &&
+        (!whoamiIdentity.accountId || frozenExpectedUserId !== whoamiIdentity.accountId)
+      ) {
+        throw createCodedError(
+          'LOGIN_IDENTITY_MISMATCH',
+          `${platformDisplayName(platform)}当前页面登录账号与本槽位绑定账号不一致，已拒绝覆盖本地登录态并保留原有暂停记录；请在浏览器切回原账号后再核验。`
         )
       }
       const rawObservedRecordedAt =
@@ -6469,9 +7076,9 @@ export class ChannelSessionCoordinator {
         return this.enterInterventionRequired(
           slotKey,
           'RECOVERY_STOP_CHANGED',
-          '智联受控验活返回的停机记录时间与磁盘停机记录不一致，已保留原停机保护记录并禁止自动归档。',
+          `核验期间检测到${platformDisplayName(platform)}出现更新的停机保护记录，已保留最新状态并中止自动恢复。`,
           'risk_or_auth',
-          { lastSyncedAt: syncedAt }
+          { lastSyncedAt: this.getStatus(slotKey).lastSyncedAt }
         )
       }
     }
@@ -6513,17 +7120,77 @@ export class ChannelSessionCoordinator {
       }
     }
 
+    // Pre-bind risk/stop/scope guard (Item #558): NEVER run autoBindBossWorkspaceAfterWhoami or issue
+    // a coexistence receipt if ANY risk probe file, active non-session-expiry stop, or binding drift exists!
+    if (isStaleSync()) return this.getStatus(slotKey)
+    const currentExpectedPreBind = await readBoundExpectedUserId()
+    const currentStateRootPreBind = await normalizeRealPathOrResolve(
+      platform === 'boss'
+        ? path.dirname(path.resolve(expandHomeDir(this.getPlatformSessionPath(slotKey))))
+        : this.getSlotStateDir(slotKey)
+    )
+    if (
+      (frozenExpectedUserId && currentExpectedPreBind !== frozenExpectedUserId) ||
+      currentStateRootPreBind !== frozenStateRoot
+    ) {
+      return this.enterInterventionRequired(
+        slotKey,
+        'BINDING_CHANGED_DURING_SYNC',
+        `核验提交前检测到${platformDisplayName(platform)}账号绑定或状态目录发生变化，已中止本次同步并保留原有状态。`,
+        'risk_or_auth',
+        { lastSyncedAt: this.getStatus(slotKey).lastSyncedAt }
+      )
+    }
+    if (platform === 'boss') {
+      const preBindRisk = await inspectBossSessionProbeRiskFiles(
+        [frozenStateRoot, frozenStopDir, this.getSlotStateDir(slotKey)],
+        frozenStopHash
+      )
+      if (preBindRisk.riskPresent) {
+        if (isStaleSync()) return this.getStatus(slotKey)
+        const riskCode = preBindRisk.code || 'BOSS_RISK_CONFIRMATION_REQUIRED'
+        const riskMsg = preBindRisk.unreadable
+          ? '同步前读取 BOSS 直聘风险限制证据失败，已保留暂停状态并拒绝授予新凭证。'
+          : '同步前检测到 BOSS 直聘新增风险限制，已优先保留暂停状态并拒绝授予新凭证。'
+        return this.enterInterventionRequired(slotKey, riskCode, riskMsg, 'risk_or_auth', {
+          lastSyncedAt: this.getStatus(slotKey).lastSyncedAt
+        })
+      }
+      if (!hadSessionExpiryStop) {
+        const preBindStop = await inspectPlatformStopFile(
+          'boss',
+          this.platformStateRoot,
+          stopAccountId,
+          explicitSlotStateRoot,
+          stopScope
+        ).catch(() => ({ isSessionExpiryOnly: false, code: 'PLATFORM_STOP_READ_FAILED', summary: '读取 BOSS 停机保护文件失败，保守暂停。' } as PlatformStopInspection))
+        if (preBindStop) {
+          const stopCode = preBindStop.code || 'BOSS_PLATFORM_PAUSED'
+          return this.enterInterventionRequired(
+            slotKey,
+            stopCode,
+            preBindStop.summary || '检测到 BOSS 直聘停机保护记录，已保留暂停状态并拒绝授予新凭证。',
+            'risk_or_auth',
+            { lastSyncedAt: this.getStatus(slotKey).lastSyncedAt }
+          )
+        }
+      }
+    }
+
     // Auto-bind blank workspace & strictly block cross-account mismatch for BOSS / Zhilian / 51job
+    let bossCoexistenceWarning: ChannelWorkspaceWarning | null = null
     if (slotWorkspace && platform !== 'liepin') {
       if (isStaleSync()) return this.getStatus(slotKey)
       try {
         if (platform === 'boss') {
-          await this.autoBindBossWorkspaceAfterWhoami(
+          const bindRes = await this.autoBindBossWorkspaceAfterWhoami(
             slotWorkspace,
             whoamiIdentity,
             client,
-            this.getPlatformSessionPath(slotKey)
+            this.getPlatformSessionPath(slotKey),
+            slotKey
           )
+          bossCoexistenceWarning = bindRes.coexistenceWarning
         } else if (platform === 'zhilian') {
           await this.autoBindZhilianWorkspaceAfterWhoami(
             slotWorkspace,
@@ -6558,15 +7225,28 @@ export class ChannelSessionCoordinator {
               : `请检查 ${slotWorkspace}/招聘配置/${platform}/当前配置.json 与本地 CLI 环境后重试。`
         }
         this.transition(slotKey, {
-          state: code === 'LOGIN_IDENTITY_MISMATCH' ? 'logged_out' : 'human_gui',
-          accountName: null,
-          accountId: null,
-          companyName: null,
-          quotaSummary: null,
-          lastSyncedAt: null,
-          interventionKind: null,
-          interventionReason: null,
-          interventionCode: null,
+          state:
+            code === 'LOGIN_IDENTITY_MISMATCH' && !hadSessionExpiryStop
+              ? 'logged_out'
+              : hadSessionExpiryStop
+                ? 'intervention_required'
+                : 'human_gui',
+          ...(hadSessionExpiryStop
+            ? {
+                interventionKind: 'risk_or_auth' as const,
+                interventionCode: code,
+                interventionReason: message
+              }
+            : {
+                accountName: null,
+                accountId: null,
+                companyName: null,
+                quotaSummary: null,
+                lastSyncedAt: null,
+                interventionKind: null,
+                interventionReason: null,
+                interventionCode: null
+              }),
           workspaceWarning: warning,
           aiStartedAt: null,
           officialViewLocked: false,
@@ -6577,10 +7257,43 @@ export class ChannelSessionCoordinator {
       }
     }
 
-    // A08 & A09: Verify sync generation & validated stopScope AFTER identity, duplicate-account,
-    // and workspace-binding checks. Pass `effectiveStopScope` consistently to post-probe inspection
-    // and lock-protected claim-and-archive; NEVER degrade read errors to null!
+    // A08 & A09 + Item #558 e6457: Re-verify ALL 4 frozen scope invariants + Checkpoint 3 late risk
+    // BEFORE archiving `platform-stop.json` or committing verified session state!
     if (isStaleSync()) return this.getStatus(slotKey)
+    const currentExpectedUserIdPreCommit = await readBoundExpectedUserId()
+    const currentStateRootPreCommit = await normalizeRealPathOrResolve(
+      platform === 'boss'
+        ? path.dirname(path.resolve(expandHomeDir(this.getPlatformSessionPath(slotKey))))
+        : this.getSlotStateDir(slotKey)
+    )
+    if (
+      (frozenExpectedUserId && currentExpectedUserIdPreCommit !== frozenExpectedUserId) ||
+      currentStateRootPreCommit !== frozenStateRoot
+    ) {
+      return this.enterInterventionRequired(
+        slotKey,
+        'BINDING_CHANGED_DURING_SYNC',
+        `核验提交前检测到${platformDisplayName(platform)}账号绑定或状态目录发生变化，已中止本次恢复并保留原有暂停状态。`,
+        'risk_or_auth',
+        { lastSyncedAt: this.getStatus(slotKey).lastSyncedAt }
+      )
+    }
+    if (platform === 'boss') {
+      const preCommitRisk = await inspectBossSessionProbeRiskFiles(
+        [frozenStateRoot, frozenStopDir, this.getSlotStateDir(slotKey)],
+        frozenStopHash
+      )
+      if (preCommitRisk.riskPresent) {
+        if (isStaleSync()) return this.getStatus(slotKey)
+        const riskCode = preCommitRisk.code || 'BOSS_RISK_CONFIRMATION_REQUIRED'
+        const riskMsg = preCommitRisk.unreadable
+          ? '提交前读取 BOSS 直聘风险限制证据失败，已保留暂停状态并中止恢复。'
+          : '核验提交前检测到 BOSS 直聘新增风险限制，已优先保留暂停状态并中止恢复。'
+        return this.enterInterventionRequired(slotKey, riskCode, riskMsg, 'risk_or_auth', {
+          lastSyncedAt: this.getStatus(slotKey).lastSyncedAt
+        })
+      }
+    }
     const postBindStopScope = await this.resolveSlotStopScope(slotKey)
     const bindingChangedMidSync = Boolean(
       (stopScope.targetAccountId &&
@@ -6686,7 +7399,7 @@ export class ChannelSessionCoordinator {
         return this.enterInterventionRequired(
           slotKey,
           postProbeStopInspection.code || 'STOP_ARCHIVE_FAILED',
-          `${platformDisplayName(platform)}历史停机保护记录归档失败或期间出现新停机记录，已保留当前停机文件与人工介入状态，请稍后重试或手动解除暂停。`,
+          `${platformDisplayName(platform)}历史停机保护记录归档失败或期间出现新停机记录，已保留当前保护状态，请确认官方页面正常后稍后在对话中告诉 @zp 重新核验。`,
           'risk_or_auth',
           { lastSyncedAt: syncedAt }
         )
@@ -6706,8 +7419,12 @@ export class ChannelSessionCoordinator {
         ? null
         : prevStatus.quotaSummary
 
-    const residualWarning = await this.inspectResidualLockOrUnresolvedWarning(slotKey)
+    const residualWarning = bossCoexistenceWarning ?? (await this.inspectResidualLockOrUnresolvedWarning(slotKey))
     if (isStaleSync()) return this.getStatus(slotKey)
+    committedVerifiedSync = true
+    if (directSnapshot) {
+      this.lastSnapshots.set(slotKey, directSnapshot)
+    }
     this.hydratedDiskSessions.delete(slotKey)
     const syncedStatus = this.transition(slotKey, {
       state: 'human_gui',
@@ -6761,6 +7478,10 @@ export class ChannelSessionCoordinator {
     }
 
     return syncedStatus
+    } finally {
+      await restoreCandidateSessionIfUncommitted()
+      this.slotVerificationInFlight.delete(slotKey)
+    }
   }
 
   /**
@@ -6819,7 +7540,11 @@ export class ChannelSessionCoordinator {
       }
       return current
     }
-    if (current.state === 'syncing_to_ai' || current.state === 'pausing_ai') {
+    if (
+      current.state === 'syncing_to_ai' ||
+      current.state === 'pausing_ai' ||
+      this.slotVerificationInFlight.has(slotKey)
+    ) {
       const err = new Error(`CHANNEL_TRANSITION_BUSY: 当前处于 ${current.state}`) as Error & {
         code?: string
       }
@@ -6828,6 +7553,96 @@ export class ChannelSessionCoordinator {
     }
 
     this.assertPostClearCooldownElapsed(slotKey)
+
+    // Item #558 Section 5: NEVER let `enterAiMode` bypass an active unarchived disk stop or BOSS
+    // `session-probe-risk-*.json` record (e.g. direct `resume_after_intervention` without a valid controlled probe)!
+    const { accountId: enterStopAcc, explicitSlotStateRoot: enterStopRoot } =
+      this.getSlotStopOptions(slotKey)
+    const enterStopScope = await this.resolveSlotStopScope(slotKey)
+    const enterDiskStop = await inspectPlatformStopFile(
+      platform,
+      this.platformStateRoot,
+      enterStopAcc,
+      enterStopRoot,
+      enterStopScope
+    ).catch((err) => {
+      throw createCodedError(
+        'PLATFORM_STOP_READ_FAILED',
+        `读取${label}停机保护文件失败（${err instanceof Error ? err.message : String(err)}），已拒绝切入 AI 模式。`
+      )
+    })
+    if (platform === 'boss') {
+      const bossEnterSessionPath = this.getPlatformSessionPath(slotKey)
+      const bossEnterStateDir = path.dirname(path.resolve(expandHomeDir(bossEnterSessionPath)))
+      const enterRisk = await inspectBossSessionProbeRiskFiles(
+        [bossEnterStateDir, this.getSlotStateDir(slotKey), enterDiskStop ? path.dirname(enterDiskStop.filePath) : null],
+        enterDiskStop?.rawSha256 ?? null
+      )
+      if (enterRisk.riskPresent) {
+        return this.enterInterventionRequired(
+          slotKey,
+          enterRisk.code || 'BOSS_RISK_CONFIRMATION_REQUIRED',
+          '检测到 BOSS 直聘平台风险或验证限制记录，已保留暂停状态，禁止切入 AI 模式。',
+          'risk_or_auth'
+        )
+      }
+    }
+    if (enterDiskStop) {
+      const stopCode = enterDiskStop.isSessionExpiryOnly
+        ? platform === 'boss'
+          ? 'BOSS_SESSION_INVALID'
+          : platform === 'zhilian'
+            ? 'ZHILIAN_SESSION_INVALID'
+            : enterDiskStop.code || 'SESSION_EXPIRED'
+        : enterDiskStop.code || enterDiskStop.signal || 'PLATFORM_STOPPED'
+      return this.enterInterventionRequired(
+        slotKey,
+        stopCode,
+        enterDiskStop.isSessionExpiryOnly
+          ? sanitizeSessionExpirySummaryForHr(platform, enterDiskStop.summary)
+          : enterDiskStop.summary,
+        'risk_or_auth'
+      )
+    }
+
+    // Item #558 Section 5: Check BOSS coexistence receipt BEFORE entering ai_running so a mismatched
+    // `chat-coexistence-verification.json` NEVER silently enters `ai_running`!
+    if (platform === 'boss') {
+      const bossSessionPathForEnter = this.getPlatformSessionPath(slotKey)
+      const bossStateRootForEnter = path.dirname(path.resolve(expandHomeDir(bossSessionPathForEnter)))
+      let enterExpectedUserId: string | null = null
+      if (slotWorkspace) {
+        const bossCfg = await readJsonObjectOrNull(
+          path.join(slotWorkspace, '招聘配置', 'boss', '当前配置.json')
+        )
+        const accObj =
+          bossCfg?.account && typeof bossCfg.account === 'object' && !Array.isArray(bossCfg.account)
+            ? (bossCfg.account as Record<string, unknown>)
+            : null
+        enterExpectedUserId = pickNonEmptyString(accObj?.expectedUserId)
+      }
+      const existingCoexCheck = await inspectExistingBossCoexistenceReceiptForSlot({
+        stateRoot: bossStateRootForEnter,
+        slotKey,
+        expectedUserId: enterExpectedUserId || current.accountId || null
+      })
+      if (!existingCoexCheck.ok) {
+        const msg =
+          existingCoexCheck.detail ??
+          'BOSS 槽位共存收据与当前绑定不匹配，已原样保留旧凭证并阻断切入 AI 托管，请走正规复验流程重新核验。'
+        this.transition(slotKey, {
+          state: 'human_gui',
+          officialViewLocked: false,
+          protocolAllowed: false,
+          lockMode: 'idle',
+          workspaceWarning: {
+            code: 'BOSS_SLOT_COEXISTENCE_MISMATCH',
+            message: msg
+          }
+        })
+        throw createCodedError('BOSS_SLOT_COEXISTENCE_MISMATCH', msg)
+      }
+    }
 
     const wasUnlockedHuman = !isChannelLockedStatus(current)
     const handoverUntilIso = wasUnlockedHuman ? this.armHandoverCooldown(slotKey) : null
@@ -6959,14 +7774,36 @@ export class ChannelSessionCoordinator {
           { upstreamDetails: sanitizeUpstreamDetails(whoamiRes.errorMeta) }
         )
       }
+      if (!whoamiRes.ok && isUnauthenticatedWhoamiFailure(whoamiRes)) {
+        return this.transition(slotKey, {
+          state: 'logged_out',
+          accountName: null,
+          accountId: null,
+          companyName: null,
+          quotaSummary: null,
+          lastSyncedAt: null,
+          aiStartedAt: null,
+          activeToolName: null,
+          activeActionLabel: null,
+          lockMode: 'idle',
+          interventionKind: null,
+          interventionReason: null,
+          interventionCode: null,
+          workspaceWarning: null,
+          officialViewLocked: false,
+          protocolAllowed: false,
+          sessionTurnActive: false
+        })
+      }
       if (whoamiRes.signal.category === 'workspace_or_config') {
         const warning: ChannelWorkspaceWarning = {
           code: whoamiRes.errorCode || whoamiRes.signal.code,
           message: whoamiRes.errorMessage || whoamiRes.signal.chineseReason,
           remediation: whoamiRes.signal.remediation
         }
+        const priorMode = this.getStatus(slotKey)
         this.transition(slotKey, {
-          state: 'human_gui',
+          state: priorMode.state === 'logged_out' ? 'logged_out' : 'human_gui',
           workspaceWarning: warning,
           officialViewLocked: false,
           protocolAllowed: false
@@ -6976,27 +7813,6 @@ export class ChannelSessionCoordinator {
         throw err
       }
       if (!whoamiRes.ok) {
-        if (isUnauthenticatedWhoamiFailure(whoamiRes)) {
-          return this.transition(slotKey, {
-            state: 'logged_out',
-            accountName: null,
-            accountId: null,
-            companyName: null,
-            quotaSummary: null,
-            lastSyncedAt: null,
-            aiStartedAt: null,
-            activeToolName: null,
-            activeActionLabel: null,
-            lockMode: 'idle',
-            interventionKind: null,
-            interventionReason: null,
-            interventionCode: null,
-            workspaceWarning: null,
-            officialViewLocked: false,
-            protocolAllowed: false,
-            sessionTurnActive: false
-          })
-        }
         if (
           isPersistentWhoamiTransportFailure(whoamiRes) ||
           isTransportErrorCodeOrMeta(whoamiRes.errorCode || whoamiRes.signal.code, whoamiRes.errorMeta)
@@ -7011,9 +7827,9 @@ export class ChannelSessionCoordinator {
             `${platformDisplayName(platform)}身份核验失败，请稍后重试。`,
           whoamiRes.signal.remediation
         )
-        // Preserve existing lastSyncedAt & account identity on transport/lock failures (do NOT demote to logged_out)
+        const priorMode = this.getStatus(slotKey)
         this.transition(slotKey, {
-          state: 'human_gui',
+          state: priorMode.state === 'logged_out' ? 'logged_out' : 'human_gui',
           aiStartedAt: null,
           activeToolName: null,
           activeActionLabel: null,
@@ -7027,10 +7843,106 @@ export class ChannelSessionCoordinator {
         })
         throw createCodedError(warning.code, warning.message)
       }
+      const enterAiAuthCheck = validateAuthoritativeWhoamiPayload(platform, whoamiRes.data, {
+        requireNonEmptyIdentity: platform === 'boss'
+      })
+      if (!enterAiAuthCheck.ok) {
+        const code = enterAiAuthCheck.reasonCode ?? 'ACCOUNT_IDENTITY_MISSING'
+        const detail =
+          enterAiAuthCheck.detail ??
+          `${platformDisplayName(platform)}身份核验未通过权威校验，已拒绝切入 AI 托管。`
+        this.enterInterventionRequired(slotKey, code, detail, 'risk_or_auth', {
+          lastSyncedAt: this.getStatus(slotKey).lastSyncedAt
+        })
+        throw createCodedError(code, detail)
+      }
       this.lastWhoamiTransportFailureAt.delete(slotKey)
       this.recordFreshWhoamiResult(slotKey, whoamiRes)
 
       const whoamiIdentity = extractWhoamiIdentity(whoamiRes.data ?? {})
+
+      // Item #558 Section 5: Reject empty identity or wrong account in enterAiMode BEFORE transitioning
+      // to `ai_running`!
+      if (platform === 'boss' && slotWorkspace) {
+        const bossCfgAfter = await readJsonObjectOrNull(
+          path.join(slotWorkspace, '招聘配置', 'boss', '当前配置.json')
+        )
+        const accObjAfter =
+          bossCfgAfter?.account &&
+          typeof bossCfgAfter.account === 'object' &&
+          !Array.isArray(bossCfgAfter.account)
+            ? (bossCfgAfter.account as Record<string, unknown>)
+            : null
+        const boundBossExpected = pickNonEmptyString(accObjAfter?.expectedUserId)
+        if (!whoamiIdentity.accountId && boundBossExpected) {
+          this.transition(slotKey, {
+            state: 'intervention_required',
+            aiStartedAt: null,
+            activeToolName: null,
+            activeActionLabel: null,
+            lockMode: 'idle',
+            interventionKind: 'risk_or_auth',
+            interventionCode: 'ACCOUNT_IDENTITY_MISSING',
+            interventionReason:
+              'BOSS直聘身份核验未返回有效账号身份，已拒绝切入 AI 托管；请确认本账号登录状态后重试。',
+            officialViewLocked: false,
+            protocolAllowed: false
+          })
+          throw createCodedError(
+            'ACCOUNT_IDENTITY_MISSING',
+            'BOSS直聘身份核验未返回有效账号身份，已拒绝切入 AI 托管。'
+          )
+        }
+        if (boundBossExpected && whoamiIdentity.accountId && whoamiIdentity.accountId !== boundBossExpected) {
+          this.transition(slotKey, {
+            state: 'logged_out',
+            accountName: null,
+            accountId: null,
+            companyName: null,
+            quotaSummary: null,
+            lastSyncedAt: null,
+            aiStartedAt: null,
+            activeToolName: null,
+            activeActionLabel: null,
+            lockMode: 'idle',
+            workspaceWarning: {
+              code: 'LOGIN_IDENTITY_MISMATCH',
+              message:
+                'BOSS直聘登录账号与当前槽位绑定账号不一致，已拒绝切入 AI 托管，请切回原账号后重新同步。'
+            },
+            officialViewLocked: false,
+            protocolAllowed: false
+          })
+          throw createCodedError(
+            'LOGIN_IDENTITY_MISMATCH',
+            'BOSS直聘登录账号与当前槽位绑定账号不一致，已拒绝切入 AI 托管。'
+          )
+        }
+        const postCoexCheck = await inspectExistingBossCoexistenceReceiptForSlot({
+          stateRoot: path.dirname(path.resolve(expandHomeDir(this.getPlatformSessionPath(slotKey)))),
+          slotKey,
+          expectedUserId: whoamiIdentity.accountId ?? boundBossExpected
+        })
+        if (!postCoexCheck.ok) {
+          const msg =
+            postCoexCheck.detail ??
+            'BOSS 槽位共存收据与当前绑定不匹配，已原样保留旧凭证并阻断切入 AI 托管。'
+          this.transition(slotKey, {
+            state: 'human_gui',
+            aiStartedAt: null,
+            activeToolName: null,
+            activeActionLabel: null,
+            lockMode: 'idle',
+            workspaceWarning: {
+              code: 'BOSS_SLOT_COEXISTENCE_MISMATCH',
+              message: msg
+            },
+            officialViewLocked: false,
+            protocolAllowed: false
+          })
+          throw createCodedError('BOSS_SLOT_COEXISTENCE_MISMATCH', msg)
+        }
+      }
 
     // Product polish #1: Duplicate real-account guard (DUPLICATE_PLATFORM_ACCOUNT).
     // Prevent logging the same real platform account into two slots simultaneously (avoids mutual kick-out & serial-lock bypass).
@@ -7561,10 +8473,23 @@ export class ChannelSessionCoordinator {
             }
           })
         } else if (cliRes.signal?.category === 'workspace_or_config') {
+          const errCode = cliRes.errorCode || cliRes.signal.code
+          const upperErrCode = (errCode ?? '').trim().toUpperCase()
+          const errMsg = cliRes.errorMessage || cliRes.signal.chineseReason
+          // Pure historical unresolved/dead-lock/candidate-skip/non-blocking doctor warning errors are NEVER account-wide warnings.
+          if (
+            CANDIDATE_PRIOR_ACTION_SKIP_CODES.has(upperErrCode) ||
+            NON_BLOCKING_DOCTOR_WARNING_CODES.has(upperErrCode) ||
+            (cliRes.errorMeta?.skipCandidate === true && cliRes.errorMeta?.accountBlocked === false) ||
+            (isWriteLockErrorCode(errCode, errMsg) &&
+              !isActiveLiveLockError(errCode, errMsg, cliRes.signal.lockDetails))
+          ) {
+            return result
+          }
           const warning = await this.buildEnrichedWorkspaceWarning(
             slotKey,
-            cliRes.errorCode || cliRes.signal.code,
-            cliRes.errorMessage || cliRes.signal.chineseReason,
+            errCode,
+            errMsg,
             cliRes.signal.remediation,
             upstreamDetails
           )
@@ -7578,6 +8503,43 @@ export class ChannelSessionCoordinator {
       const text = err instanceof Error ? err.message : String(err)
       await this.handleRuntimeSignal(slotKey, text, 1)
       throw err
+    }
+  }
+
+  /**
+   * Item #558 R1 Sec 4: Unified authoritative state-directory resolver for read-only inspection,
+   * Mobile Bridge projection, and pre-write tool gates. On `zhilian:default`, includes any strictly
+   * validated `account-state-bindings.json` directory alongside the common slot directory and reports
+   * invalid bindings fail-closed.
+   */
+  async resolveEffectiveSlotStateDirs(
+    target: ChannelTarget,
+    accountIdOverride?: string
+  ): Promise<{
+    primaryDir: string
+    allDirs: string[]
+    bindingError: { code: 'INVALID_ACCOUNT_STATE_BINDING'; path: string; message: string } | null
+  }> {
+    const { platform, slotId, slotKey } = this.resolveSlotTarget(target, accountIdOverride)
+    const commonDir = this.getSlotStateDir(slotKey)
+    if (platform !== 'zhilian' || slotId !== DEFAULT_ACCOUNT_SLOT_ID) {
+      return { primaryDir: commonDir, allDirs: [commonDir], bindingError: null }
+    }
+    try {
+      const validated = await this.resolveValidatedZhilianStateDir(slotKey, { strict: true })
+      const allDirs = validated === commonDir ? [commonDir] : [validated, commonDir]
+      return { primaryDir: validated, allDirs, bindingError: null }
+    } catch (err) {
+      const errObj = err as Error & { code?: string }
+      return {
+        primaryDir: commonDir,
+        allDirs: [commonDir],
+        bindingError: {
+          code: 'INVALID_ACCOUNT_STATE_BINDING',
+          path: path.join(commonDir, 'account-state-bindings.json'),
+          message: errObj.message || '智联账号状态绑定文件无效或歧义，已保守阻断外发写操作。'
+        }
+      }
     }
   }
 
@@ -7671,6 +8633,19 @@ export class ChannelSessionCoordinator {
     )
     if (!inspection || !inspection.isSessionExpiryOnly) {
       return false
+    }
+    if (platform === 'boss') {
+      const riskCheck = await inspectBossSessionProbeRiskFiles(
+        [
+          path.dirname(inspection.filePath),
+          this.getSlotStateDir(slotKey),
+          path.dirname(path.resolve(expandHomeDir(this.getPlatformSessionPath(slotKey))))
+        ],
+        options.expectedRawSha256 ?? inspection.rawSha256
+      )
+      if (riskCheck.riskPresent) {
+        return false
+      }
     }
     if (
       options.expectedRawSha256 &&
@@ -7779,8 +8754,7 @@ export class ChannelSessionCoordinator {
         postClearCooldownUntil,
         interventionKind: 'risk_or_auth',
         interventionCode: authCode,
-        interventionReason:
-          effectiveDiskStop.summary || '历史登录会话已失效（401 / 会话过期），请重新扫码登录。',
+        interventionReason: sanitizeSessionExpirySummaryForHr(platform, effectiveDiskStop.summary),
         officialViewLocked: false,
         protocolAllowed: false
       })
@@ -7799,7 +8773,7 @@ export class ChannelSessionCoordinator {
    * `account-state-bindings.json` with the exact same validation rules as `account-state.mjs`.
    * Secondary slots strictly stay in their own isolated stateRoot.
    */
-  private async resolveValidatedZhilianStateDir(
+  public async resolveValidatedZhilianStateDir(
     slotKey: ChannelSlotKey,
     options: { strict: boolean }
   ): Promise<string> {
@@ -8237,6 +9211,1264 @@ export class ChannelSessionCoordinator {
       } catch {
         // Already removed or unreadable
       }
+    }
+  }
+
+  /**
+   * Item #558 Section 5: Explicit, audited BOSS slot coexistence re-verification entry point.
+   * Verifies live login identity via `whoami` (when protocol client is available), checks zero
+   * risk holds / probe-risk records / account locks, archives any mismatched legacy receipt
+   * byte-for-byte into `<stateRoot>/resolved/`, and issues a clean slot-bound `0600` receipt
+   * without touching sibling slots.
+   */
+  /**
+   * Item #558 Owner Subtraction Directive: Headless single-entry authorized local-pause verification & recovery
+   * triggered by explicit HR chat instruction (to `@zp` or an authorized BOSS/Zhilian specialist via the same chain).
+   */
+  async verifyAndRecoverLocalPauseFromBot(
+    platform: PlatformId,
+    options: {
+      account?: string
+      reason: string
+      confirmedByUser: boolean
+      callerBotHandle?: string | null
+    }
+  ): Promise<{
+    ok: boolean
+    action: 'verify_and_recover'
+    platform: PlatformId
+    accountId: string
+    label: string
+    recovered: boolean
+    alreadyHealthy: boolean
+    noAutoOutbound: true
+    state: ChannelSessionStatus['state']
+    lockMode: ChannelSessionStatus['lockMode']
+    aiCanExecute: boolean
+    verifiedAccountName?: string | null
+    code?: string
+    message: string
+  }> {
+    const resolved = this.resolveSlotTarget(platform, options.account)
+    const slotKey = resolved.slotKey
+    const slotId = resolved.slotId
+    const label = `${platformDisplayName(platform)}（${slotId}）`
+
+    if (platform !== 'boss' && platform !== 'zhilian') {
+      const cur = this.getStatus(slotKey)
+      return {
+        ok: false,
+        action: 'verify_and_recover',
+        platform,
+        accountId: slotId,
+        label,
+        recovered: false,
+        alreadyHealthy: false,
+        noAutoOutbound: true,
+        state: cur.state,
+        lockMode: cur.lockMode,
+        aiCanExecute: false,
+        code: 'PLATFORM_CHAT_RECOVERY_UNSUPPORTED',
+        message: `当前对话核验恢复仅适用于 BOSS 直聘与智联招聘，未改动或调用${platformDisplayName(platform)}。`
+      }
+    }
+
+    if (options.confirmedByUser !== true || !options.reason.trim()) {
+      const cur = this.getStatus(slotKey)
+      return {
+        ok: false,
+        action: 'verify_and_recover',
+        platform,
+        accountId: slotId,
+        label,
+        recovered: false,
+        alreadyHealthy: false,
+        noAutoOutbound: true,
+        state: cur.state,
+        lockMode: cur.lockMode,
+        aiCanExecute: false,
+        code: 'USER_EXPLICIT_RECOVERY_COMMAND_REQUIRED',
+        message: '发起本地暂停核验恢复必须基于 HR 本轮明确指令。'
+      }
+    }
+
+    const curBefore = this.getStatus(slotKey)
+    if (curBefore.lockMode === 'manual_human_takeover') {
+      return {
+        ok: false,
+        action: 'verify_and_recover',
+        platform,
+        accountId: slotId,
+        label,
+        recovered: false,
+        alreadyHealthy: false,
+        noAutoOutbound: true,
+        state: curBefore.state,
+        lockMode: curBefore.lockMode,
+        aiCanExecute: false,
+        code: 'MANUAL_HUMAN_TAKEOVER_ACTIVE',
+        message: `${label}当前处于人工手动接管模式，未覆盖人工接管状态；如需交回 AI，请明确告知切回 AI 托管。`
+      }
+    }
+
+    if (this.slotClearingInProgress.has(slotKey) || this.slotChatRecoveryInFlight.has(slotKey)) {
+      return {
+        ok: false,
+        action: 'verify_and_recover',
+        platform,
+        accountId: slotId,
+        label,
+        recovered: false,
+        alreadyHealthy: false,
+        noAutoOutbound: true,
+        state: curBefore.state,
+        lockMode: curBefore.lockMode,
+        aiCanExecute: false,
+        code: 'CLEAR_ALREADY_IN_PROGRESS',
+        message: `${label}已有核验恢复正在执行中，请勿重复发起。`
+      }
+    }
+
+    this.slotChatRecoveryInFlight.add(slotKey)
+    try {
+      const slotWorkspace = this.getSlotWorkspaceDir(slotKey) ?? this.hrWorkspace
+      const stopOpts = this.getSlotStopOptions(slotKey)
+      const stopScope = await this.resolveSlotStopScope(slotKey)
+      const explicitSlotStateRoot = stopOpts.explicitSlotStateRoot
+      const slotSessionPath = this.getPlatformSessionPath(slotKey)
+      const slotStateDir =
+        platform === 'boss' && slotSessionPath
+          ? path.dirname(path.resolve(expandHomeDir(slotSessionPath)))
+          : this.getSlotStateDir(slotKey)
+
+      const readBoundExpectedUserId = async (): Promise<string> => {
+        if (!slotWorkspace) return ''
+        try {
+          const rawCfg = await fs.readFile(
+            path.join(slotWorkspace, '招聘配置', platform, '当前配置.json'),
+            'utf8'
+          )
+          const parsed = JSON.parse(rawCfg) as Record<string, unknown> | null
+          const acc = parsed?.account as Record<string, unknown> | undefined
+          if (acc?.expectedUserId != null) return String(acc.expectedUserId).trim()
+          if (parsed?.accountId != null) return String(parsed.accountId).trim()
+        } catch {
+          // Config may not exist yet
+        }
+        return ''
+      }
+
+      const inspectBlockingLocksAndWrites = async (): Promise<{
+        blocked: boolean
+        code?: string
+        message?: string
+      }> => {
+        const resolvedDirs = await this.resolveEffectiveSlotStateDirs(slotKey)
+        if (resolvedDirs.bindingError) {
+          return {
+            blocked: true,
+            code: resolvedDirs.bindingError.code,
+            message: `${label}账号状态目录绑定异常，暂不能恢复，请先核查账号配置。`
+          }
+        }
+        const results = await Promise.all(
+          resolvedDirs.allDirs.map((dirPath) =>
+            inspectSlotLocksAndIntents(dirPath, {
+              platform,
+              workspaceDir: slotWorkspace,
+              isPidAlive: this.isPidAlive
+            })
+          )
+        )
+        const hasActivePid = results.some((r) => r.activePidLocks.length > 0)
+        if (hasActivePid) {
+          return {
+            blocked: true,
+            code: 'ACCOUNT_LOCK_ACTIVE_PID',
+            message: `${label}当前存在正在运行中的写进程锁，暂不能恢复或覆盖，请等待该任务自然结束。`
+          }
+        }
+        // Historical unresolved records, dead write locks (pidAlive !== true), and corrupt unattributable
+        // records NEVER block verify_and_recover: auto-audit corrupt/unattributable records & archive
+        // dead lock files while keeping candidate-level skip markers intact so the slot recovers cleanly!
+        await Promise.all(
+          resolvedDirs.allDirs.map((dirPath, idx) =>
+            auditAndSkipCorruptOrUnattributableHistory(dirPath, {
+              platform,
+              workspaceDir: slotWorkspace,
+              now: this.now,
+              isPidAlive: this.isPidAlive,
+              archivedBy: 'dsh-verify-and-recover-corrupt-audit',
+              archiveDeadWriteLocks: true,
+              inspection: results[idx] ?? null
+            }).catch(() => undefined)
+          )
+        )
+        return { blocked: false }
+      }
+
+      const preLockCheck = await inspectBlockingLocksAndWrites()
+      if (preLockCheck.blocked) {
+        const st = this.getStatus(slotKey)
+        return {
+          ok: false,
+          action: 'verify_and_recover',
+          platform,
+          accountId: slotId,
+          label,
+          recovered: false,
+          alreadyHealthy: false,
+          noAutoOutbound: true,
+          state: st.state,
+          lockMode: st.lockMode,
+          aiCanExecute: false,
+          code: preLockCheck.code,
+          message: preLockCheck.message!
+        }
+      }
+
+      let preStops: PlatformStopInspection[] = []
+      try {
+        preStops = await inspectAllPlatformStopFiles(
+          platform,
+          this.platformStateRoot,
+          stopOpts.accountId,
+          explicitSlotStateRoot,
+          stopScope
+        )
+      } catch {
+        const st = this.getStatus(slotKey)
+        return {
+          ok: false,
+          action: 'verify_and_recover',
+          platform,
+          accountId: slotId,
+          label,
+          recovered: false,
+          alreadyHealthy: false,
+          noAutoOutbound: true,
+          state: st.state,
+          lockMode: st.lockMode,
+          aiCanExecute: false,
+          code: 'PLATFORM_STOP_READ_FAILED',
+          message: `${label}读取本地暂停保护记录失败，已保守维持暂停状态。`
+        }
+      }
+
+      const preNonSessionStop = preStops.find((s) => !s.isSessionExpiryOnly) ?? null
+      if (preNonSessionStop) {
+        const st = this.getStatus(slotKey)
+        return {
+          ok: false,
+          action: 'verify_and_recover',
+          platform,
+          accountId: slotId,
+          label,
+          recovered: false,
+          alreadyHealthy: false,
+          noAutoOutbound: true,
+          state: st.state,
+          lockMode: st.lockMode,
+          aiCanExecute: false,
+          code: 'REAL_PLATFORM_RISK_PRESERVED',
+          message: `${label}当前存在真实平台风控、验证码或限流限制，不可通过对话直接解除；请先在官方页面完成核验与冷却。`
+        }
+      }
+
+      const preSessionStop = preStops.find((s) => s.isSessionExpiryOnly) ?? null
+      const frozenStopHash = preSessionStop?.rawSha256?.toLowerCase() ?? null
+      const frozenStopDir = preSessionStop?.filePath ? path.dirname(preSessionStop.filePath) : null
+      const frozenStateRoot = await normalizeRealPathOrResolve(slotStateDir)
+
+      if (platform === 'boss') {
+        const preRiskProbe = await inspectBossSessionProbeRiskFiles(
+          [frozenStateRoot, frozenStopDir, this.getSlotStateDir(slotKey)],
+          frozenStopHash
+        )
+        if (preRiskProbe.riskPresent) {
+          const st = this.getStatus(slotKey)
+          return {
+            ok: false,
+            action: 'verify_and_recover',
+            platform,
+            accountId: slotId,
+            label,
+            recovered: false,
+            alreadyHealthy: false,
+            noAutoOutbound: true,
+            state: st.state,
+            lockMode: st.lockMode,
+            aiCanExecute: false,
+            code: 'REAL_PLATFORM_RISK_PRESERVED',
+            message: `${label}存在平台风控或安全验证限制记录，已优先保留暂停保护，不可解除。`
+          }
+        }
+      }
+
+      const statusSnapshot = this.getStatus(slotKey)
+      const isInMemoryRealRisk =
+        statusSnapshot.state === 'intervention_required' &&
+        !preSessionStop &&
+        isRiskBlockingHoldCode(statusSnapshot.interventionCode) &&
+        !/SESSION_INVALID|SESSION_EXPIRED|RELOGIN_REQUIRED|401|UNAUTHORIZED|AUTH/i.test(
+          statusSnapshot.interventionCode ?? ''
+        )
+      if (isInMemoryRealRisk) {
+        return {
+          ok: false,
+          action: 'verify_and_recover',
+          platform,
+          accountId: slotId,
+          label,
+          recovered: false,
+          alreadyHealthy: false,
+          noAutoOutbound: true,
+          state: statusSnapshot.state,
+          lockMode: statusSnapshot.lockMode,
+          aiCanExecute: false,
+          code: 'REAL_PLATFORM_RISK_PRESERVED',
+          message: `${label}当前因真实平台风控或验证拦截暂停，不可通过对话解除，请先在官方页面完成核验处理。`
+        }
+      }
+
+      const hadBossCoexistenceWarning = Boolean(
+        platform === 'boss' &&
+          statusSnapshot.workspaceWarning &&
+          /^BOSS_SLOT_COEXISTENCE_MISMATCH$/i.test(statusSnapshot.workspaceWarning.code)
+      )
+
+      const hasNonHistoricalWorkspaceWarning = Boolean(
+        statusSnapshot.workspaceWarning &&
+          (!isWriteLockErrorCode(
+            statusSnapshot.workspaceWarning.code,
+            statusSnapshot.workspaceWarning.message
+          ) ||
+            isActiveLiveLockError(
+              statusSnapshot.workspaceWarning.code,
+              statusSnapshot.workspaceWarning.message,
+              { pidAlive: statusSnapshot.workspaceWarning.lockPidAlive ?? null }
+            ))
+      )
+
+      if (
+        preStops.length === 0 &&
+        statusSnapshot.state !== 'intervention_required' &&
+        statusSnapshot.state !== 'logged_out' &&
+        !hadBossCoexistenceWarning &&
+        !hasNonHistoricalWorkspaceWarning &&
+        statusSnapshot.accountId &&
+        statusSnapshot.lastSyncedAt
+      ) {
+        if (statusSnapshot.workspaceWarning) {
+          this.transition(slotKey, { workspaceWarning: null })
+        }
+        return {
+          ok: true,
+          action: 'verify_and_recover',
+          platform,
+          accountId: slotId,
+          label,
+          recovered: false,
+          alreadyHealthy: true,
+          noAutoOutbound: true,
+          state: statusSnapshot.state,
+          lockMode: statusSnapshot.lockMode,
+          aiCanExecute: true,
+          verifiedAccountName: statusSnapshot.accountName,
+          message: `${label}当前已处于正常可用状态，无需重复恢复。`
+        }
+      }
+
+      const localSessionSyncedAt = await this.readVerifiedLocalSessionSyncedAt(slotKey).catch(
+        () => null
+      )
+      if (!localSessionSyncedAt) {
+        return {
+          ok: false,
+          action: 'verify_and_recover',
+          platform,
+          accountId: slotId,
+          label,
+          recovered: false,
+          alreadyHealthy: false,
+          noAutoOutbound: true,
+          state: statusSnapshot.state,
+          lockMode: statusSnapshot.lockMode,
+          aiCanExecute: false,
+          code: 'CHANNEL_AUTH_REQUIRED',
+          message: `${label}尚未检测到本槽有效登录态，请先在官方页面扫码登录当前绑定账号，完成后再告诉我核验恢复。`
+        }
+      }
+
+      const client = this.protocolClients.get(slotKey)
+      if (!client) {
+        return {
+          ok: false,
+          action: 'verify_and_recover',
+          platform,
+          accountId: slotId,
+          label,
+          recovered: false,
+          alreadyHealthy: false,
+          noAutoOutbound: true,
+          state: statusSnapshot.state,
+          lockMode: statusSnapshot.lockMode,
+          aiCanExecute: false,
+          code: 'WHOAMI_CLIENT_UNAVAILABLE',
+          message: `${label}当前核验通道不可用，已保持原有暂停状态，请稍后再试。`
+        }
+      }
+
+      const frozenExpectedUserId = await readBoundExpectedUserId()
+      const snapshotFp = await this.computeCurrentSlotSessionFingerprint(slotKey, null)
+      const syncEpoch = this.now()
+
+      let whoamiRes: CliExecutionResult<LiepinWhoamiData>
+      try {
+        whoamiRes = await this.runCoalescedWhoamiProbe(slotKey, platform, client, {
+          internalRecoveryProbe: true,
+          syncEpoch,
+          snapshotFingerprint: snapshotFp,
+          ...(preSessionStop ? { probeSessionStop: true } : {})
+        })
+      } catch {
+        const st = this.getStatus(slotKey)
+        return {
+          ok: false,
+          action: 'verify_and_recover',
+          platform,
+          accountId: slotId,
+          label,
+          recovered: false,
+          alreadyHealthy: false,
+          noAutoOutbound: true,
+          state: st.state,
+          lockMode: st.lockMode,
+          aiCanExecute: false,
+          code: 'RECOVERY_PROBE_FAILED',
+          message: `${label}平台在线核验失败，已保留原暂停状态，请检查网络或官方页面登录状态后重试。`
+        }
+      }
+
+      if (
+        !whoamiRes.ok ||
+        whoamiRes.signal.isRiskBlocked ||
+        whoamiRes.signal.isAuthLost ||
+        isUnauthenticatedWhoamiFailure(whoamiRes)
+      ) {
+        const isRisk = whoamiRes.signal.isRiskBlocked
+        const failCode = isRisk
+          ? 'REAL_PLATFORM_RISK_PRESERVED'
+          : whoamiRes.errorCode || whoamiRes.signal.code || 'CHANNEL_AUTH_REQUIRED'
+        if (!isRisk && !preSessionStop && statusSnapshot.state !== 'intervention_required') {
+          this.transition(slotKey, {
+            state: 'logged_out',
+            accountName: null,
+            accountId: null,
+            companyName: null,
+            quotaSummary: null,
+            lastSyncedAt: null,
+            interventionKind: null,
+            interventionCode: null,
+            interventionReason: null,
+            workspaceWarning: {
+              code: failCode,
+              message: `${label}平台当前仍未登录或登录态未生效，请先在官方页面重新扫码登录当前账号，完成后再告诉我核验恢复。`,
+              remediation: `请在${label}官方页面重新扫码登录当前绑定账号，完成后直接在对话中告诉 @zp 核验恢复。`
+            },
+            aiStartedAt: null,
+            officialViewLocked: false,
+            protocolAllowed: false,
+            sessionTurnActive: false
+          })
+        }
+        const st = this.getStatus(slotKey)
+        return {
+          ok: false,
+          action: 'verify_and_recover',
+          platform,
+          accountId: slotId,
+          label,
+          recovered: false,
+          alreadyHealthy: false,
+          noAutoOutbound: true,
+          state: st.state,
+          lockMode: st.lockMode,
+          aiCanExecute: false,
+          code: failCode,
+          message: isRisk
+            ? `${label}核验返回平台风险或安全验证限制，已保留暂停状态，请先在官方页面完成验证处理。`
+            : `${label}平台当前仍未登录或登录态未生效，已保留原状态；请先在官方页面重新扫码登录当前账号，完成后再告诉我核验恢复。`
+        }
+      }
+
+      const rawWhoamiData =
+        whoamiRes.data && typeof whoamiRes.data === 'object' && !Array.isArray(whoamiRes.data)
+          ? (whoamiRes.data as Record<string, unknown>)
+          : null
+      if (platform === 'boss') {
+        const bossAuthCheck = validateAuthoritativeWhoamiPayload('boss', rawWhoamiData, {
+          expectedUserId: frozenExpectedUserId || undefined,
+          requireNonEmptyIdentity: true,
+          requireNumericBossUserId: true
+        })
+        if (!bossAuthCheck.ok) {
+          const st = this.getStatus(slotKey)
+          const failCode = bossAuthCheck.reasonCode ?? 'BOSS_IDENTITY_UNVERIFIED'
+          return {
+            ok: false,
+            action: 'verify_and_recover',
+            platform,
+            accountId: slotId,
+            label,
+            recovered: false,
+            alreadyHealthy: false,
+            noAutoOutbound: true,
+            state: st.state,
+            lockMode: st.lockMode,
+            aiCanExecute: false,
+            code: failCode,
+            message:
+              failCode === 'LOGIN_IDENTITY_MISMATCH'
+                ? `${label}核验到的登录账号与当前槽位绑定账号不一致，已拒绝恢复并保留原状态，请在官方页面切回原绑定账号。`
+                : failCode === 'BOSS_RISK_CONFIRMATION_REQUIRED'
+                  ? `${label}核验检测到平台安全验证/风险标记，已保留暂停状态，请在官方页面完成验证。`
+                  : `${label}未能确认有效的平台登录身份，已保留原状态，请先在官方页面重新扫码登录后再通知恢复。`
+          }
+        }
+        if (preSessionStop) {
+          const probedObj =
+            rawWhoamiData?.probedSessionStop &&
+            typeof rawWhoamiData.probedSessionStop === 'object' &&
+            !Array.isArray(rawWhoamiData.probedSessionStop)
+              ? (rawWhoamiData.probedSessionStop as Record<string, unknown>)
+              : null
+          const probedStopHash =
+            typeof rawWhoamiData?.observedStopHash === 'string' && rawWhoamiData.observedStopHash.trim()
+              ? rawWhoamiData.observedStopHash.trim().toLowerCase()
+              : typeof probedObj?.observedStopHash === 'string' && probedObj.observedStopHash.trim()
+                ? probedObj.observedStopHash.trim().toLowerCase()
+                : null
+          const probedStopCategory =
+            typeof rawWhoamiData?.stopCategory === 'string' && rawWhoamiData.stopCategory.trim()
+              ? rawWhoamiData.stopCategory.trim().toLowerCase()
+              : typeof probedObj?.stopCategory === 'string' && probedObj.stopCategory.trim()
+                ? probedObj.stopCategory.trim().toLowerCase()
+                : null
+          const probedSlotKey =
+            typeof rawWhoamiData?.slotKey === 'string' && rawWhoamiData.slotKey.trim()
+              ? rawWhoamiData.slotKey.trim()
+              : null
+          const probedStateRoot =
+            typeof rawWhoamiData?.stateRoot === 'string' && rawWhoamiData.stateRoot.trim()
+              ? await normalizeRealPathOrResolve(rawWhoamiData.stateRoot.trim())
+              : null
+          const probedVerified =
+            rawWhoamiData?.probedSessionStop === true || probedObj?.verified === true
+          const probeInvalid = Boolean(
+            !probedVerified ||
+              (rawWhoamiData?.platformStopPreserved !== undefined &&
+                rawWhoamiData.platformStopPreserved !== true) ||
+              (probedStopCategory && probedStopCategory !== 'session_expired') ||
+              (frozenStopHash && probedStopHash && probedStopHash !== frozenStopHash) ||
+              (probedSlotKey && probedSlotKey !== slotKey) ||
+              (probedStateRoot && probedStateRoot !== frozenStateRoot)
+          )
+          if (probeInvalid) {
+            const st = this.getStatus(slotKey)
+            return {
+              ok: false,
+              action: 'verify_and_recover',
+              platform,
+              accountId: slotId,
+              label,
+              recovered: false,
+              alreadyHealthy: false,
+              noAutoOutbound: true,
+              state: st.state,
+              lockMode: st.lockMode,
+              aiCanExecute: false,
+              code: 'BOSS_PROBE_CONTRACT_MISMATCH',
+              message: `${label}核验回执与当前槽位或原暂停事件不一致，已拒绝恢复并保留原暂停状态。`
+            }
+          }
+        }
+      }
+
+      const whoamiIdentity = extractWhoamiIdentity((whoamiRes.data ?? {}) as Record<string, unknown>)
+      if (!whoamiIdentity.accountId) {
+        const st = this.getStatus(slotKey)
+        return {
+          ok: false,
+          action: 'verify_and_recover',
+          platform,
+          accountId: slotId,
+          label,
+          recovered: false,
+          alreadyHealthy: false,
+          noAutoOutbound: true,
+          state: st.state,
+          lockMode: st.lockMode,
+          aiCanExecute: false,
+          code: 'IDENTITY_UNVERIFIED',
+          message: `${label}平台核验未返回权威账号身份，已保留原状态，请先在官方页面确认登录后重试。`
+        }
+      }
+      if (frozenExpectedUserId && whoamiIdentity.accountId !== frozenExpectedUserId) {
+        const st = this.getStatus(slotKey)
+        return {
+          ok: false,
+          action: 'verify_and_recover',
+          platform,
+          accountId: slotId,
+          label,
+          recovered: false,
+          alreadyHealthy: false,
+          noAutoOutbound: true,
+          state: st.state,
+          lockMode: st.lockMode,
+          aiCanExecute: false,
+          code: 'LOGIN_IDENTITY_MISMATCH',
+          message: `${label}当前登录账号与原绑定账号不一致，已拒绝跨账号恢复并保留原状态，请在官方页面切回原账号。`
+        }
+      }
+
+      for (const [otherKey, otherStatus] of this.statuses.entries()) {
+        if (otherKey === slotKey) continue
+        if (otherStatus.platform !== platform) continue
+        if (otherStatus.accountId && otherStatus.accountId === whoamiIdentity.accountId) {
+          const st = this.getStatus(slotKey)
+          return {
+            ok: false,
+            action: 'verify_and_recover',
+            platform,
+            accountId: slotId,
+            label,
+            recovered: false,
+            alreadyHealthy: false,
+            noAutoOutbound: true,
+            state: st.state,
+            lockMode: st.lockMode,
+            aiCanExecute: false,
+            code: 'DUPLICATE_PLATFORM_ACCOUNT',
+            message: `${label}核验到的账号已绑定到同平台其他槽位，已拒绝跨槽恢复并保留原状态。`
+          }
+        }
+      }
+
+      const currentExpectedPost = await readBoundExpectedUserId()
+      const currentStateRootPost = await normalizeRealPathOrResolve(slotStateDir)
+      if (
+        (frozenExpectedUserId && currentExpectedPost !== frozenExpectedUserId) ||
+        currentStateRootPost !== frozenStateRoot
+      ) {
+        const st = this.getStatus(slotKey)
+        return {
+          ok: false,
+          action: 'verify_and_recover',
+          platform,
+          accountId: slotId,
+          label,
+          recovered: false,
+          alreadyHealthy: false,
+          noAutoOutbound: true,
+          state: st.state,
+          lockMode: st.lockMode,
+          aiCanExecute: false,
+          code: 'BINDING_CHANGED_DURING_SYNC',
+          message: `${label}核验期间检测到账号绑定或状态目录变化，已中止恢复并保留原状态。`
+        }
+      }
+
+      if (platform === 'boss') {
+        const postRiskProbe = await inspectBossSessionProbeRiskFiles(
+          [frozenStateRoot, frozenStopDir, this.getSlotStateDir(slotKey)],
+          frozenStopHash
+        )
+        if (postRiskProbe.riskPresent) {
+          const st = await this.enterInterventionRequired(
+            slotKey,
+            postRiskProbe.code || 'BOSS_RISK_CONFIRMATION_REQUIRED',
+            `${label}核验提交前检测到新到达的平台风险或验证限制，已优先保留暂停状态。`,
+            'risk_or_auth',
+            { lastSyncedAt: this.getStatus(slotKey).lastSyncedAt }
+          )
+          return {
+            ok: false,
+            action: 'verify_and_recover',
+            platform,
+            accountId: slotId,
+            label,
+            recovered: false,
+            alreadyHealthy: false,
+            noAutoOutbound: true,
+            state: st.state,
+            lockMode: st.lockMode,
+            aiCanExecute: false,
+            code: 'NEW_RISK_STOP_DETECTED',
+            message: `${label}核验期间出现新的平台风控或安全验证限制，已优先保留暂停状态。`
+          }
+        }
+      }
+
+      const postLockCheck = await inspectBlockingLocksAndWrites()
+      if (postLockCheck.blocked) {
+        const st = this.getStatus(slotKey)
+        return {
+          ok: false,
+          action: 'verify_and_recover',
+          platform,
+          accountId: slotId,
+          label,
+          recovered: false,
+          alreadyHealthy: false,
+          noAutoOutbound: true,
+          state: st.state,
+          lockMode: st.lockMode,
+          aiCanExecute: false,
+          code: postLockCheck.code,
+          message: postLockCheck.message!
+        }
+      }
+
+      let postStops: PlatformStopInspection[] = []
+      try {
+        postStops = await inspectAllPlatformStopFiles(
+          platform,
+          this.platformStateRoot,
+          stopOpts.accountId,
+          explicitSlotStateRoot,
+          stopScope
+        )
+      } catch {
+        const st = this.getStatus(slotKey)
+        return {
+          ok: false,
+          action: 'verify_and_recover',
+          platform,
+          accountId: slotId,
+          label,
+          recovered: false,
+          alreadyHealthy: false,
+          noAutoOutbound: true,
+          state: st.state,
+          lockMode: st.lockMode,
+          aiCanExecute: false,
+          code: 'PLATFORM_STOP_RECHECK_FAILED',
+          message: `${label}提交前复检暂停记录失败，已保守维持暂停状态。`
+        }
+      }
+
+      if (preSessionStop) {
+        const matchedPost = postStops.find(
+          (s) =>
+            s.isSessionExpiryOnly &&
+            (!preSessionStop.rawSha256 || s.rawSha256 === preSessionStop.rawSha256) &&
+            (!preSessionStop.fingerprint || s.fingerprint === preSessionStop.fingerprint)
+        )
+        const anyOtherOrUpgraded = postStops.some((s) => s !== matchedPost)
+        if (!matchedPost || anyOtherOrUpgraded) {
+          const st = await this.enterInterventionRequired(
+            slotKey,
+            postStops[0]?.code || 'NEW_RISK_STOP_DETECTED',
+            `${label}核验期间检测到暂停记录变化或新增风控限制，已保留最新暂停状态。`,
+            'risk_or_auth',
+            { lastSyncedAt: this.getStatus(slotKey).lastSyncedAt }
+          )
+          return {
+            ok: false,
+            action: 'verify_and_recover',
+            platform,
+            accountId: slotId,
+            label,
+            recovered: false,
+            alreadyHealthy: false,
+            noAutoOutbound: true,
+            state: st.state,
+            lockMode: st.lockMode,
+            aiCanExecute: false,
+            code: 'NEW_RISK_STOP_DETECTED',
+            message: `${label}核验期间出现新的暂停或风控限制，已保留最新暂停状态。`
+          }
+        }
+        const archivedOk = await this.autoArchiveSessionExpiryStopOnRelogin(slotKey, {
+          expectedFingerprint: preSessionStop.fingerprint,
+          expectedRawSha256: preSessionStop.rawSha256,
+          stopScope
+        }).catch(() => false)
+        if (!archivedOk) {
+          const st = this.getStatus(slotKey)
+          return {
+            ok: false,
+            action: 'verify_and_recover',
+            platform,
+            accountId: slotId,
+            label,
+            recovered: false,
+            alreadyHealthy: false,
+            noAutoOutbound: true,
+            state: st.state,
+            lockMode: st.lockMode,
+            aiCanExecute: false,
+            code: 'STOP_ARCHIVE_FAILED',
+            message: `${label}归档旧登录失效记录失败或期间出现新暂停，已保留原暂停保护。`
+          }
+        }
+      } else if (postStops.length > 0) {
+        const st = await this.enterInterventionRequired(
+          slotKey,
+          postStops[0]?.code || 'NEW_RISK_STOP_DETECTED',
+          `${label}核验期间出现新的平台暂停记录，已优先保留暂停保护。`,
+          'risk_or_auth',
+          { lastSyncedAt: this.getStatus(slotKey).lastSyncedAt }
+        )
+        return {
+          ok: false,
+          action: 'verify_and_recover',
+          platform,
+          accountId: slotId,
+          label,
+          recovered: false,
+          alreadyHealthy: false,
+          noAutoOutbound: true,
+          state: st.state,
+          lockMode: st.lockMode,
+          aiCanExecute: false,
+          code: 'NEW_RISK_STOP_DETECTED',
+          message: `${label}核验期间出现新的平台暂停记录，已优先保留暂停保护。`
+        }
+      }
+
+      const remainingStopsAfterArchive = await inspectAllPlatformStopFiles(
+        platform,
+        this.platformStateRoot,
+        stopOpts.accountId,
+        explicitSlotStateRoot,
+        stopScope
+      ).catch(() => [preSessionStop].filter(Boolean) as PlatformStopInspection[])
+      if (remainingStopsAfterArchive.length > 0) {
+        const st = this.getStatus(slotKey)
+        return {
+          ok: false,
+          action: 'verify_and_recover',
+          platform,
+          accountId: slotId,
+          label,
+          recovered: false,
+          alreadyHealthy: false,
+          noAutoOutbound: true,
+          state: st.state,
+          lockMode: st.lockMode,
+          aiCanExecute: false,
+          code: 'PLATFORM_STOP_REMAINS_ON_DISK',
+          message: `${label}回读磁盘仍检测到未清除的暂停保护记录，已保守维持暂停状态。`
+        }
+      }
+
+      // Now that verified session-expiry stop files are gone (0 stops on disk) and no live PID lock exists,
+      // auto-audit any corrupt unattributable records and archive dead write locks while preserving
+      // candidate-skip markers so subsequent rounds proceed cleanly.
+      const postCleanDirs = await this.resolveEffectiveSlotStateDirs(slotKey)
+      await Promise.all(
+        postCleanDirs.allDirs.map((dirPath) =>
+          auditAndSkipCorruptOrUnattributableHistory(dirPath, {
+            platform,
+            workspaceDir: slotWorkspace,
+            now: this.now,
+            isPidAlive: this.isPidAlive,
+            archivedBy: 'dsh-verify-and-recover-post-archive',
+            archiveDeadWriteLocks: true
+          }).catch(() => undefined)
+        )
+      )
+
+      if (platform === 'boss' && hadBossCoexistenceWarning && this.recruitingSkillsPath) {
+        const coexIssue = await reverifyBossChatCoexistenceReceiptForSlot({
+          stateRoot: slotStateDir,
+          slotKey,
+          userId: whoamiIdentity.accountId,
+          expectedUserId: frozenExpectedUserId || whoamiIdentity.accountId,
+          recruitingSkillsPath: this.recruitingSkillsPath,
+          reason: `chat-recovery:${options.reason.slice(0, 80)}`,
+          actor: options.callerBotHandle ? `bot:@${options.callerBotHandle}` : 'bot:@zp'
+        })
+        if (!coexIssue.ok) {
+          const st = this.getStatus(slotKey)
+          return {
+            ok: false,
+            action: 'verify_and_recover',
+            platform,
+            accountId: slotId,
+            label,
+            recovered: false,
+            alreadyHealthy: false,
+            noAutoOutbound: true,
+            state: st.state,
+            lockMode: st.lockMode,
+            aiCanExecute: false,
+            code: 'BOSS_SLOT_COEXISTENCE_MISMATCH',
+            message: `${label}身份已核验但共存凭证复核未通过，已保留原有受限状态。`
+          }
+        }
+      }
+
+      const nowIso = new Date(this.now()).toISOString()
+      const resolvedAccountName =
+        whoamiIdentity.accountName ??
+        statusSnapshot.accountName ??
+        `${platformDisplayName(platform)}账号`
+      const nextStatus = this.transition(slotKey, {
+        state: 'human_gui',
+        accountId: whoamiIdentity.accountId,
+        accountName: resolvedAccountName,
+        companyName: whoamiIdentity.companyName ?? statusSnapshot.companyName,
+        lastSyncedAt: nowIso,
+        interventionKind: null,
+        interventionCode: null,
+        interventionReason: null,
+        interventionDetails: null,
+        workspaceWarning: null,
+        aiStartedAt: null,
+        officialViewLocked: false,
+        protocolAllowed: false
+      })
+
+      const recoveryIncidentId = preSessionStop?.fingerprint
+        ? `chat_recover:${slotKey}:${preSessionStop.fingerprint}`
+        : `chat_recover:${slotKey}:${syncEpoch}`
+      this.lastRecoveryIncidentBySlot.set(slotKey, {
+        incidentId: recoveryIncidentId,
+        syncedAt: nowIso
+      })
+      this.onPlatformRecovered?.({
+        platform,
+        accountId: slotId,
+        slotKey,
+        scope: 'session_stop',
+        incidentId: recoveryIncidentId
+      })
+
+      return {
+        ok: true,
+        action: 'verify_and_recover',
+        platform,
+        accountId: slotId,
+        label,
+        recovered: true,
+        alreadyHealthy: false,
+        noAutoOutbound: true,
+        state: nextStatus.state,
+        lockMode: nextStatus.lockMode,
+        aiCanExecute: true,
+        verifiedAccountName: resolvedAccountName,
+        message: `${label}已核验同一账号身份正常且无新增平台限制，本地历史暂停已恢复可用（未自动发起任何新的外联消息）。`
+      }
+    } finally {
+      this.slotChatRecoveryInFlight.delete(slotKey)
+    }
+  }
+
+  async reverifyBossSlotCoexistence(
+    accountId?: string,
+    options: { reason?: string; actor?: string } = {}
+  ): Promise<
+    ReverifyBossCoexistenceResult & {
+      slotKey: ChannelSlotKey
+      accountId: string
+    }
+  > {
+    const resolved = this.resolveSlotTarget('boss', accountId)
+    const slotKey = resolved.slotKey
+    const targetAccountId = resolved.slotId
+    const slotSessionPath = this.getPlatformSessionPath(slotKey)
+    const slotDir = slotSessionPath
+      ? path.dirname(path.resolve(expandHomeDir(slotSessionPath)))
+      : this.getSlotStateDir(slotKey)
+    const slotWorkspace = this.getSlotWorkspaceDir(slotKey) ?? this.hrWorkspace
+    if (!this.recruitingSkillsPath) {
+      return {
+        ok: false,
+        status: 'blocked',
+        reason: 'PROTOCOL_SOURCE_UNAVAILABLE',
+        slotKey,
+        accountId: targetAccountId,
+        detail: '未配置 recruitingSkillsPath，无法校验 BOSS 共存协议基线。'
+      }
+    }
+
+    const status = this.getStatus('boss', targetAccountId)
+    if (status.state === 'intervention_required') {
+      return {
+        ok: false,
+        status: 'blocked',
+        reason: 'PLATFORM_STOP_PRESENT',
+        preservedExisting: true,
+        slotKey,
+        accountId: targetAccountId,
+        detail: '当前 BOSS 槽位处于人工介入/暂停保护状态，禁止执行共存复验，旧凭证已原样保留。'
+      }
+    }
+
+    const stopOpts = this.getSlotStopOptions(slotKey)
+    const stopScope = await this.resolveSlotStopScope(slotKey)
+    const checkCurrentStopOrRisk = async (): Promise<string | null> => {
+      try {
+        const activeStop = await inspectPlatformStopFile(
+          'boss',
+          this.platformStateRoot,
+          stopOpts.accountId,
+          stopOpts.explicitSlotStateRoot,
+          stopScope
+        )
+        if (activeStop) {
+          return activeStop.summary || '当前 BOSS 槽位存在平台停机/登录失效保护记录，禁止执行共存复验，旧凭证已原样保留。'
+        }
+      } catch {
+        return '读取当前 BOSS 槽位停机保护记录失败，保守拒绝共存复验并原样保留旧凭证。'
+      }
+      const pr = await inspectBossSessionProbeRiskFiles([slotDir, this.getSlotStateDir(slotKey)])
+      if (pr.riskPresent) {
+        return '当前 BOSS 槽位存在风险限制记录，禁止执行共存复验，旧凭证已原样保留。'
+      }
+      return null
+    }
+
+    const preRiskDetail = await checkCurrentStopOrRisk()
+    if (preRiskDetail) {
+      return {
+        ok: false,
+        status: 'blocked',
+        reason: 'PLATFORM_STOP_PRESENT',
+        preservedExisting: true,
+        slotKey,
+        accountId: targetAccountId,
+        detail: preRiskDetail
+      }
+    }
+
+    const readBoundBossExpectedUserId = async (): Promise<string> => {
+      if (!slotWorkspace) return ''
+      try {
+        const rawCfg = await fs.readFile(
+          path.join(slotWorkspace, '招聘配置', 'boss', '当前配置.json'),
+          'utf8'
+        )
+        const parsed = JSON.parse(rawCfg) as Record<string, unknown> | null
+        const acc = parsed?.account as Record<string, unknown> | undefined
+        if (acc?.expectedUserId != null) {
+          return String(acc.expectedUserId).trim()
+        }
+      } catch {
+        // Workspace config may not exist yet before first bind
+      }
+      return ''
+    }
+
+    const expectedUserId = await readBoundBossExpectedUserId()
+
+    const client = this.protocolClients.get(slotKey)
+    if (!client) {
+      return {
+        ok: false,
+        status: 'blocked',
+        reason: 'WHOAMI_CLIENT_UNAVAILABLE',
+        preservedExisting: true,
+        slotKey,
+        accountId: targetAccountId,
+        detail: '当前 BOSS 槽位缺少在线核验通道，禁止在未核验身份的情况下替换共存凭证，旧凭证已原样保留。'
+      }
+    }
+
+    const whoRes = await client.whoami()
+    if (!whoRes.ok || whoRes.signal.isRiskBlocked || whoRes.signal.isAuthLost) {
+      const failReason = whoRes.signal.isRiskBlocked
+        ? 'PLATFORM_STOP_PRESENT'
+        : whoRes.errorCode === 'BOSS_SESSION_INVALID' ||
+            whoRes.errorCode === 'ACCOUNT_IDENTITY_CONFLICT' ||
+            whoRes.errorCode === 'ACCOUNT_IDENTITY_MISSING' ||
+            whoRes.errorCode === 'LOGIN_IDENTITY_MISMATCH' ||
+            whoRes.errorCode === 'SESSION_EXPIRED'
+          ? whoRes.errorCode
+          : 'BOSS_IDENTITY_UNVERIFIED'
+      const failDetail =
+        whoRes.errorMessage ||
+        whoRes.signal.chineseReason ||
+        'BOSS 当前槽位未登录或权威身份核验失败，旧凭证已原样保留，请先完成本账号正规登录后再核验。'
+      if (whoRes.signal.isRiskBlocked) {
+        await this.enterInterventionRequired(
+          slotKey,
+          whoRes.errorCode || whoRes.signal.code || 'BOSS_RISK_CONFIRMATION_REQUIRED',
+          failDetail,
+          'risk_or_auth',
+          { lastSyncedAt: this.getStatus(slotKey).lastSyncedAt }
+        )
+      } else {
+        // Item #558 R2 fix: NEVER leave stale `human_gui` / `logged_in` / `healthy` / `schedulable=true`
+        // after coexistence re-verification fails with unauthenticated / unverified / conflicting identity
+        // (whether or not a legacy wrong-slot coexistence receipt existed on disk!).
+        this.transition(slotKey, {
+          state: 'logged_out',
+          accountName: null,
+          accountId: null,
+          companyName: null,
+          quotaSummary: null,
+          lastSyncedAt: null,
+          interventionKind: null,
+          interventionCode: null,
+          interventionReason: null,
+          workspaceWarning: {
+            code: failReason,
+            message: failDetail,
+            remediation: '请在 BOSS 官方页面确认已登录当前绑定账号，完成后在对话中告诉 @zp 核验恢复。'
+          },
+          aiStartedAt: null,
+          officialViewLocked: false,
+          protocolAllowed: false,
+          sessionTurnActive: false
+        })
+      }
+      return {
+        ok: false,
+        status: 'blocked',
+        reason: failReason,
+        preservedExisting: true,
+        slotKey,
+        accountId: targetAccountId,
+        detail: failDetail
+      }
+    }
+
+    const authCheck = validateAuthoritativeWhoamiPayload('boss', whoRes.data, {
+      expectedUserId: expectedUserId || null,
+      requireNonEmptyIdentity: true,
+      requireNumericBossUserId: true
+    })
+    if (!authCheck.ok || !authCheck.accountId) {
+      const failReason = authCheck.isRiskBlocked
+        ? 'PLATFORM_STOP_PRESENT'
+        : authCheck.reasonCode ?? 'BOSS_IDENTITY_UNVERIFIED'
+      const failDetail =
+        authCheck.detail ?? 'BOSS 当前槽位身份核验未通过权威一致性校验，旧凭证已原样保留。'
+      if (authCheck.isRiskBlocked) {
+        await this.enterInterventionRequired(
+          slotKey,
+          authCheck.reasonCode ?? 'BOSS_RISK_CONFIRMATION_REQUIRED',
+          failDetail,
+          'risk_or_auth',
+          { lastSyncedAt: this.getStatus(slotKey).lastSyncedAt }
+        )
+      } else {
+        this.transition(slotKey, {
+          state: 'logged_out',
+          accountName: null,
+          accountId: null,
+          companyName: null,
+          quotaSummary: null,
+          lastSyncedAt: null,
+          interventionKind: null,
+          interventionCode: null,
+          interventionReason: null,
+          workspaceWarning: {
+            code: failReason,
+            message: failDetail,
+            remediation: '请在 BOSS 官方页面确认已登录当前绑定账号，完成后在对话中告诉 @zp 核验恢复。'
+          },
+          aiStartedAt: null,
+          officialViewLocked: false,
+          protocolAllowed: false,
+          sessionTurnActive: false
+        })
+      }
+      return {
+        ok: false,
+        status: 'blocked',
+        reason: failReason,
+        preservedExisting: true,
+        slotKey,
+        accountId: targetAccountId,
+        detail: failDetail
+      }
+    }
+    const verifiedUserId = authCheck.accountId
+
+    const postExpectedUserId = await readBoundBossExpectedUserId()
+    if ((expectedUserId && postExpectedUserId !== expectedUserId) || (postExpectedUserId && postExpectedUserId !== verifiedUserId)) {
+      this.transition(slotKey, {
+        state: 'logged_out',
+        accountName: null,
+        accountId: null,
+        companyName: null,
+        quotaSummary: null,
+        lastSyncedAt: null,
+        workspaceWarning: {
+          code: 'LOGIN_IDENTITY_MISMATCH',
+          message: '复验期间检测到当前槽位绑定账号发生变化或不匹配，已中止替换并原样保留旧凭证。',
+          remediation: '请在 BOSS 官方页面切回原绑定账号，完成后在对话中告诉 @zp 核验恢复。'
+        },
+        officialViewLocked: false,
+        protocolAllowed: false,
+        sessionTurnActive: false
+      })
+      return {
+        ok: false,
+        status: 'blocked',
+        reason: 'USER_ID_MISMATCH',
+        preservedExisting: true,
+        slotKey,
+        accountId: targetAccountId,
+        detail: '复验期间检测到当前槽位绑定账号发生变化或不匹配，已中止替换并原样保留旧凭证。'
+      }
+    }
+    const postRiskDetail = await checkCurrentStopOrRisk()
+    if (postRiskDetail) {
+      return {
+        ok: false,
+        status: 'blocked',
+        reason: 'PLATFORM_STOP_PRESENT',
+        preservedExisting: true,
+        slotKey,
+        accountId: targetAccountId,
+        detail: postRiskDetail
+      }
+    }
+
+    const res = await reverifyBossChatCoexistenceReceiptForSlot({
+      stateRoot: slotDir,
+      userId: verifiedUserId,
+      expectedUserId: postExpectedUserId || verifiedUserId,
+      recruitingSkillsPath: this.recruitingSkillsPath,
+      slotKey,
+      requireExplicitSlotKey: true,
+      reason: options.reason,
+      actor: options.actor
+    })
+    if (res.ok) {
+      const cur = this.getStatus(slotKey)
+      this.transition(slotKey, {
+        state: 'human_gui',
+        accountId: verifiedUserId,
+        accountName: authCheck.accountName ?? cur.accountName ?? `BOSS直聘账号 (${verifiedUserId})`,
+        companyName: authCheck.companyName ?? cur.companyName,
+        lastSyncedAt: new Date(this.now()).toISOString(),
+        interventionKind: null,
+        interventionCode: null,
+        interventionReason: null,
+        workspaceWarning:
+          cur.workspaceWarning?.code === 'BOSS_SLOT_COEXISTENCE_MISMATCH' ||
+          (cur.workspaceWarning?.code &&
+            /SESSION_INVALID|IDENTITY_UNVERIFIED|IDENTITY_CONFLICT|IDENTITY_MISSING|LOGIN_IDENTITY_MISMATCH|SESSION_EXPIRED/i.test(
+              cur.workspaceWarning.code
+            ))
+            ? null
+            : cur.workspaceWarning,
+        officialViewLocked: false,
+        protocolAllowed: false
+      })
+    }
+    return {
+      ...res,
+      slotKey,
+      accountId: targetAccountId
     }
   }
 
@@ -8869,6 +11101,7 @@ export class ChannelSessionCoordinator {
         // Item #540 Round 4 P1-4: Also check for an active unarchived 401 session-expiry stop on disk
         // while slot is `human_gui` so forced polling NEVER leaves an unarchived 401 displaying "已同步".
         let activeDiskStopOnPoll: PlatformStopInspection | null = null
+        let bossProbeRiskOnPoll: BossSessionProbeRiskInspection | null = null
         if (parsedSlot && refreshedCurrent.state === 'human_gui') {
           const { accountId: pollAccId, explicitSlotStateRoot: pollStateRoot } =
             this.getSlotStopOptions(slotKey)
@@ -8880,6 +11113,16 @@ export class ChannelSessionCoordinator {
             pollStateRoot,
             pollScope
           ).catch(() => null)
+          if (parsedSlot.platform === 'boss') {
+            bossProbeRiskOnPoll = await inspectBossSessionProbeRiskFiles(
+              [
+                this.getSlotStateDir(slotKey),
+                path.dirname(path.resolve(expandHomeDir(this.getPlatformSessionPath(slotKey)))),
+                activeDiskStopOnPoll ? path.dirname(activeDiskStopOnPoll.filePath) : null
+              ],
+              activeDiskStopOnPoll?.rawSha256 ?? null
+            )
+          }
         }
 
         // Re-check latest state AND version after async disk I/O so stale reads are strictly discarded
@@ -8894,6 +11137,25 @@ export class ChannelSessionCoordinator {
           (this.platformMutexCounts.get(slotKey) ?? 0) > 0 ||
           this.activeTaskByPlatform.has(slotKey)
         if (latest.state === 'intervention_required' || latestBusy) {
+          return
+        }
+        if (bossProbeRiskOnPoll?.riskPresent && latest.state === 'human_gui') {
+          const riskCode = bossProbeRiskOnPoll.code || 'BOSS_RISK_CONFIRMATION_REQUIRED'
+          const riskMsg = '检测到 BOSS 直聘平台风险或验证限制记录，已保留暂停状态，请在官方客户端核对限制与账号状态。'
+          this.transition(slotKey, {
+            state: 'intervention_required',
+            interventionKind: 'risk_or_auth',
+            interventionCode: riskCode,
+            interventionReason: riskMsg,
+            workspaceWarning: {
+              code: riskCode,
+              message: riskMsg,
+              canClearStop: true,
+              isRiskHold: true
+            },
+            officialViewLocked: false,
+            protocolAllowed: false
+          })
           return
         }
         if (activeDiskStopOnPoll && latest.state === 'human_gui') {
@@ -8928,9 +11190,10 @@ export class ChannelSessionCoordinator {
             state: 'intervention_required',
             interventionKind: 'risk_or_auth',
             interventionCode: authCode,
-            interventionReason:
-              activeDiskStopOnPoll.summary ||
-              '历史登录会话已失效（401 / 会话过期），请重新扫码登录。',
+            interventionReason: sanitizeSessionExpirySummaryForHr(
+              parsedSlot?.platform ?? 'boss',
+              activeDiskStopOnPoll.summary
+            ),
             workspaceWarning: residualWarning,
             officialViewLocked: false,
             protocolAllowed: false
@@ -8941,13 +11204,19 @@ export class ChannelSessionCoordinator {
         const latestIsManagedHealthOrLock = Boolean(
           latestWarn &&
             (latestWarn.canReconcileStaleLock ||
+              latestWarn.code === 'ACCOUNT_LOCK_ACTIVE_PID' ||
+              latestWarn.lockPidAlive === true ||
+              isActiveLiveLockError(latestWarn.code, latestWarn.message, {
+                pidAlive: latestWarn.lockPidAlive ?? null
+              }) ||
               isWriteLockErrorCode(latestWarn.code, latestWarn.message) ||
               latestWarn.code === MULTI_DEVICE_COLLISION_SUSPECTED_CODE ||
               latestWarn.code === ZHILIAN_ERROR_CIRCUIT_OPEN_CODE ||
               latestWarn.code === 'ACCOUNT_DIAGNOSTICS_CORRUPT' ||
               latestWarn.code === 'ACCOUNT_DIAGNOSTICS_UNAVAILABLE' ||
               latestWarn.code === 'ACCOUNT_DIAGNOSTICS_UNSAFE_PATH' ||
-              latestWarn.code === 'ACCOUNT_DIAGNOSTICS_READ_FAILED')
+              latestWarn.code === 'ACCOUNT_DIAGNOSTICS_READ_FAILED' ||
+              latestWarn.code === 'BOSS_SLOT_COEXISTENCE_MISMATCH')
         )
         if (residualWarning) {
           if (!latestWarn || latestIsManagedHealthOrLock) {
@@ -8993,9 +11262,11 @@ export class ChannelSessionCoordinator {
         now: this.now,
         isPidAlive: this.isPidAlive
       }).catch(() => null))
-    if (lockInspection && (lockInspection.staleLocks.length > 0 || lockInspection.unresolvedIntents.length > 0)) {
-      const code = lockInspection.staleLocks.length > 0 ? 'WRITE_LOCK_PRESENT' : 'UNRESOLVED_REQUESTS'
-      return buildLockOrUnresolvedWorkspaceWarning(platform, code, lockInspection)
+    // Only a live running concurrent PID lock (`activePidLocks`) surfaces an account-level lock warning.
+    // Historical unresolved records and dead write locks (`pidAlive !== true`) are handled per-candidate
+    // at pre-write time and NEVER upgrade the whole account to UNRESOLVED_REQUESTS / write_blocked!
+    if (lockInspection && lockInspection.activePidLocks.length > 0) {
+      return buildLockOrUnresolvedWorkspaceWarning(platform, 'ACCOUNT_LOCK_ACTIVE_PID', lockInspection)
     }
     if (platform === 'zhilian') {
       const { accountId: stopAccountId, explicitSlotStateRoot } = this.getSlotStopOptions(slotKey)
@@ -9053,6 +11324,37 @@ export class ChannelSessionCoordinator {
           message: health.multiAccountCollision.message,
           remediation: health.multiAccountCollision.remediation,
           canClearStop: false
+        }
+      }
+    }
+    if (platform === 'boss') {
+      const boundExpectedUid = slotWorkspace
+        ? await fs
+            .readFile(path.join(slotWorkspace, '招聘配置', 'boss', '当前配置.json'), 'utf8')
+            .then((rawCfg) => {
+              const cfg = JSON.parse(rawCfg) as Record<string, unknown>
+              const acc =
+                cfg?.account && typeof cfg.account === 'object' && !Array.isArray(cfg.account)
+                  ? (cfg.account as Record<string, unknown>)
+                  : null
+              return typeof acc?.expectedUserId === 'string' && acc.expectedUserId.trim()
+                ? acc.expectedUserId.trim()
+                : null
+            })
+            .catch(() => null)
+        : null
+      const sessionDir = path.dirname(path.resolve(expandHomeDir(this.getPlatformSessionPath(slotKey))))
+      const coexCheck = await inspectExistingBossCoexistenceReceiptForSlot({
+        stateRoot: sessionDir || slotDir,
+        slotKey,
+        expectedUserId: boundExpectedUid
+      }).catch(() => null)
+      if (coexCheck && !coexCheck.ok) {
+        return {
+          code: 'BOSS_SLOT_COEXISTENCE_MISMATCH',
+          message:
+            coexCheck.detail ??
+            'BOSS 共存收据与当前槽位或账号不匹配，已原样保留旧凭证并阻断外发，请在官方页面确认当前绑定账号登录后，在对话中告诉 @zp 核验恢复。'
         }
       }
     }
@@ -9138,15 +11440,19 @@ export class ChannelSessionCoordinator {
           return buildLockOrUnresolvedWorkspaceWarning(platform, code, lockInspection, message)
         }
         const label = platformDisplayName(platform)
+        const isLivePid = isActiveLiveLockError(code, message)
         return {
           code,
-          message: message || `${label}检测到未释放写锁或未决写入，已暂停后续写入以防重复操作。`,
-          remediation:
-            '只读浏览不受影响；请点击右侧「核对并安全清理残留锁」执行受控核验（仅对死进程 mark-read 或无提交证据的预提交锁自动安全结案；真实外发写操作仅执行只读 reconcile 对账，绝不自动清锁）。',
-          canReconcileStaleLock: true,
+          message: isLivePid
+            ? message || `${label}当前有活跃进程持有账号写锁，等待其自然结束后即可继续。`
+            : message || `${label}存在历史结果不明写入记录，仅按候选人粒度跳过对应人选，不影响账号其他任务。`,
+          remediation: isLivePid
+            ? '当前任务执行完成后写锁会自动释放，无需人工清锁。'
+            : '账号保持健康可正常调度；对应候选人已自动防重跳过，无需暂停整号。',
+          canReconcileStaleLock: false,
           lockOperation: null,
           lockRequestId: null,
-          lockPidAlive: null,
+          lockPidAlive: isLivePid ? true : false,
           lockHasSubmission: null
         }
       }
@@ -9174,11 +11480,11 @@ export class ChannelSessionCoordinator {
         (holdDetailMatch?.[1] && isRiskBlockingHoldCode(holdDetailMatch[1]))
     )
     const friendlyMessage = inspection?.isSessionExpiryOnly
-      ? `${label}上次登录已过期，系统已自动暂停访问。请在下方官网确认已重新登录，然后点击右侧按钮一键恢复。`
+      ? `${label}上次登录已过期，系统已自动暂停访问。请在官方页面确认已重新登录后，直接在对话中告诉 @zp 核验恢复。`
       : `${label}之前触发了安全暂停保护（${detailSummary}），已暂时停止自动访问。`
     const friendlyRemediation = isRiskHold
-      ? `请先在独立常规浏览器或官方 App 核验${label}账号状态、完成安全验证并等待充分冷却期，确认后再勾选核验并解除暂停（解除后将进入 15~30 秒静默冷静期，不会立即自动发包）。`
-      : `请先确认下方${label}官网可正常浏览、无验证码或风控限制弹窗，再点击右侧「已确认账号正常，解除暂停并重试」一键恢复（系统会自动归档旧记录，无需手动处理文件或命令）。`
+      ? `当前处于平台安全验证或风控保护暂停，不可直接跳过；请先在官方页面或官方 App 确认账号正常、完成安全验证并等待充分冷却后，再在对话中向 @zp 反馈进展。`
+      : `请先确认${label}官方页面可正常浏览、无验证码或风控限制弹窗，确认后直接在对话中告诉 @zp 核验恢复。`
     return {
       code,
       message: friendlyMessage,
@@ -10235,6 +12541,23 @@ export class ChannelSessionCoordinator {
       throw err
     }
     if (whoamiRes.ok) {
+      const clearAuthCheck = validateAuthoritativeWhoamiPayload(platform, whoamiRes.data, {
+        requireNonEmptyIdentity: platform === 'boss'
+      })
+      if (!clearAuthCheck.ok) {
+        const status = await this.enterInterventionRequired(
+          slotKey,
+          clearAuthCheck.reasonCode ?? 'SESSION_INVALID',
+          clearAuthCheck.detail ?? `${platformDisplayName(platform)}身份核验未通过权威校验，已保持人工介入拦截。`,
+          'risk_or_auth'
+        )
+        return {
+          status,
+          archived: archiveRes.archived,
+          archivedPath: archiveRes.archivedPath,
+          ...buildClearedIdentityMeta()
+        }
+      }
       const identity = extractWhoamiIdentity(whoamiRes.data ?? {})
       const defaultLabel = `${label}账号`
       const resolvedAccountName =
@@ -10402,6 +12725,13 @@ export class ChannelSessionCoordinator {
         now: this.now,
         isPidAlive: this.isPidAlive
       }))
+
+    if (inspected.sqliteInspectionError && inspected.sqliteInspectionError.code !== 'SQLITE_LEDGER_MISSING') {
+      throw createCodedError(
+        inspected.sqliteInspectionError.code,
+        inspected.sqliteInspectionError.message
+      )
+    }
 
     // Redline 2: Refuse with HTTP 409 if any live PID holds an active lock
     const requestedIdSet = new Set(
@@ -10603,11 +12933,12 @@ export class ChannelSessionCoordinator {
             remaining.suppressedMarkReadLocks.length > 0)
       )
       const hasMoreLocks = Boolean(
-        remaining &&
-          (remaining.activePidLocks.length > 0 ||
-            remaining.staleLocks.length > 0 ||
-            remaining.suppressedMarkReadLocks.length > 0 ||
-            remaining.allUnresolvedIntents.length > 0)
+        !remaining ||
+          remaining.sqliteInspectionError ||
+          remaining.activePidLocks.length > 0 ||
+          remaining.staleLocks.length > 0 ||
+          remaining.suppressedMarkReadLocks.length > 0 ||
+          remaining.allUnresolvedIntents.length > 0
       )
       const prev = this.getStatus(slotKey)
       const isLockWarning = Boolean(
@@ -10642,15 +12973,27 @@ export class ChannelSessionCoordinator {
       }
       if (
         remaining &&
-        (remaining.staleLocks.length > 0 || remaining.unresolvedIntents.length > 0) &&
+        remaining.activePidLocks.length > 0 &&
         (isLockWarning || prev.state === 'human_gui')
       ) {
-        const nextCode =
-          remaining.staleLocks.length > 0 ? 'WRITE_LOCK_PRESENT' : 'UNRESOLVED_REQUESTS'
-        const updatedWarning = buildLockOrUnresolvedWorkspaceWarning(platform, nextCode, remaining)
+        const updatedWarning = buildLockOrUnresolvedWorkspaceWarning(
+          platform,
+          'ACCOUNT_LOCK_ACTIVE_PID',
+          remaining
+        )
         const status = this.transition(slotKey, {
           workspaceWarning: updatedWarning
         })
+        return {
+          status,
+          remaining,
+          remainingUnresolvedMeta,
+          remainingHasActiveLockFile,
+          hasMoreLocks
+        }
+      }
+      if (isLockWarning && (!remaining || remaining.activePidLocks.length === 0)) {
+        const status = this.transition(slotKey, { workspaceWarning: null })
         return {
           status,
           remaining,
@@ -11102,11 +13445,11 @@ export class ChannelSessionCoordinator {
           ? 'POST_SUBMISSION_AUTO_CLEAR_REFUSED'
           : 'POST_DISPATCH_UNKNOWN_AUTO_CLEAR_REFUSED'
         const confirmHint = canConfirmSettle && recommendedDisposition === 'confirmed-not-sent'
-          ? `只读对账已核实未发出（历史记录 ${parsedProof.historyCount ?? 0} 条，无外发提交记录且原进程已退出），请点击「已核实未发出，确认结算并解锁」完成二步结算。`
+          ? `只读对账已核实未发出（历史记录 ${parsedProof.historyCount ?? 0} 条，无外发提交记录且原进程已退出），确认无需重发可直接回复 @zp「清掉」按不重发归档解锁。`
           : parsedProof.confirmed === true
             ? '只读对账检测到该消息实际已发出，严禁按“未发出”清锁，请勿重复发送。'
             : canAbandonHistorical
-              ? '已仅执行只读核验；若确认均为历史旧账，可在下方勾选确认后点击「历史旧账归档结案（永不重发）」。'
+              ? '已仅执行只读核验；若确认均为历史旧账且无需重发，可直接回复 @zp「清掉」按不重发离线归档结案。'
               : '已仅执行只读对账（reconcile），请根据平台核验结果确认后处理。'
         const leadMessage =
           !hasActiveLockFile && unresolvedMeta.unresolvedCount > 0
@@ -11394,11 +13737,12 @@ export class ChannelSessionCoordinator {
       })
     }
 
-    // Item #336 + Item #372: For non-BOSS platforms (`zhilian`, `liepin`, `51job`), also settle proven pre-submission
-    // `prepared` intent records on disk offline (zero network, zero resend) AND sync SQLite `actions` so remainingUnresolvedCount reaches 0.
+    // Item #336 + Item #372 + Item #558 P0: For non-BOSS platforms (`zhilian`, `liepin`, `51job`), also settle proven
+    // pre-submission `prepared` mutable JSON intent records on disk offline (NEVER read-only DB evidence!) AND sync SQLite `actions`.
     if (
       platform !== 'boss' &&
       matchingUnresolvedIntent &&
+      !isReadOnlyUnresolvedEvidence(matchingUnresolvedIntent) &&
       matchingUnresolvedIntent.provenPreSubmission &&
       !matchingUnresolvedIntent.hasSubmission &&
       !matchingUnresolvedIntent.unreadable
@@ -11567,7 +13911,9 @@ export class ChannelSessionCoordinator {
         const hasDeadOrUnresolved =
           deadLocks.length > 0 ||
           inspected.allUnresolvedIntents.length > 0 ||
-          sqliteInfo.unresolvedActions.length > 0
+          sqliteInfo.unresolvedActions.length > 0 ||
+          Boolean(inspected.sqliteInspectionError) ||
+          Boolean(sqliteInfo.inspectionError)
         if (hasDeadOrUnresolved) {
           affectedSlots.push({
             slot,
@@ -11726,6 +14072,54 @@ export class ChannelSessionCoordinator {
         ? currentStatus.interventionCode || currentStatus.interventionReason || 'risk_or_auth'
         : null)
 
+    const initialSqliteErr = inspected.sqliteInspectionError ?? sqliteInfo.inspectionError
+    if (initialSqliteErr) {
+      return {
+        ok: false,
+        action: 'settle_failed',
+        cleared: false,
+        networkCalls: 0,
+        platform,
+        accountId,
+        slotKey,
+        accountLabel: resolvedSlotLabel,
+        accountName: resolvedAccountName,
+        requestId: requestedId,
+        operation: null,
+        requestedDisposition,
+        resolvedDisposition: null,
+        settlementMethod: 'none',
+        noRetryConfirmed: true,
+        reasonCode: initialSqliteErr.code,
+        message: `${label}本地 SQLite 账本只读核验失败（${initialSqliteErr.code}：${initialSqliteErr.message}），已保守阻断离线清锁且未改动任何文件。`,
+        backupDir: null,
+        backedUpFiles: [],
+        archivedLockPath: null,
+        auditRecordPath: null,
+        auditProof: null,
+        riskHoldPresent,
+        riskHoldUntouched: true,
+        riskHoldDetails,
+        clearedLocks: 0,
+        clearedIntents: 0,
+        clearedSqliteActions: 0,
+        remainingUnresolved: Math.max(
+          1,
+          inspected.allUnresolvedIntents.length +
+            sqliteInfo.unresolvedActions.length +
+            sqliteInfo.ambiguousUnownedActions.length
+        ),
+        remainingUnresolvedCount: Math.max(
+          1,
+          inspected.allUnresolvedIntents.length +
+            sqliteInfo.unresolvedActions.length +
+            sqliteInfo.ambiguousUnownedActions.length
+        ),
+        readyToWork: false,
+        sqliteIntegrityOk: false
+      }
+    }
+
     // Hard Gate 3b: Refuse if ANY active PID lock exists on disk (never touch live PID lock, including live reconcile.lock!)
     const activePidLock =
       (requestedId
@@ -11752,6 +14146,18 @@ export class ChannelSessionCoordinator {
       ...inspected.suppressedMarkReadLocks,
       ...inspected.selfHealingLocks.filter((l) => l.pidAlive !== true)
     ]
+    const deadLockPathSet = new Set(allDeadLocks.map((l) => l.lockPath))
+    const unverifiedPidlessLocks = inspected.locks.filter(
+      (l) =>
+        !deadLockPathSet.has(l.lockPath) &&
+        l.pidAlive !== true &&
+        !l.suppressedSelfHealing &&
+        !l.suppressedIdempotentMarkRead &&
+        (l.requiresManualReview || l.phase === 'write' || l.pid === null || l.unreadable)
+    )
+    const targetUnverifiedPidlessLocks = requestedId
+      ? unverifiedPidlessLocks.filter((l) => !l.requestId || l.requestId === requestedId)
+      : unverifiedPidlessLocks
     const targetLocks = requestedId
       ? allDeadLocks.filter(
           (l) => l.requestId === requestedId || l.lockKind === 'reconcile_mutex'
@@ -11760,9 +14166,121 @@ export class ChannelSessionCoordinator {
     const targetIntents = requestedId
       ? inspected.allUnresolvedIntents.filter((i) => i.requestId === requestedId)
       : inspected.allUnresolvedIntents
+    const mutableTargetIntents = targetIntents.filter((i) => !isReadOnlyUnresolvedEvidence(i))
+    const readOnlyTargetIntents = targetIntents.filter((i) => isReadOnlyUnresolvedEvidence(i))
     const targetSqliteActions = requestedId
       ? sqliteInfo.unresolvedActions.filter((a) => a.requestId === requestedId)
       : sqliteInfo.unresolvedActions
+    const targetAmbiguousSqliteActions = requestedId
+      ? sqliteInfo.ambiguousUnownedActions.filter((a) => a.requestId === requestedId)
+      : sqliteInfo.ambiguousUnownedActions
+
+    // Hard Gate 3b-2 (Fix ④): Fresh PID-less / unverified manual-review write locks MUST NEVER be
+    // reported as `no_dead_lock` or `readyToWork: true`!
+    if (
+      targetUnverifiedPidlessLocks.length > 0 &&
+      targetLocks.length === 0 &&
+      mutableTargetIntents.length === 0 &&
+      targetSqliteActions.length === 0
+    ) {
+      const dbIntegrity = sqliteInfo.ledgerPath
+        ? (await verifySqliteIntegrityReadOnly(sqliteInfo.ledgerPath)).ok
+        : false
+      const firstUnverified = targetUnverifiedPidlessLocks[0]!
+      return {
+        ok: false,
+        action: 'settle_failed',
+        cleared: false,
+        networkCalls: 0,
+        platform,
+        accountId,
+        slotKey,
+        accountLabel: resolvedSlotLabel,
+        accountName: resolvedAccountName,
+        requestId: requestedId ?? firstUnverified.requestId,
+        operation: firstUnverified.operation,
+        requestedDisposition,
+        resolvedDisposition: null,
+        settlementMethod: 'none',
+        noRetryConfirmed: true,
+        reasonCode: 'UNVERIFIED_PIDLESS_WRITE_LOCK_PRESENT',
+        message: `${label}检测到缺少进程号（PID）或尚未确认死亡的写锁（${firstUnverified.displayPath}），无法证明原写进程已结束，已保守阻断且未清理锁文件。`,
+        backupDir: null,
+        backedUpFiles: [],
+        archivedLockPath: null,
+        auditRecordPath: null,
+        auditProof: null,
+        riskHoldPresent,
+        riskHoldUntouched: true,
+        riskHoldDetails,
+        clearedLocks: 0,
+        clearedIntents: 0,
+        clearedSqliteActions: 0,
+        remainingUnresolved: Math.max(
+          1,
+          targetUnverifiedPidlessLocks.length +
+            readOnlyTargetIntents.length +
+            targetAmbiguousSqliteActions.length
+        ),
+        remainingUnresolvedCount: Math.max(
+          1,
+          targetUnverifiedPidlessLocks.length +
+            readOnlyTargetIntents.length +
+            targetAmbiguousSqliteActions.length
+        ),
+        readyToWork: false,
+        sqliteIntegrityOk: dbIntegrity
+      }
+    }
+
+    // Hard Gate 3b-3 (Fix ①): Unowned (account IS NULL) SQLite `actions` rows MUST NEVER be treated
+    // as owned by this account or updated by `request_id` alone — zero writes, fail closed!
+    if (targetAmbiguousSqliteActions.length > 0) {
+      const dbIntegrity = sqliteInfo.ledgerPath
+        ? (await verifySqliteIntegrityReadOnly(sqliteInfo.ledgerPath)).ok
+        : false
+      const firstUnowned = targetAmbiguousSqliteActions[0]!
+      return {
+        ok: false,
+        action: 'settle_failed',
+        cleared: false,
+        networkCalls: 0,
+        platform,
+        accountId,
+        slotKey,
+        accountLabel: resolvedSlotLabel,
+        accountName: resolvedAccountName,
+        requestId: requestedId ?? firstUnowned.requestId,
+        operation: firstUnowned.budget,
+        requestedDisposition,
+        resolvedDisposition: null,
+        settlementMethod: 'none',
+        noRetryConfirmed: true,
+        reasonCode: 'AMBIGUOUS_UNOWNED_SQLITE_ACTION',
+        message: `${label}SQLite actions 存在 ${targetAmbiguousSqliteActions.length} 条归属账号为空（NULL）的未决记录（${firstUnowned.requestId}），空归属不可视作本账号且严禁按 request_id 单独更新；已零写入阻断并保留原库。`,
+        backupDir: null,
+        backedUpFiles: [],
+        archivedLockPath: null,
+        auditRecordPath: null,
+        auditProof: null,
+        riskHoldPresent,
+        riskHoldUntouched: true,
+        riskHoldDetails,
+        clearedLocks: 0,
+        clearedIntents: 0,
+        clearedSqliteActions: 0,
+        remainingUnresolved: Math.max(
+          1,
+          targetAmbiguousSqliteActions.length + targetSqliteActions.length
+        ),
+        remainingUnresolvedCount: Math.max(
+          1,
+          targetAmbiguousSqliteActions.length + targetSqliteActions.length
+        ),
+        readyToWork: false,
+        sqliteIntegrityOk: dbIntegrity
+      }
+    }
 
     // Hard Gate 3c: If NO dead locks, NO unresolved intents, AND NO unresolved SQLite actions exist -> check risk hold!
     if (
@@ -11776,6 +14294,9 @@ export class ChannelSessionCoordinator {
           `风控安全红线：${label}当前仅存在平台风控/暂停锁（${riskHoldDetails ?? 'platform-stop.json'}），不存在可清理的死进程写锁；Bot 严禁解除风控/验证码/登录暂停锁，请 HR 在官网核实账号正常后于桌面端手动解除。`
         )
       }
+      const noDeadLockIntegrityOk = sqliteInfo.ledgerPath
+        ? (await verifySqliteIntegrityReadOnly(sqliteInfo.ledgerPath)).ok
+        : !sqliteInfo.exists
       return {
         ok: true,
         action: 'no_dead_lock',
@@ -11807,8 +14328,60 @@ export class ChannelSessionCoordinator {
         clearedSqliteActions: 0,
         remainingUnresolved: 0,
         remainingUnresolvedCount: 0,
-        readyToWork: true,
-        sqliteIntegrityOk: true
+        readyToWork: noDeadLockIntegrityOk,
+        sqliteIntegrityOk: noDeadLockIntegrityOk
+      }
+    }
+
+    // Item #558 P0 Hard Gate 3d: When unresolved writes exist ONLY in read-only ledger/collection evidence
+    // (e.g. `zhilian-ledger.sqlite#action_events` or `unfinished-contacts`) with ZERO mutable dead lock / JSON
+    // / `actions` targets, NEVER touch SQLite or fake-settle via JSON overwrite — conservatively block!
+    if (
+      targetLocks.length === 0 &&
+      mutableTargetIntents.length === 0 &&
+      targetSqliteActions.length === 0 &&
+      readOnlyTargetIntents.length > 0
+    ) {
+      const primaryReadOnly = readOnlyTargetIntents[0]!
+      const dbReadOnlyTarget = readOnlyTargetIntents.find(
+        (i) => i.artifactKind === 'sqlite_action_event' || i.artifactKind === 'sqlite_contact_ledger'
+      )
+      const integrityCheck = dbReadOnlyTarget
+        ? await verifySqliteIntegrityReadOnly(dbReadOnlyTarget.sourcePath)
+        : { ok: true, error: null }
+      return {
+        ok: false,
+        action: 'settle_failed',
+        cleared: false,
+        networkCalls: 0,
+        platform,
+        accountId,
+        slotKey,
+        accountLabel: resolvedSlotLabel,
+        accountName: resolvedAccountName,
+        requestId: requestedId ?? primaryReadOnly.requestId,
+        operation: primaryReadOnly.operation,
+        requestedDisposition,
+        resolvedDisposition: null,
+        settlementMethod: 'none',
+        noRetryConfirmed: true,
+        reasonCode: 'READONLY_LEDGER_EVIDENCE_NOT_SETTLABLE_OFFLINE',
+        message: `${label}当前仅检测到只读账本/聚合未决证据（${primaryReadOnly.displayPath}，共 ${readOnlyTargetIntents.length} 条），无可离线归档的锁文件或单条请求 JSON；已严禁覆写或修改数据库文件，请先核实平台真实回执后再按规范对账结案。`,
+        backupDir: null,
+        backedUpFiles: [],
+        archivedLockPath: null,
+        auditRecordPath: null,
+        auditProof: null,
+        riskHoldPresent,
+        riskHoldUntouched: true,
+        riskHoldDetails,
+        clearedLocks: 0,
+        clearedIntents: 0,
+        clearedSqliteActions: 0,
+        remainingUnresolved: readOnlyTargetIntents.length,
+        remainingUnresolvedCount: readOnlyTargetIntents.length,
+        readyToWork: false,
+        sqliteIntegrityOk: integrityCheck.ok
       }
     }
 
@@ -11818,10 +14391,10 @@ export class ChannelSessionCoordinator {
       null
     const targetIntent =
       (targetLock?.requestId
-        ? targetIntents.find((i) => i.requestId === targetLock.requestId)
+        ? mutableTargetIntents.find((i) => i.requestId === targetLock.requestId)
         : undefined) ??
-      targetIntents.find((i) => !i.idempotentMarkRead) ??
-      targetIntents[0] ??
+      mutableTargetIntents.find((i) => !i.idempotentMarkRead) ??
+      mutableTargetIntents[0] ??
       null
     const targetSqlitePrimary = targetSqliteActions[0] ?? null
 
@@ -11835,7 +14408,7 @@ export class ChannelSessionCoordinator {
       targetLock?.operation ?? targetIntent?.operation ?? targetSqlitePrimary?.budget ?? null
     const targetHasSubmission = Boolean(
       targetLocks.some((l) => l.hasSubmission) ||
-        targetIntents.some((i) => i.hasSubmission) ||
+        mutableTargetIntents.some((i) => i.hasSubmission) ||
         targetSqliteActions.some((a) => a.hasSubmission)
     )
     const allTargetsProvenPreSubmission = Boolean(
@@ -11848,7 +14421,7 @@ export class ChannelSessionCoordinator {
             (!l.unreadable &&
               (l.provenPreSubmission || isIdempotentReadStateOperation(l.operation)))
         ) &&
-        targetIntents.every(
+        mutableTargetIntents.every(
           (i) => !i.unreadable && (i.provenPreSubmission || i.idempotentMarkRead)
         ) &&
         targetSqliteActions.every((a) => a.provenPreSubmission)
@@ -11905,7 +14478,7 @@ export class ChannelSessionCoordinator {
 
     const dispositionByRequestId = new Map<string, ClearDeadLockResolvedDisposition>()
     if (requestedDisposition === 'auto_from_audit') {
-      for (const intent of targetIntents) {
+      for (const intent of mutableTargetIntents) {
         if (intent.requestId === targetRequestId) {
           dispositionByRequestId.set(intent.requestId, resolvedDisposition)
           continue
@@ -11934,24 +14507,24 @@ export class ChannelSessionCoordinator {
       }
     }
 
-    // Hard Gate 4a: Mandatory `chmod 700` backup snapshot BEFORE ANY mutation (ALL locks + intents + SQLite ledger!)
+    // Hard Gate 4a: Mandatory `chmod 700` backup snapshot BEFORE ANY mutation (mutable locks + mutable JSON intents + SQLite `actions` ledger ONLY!)
     const backupFileCandidates: Array<string | null | undefined> = [
       ...targetLocks.map((l) => l.lockPath),
-      ...targetIntents.map((i) => i.sourcePath)
+      ...mutableTargetIntents.map((i) => i.sourcePath)
     ]
     const allReqIdsForBackup = new Set<string>()
     if (targetRequestId) allReqIdsForBackup.add(targetRequestId)
     for (const l of targetLocks) {
       if (l.requestId) allReqIdsForBackup.add(l.requestId)
     }
-    for (const i of targetIntents) {
+    for (const i of mutableTargetIntents) {
       allReqIdsForBackup.add(i.requestId)
     }
     for (const reqId of allReqIdsForBackup) {
       if (platform === 'boss') {
         const paired =
           targetLocks.find((l) => l.requestId === reqId)?.lockDir ??
-          targetIntents.find((i) => i.requestId === reqId)?.lockDir ??
+          mutableTargetIntents.find((i) => i.requestId === reqId)?.lockDir ??
           slotDir
         backupFileCandidates.push(
           path.join(paired, `${reqId}.intent.json`),
@@ -12013,7 +14586,7 @@ export class ChannelSessionCoordinator {
     }
     const sweepUnits: SweepIntentUnit[] = []
     const seenSweepReqIds = new Set<string>()
-    for (const intent of targetIntents) {
+    for (const intent of mutableTargetIntents) {
       if (seenSweepReqIds.has(intent.requestId)) continue
       seenSweepReqIds.add(intent.requestId)
       const pairedLock =
@@ -12233,26 +14806,50 @@ export class ChannelSessionCoordinator {
       }
     }
 
-    // Step 3: Synchronized SQLite `actions` Settlement (with 0600 backup & PRAGMA integrity_check = ok)
+    // Step 3: Synchronized SQLite `actions` Settlement (with 0600 backup, TOCTOU live-PID guard & PRAGMA integrity_check = ok)
+    let sqliteSettleError: { code: string; message: string } | null = null
     if (targetSqliteActions.length > 0) {
-      const sqliteRes = await settlePlatformSqliteUnresolvedActionsOffline({
+      const preSqliteCheck = await inspectSlotLocksAndIntents(slotDir, {
         platform,
         workspaceDir: slotWorkspace,
-        disposition: resolvedDisposition,
-        requestIds: requestedId ? [requestedId] : null,
-        dispositionByRequestId: requestedDisposition === 'auto_from_audit' ? dispositionByRequestId : undefined,
-        backupDir,
-        now: this.now
-      })
-      clearedSqliteActions = sqliteRes.settledCount
-      sqliteIntegrityOk = sqliteRes.integrityOk
-      for (const bf of sqliteRes.backedUpFiles) {
-        if (!backedUpFiles.includes(bf)) backedUpFiles.push(bf)
+        now: this.now,
+        isPidAlive: this.isPidAlive
+      }).catch(() => null)
+      if (preSqliteCheck && preSqliteCheck.activePidLocks.length > 0) {
+        const live = preSqliteCheck.activePidLocks[0]!
+        throw createCodedError(
+          'ACCOUNT_LOCK_ACTIVE_PID',
+          `${label}在清理 SQLite 账本前检测到并发活跃写锁（PID ${live.pid}），已中止清理且未修改数据库。`
+        )
+      }
+      try {
+        const sqliteRes = await settlePlatformSqliteUnresolvedActionsOffline({
+          platform,
+          workspaceDir: slotWorkspace,
+          disposition: resolvedDisposition,
+          requestIds: requestedId ? [requestedId] : null,
+          dispositionByRequestId:
+            requestedDisposition === 'auto_from_audit' ? dispositionByRequestId : undefined,
+          backupDir,
+          now: this.now
+        })
+        clearedSqliteActions = sqliteRes.settledCount
+        sqliteIntegrityOk = sqliteRes.integrityOk
+        for (const bf of sqliteRes.backedUpFiles) {
+          if (!backedUpFiles.includes(bf)) backedUpFiles.push(bf)
+        }
+      } catch (err) {
+        const errObj = err as Error & { code?: string }
+        sqliteIntegrityOk = false
+        sqliteSettleError = {
+          code: errObj.code || 'SQLITE_SETTLE_FAILED',
+          message: errObj.message || 'SQLite 账本事务结案失败，已回滚并保留原库。'
+        }
       }
     }
 
-    // Step 4: Always ensure an immutable sweep audit record exists under resolved/
-    {
+    // Step 4: Write immutable sweep audit record ONLY for actually settled mutable items (never forging settlement for failed SQLite or untouched read-only DB rows!)
+    if (!sqliteSettleError && (clearedLocks > 0 || clearedIntents > 0 || clearedSqliteActions > 0)) {
       const resolvedDir = path.join(slotDir, 'resolved')
       await fs.mkdir(resolvedDir, { recursive: true, mode: 0o700 })
       await fs.chmod(resolvedDir, 0o700).catch(() => undefined)
@@ -12293,37 +14890,88 @@ export class ChannelSessionCoordinator {
       auditRecordPath = sweepAuditPath
     }
 
-    // Step 5: Post-sweep re-inspection (disk locks + intents + SQLite actions) WITHOUT ever touching risk holds!
-    const remaining = await inspectSlotLocksAndIntents(slotDir, {
+    // Step 5: Post-sweep re-inspection (disk locks + intents + SQLite actions + risk hold) — FAIL CLOSED on ANY read/integrity error!
+    let postInspectFailed = false
+    let remaining: SlotLockInspectionResult | null = null
+    try {
+      remaining = await inspectSlotLocksAndIntents(slotDir, {
+        platform,
+        workspaceDir: slotWorkspace,
+        now: this.now,
+        isPidAlive: this.isPidAlive
+      })
+    } catch {
+      postInspectFailed = true
+    }
+    let remainingSqlite: Awaited<ReturnType<typeof inspectPlatformSqliteUnresolvedActions>> | null = null
+    try {
+      remainingSqlite = await inspectPlatformSqliteUnresolvedActions(platform, slotWorkspace)
+    } catch {
+      postInspectFailed = true
+    }
+    const postRiskHold = await inspectSlotRiskHold(slotDir, {
       platform,
-      workspaceDir: slotWorkspace,
-      now: this.now,
-      isPidAlive: this.isPidAlive
-    }).catch(() => null)
-    const remainingSqlite = await inspectPlatformSqliteUnresolvedActions(
-      platform,
-      slotWorkspace
-    ).catch(() => ({
-      ledgerPath: null,
-      exists: false,
-      hasActionsTable: false,
-      unresolvedActions: [] as InspectedSqliteUnresolvedAction[]
-    }))
-    const remainingFileIntents = remaining
+      workspaceDir: slotWorkspace
+    }).catch(() => riskHold)
+    const latestRiskHoldPresent = riskHoldPresent || postRiskHold.hasActiveRiskHold
+    const latestRiskHoldDetails = riskHoldDetails ?? postRiskHold.summary
+
+    if (remaining?.sqliteInspectionError || remainingSqlite?.inspectionError) {
+      postInspectFailed = true
+      sqliteIntegrityOk = false
+    }
+    if (readOnlyTargetIntents.length > 0 && sqliteIntegrityOk) {
+      const dbReadOnly = readOnlyTargetIntents.find(
+        (i) => i.artifactKind === 'sqlite_action_event' || i.artifactKind === 'sqlite_contact_ledger'
+      )
+      if (dbReadOnly) {
+        const integrity = await verifySqliteIntegrityReadOnly(dbReadOnly.sourcePath)
+        if (!integrity.ok) {
+          sqliteIntegrityOk = false
+          postInspectFailed = true
+        }
+      }
+    }
+
+    const remainingIntentList = remaining
       ? remaining.unresolvedIntents.length > 0
-        ? remaining.unresolvedIntents.length
-        : remaining.allUnresolvedIntents.length
-      : 0
-    const remainingSqliteCount = remainingSqlite.unresolvedActions.length
+        ? remaining.unresolvedIntents
+        : remaining.allUnresolvedIntents
+      : []
+    const remainingNonActionsIntents = remainingIntentList.filter(
+      (i) => i.artifactKind !== 'sqlite_actions_row' && i.artifactKind !== 'sqlite_actions_unowned'
+    )
+    const remainingFileIntents = remaining
+      ? remainingNonActionsIntents.length
+      : postInspectFailed
+        ? Math.max(1, targetIntents.length)
+        : 0
+    const remainingSqliteCount = remainingSqlite
+      ? remainingSqlite.unresolvedActions.length + remainingSqlite.ambiguousUnownedActions.length
+      : postInspectFailed
+        ? Math.max(1, targetSqliteActions.length)
+        : 0
     const remainingUnresolved = remainingFileIntents + remainingSqliteCount
+    const hasRemainingUnverifiedWriteLock = Boolean(
+      remaining &&
+        remaining.locks.some(
+          (l) =>
+            !l.suppressedSelfHealing &&
+            !l.suppressedIdempotentMarkRead &&
+            (l.requiresManualReview || l.phase === 'write' || l.pid === null || l.unreadable)
+        )
+    )
     const hasMoreLocks = Boolean(
-      remainingUnresolved > 0 ||
+      postInspectFailed ||
+        Boolean(sqliteSettleError) ||
+        remainingUnresolved > 0 ||
+        hasRemainingUnverifiedWriteLock ||
         (remaining &&
           (remaining.activePidLocks.length > 0 ||
             remaining.staleLocks.length > 0 ||
             remaining.suppressedMarkReadLocks.length > 0))
     )
-    const readyToWork = !hasMoreLocks && !riskHoldPresent
+    const readyToWork = !hasMoreLocks && !latestRiskHoldPresent && sqliteIntegrityOk
 
     const prevStatus = this.getStatus(slotKey)
     const isLockWarning = Boolean(
@@ -12334,7 +14982,7 @@ export class ChannelSessionCoordinator {
     const isLockIntervention =
       prevStatus.state === 'intervention_required' &&
       isWriteLockErrorCode(prevStatus.interventionCode, prevStatus.interventionReason) &&
-      !riskHoldPresent
+      !latestRiskHoldPresent
 
     if (!hasMoreLocks && (isLockWarning || isLockIntervention)) {
       this.transition(slotKey, {
@@ -12350,16 +14998,53 @@ export class ChannelSessionCoordinator {
           : {}),
         ...(isLockWarning ? { workspaceWarning: null } : {})
       })
-    } else if (
-      remaining &&
-      (remaining.staleLocks.length > 0 || remaining.unresolvedIntents.length > 0) &&
-      isLockWarning
-    ) {
-      const nextCode =
-        remaining.staleLocks.length > 0 ? 'WRITE_LOCK_PRESENT' : 'UNRESOLVED_REQUESTS'
+    } else if (remaining && remaining.activePidLocks.length > 0 && isLockWarning) {
       this.transition(slotKey, {
-        workspaceWarning: buildLockOrUnresolvedWorkspaceWarning(platform, nextCode, remaining)
+        workspaceWarning: buildLockOrUnresolvedWorkspaceWarning(
+          platform,
+          'ACCOUNT_LOCK_ACTIVE_PID',
+          remaining
+        )
       })
+    } else if (isLockWarning && (!remaining || remaining.activePidLocks.length === 0)) {
+      this.transition(slotKey, { workspaceWarning: null })
+    }
+
+    if (sqliteSettleError) {
+      return {
+        ok: false,
+        action: 'settle_failed',
+        cleared: false,
+        networkCalls: 0,
+        platform,
+        accountId,
+        slotKey,
+        accountLabel: resolvedSlotLabel,
+        accountName: resolvedAccountName,
+        requestId: targetRequestId,
+        operation: targetOperation,
+        requestedDisposition,
+        resolvedDisposition,
+        settlementMethod,
+        noRetryConfirmed: true,
+        reasonCode: sqliteSettleError.code,
+        message: `${label}SQLite 账本事务结案失败（${sqliteSettleError.code}：${sqliteSettleError.message}），已保守阻断且保留原账本，当前仍余 ${remainingUnresolved} 条未决记录。`,
+        backupDir,
+        backedUpFiles,
+        archivedLockPath,
+        auditRecordPath,
+        auditProof,
+        riskHoldPresent: latestRiskHoldPresent,
+        riskHoldUntouched: true,
+        riskHoldDetails: latestRiskHoldDetails,
+        clearedLocks,
+        clearedIntents,
+        clearedSqliteActions,
+        remainingUnresolved,
+        remainingUnresolvedCount: remainingUnresolved,
+        readyToWork: false,
+        sqliteIntegrityOk: false
+      }
     }
 
     const dispZh =
@@ -12368,19 +15053,20 @@ export class ChannelSessionCoordinator {
         : resolvedDisposition === 'confirmed_not_sent'
           ? '确认未发出不重发（confirmed_not_sent）'
           : '离线归档永不重发（abandoned_no_retry）'
-    const riskNote = riskHoldPresent
-      ? `；注意：该账号同时存在平台风控/暂停锁（${riskHoldDetails ?? 'platform-stop.json'}），本次未触碰风控锁，仍需 HR 在官网核实账号正常后手动解除`
+    const riskNote = latestRiskHoldPresent
+      ? `；注意：该账号同时存在平台风控/暂停锁（${latestRiskHoldDetails ?? 'platform-stop.json'}），本次未触碰风控锁，仍需 HR 在官网核实账号正常后手动解除`
       : ''
     const sweepDetailParts: string[] = []
     if (clearedLocks > 0) sweepDetailParts.push(`锁文件 ${clearedLocks} 个`)
     if (clearedIntents > 0) sweepDetailParts.push(`未决记录 ${clearedIntents} 条`)
     if (clearedSqliteActions > 0) sweepDetailParts.push(`SQLite 账本未决行 ${clearedSqliteActions} 条`)
     const sweepSummary = sweepDetailParts.length > 0 ? sweepDetailParts.join('、') : '残留死锁'
+    const anyCleared = clearedLocks > 0 || clearedIntents > 0 || clearedSqliteActions > 0
 
     return {
-      ok: true,
-      action: 'settled_offline',
-      cleared: true,
+      ok: anyCleared && !postInspectFailed,
+      action: anyCleared && !postInspectFailed ? 'settled_offline' : 'settle_failed',
+      cleared: anyCleared && !hasMoreLocks,
       networkCalls: 0,
       platform,
       accountId,
@@ -12393,16 +15079,20 @@ export class ChannelSessionCoordinator {
       resolvedDisposition,
       settlementMethod,
       noRetryConfirmed: true,
-      reasonCode: 'DEAD_WRITE_LOCK_CLEARED_OFFLINE',
-      message: `${label}已按「${dispZh}」一次彻底离线清理${sweepSummary}（0 网络请求、永不重发、已留存 700 备份${remainingUnresolved > 0 ? `，另余 ${remainingUnresolved} 条未决记录` : '，写入通道已恢复'}）${riskNote}。`,
+      reasonCode: postInspectFailed
+        ? 'POST_SWEEP_VERIFICATION_FAILED'
+        : remainingUnresolved > 0
+          ? 'PARTIAL_SETTLED_REMAINING_UNRESOLVED'
+          : 'DEAD_WRITE_LOCK_CLEARED_OFFLINE',
+      message: `${label}已按「${dispZh}」离线清理${sweepSummary}（0 网络请求、永不重发、已留存 700 备份${remainingUnresolved > 0 ? `，重读核验仍余 ${remainingUnresolved} 条未决记录未放行` : '，写入通道已恢复'}）${riskNote}。`,
       backupDir,
       backedUpFiles,
       archivedLockPath,
       auditRecordPath,
       auditProof,
-      riskHoldPresent,
+      riskHoldPresent: latestRiskHoldPresent,
       riskHoldUntouched: true,
-      riskHoldDetails,
+      riskHoldDetails: latestRiskHoldDetails,
       clearedLocks,
       clearedIntents,
       clearedSqliteActions,

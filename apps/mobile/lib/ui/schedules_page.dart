@@ -14,6 +14,7 @@ import '../core/models.dart';
 import '../l10n/app_localizations.dart';
 import '../state/manage_state.dart';
 import '../state/providers.dart';
+import '../state/recruiting_state.dart';
 import 'avatar.dart';
 import 'chat_widgets.dart';
 import 'manage_widgets.dart';
@@ -160,7 +161,15 @@ class _ScheduleRowState extends ConsumerState<_ScheduleRow> {
 
   Future<void> _act(String path, Map<String, Object?> body, String ok) async {
     setState(() => _busy = true);
-    final why = await ref.read(botsProvider.notifier).act(path, body);
+    final bot = ref.read(botsProvider).state?.bot(widget.item.botId);
+    final String? why;
+    if (path == 'schedules/run' && (bot == null || bot.needsRecruitingStartGuard)) {
+      final api = ref.read(recruitingApiProvider);
+      final reply = await api?.startAction(path, {...body, 'botId': widget.item.botId});
+      why = reply?['ok'] == true ? null : reply?['reason']?.toString() ?? '';
+    } else {
+      why = await ref.read(botsProvider.notifier).act(path, body);
+    }
     if (!mounted) return;
     setState(() => _busy = false);
     sayDone(context, why, ok);

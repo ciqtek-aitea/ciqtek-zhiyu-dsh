@@ -36,6 +36,10 @@ import {
   readBeisenWebSessionFile,
   writeJsonFileAtomically0600
 } from './beisen-web-session-bridge.js'
+import {
+  parsePositiveBeisenId,
+  resolveBeisenPortalIdentity
+} from './beisen-web-protocol-service.js'
 import { redactSecrets } from './secret-store.js'
 
 const AIRUNNER_ROOT = '/mrest/AIIntelligent/AIRunner/100000'
@@ -1468,17 +1472,25 @@ export class BeisenMavensPhoneService {
       )
     }
     assertQuarkRuntimeHealthy(loaded.quarkRuntimeCheck)
-    const tid = Number(loaded.identity.tenantId)
-    const uid = Number(loaded.identity.operatorUserId)
-    if (!Number.isSafeInteger(tid) || tid <= 0 || !Number.isSafeInteger(uid) || uid <= 0) {
-      throw new BeisenWebProtocolError(
-        'BEISEN_WEB_AUTH_EXPIRED',
-        '北森个人会话快照缺少有效 tenantId 或 operatorUserId。',
-        RELOGIN_REMEDIATION
-      )
+    // Deep clone so in-memory Set-Cookie deltas NEVER mutate caller or disk state during normal reads
+    const cloned = structuredClone(loaded)
+    const tid = parsePositiveBeisenId(cloned.identity.tenantId)
+    const uid = parsePositiveBeisenId(cloned.identity.operatorUserId)
+    if (tid === null || uid === null) {
+      const expectedHost = this.hostFingerprint ?? computeHostFingerprint()
+      const resolved = await resolveBeisenPortalIdentity({
+        session: cloned,
+        sessionFilePath: this.sessionFilePath,
+        hostFingerprint: expectedHost,
+        fetchImpl: this.fetchImpl,
+        timeoutMs: this.timeoutMs,
+        nowFn: this.nowFn,
+        forceRefresh: true,
+        persistToDisk: !this.ignoreHostMismatch
+      })
+      return structuredClone(resolved)
     }
-    // Deep clone so in-memory Set-Cookie deltas NEVER mutate caller or disk state
-    return structuredClone(loaded)
+    return cloned
   }
 
   private async rawRequest(
@@ -1589,7 +1601,8 @@ export class BeisenMavensPhoneService {
 
   async ensureQuarkPolicy(
     session: BeisenWebSessionFileData,
-    app: 'AIIntelligent' | 'Recruitment'
+    app: 'AIIntelligent' | 'Recruitment',
+    options?: { _identityRetried?: boolean }
   ): Promise<QuarkTablePatch> {
     assertQuarkRuntimeHealthy(session.quarkRuntimeCheck)
     const tenantId = Number(session.identity.tenantId)
@@ -1610,6 +1623,14 @@ export class BeisenMavensPhoneService {
 
     const keyRes = await this.rawRequest(session, keyUrl, { method: 'GET' })
     const keyCode = keyRes.json?.code ?? keyRes.json?.Code
+    if (keyCode === 401 || keyCode === '401' || keyCode === 403 || keyCode === '403') {
+      this.quarkPolicies.clear()
+      throw new BeisenWebProtocolError(
+        'BEISEN_WEB_AUTH_EXPIRED',
+        `北森 /quark/s/k (${app}) 鉴权失效（code=${String(keyCode)}），个人登录态已过期，已 0 重试秒停。`,
+        RELOGIN_REMEDIATION
+      )
+    }
     if (keyCode !== 200 && keyCode !== '200') {
       throw new BeisenWebProtocolError(
         'BEISEN_WEB_QUARK_DRIFT',
@@ -1617,15 +1638,50 @@ export class BeisenMavensPhoneService {
       )
     }
     const keyData = (keyRes.json?.data ?? keyRes.json?.Data) as Partial<QuarkKeyResponse> | undefined
-    if (
-      !keyData ||
-      String(keyData.tid) !== String(tenantId) ||
-      String(keyData.uid) !== String(operatorUserId)
-    ) {
+    const actualTid = parsePositiveBeisenId(keyData?.tid)
+    const actualUid = parsePositiveBeisenId(keyData?.uid)
+
+    if (!keyData || actualTid === null || actualUid === null) {
+      this.quarkPolicies.clear()
+      throw new BeisenWebProtocolError(
+        'BEISEN_WEB_AUTH_EXPIRED',
+        `北森 /quark/s/k (${app}) 返回空或无效身份（tid=${String(keyData?.tid ?? 'null')}, uid=${String(keyData?.uid ?? 'null')}），个人登录态已过期，已 0 重试秒停。`,
+        RELOGIN_REMEDIATION
+      )
+    }
+
+    if (actualTid !== tenantId || actualUid !== operatorUserId) {
+      const expectedHost = this.hostFingerprint ?? computeHostFingerprint()
+      const hostMatches =
+        !session.hostFingerprint?.trim() || session.hostFingerprint === expectedHost
+      if ((hostMatches || this.ignoreHostMismatch) && !options?._identityRetried) {
+        this.quarkPolicies.clear()
+        const healed = await resolveBeisenPortalIdentity({
+          session,
+          sessionFilePath: this.sessionFilePath,
+          hostFingerprint: expectedHost,
+          fetchImpl: this.fetchImpl,
+          timeoutMs: this.timeoutMs,
+          nowFn: this.nowFn,
+          forceRefresh: true,
+          persistToDisk: !this.ignoreHostMismatch
+        })
+        ;(session as { identity: BeisenWebSessionFileData['identity'] }).identity = healed.identity
+        ;(session as unknown as { cookies: BeisenNormalizedCookie[] }).cookies = [...healed.cookies]
+        return this.ensureQuarkPolicy(session, app, { _identityRetried: true })
+      }
+      this.quarkPolicies.clear()
+      const mismatchDetail = `北森 /quark/s/k (${app}) 返回身份（tid=${actualTid}, uid=${actualUid}）与门户/当前会话预期身份（tid=${tenantId}, uid=${operatorUserId}）不一致，已熔断停止。`
       throw new BeisenWebProtocolError(
         'BEISEN_WEB_IDENTITY_MISMATCH',
-        '北森 Quark 策略返回身份（uid/tid）与当前登录会话不一致，已熔断停止。',
-        RELOGIN_REMEDIATION
+        mismatchDetail,
+        `${mismatchDetail}${RELOGIN_REMEDIATION}`,
+        {
+          expectedTenantId: tenantId,
+          expectedOperatorUserId: operatorUserId,
+          actualTenantId: actualTid,
+          actualOperatorUserId: actualUid
+        }
       )
     }
 

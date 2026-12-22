@@ -276,11 +276,28 @@ export interface SyncBeisenSnapshotOptions {
   nowMs?: number
 }
 
+export function computeBeisenCookieFingerprint(
+  cookies: readonly BeisenNormalizedCookie[]
+): string {
+  const canonical = [...cookies]
+    .map((c) => [
+      c.name,
+      c.domain,
+      c.hostOnly,
+      c.path,
+      c.partitionKey?.topLevelSite ?? null,
+      c.value
+    ])
+    .sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)))
+  return createHash('sha256').update(JSON.stringify(canonical)).digest('hex')
+}
+
 export interface SyncBeisenSnapshotResult {
   readonly sessionPath: string
   readonly cookieCount: number
   readonly updatedAt: string
   readonly sha256: string
+  readonly cookiesChanged: boolean
   readonly session: BeisenWebSessionFileData
 }
 
@@ -300,25 +317,56 @@ export async function syncBrowserSnapshotToBeisenFile(
     )
   }
 
+  const targetHostFingerprint = options.hostFingerprint ?? computeHostFingerprint()
   const existing = await readBeisenWebSessionFile(options.filePath, {
-    expectedHostFingerprint: options.hostFingerprint,
+    expectedHostFingerprint: targetHostFingerprint,
     ignoreHostMismatch: true
   }).catch(() => null)
 
+  const existingHostMatches = Boolean(
+    existing &&
+      (!existing.hostFingerprint?.trim() || existing.hostFingerprint === targetHostFingerprint)
+  )
+  const cookiesChanged =
+    !existing ||
+    !existingHostMatches ||
+    computeBeisenCookieFingerprint(existing.cookies) !== computeBeisenCookieFingerprint(cookies)
+
   const userAgent = normalizeChromeUserAgent(options.snapshot.userAgent)
   const incomingIdentity = options.beisenIdentity ?? options.snapshot.beisenIdentity
-  const tenantId =
-    incomingIdentity?.tenantId && Number.isSafeInteger(incomingIdentity.tenantId)
+  const incomingTenantId =
+    incomingIdentity?.tenantId &&
+    Number.isSafeInteger(incomingIdentity.tenantId) &&
+    incomingIdentity.tenantId > 0
       ? incomingIdentity.tenantId
-      : (existing?.identity.tenantId ?? null)
-  const operatorUserId =
-    incomingIdentity?.operatorUserId && Number.isSafeInteger(incomingIdentity.operatorUserId)
+      : null
+  const incomingOperatorUserId =
+    incomingIdentity?.operatorUserId &&
+    Number.isSafeInteger(incomingIdentity.operatorUserId) &&
+    incomingIdentity.operatorUserId > 0
       ? incomingIdentity.operatorUserId
-      : (existing?.identity.operatorUserId ?? null)
-  const operatorName =
+      : null
+  const incomingOperatorName =
     typeof incomingIdentity?.operatorName === 'string' && incomingIdentity.operatorName.trim()
       ? incomingIdentity.operatorName.trim()
-      : (existing?.identity.operatorName ?? null)
+      : null
+
+  // NEVER glue a previous operator's cached identity onto changed cookies when the browser snapshot
+  // omitted `beisenIdentity` (e.g. HR relogged or switched accounts); clear identity so live verify
+  // resolves the true operator from iTalentHome.
+  const canInheritExistingIdentity = !cookiesChanged && existingHostMatches
+  const tenantId =
+    incomingTenantId ?? (canInheritExistingIdentity ? (existing?.identity.tenantId ?? null) : null)
+  const operatorUserId =
+    incomingOperatorUserId ??
+    (canInheritExistingIdentity ? (existing?.identity.operatorUserId ?? null) : null)
+  const sameExistingOperator =
+    existingHostMatches &&
+    operatorUserId !== null &&
+    existing?.identity.operatorUserId === operatorUserId
+  // NEVER pair an old operator's cached name with a different operatorUserId.
+  const operatorName =
+    incomingOperatorName ?? (sameExistingOperator ? (existing?.identity.operatorName ?? null) : null)
 
   const rule =
     incomingIdentity?.rule !== undefined
@@ -337,7 +385,7 @@ export async function syncBrowserSnapshotToBeisenFile(
   const session: BeisenWebSessionFileData = {
     schemaVersion: 1,
     source: 'dsh_desktop_webview',
-    hostFingerprint: options.hostFingerprint ?? computeHostFingerprint(),
+    hostFingerprint: targetHostFingerprint,
     updatedAt,
     origin: BEISEN_WEB_ORIGIN,
     userAgent,
@@ -362,6 +410,7 @@ export async function syncBrowserSnapshotToBeisenFile(
     cookieCount: cookies.length,
     updatedAt,
     sha256,
+    cookiesChanged,
     session
   }
 }

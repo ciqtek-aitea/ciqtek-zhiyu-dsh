@@ -1,3 +1,4 @@
+import { inspectStartup } from '../../../bin/desktop-startup.mjs'
 import { createHash } from 'node:crypto'
 import fsSync from 'node:fs'
 import fs from 'node:fs/promises'
@@ -1074,7 +1075,7 @@ function inferPlatformFromDirName(dirName: string): PlatformId | null {
 }
 
 /**
- * Discovers workspace capture directories (e.g. `~/Documents/deepseek-harness/zhiyu-recruiting/*-capture* /resume`)
+ * Discovers workspace capture directories (e.g. `~/.local/share/zhiyu-workbench/agent-workdir/*-capture* /resume`)
  * and idempotently ingests any raw CLI resume JSONs so `POST /api/recruiting/talent-pool/sync` catches up
  * on resumes captured before a restart.
  */
@@ -1083,8 +1084,7 @@ export async function ingestDiscoveredWorkspaceCaptureDirs(options: {
   captureBatchStore: CaptureBatchStore
   roots?: readonly string[]
 }): Promise<{ dirsScanned: number; totalImported: number }> {
-  const defaultRoot = path.join(os.homedir(), 'Documents', 'deepseek-harness', 'zhiyu-recruiting')
-  const roots = options.roots && options.roots.length > 0 ? options.roots : [defaultRoot]
+  const roots = options.roots?.length ? options.roots : [(await inspectStartup()).directory]
 
   let dirsScanned = 0
   let totalImported = 0
@@ -1093,6 +1093,7 @@ export async function ingestDiscoveredWorkspaceCaptureDirs(options: {
     const resolvedRoot = path.resolve(expandHome(root))
     let entries: fsSync.Dirent[]
     try {
+      if (options.roots?.length) await inspectStartup({ directory: resolvedRoot })
       entries = await fs.readdir(resolvedRoot, { withFileTypes: true })
     } catch {
       continue

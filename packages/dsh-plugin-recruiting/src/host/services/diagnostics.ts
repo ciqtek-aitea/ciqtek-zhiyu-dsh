@@ -7,11 +7,14 @@ import {
 } from './channel-coordinator.js'
 import type { ConfigStore } from './config-store.js'
 import {
+  CANDIDATE_PRIOR_ACTION_SKIP_CODES,
   MULTI_DEVICE_COLLISION_SUSPECTED_CODE,
+  NON_BLOCKING_DOCTOR_WARNING_CODES,
   ZHILIAN_ERROR_CIRCUIT_OPEN_CODE,
   formatLockTelemetrySummary,
   inspectSlotLocksAndIntents,
   inspectZhilianHealthSignals,
+  isActiveLiveLockError,
   isSelfHealingPacingLockReport,
   isWriteLockErrorCode
 } from './lock-inspector.js'
@@ -21,6 +24,15 @@ import {
   type CommandExecutor,
   type NodeCliRunner
 } from './node-cli-runner.js'
+import type { ColdStartTurnWatchdog } from './cold-start-turn-guard.js'
+import {
+  detectDshProfileContention,
+  type ProcessContentionReport
+} from './process-contention-guard.js'
+import {
+  redactRoleToolDiagnostics,
+  type RoleToolApplicationDiagnostic
+} from './role-tool-profile.js'
 import type { RoundProgressTracker } from './round-progress-tracker.js'
 import type { SpecialistBlockerWatcher } from './specialist-blocker-watcher.js'
 import type { ZhiyuClient } from './zhiyu-client.js'
@@ -42,6 +54,9 @@ export interface DiagnosticsDependencies {
   executor?: CommandExecutor
   roundProgressTracker?: RoundProgressTracker
   blockerWatcher?: SpecialistBlockerWatcher
+  coldStartTurnWatchdog?: ColdStartTurnWatchdog
+  detectProfileContention?: () => Promise<ProcessContentionReport>
+  getRoleToolDiagnostics?: () => readonly RoleToolApplicationDiagnostic[]
 }
 
 async function detectRecruitingCli(
@@ -112,14 +127,12 @@ export async function runRecruitingDiagnostics(
     const liepinWarning = liepinStatus.workspaceWarning
     const wsErrorMessage = workspaceReady?.errorMessage || liepinWarning?.message || null
     const wsRemediation = workspaceReady?.remediation || liepinWarning?.remediation
-    const liepinStaleLock = liepinLocks?.staleLocks[0] ?? null
+    const liepinActiveLock = liepinLocks?.activePidLocks[0] ?? null
     const liepinUnresolvedList = liepinLocks?.unresolvedIntents ?? []
-    const liepinUnresolved = liepinUnresolvedList[0] ?? null
 
     const liepinDiagStatus: DiagnosticItem['status'] =
       liepinStatus.state === 'intervention_required' ||
-      Boolean(liepinStaleLock) ||
-      Boolean(liepinUnresolved) ||
+      Boolean(liepinActiveLock) ||
       Boolean(liepinStop)
         ? 'fail'
         : wsErrorMessage
@@ -128,34 +141,36 @@ export async function runRecruitingDiagnostics(
             ? 'pass'
             : 'warn'
 
+    const liepinUnresolvedSuffix =
+      liepinUnresolvedList.length > 0
+        ? `（另有 ${liepinUnresolvedList.length} 条历史结果不明记录将按候选人粒度自动跳过）`
+        : ''
     const liepinSummary =
-      liepinStaleLock
-        ? `检测到残留写锁（${formatLockTelemetrySummary(liepinStaleLock)}）`
-        : liepinUnresolved
-          ? `存在 ${liepinUnresolvedList.length} 条历史未决写入记录（当前无活跃写锁；首个操作=${liepinUnresolved.operation || '未知'}，requestId=${liepinUnresolved.requestId}）`
-          : liepinStop
-            ? `存在平台安全暂停记录（${liepinStop.summary}）`
-            : liepinStatus.state === 'intervention_required'
-              ? liepinStatus.interventionReason || '待人工介入处理风控或掉线'
-              : wsErrorMessage
-                ? `工作区/环境待处理：${wsErrorMessage}`
-                : liepinStatus.state === 'human_gui'
-                  ? `已就绪 · 人工模式 (${liepinStatus.accountName || '已登录'})`
-                  : liepinStatus.state === 'ai_running'
-                    ? `已就绪 · AI 托管中 (${liepinStatus.accountName || '已登录'})`
-                    : workspaceReady?.configured
-                      ? '工作区已初始化，待在猎聘 Tab 扫码登录并同步'
-                      : '未登录猎聘内置浏览器'
+      liepinActiveLock
+        ? `当前有活跃写进程锁运行中（${formatLockTelemetrySummary(liepinActiveLock)}）`
+        : liepinStop
+          ? `存在平台安全暂停记录（${liepinStop.summary}）`
+          : liepinStatus.state === 'intervention_required'
+            ? liepinStatus.interventionReason || '待人工介入处理风控或掉线'
+            : wsErrorMessage
+              ? `工作区/环境待处理：${wsErrorMessage}`
+              : liepinStatus.state === 'human_gui'
+                ? `已就绪 · 人工模式 (${liepinStatus.accountName || '已登录'})${liepinUnresolvedSuffix}`
+                : liepinStatus.state === 'ai_running'
+                  ? `已就绪 · AI 托管中 (${liepinStatus.accountName || '已登录'})${liepinUnresolvedSuffix}`
+                  : workspaceReady?.configured
+                    ? '工作区已初始化，待在猎聘 Tab 扫码登录并同步'
+                    : '未登录猎聘内置浏览器'
 
     const liepinRemediation =
       liepinDiagStatus === 'pass'
         ? undefined
-        : liepinStaleLock || liepinUnresolved
-          ? '只读诊断不会清除写锁；请前往左侧「猎聘」页点击「核对并安全清理残留锁」执行受控核验或只读 reconcile。'
+        : liepinActiveLock
+          ? '等待当前正在运行的写进程自然结束后即可继续，无需人工清锁。'
           : liepinStop
-            ? '请前往左侧「猎聘」页确认官网状态正常后点击「已确认账号正常，解除暂停并重试」。'
+            ? '请确认猎聘官方页面状态正常后，直接在对话中告诉 @zp 核验恢复。'
             : wsRemediation ||
-              '请打开右侧「招聘渠道浏览器」猎聘 Tab 完成扫码登录并点击「单向同步登录态」。'
+              '请前往左侧「猎聘」页完成扫码登录并点击「单向同步登录态」。'
 
     liepinItem = {
       id: 'liepin',
@@ -186,43 +201,36 @@ export async function runRecruitingDiagnostics(
           : Promise.resolve(null)
       ])
 
-      const staleLock = lockInspection?.staleLocks[0] ?? null
-      const unresolvedIntentsList = lockInspection?.unresolvedIntents ?? []
-      const unresolvedIntent = unresolvedIntentsList[0] ?? null
+      const activePidLock = lockInspection?.activePidLocks[0] ?? null
       const doctorIssues = doctorRes?.data?.issues ?? []
       const lockOrStopDoctorIssue =
-        doctorIssues.find(
-          (i) =>
+        doctorIssues.find((i) => {
+          const upper = (i.code ?? '').trim().toUpperCase()
+          if (
+            NON_BLOCKING_DOCTOR_WARNING_CODES.has(upper) ||
+            CANDIDATE_PRIOR_ACTION_SKIP_CODES.has(upper)
+          ) {
+            return false
+          }
+          return (
             (isWriteLockErrorCode(i.code, i.message) &&
-              !(
-                !staleLock &&
-                !unresolvedIntent &&
-                isSelfHealingPacingLockReport(i.code, i.message)
-              )) ||
+              isActiveLiveLockError(i.code, i.message) &&
+              !isSelfHealingPacingLockReport(i.code, i.message)) ||
             /PLATFORM_STOPPED|PLATFORM_PAUSED|ACCOUNT_ON_HOLD/i.test(i.code)
-        ) ?? null
+          )
+        }) ?? null
       const doctorPlatformStop = doctorRes?.data?.platformStop?.present
         ? doctorRes.data.platformStop
         : null
       const isLoggedIn = status.state === 'human_gui' || status.state === 'ai_running'
 
-      if (staleLock) {
+      if (activePidLock) {
         return {
           id: platform,
           label: `${label}会话与写锁状态`,
           status: 'fail',
-          summary: `检测到残留写锁（${formatLockTelemetrySummary(staleLock)}）`,
-          remediation: `只读诊断不会清除写锁；请前往左侧「${label}」页点击「核对并安全清理残留锁」执行受控核验或只读 reconcile。`
-        }
-      }
-
-      if (unresolvedIntent) {
-        return {
-          id: platform,
-          label: `${label}会话与写锁状态`,
-          status: 'fail',
-          summary: `存在 ${unresolvedIntentsList.length} 条历史未决写入记录（当前无活跃写锁；首个操作=${unresolvedIntent.operation || '未知'}，requestId=${unresolvedIntent.requestId}，hasSubmission=${unresolvedIntent.hasSubmission}）`,
-          remediation: `只读诊断不会清除未决记录；请前往左侧「${label}」页点击「核对历史未决记录」查看清单并执行受控结案。`
+          summary: `当前有活跃写进程锁运行中（${formatLockTelemetrySummary(activePidLock)}）`,
+          remediation: '等待当前活跃进程自然结束后即可继续，无需人工清锁。'
         }
       }
 
@@ -232,7 +240,7 @@ export async function runRecruitingDiagnostics(
           label: `${label}会话与写锁状态`,
           status: 'fail',
           summary: `存在平台安全暂停记录（${stopInspection?.summary || doctorPlatformStop?.message || doctorPlatformStop?.code || 'PLATFORM_STOPPED'}）`,
-          remediation: `请前往左侧「${label}」页确认官网状态正常后点击「已确认账号正常，解除暂停并重试」。`
+          remediation: `请确认${label}官方页面状态正常后，直接在对话中告诉 @zp 核验恢复。`
         }
       }
 
@@ -247,8 +255,8 @@ export async function runRecruitingDiagnostics(
           status: 'fail',
           summary: `${lockOrStopDoctorIssue.code}：${lockOrStopDoctorIssue.message}`,
           remediation: isLockIssue
-            ? `只读诊断不会清除写锁；请前往左侧「${label}」页点击「核对并安全清理残留锁」执行只读 reconcile 或安全结案。`
-            : `请前往左侧「${label}」页核查连接状态或解除平台暂停。`
+            ? '只读诊断不会清除写锁；如确认无需重发，请直接在对话中回复 @zp「清掉」离线归档清锁（不重发）。'
+            : `请在${label}官方页面确认状态正常后，直接在对话中告诉 @zp 核验恢复。`
         }
       }
 
@@ -303,7 +311,7 @@ export async function runRecruitingDiagnostics(
           summary: `工作区/环境待处理：${status.workspaceWarning.message}`,
           remediation:
             status.workspaceWarning.remediation ||
-            `请前往左侧「${label}」页核查登录态与工作区状态。`
+            `请在对话中咨询 @zp 核查${label}账号连接与工作区状态。`
         }
       }
 
@@ -428,9 +436,53 @@ export async function runRecruitingDiagnostics(
     }
   }
 
+  if (deps.coldStartTurnWatchdog) {
+    const csDiag = deps.coldStartTurnWatchdog.getDiagnosticsSummary()
+    if (csDiag.timedOutCount > 0 || csDiag.tccBlockedCount > 0 || csDiag.activePreStepTurns > 0) {
+      const latest = csDiag.recentIncidents[csDiag.recentIncidents.length - 1]
+      items.push({
+        id: 'cold_start_turn_guard',
+        label: '冷启动会话初始化与 TCC 守卫',
+        status: csDiag.tccBlockedCount > 0 || csDiag.timedOutCount > 0 ? 'warn' : 'pass',
+        summary: `当前等待首步 ${csDiag.activePreStepTurns} · 超时 ${csDiag.timedOutCount} 次 · 隔离待终止 ${csDiag.pendingTerminationCount} 轮（TCC 阻塞 ${csDiag.tccBlockedCount} 次）· 并发初始化去重 ${csDiag.concurrentInitDeduplicatedCount} 次 · 阻止重试重复外发 ${csDiag.suppressedDuplicateRetries} 次${latest ? ` · 最近事件=${latest.code}` : ''}`,
+        remediation: latest?.remediation
+      })
+    }
+  }
+
+  const contentionDetector = deps.detectProfileContention ?? (() => detectDshProfileContention())
+  const contentionReport = await contentionDetector().catch(() => null)
+  if (contentionReport?.hasContention) {
+    items.push({
+      id: 'process_contention_guard',
+      label: 'DSH 进程与会话写锁竞争巡检',
+      status: 'warn',
+      summary: contentionReport.summary,
+      remediation: contentionReport.remediation
+    })
+  }
+
+  const redactedRoleTools = deps.getRoleToolDiagnostics
+    ? redactRoleToolDiagnostics(deps.getRoleToolDiagnostics())
+    : undefined
+  if (redactedRoleTools && redactedRoleTools.length > 0) {
+    const appliedCount = redactedRoleTools.filter((d) => d.applied).length
+    const commissionCount = redactedRoleTools.filter((d) => d.role === 'commission').length
+    const commissionAllApplied = redactedRoleTools
+      .filter((d) => d.role === 'commission')
+      .every((d) => d.applied && d.denyCount >= 59)
+    items.push({
+      id: 'role_tool_diagnostics',
+      label: '角色工具裁剪与隔离诊断（已脱敏）',
+      status: commissionCount > 0 && !commissionAllApplied ? 'warn' : 'pass',
+      summary: `已观测 ${redactedRoleTools.length} 个会话角色（裁剪生效 ${appliedCount}/${redactedRoleTools.length}${commissionCount > 0 ? `，@xs 隔离 ${commissionAllApplied ? '59/59 正常' : '待核查'}` : ''}）`
+    })
+  }
+
   return {
     checkedAt: new Date().toISOString(),
     allPassed: items.every((item) => item.status === 'pass'),
-    items
+    items,
+    ...(redactedRoleTools ? { roleToolDiagnostics: redactedRoleTools } : {})
   }
 }
