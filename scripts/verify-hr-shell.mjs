@@ -1,9 +1,36 @@
 // Build-time read only. Repacking an older app with a new suite does not update the shell.
+import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
 import { createHash } from 'node:crypto'
 
+function verifySignature(file) {
+  execFileSync('/usr/bin/codesign', ['--verify', '--deep', '--strict', '--verbose=1', file], {
+    stdio: 'inherit', env: { ...process.env, CSC_IDENTITY_AUTO_DISCOVERY: 'false' }
+  })
+}
+
+// The ASAR can be intact even when an unsealed suite was added after signing.
+verifySignature(path.resolve(process.argv[2]))
+
 const resources = path.join(process.argv[2], 'Contents/Resources')
+// Files in Resources are sealed as data. Verify the native code there independently.
+const suite = path.join(resources, 'bundled-recruiting-suite')
+if (fs.existsSync(suite)) {
+  const root = fs.realpathSync(suite)
+  for (const entry of fs.readdirSync(suite, { recursive: true, withFileTypes: true })) {
+    const file = path.join(entry.parentPath, entry.name)
+    if (entry.isSymbolicLink()) {
+      if (!fs.realpathSync(file).startsWith(root + path.sep)) throw Error(`External suite link: ${file}`)
+      continue
+    }
+    if (!entry.isFile()) continue
+    if (file === path.join(suite, 'commission-runtime', 'uv') || /\.(?:node|dylib|so)$/.test(entry.name)) {
+      verifySignature(file)
+    }
+  }
+}
+
 const locked = JSON.parse(fs.readFileSync(new URL('../patches/UPSTREAM_REF.json', import.meta.url)))
 const archive = fs.openSync(path.join(resources, 'app.asar'), 'r')
 function bytes(offset, length) {

@@ -220,13 +220,6 @@ cat > "$STAGE_DIR/使用说明（HR必读）.txt" <<'EOF'
 EOF
 
 echo "[build-hr-dmg] 4/4 Creating compressed DMG at $OUT_DMG..."
-mkdir -p "$(dirname "$OUT_DMG")"
-rm -f "$OUT_DMG"
-hdiutil create \
-  -volname "知遇AI招聘-macOS-arm64" \
-  -srcfolder "$STAGE_DIR" \
-  -ov \
-  -format UDZO \
-  "$OUT_DMG"
+bash "$SCRIPT_DIR/finish-hr-dmg.sh" "$STAGE_DIR" "$SOURCE_APP" "$OUT_DMG" "$BUILD_ID" "$NODE_BIN"
 
 echo "[build-hr-dmg] DONE: $OUT_DMG ($(du -sh "$OUT_DMG" | awk '{print $1}'))"
