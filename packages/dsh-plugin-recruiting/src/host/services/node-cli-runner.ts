@@ -135,9 +135,11 @@ export interface UpgradeActionPacingResult {
 export function validateBossPeerUidAndFriendSource(params: {
   topUid?: string | null
   inputUid?: unknown
+  candidateRefFallback?: string | null
   resolvedUid?: string | null
   topSrc?: unknown
   inputFriendSource?: unknown
+  extraFriendSources?: readonly unknown[]
   strictNumeric?: boolean
 }):
   | { ok: true; uid: string; src?: number }
@@ -158,7 +160,13 @@ export function validateBossPeerUidAndFriendSource(params: {
     }
   }
 
-  const candidateUid = (params.resolvedUid?.trim() || cleanTopUid || cleanInputUid).trim()
+  const candidateUid = (
+    params.resolvedUid?.trim() ||
+    cleanTopUid ||
+    cleanInputUid ||
+    params.candidateRefFallback?.trim() ||
+    ''
+  ).trim()
   const isPureNumericUid = /^[1-9]\d*$/.test(candidateUid)
   if (!isPureNumericUid) {
     // Always reject composite session IDs (`800558:1`), encrypted securityIds, CJK names, empty/zero!
@@ -191,21 +199,30 @@ export function validateBossPeerUidAndFriendSource(params: {
     }
     return { ok: false, reason: 'src / friendSource 必须是 0–100 的整数' }
   }
-  const s1 = parseSrc(params.topSrc)
-  if (!s1.ok) return { ok: false, code: 'INVALID_ARGUMENT', message: `BOSS ${s1.reason}。` }
-  const s2 = parseSrc(params.inputFriendSource)
-  if (!s2.ok) return { ok: false, code: 'INVALID_ARGUMENT', message: `BOSS ${s2.reason}。` }
-  if (s1.value !== undefined && s2.value !== undefined && s1.value !== s2.value) {
+  const allSrcRaw: unknown[] = [
+    params.topSrc,
+    params.inputFriendSource,
+    ...(params.extraFriendSources ?? [])
+  ]
+  const parsedSrcValues: number[] = []
+  for (const rawVal of allSrcRaw) {
+    const parsed = parseSrc(rawVal)
+    if (!parsed.ok) return { ok: false, code: 'INVALID_ARGUMENT', message: `BOSS ${parsed.reason}。` }
+    if (parsed.value !== undefined) parsedSrcValues.push(parsed.value)
+  }
+  const distinctSrc = new Set(parsedSrcValues)
+  if (distinctSrc.size > 1) {
+    const vals = [...distinctSrc]
     return {
       ok: false,
       code: 'BOSS_FRIEND_SOURCE_CONFLICT',
-      message: `BOSS 参数冲突：src (${s1.value}) 与 friendSource (${s2.value}) 不一致。`
+      message: `BOSS 参数冲突：src / friendSource 存在多个不一致的值 (${vals.join(' vs ')})。`
     }
   }
   return {
     ok: true,
     uid: candidateUid,
-    ...((s1.value ?? s2.value) !== undefined ? { src: s1.value ?? s2.value } : {})
+    ...(parsedSrcValues.length > 0 ? { src: parsedSrcValues[0] } : {})
   }
 }
 
@@ -886,6 +903,7 @@ export interface AutoMarkReadOutcome {
     | '51job_cli_unsupported'
     | 'no_messages_in_history'
     | 'no_inbound_message_to_mark'
+    | 'delivery_unconfirmed'
     | 'replayed_or_duplicate'
     | 'outbound_write_skipped'
     | 'non_inbound_read_skipped'
@@ -3793,6 +3811,20 @@ export function resolveAndValidateZhilianSearchControls(params: {
     params.input && typeof params.input === 'object' && !Array.isArray(params.input)
       ? params.input
       : undefined
+  if (
+    rawInput &&
+    'filters' in rawInput &&
+    rawInput.filters !== undefined &&
+    rawInput.filters !== null &&
+    (typeof rawInput.filters !== 'object' || Array.isArray(rawInput.filters))
+  ) {
+    return {
+      ok: false,
+      code: 'INVALID_ARGUMENT',
+      message: '参数 input.filters 无效：必须为普通 JSON 对象，不能传入字符串、数组或原始值。',
+      details: { field: 'filters', source: 'input.filters', reason: 'filters must be a plain object' }
+    }
+  }
   const rawFilters =
     rawInput?.filters && typeof rawInput.filters === 'object' && !Array.isArray(rawInput.filters)
       ? (rawInput.filters as Record<string, unknown>)
@@ -3891,12 +3923,45 @@ export function resolveAndValidateZhilianSearchControls(params: {
 
   const resolvedJobId = resolveField('jobId', params.jobId, jobAliases)
   if (!resolvedJobId.ok) return resolvedJobId
+  if (cleanedFilters && 'jobNumber' in cleanedFilters) {
+    delete cleanedFilters.jobNumber
+  }
   const resolvedResume = resolveField('resume', params.resume)
   if (!resolvedResume.ok) return resolvedResume
   const resolvedLocalOffset = resolveField('localOffset', params.localOffset)
   if (!resolvedLocalOffset.ok) return resolvedLocalOffset
   const resolvedBatchToken = resolveField('batchToken', params.batchToken)
   if (!resolvedBatchToken.ok) return resolvedBatchToken
+
+  if (rawInput && rawFilters) {
+    const flatSort = rawInput.sort ?? rawInput['排序']
+    const nestedSort = rawFilters.sort ?? rawFilters['排序']
+    if (flatSort !== undefined && nestedSort !== undefined) {
+      const s1 = normalizeZhilianSearchSort(flatSort).canonicalKey
+      const s2 = normalizeZhilianSearchSort(nestedSort).canonicalKey
+      if (s1 !== s2) {
+        conflicts.push({ field: 'sort', sources: ['input.sort', 'input.filters.sort'] })
+      }
+    }
+    for (const [k, nestedVal] of Object.entries(rawFilters)) {
+      if (
+        k === 'sort' ||
+        k === '排序' ||
+        k === 'jobId' ||
+        k === 'jobNumber' ||
+        k === 'resume' ||
+        k === 'localOffset' ||
+        k === 'batchToken'
+      ) {
+        continue
+      }
+      if (k in rawInput && rawInput[k] !== undefined && nestedVal !== undefined) {
+        if (JSON.stringify(rawInput[k]) !== JSON.stringify(nestedVal)) {
+          conflicts.push({ field: k, sources: [`input.${k}`, `input.filters.${k}`] })
+        }
+      }
+    }
+  }
 
   if (conflicts.length > 0) {
     const names = conflicts.map((c) => `${c.field} (${c.sources.join(' vs ')})`).join('；')
@@ -9898,6 +9963,21 @@ export class NodeCliRunner {
       })
     }
 
+    // Item #558 R3 boundary: NEVER auto-mark-read when upstream explicitly reports
+    // `deliveryConfirmed === false` or `acceptedOnly === true` (acceptance != delivery).
+    if (
+      primaryResult.data?.deliveryConfirmed === false ||
+      primaryResult.data?.acceptedOnly === true
+    ) {
+      return this.attachAutoMarkReadOutcome(primaryResult, {
+        attempted: false,
+        ok: true,
+        platform,
+        ...(target ? { targetId: target.targetId } : {}),
+        skippedReason: 'delivery_unconfirmed'
+      })
+    }
+
     // Upstream command already confirmed mark-read in-band (e.g. Zhilian send/request-attachment, BOSS send-message)
     if (
       primaryResult.data?.markReadConfirmed === true ||
@@ -12265,11 +12345,64 @@ export class NodeCliRunner {
         (typeof raw.candidateRef === 'string' && raw.candidateRef.trim()) ||
         ''
       let language = raw.language ?? raw.resumeLanguage
-      const attachmentId =
-        raw.attachmentIdText ??
-        raw.attachmentId ??
-        params.attachmentMessageId ??
-        (typeof raw.attachmentMessageId === 'string' ? raw.attachmentMessageId : undefined)
+      const attIdAliasEntries: Array<{ source: string; raw: unknown }> = [
+        { source: 'input.attachmentIdText', raw: raw.attachmentIdText },
+        { source: 'input.attachmentId', raw: raw.attachmentId },
+        { source: 'attachmentMessageId', raw: params.attachmentMessageId },
+        { source: 'input.attachmentMessageId', raw: raw.attachmentMessageId }
+      ].filter((entry) => entry.raw !== undefined && entry.raw !== null && String(entry.raw).trim() !== '')
+      for (const entry of attIdAliasEntries) {
+        if (typeof entry.raw === 'number' && !Number.isSafeInteger(entry.raw)) {
+          const msg = `智联 ${entry.source} 传入了超出 JS 安全整数范围的数值（已损失精度）。必须原样传递字符串形式的 attachmentIdText，严禁转成 number。`
+          const signal = classifyPlatformSignal(
+            'zhilian',
+            `INVALID_ATTACHMENT_ID: ${msg}`,
+            1,
+            { ok: false, error: { code: 'INVALID_ATTACHMENT_ID', message: msg } },
+            'attachments'
+          )
+          return {
+            ok: false,
+            exitCode: 1,
+            category: 'business_error',
+            data: { ok: false, error: { code: 'INVALID_ATTACHMENT_ID', message: msg } },
+            errorCode: 'INVALID_ATTACHMENT_ID',
+            errorMessage: msg,
+            rawStdout: '',
+            rawStderr: msg,
+            signal,
+            durationMs: 0,
+            subcommand: 'attachments'
+          }
+        }
+      }
+      const distinctAttIdStrings = [
+        ...new Set(attIdAliasEntries.map((entry) => String(entry.raw).trim()).filter(Boolean))
+      ]
+      if (distinctAttIdStrings.length > 1) {
+        const msg = `智联附件标识冲突：attachmentIdText / attachmentId / attachmentMessageId 存在不一致的值，已拒绝执行。`
+        const signal = classifyPlatformSignal(
+          'zhilian',
+          `ATTACHMENT_ID_CONFLICT: ${msg}`,
+          1,
+          { ok: false, error: { code: 'ATTACHMENT_ID_CONFLICT', message: msg } },
+          'attachments'
+        )
+        return {
+          ok: false,
+          exitCode: 1,
+          category: 'business_error',
+          data: { ok: false, error: { code: 'ATTACHMENT_ID_CONFLICT', message: msg } },
+          errorCode: 'ATTACHMENT_ID_CONFLICT',
+          errorMessage: msg,
+          rawStdout: '',
+          rawStderr: msg,
+          signal,
+          durationMs: 0,
+          subcommand: 'attachments'
+        }
+      }
+      const attachmentId = distinctAttIdStrings[0]
 
       // Auto-hydrate missing or bare-numeric Zhilian attachment route from same-account conversation cache
       if (!jobNumber || !resumeNumber || /^\d+$/.test(resumeNumber) || language === undefined) {
@@ -12341,11 +12474,26 @@ export class NodeCliRunner {
         }
       }
       const cleanAttachmentIdStr = String(attachmentId).trim()
+      const uidAliases = new Set<string>(
+        [
+          params.uid,
+          raw.uid,
+          raw.userId,
+          raw.candidateUid,
+          resumeNumber
+            ? this.zhilianResumeToUidCache.get(this.scopedCacheKey('zhilian', resumeNumber))
+            : undefined
+        ]
+          .filter((v): v is string | number => typeof v === 'string' || (typeof v === 'number' && Number.isSafeInteger(v)))
+          .map((v) => String(v).trim())
+          .filter(Boolean)
+      )
       const isInvalidAttachmentId =
         !/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/.test(cleanAttachmentIdStr) ||
         /^(?:null|undefined|0+)$/i.test(cleanAttachmentIdStr) ||
         cleanAttachmentIdStr === resumeNumber ||
-        (params.uid && cleanAttachmentIdStr === params.uid.trim())
+        cleanAttachmentIdStr === jobNumber ||
+        uidAliases.has(cleanAttachmentIdStr)
       if (isInvalidAttachmentId) {
         const msg = `智联 attachmentId 格式无效（不得使用 uid、resumeNumber 或在线导出任务号代替）。请先调 recruit_channel_history 核对候选人 type 177 卡片并原样传递 attachmentIdText 字符串。`
         const signal = classifyPlatformSignal(
@@ -13028,11 +13176,13 @@ export class NodeCliRunner {
         [params.candidateRef, rawInp.candidateRef, rawInp.securityId, rawCand?.securityId]
       )
       const uidSrcCheck = validateBossPeerUidAndFriendSource({
-        topUid: params.uid ?? params.candidateRef,
+        topUid: params.uid,
         inputUid: rawInp.uid ?? rawInp.userId ?? rawCand?.uid ?? rawConv?.uid,
+        candidateRefFallback: params.candidateRef,
         resolvedUid,
         topSrc: rawInp.src,
-        inputFriendSource: rawInp.friendSource ?? rawConv?.friendSource ?? rawCand?.friendSource,
+        inputFriendSource: rawInp.friendSource,
+        extraFriendSources: [rawConv?.friendSource, rawCand?.friendSource],
         strictNumeric: this.executor === defaultCommandExecutor
       })
       if (!uidSrcCheck.ok) {
@@ -13105,12 +13255,39 @@ export class NodeCliRunner {
 
     // Zhilian `history` strictly accepts `['userId', 'sessionType', 'endTime']` (rejects `uid` as UNKNOWN_INPUT_FIELD)
     if (platform === 'zhilian') {
+      const topUid = params.uid?.trim() || ''
+      const inpUserId = typeof params.input?.userId === 'string' ? params.input.userId.trim() : ''
+      const inpUid = typeof params.input?.uid === 'string' ? params.input.uid.trim() : ''
+      const distinctUids = [...new Set([topUid, inpUserId, inpUid].filter(Boolean))]
+      if (distinctUids.length > 1) {
+        const msg = '智联 history 目标候选人标识冲突（顶层 uid 与 input.userId/uid 不一致），已拒绝执行。'
+        const signal = classifyPlatformSignal(
+          'zhilian',
+          `TARGET_UID_CONFLICT: ${msg}`,
+          1,
+          { ok: false, error: { code: 'TARGET_UID_CONFLICT', message: msg } },
+          'history'
+        )
+        return {
+          ok: false,
+          exitCode: 1,
+          category: 'business_error',
+          data: { ok: false, error: { code: 'TARGET_UID_CONFLICT', message: msg } },
+          errorCode: 'TARGET_UID_CONFLICT',
+          errorMessage: msg,
+          rawStdout: '',
+          rawStderr: msg,
+          signal,
+          durationMs: 0,
+          subcommand: 'history'
+        }
+      }
       const zlInput: Record<string, unknown> = {}
       const userId =
-        (typeof params.input?.userId === 'string' && params.input.userId.trim()) ||
-        params.uid?.trim() ||
+        topUid ||
+        inpUserId ||
+        inpUid ||
         params.candidateRef?.trim() ||
-        (typeof params.input?.uid === 'string' && params.input.uid.trim()) ||
         ''
       if (userId) zlInput.userId = userId
       if (typeof params.input?.sessionType === 'string' && params.input.sessionType.trim()) {
@@ -13193,11 +13370,13 @@ export class NodeCliRunner {
         [params.candidateRef, raw.candidateRef, raw.securityId, rawCand?.securityId]
       )
       const uidSrcCheck = validateBossPeerUidAndFriendSource({
-        topUid: params.uid ?? params.candidateRef,
+        topUid: params.uid,
         inputUid: raw.uid ?? raw.userId ?? rawCand?.uid ?? rawConv?.uid,
+        candidateRefFallback: params.candidateRef,
         resolvedUid,
         topSrc: raw.src,
-        inputFriendSource: raw.friendSource ?? rawConv?.friendSource ?? rawCand?.friendSource,
+        inputFriendSource: raw.friendSource,
+        extraFriendSources: [rawConv?.friendSource, rawCand?.friendSource],
         strictNumeric: this.executor === defaultCommandExecutor
       })
       if (!uidSrcCheck.ok) {
@@ -13223,6 +13402,42 @@ export class NodeCliRunner {
         }
       }
       const targetUid = uidSrcCheck.uid
+      if (raw.attachmentIndex !== undefined) {
+        const idxNum =
+          typeof raw.attachmentIndex === 'number'
+            ? raw.attachmentIndex
+            : typeof raw.attachmentIndex === 'string' && /^-?\d+$/.test(raw.attachmentIndex.trim())
+              ? Number(raw.attachmentIndex.trim())
+              : Number.NaN
+        if (!Number.isSafeInteger(idxNum) || idxNum < 0) {
+          const cleanMsg = `BOSS download attachmentIndex 无效（必须为 >= 0 的整数，未下载、未切换候选人）。请先调 recruit_channel_history 核实当前会话实际附件列表与有效索引后再下载。`
+          const signal = classifyPlatformSignal(
+            'boss',
+            `ATTACHMENT_NOT_FOUND: ${cleanMsg}`,
+            1,
+            { ok: false, error: { code: 'ATTACHMENT_NOT_FOUND', message: cleanMsg } },
+            'download'
+          )
+          return {
+            ok: false,
+            exitCode: 1,
+            category: 'business_error',
+            data: {
+              ok: false,
+              errorCode: 'ATTACHMENT_NOT_FOUND',
+              attachmentIndex: Number.isFinite(idxNum) ? idxNum : null,
+              negativeSelfHealAllowed: false
+            },
+            errorCode: 'ATTACHMENT_NOT_FOUND',
+            errorMessage: cleanMsg,
+            rawStdout: '',
+            rawStderr: cleanMsg,
+            signal,
+            durationMs: 0,
+            subcommand: 'download'
+          }
+        }
+      }
       let downloadOut = params.out?.trim() || (typeof raw.downloadOut === 'string' ? raw.downloadOut.trim() : '')
       if (!downloadOut) {
         const outDir = path.join(targetWs, '招聘档案', 'boss', '附件简历', '_dsh')
@@ -13291,11 +13506,13 @@ export class NodeCliRunner {
             ? existingDetails.attachmentIndex
             : raw.attachmentIndex !== undefined && Number.isInteger(Number(raw.attachmentIndex))
               ? Number(raw.attachmentIndex)
-              : 0
+              : undefined
         const attCount =
           typeof existingDetails.attachmentCount === 'number' ? existingDetails.attachmentCount : undefined
         const cleanMsg =
-          `当前会话没有对应 attachmentIndex=${reqIndex} 的附件（未下载、未切换候选人）。请先调 recruit_channel_history 核实当前会话实际附件列表与有效索引后再下载。`
+          reqIndex !== undefined
+            ? `当前会话没有对应 attachmentIndex=${reqIndex} 的附件（未下载、未切换候选人）。请先调 recruit_channel_history 核实当前会话实际附件列表与有效索引后再下载。`
+            : `当前会话没有可下载的附件（未指定 attachmentIndex，未下载、未切换候选人）。请先调 recruit_channel_history 核实当前会话实际附件列表与有效索引后再下载。`
         return {
           ...res,
           category: 'business_error',
@@ -13305,7 +13522,7 @@ export class NodeCliRunner {
             ...(res.data ?? {}),
             ok: false,
             errorCode: 'ATTACHMENT_NOT_FOUND',
-            attachmentIndex: reqIndex,
+            ...(reqIndex !== undefined ? { attachmentIndex: reqIndex } : {}),
             ...(attCount !== undefined ? { attachmentCount: attCount } : {}),
             negativeSelfHealAllowed: false
           },
@@ -13324,14 +13541,61 @@ export class NodeCliRunner {
 
     // Zhilian `download`: `--input DOWNLOAD.json --out NEW_FILE` where DOWNLOAD.json has ONLY `{ sourceEvidence, attachmentId }` (NO `--execute`)
     if (platform === 'zhilian') {
-      const attachmentId =
-        raw.attachmentIdText !== undefined
-          ? String(raw.attachmentIdText)
-          : raw.attachmentId !== undefined
-            ? String(raw.attachmentId)
-            : raw.attachmentMessageId !== undefined
-              ? String(raw.attachmentMessageId)
-              : ''
+      const dlAttEntries: Array<{ source: string; raw: unknown }> = [
+        { source: 'input.attachmentIdText', raw: raw.attachmentIdText },
+        { source: 'input.attachmentId', raw: raw.attachmentId },
+        { source: 'input.attachmentMessageId', raw: raw.attachmentMessageId }
+      ].filter((e) => e.raw !== undefined && e.raw !== null && String(e.raw).trim() !== '')
+      for (const e of dlAttEntries) {
+        if (typeof e.raw === 'number' && !Number.isSafeInteger(e.raw)) {
+          const msg = `智联 download ${e.source} 传入了超出 JS 安全整数范围的数值（已损失精度），请原样传字符串 attachmentIdText。`
+          const signal = classifyPlatformSignal(
+            'zhilian',
+            `INVALID_ATTACHMENT_ID: ${msg}`,
+            1,
+            { ok: false, error: { code: 'INVALID_ATTACHMENT_ID', message: msg } },
+            'download'
+          )
+          return {
+            ok: false,
+            exitCode: 1,
+            category: 'business_error',
+            data: { ok: false, error: { code: 'INVALID_ATTACHMENT_ID', message: msg } },
+            errorCode: 'INVALID_ATTACHMENT_ID',
+            errorMessage: msg,
+            rawStdout: '',
+            rawStderr: msg,
+            signal,
+            durationMs: 0,
+            subcommand: 'download'
+          }
+        }
+      }
+      const dlDistinctAtt = [...new Set(dlAttEntries.map((e) => String(e.raw).trim()).filter(Boolean))]
+      if (dlDistinctAtt.length > 1) {
+        const msg = '智联 download attachmentId 与 attachmentIdText 冲突，已拒绝执行。'
+        const signal = classifyPlatformSignal(
+          'zhilian',
+          `ATTACHMENT_ID_CONFLICT: ${msg}`,
+          1,
+          { ok: false, error: { code: 'ATTACHMENT_ID_CONFLICT', message: msg } },
+          'download'
+        )
+        return {
+          ok: false,
+          exitCode: 1,
+          category: 'business_error',
+          data: { ok: false, error: { code: 'ATTACHMENT_ID_CONFLICT', message: msg } },
+          errorCode: 'ATTACHMENT_ID_CONFLICT',
+          errorMessage: msg,
+          rawStdout: '',
+          rawStderr: msg,
+          signal,
+          durationMs: 0,
+          subcommand: 'download'
+        }
+      }
+      const attachmentId = dlDistinctAtt[0] ?? ''
       const sourceEvidence =
         (typeof raw.sourceEvidence === 'string' && raw.sourceEvidence.trim()) ||
         (attachmentId
@@ -14475,7 +14739,35 @@ export class NodeCliRunner {
       skipAutoMarkRead?: boolean
     } = {}
   ): Promise<CliExecutionResult<Record<string, unknown>>> {
-    const res = await this.runControlledChatWrite(platform, 'request-attachment', params)
+    let res = await this.runControlledChatWrite(platform, 'request-attachment', params)
+    // Item #558 R3 boundary: Zhilian `deliveryConfirmed === false` (or `acceptedOnly === true`) means
+    // the platform accepted the request without confirming delivery to the candidate. Preserve all
+    // original receipt fields/paths verbatim, NEVER claim attachment received, NEVER auto-resend,
+    // and NEVER auto-mark-read.
+    if (
+      platform === 'zhilian' &&
+      res.ok &&
+      res.data &&
+      (res.data.deliveryConfirmed === false || res.data.acceptedOnly === true)
+    ) {
+      res = {
+        ...res,
+        data: {
+          ...res.data,
+          deliveryConfirmed: false,
+          attachmentReceived: false,
+          doNotRepeatRequest: true,
+          deliveryNoticeZh:
+            '智联平台仅受理索件请求（deliveryConfirmed=false），尚未证实已送达候选人，严禁汇报“已收到附件”或重复发送索件；请后续通过只读历史或收件巡检核实。'
+        }
+      }
+      return this.autoMarkConversationReadAfterChatAction(platform, res, {
+        action: 'request-attachment',
+        input: params.input,
+        workspaceDir: params.workspaceDir,
+        skipAutoMarkRead: true
+      })
+    }
     if (params.execute === true) {
       return this.autoMarkConversationReadAfterChatAction(platform, res, {
         action: 'request-attachment',

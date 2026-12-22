@@ -120,9 +120,20 @@ export interface RoleToolApplicationDiagnostic {
   readonly updatedAt: string
 }
 
+const ALLOWED_ROLE_TOOL_DIAGNOSTIC_REASONS: ReadonlySet<string> = new Set([
+  'applied',
+  'role_pruned',
+  'tools.restrict_unavailable',
+  'unknown_role_unrestricted',
+  'empty_deny_list',
+  'restrict_error',
+  'unscoped_session'
+])
+
 /**
  * Item #558 P2-6: Redacts `RoleToolApplicationDiagnostic` for authenticated health endpoints.
- * Replaces raw `sessionId` with a non-reversible short hash (`sess_<8hex>`) and drops all PII/paths.
+ * Replaces raw `sessionId` with a non-reversible short hash (`sess_<8hex>`), enforces a strict
+ * static enum whitelist on `reason` (never leaking `err.message` or raw identifiers), and drops all PII/paths.
  */
 export function redactRoleToolDiagnostics(
   entries: readonly RoleToolApplicationDiagnostic[]
@@ -132,6 +143,12 @@ export function redactRoleToolDiagnostics(
     const sessionHash = cleanSid
       ? `sess_${createHash('sha256').update(cleanSid).digest('hex').slice(0, 8)}`
       : 'sess_empty'
+    const rawReason = typeof e.reason === 'string' ? e.reason.trim() : ''
+    const safeReason = ALLOWED_ROLE_TOOL_DIAGNOSTIC_REASONS.has(rawReason)
+      ? rawReason
+      : rawReason.startsWith('restrict_error')
+        ? 'restrict_error'
+        : 'other'
     return {
       sessionHash,
       role: e.role,
@@ -141,7 +158,7 @@ export function redactRoleToolDiagnostics(
       mergedExistingDenyCount: Number.isFinite(e.mergedExistingDenyCount)
         ? Math.max(0, Math.trunc(e.mergedExistingDenyCount))
         : 0,
-      reason: String(e.reason ?? '').slice(0, 120),
+      reason: safeReason,
       updatedAt: String(e.updatedAt ?? '')
     }
   })

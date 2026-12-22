@@ -220,6 +220,7 @@ export interface CompactInboxItem {
   /** Item #558 Round 2: Isolated per-candidate review action (`VERIFY_SESSION` / `VERIFY_ATTACHMENT` / `VERIFY_ORIGINAL_REQUEST`). */
   reviewAction?: string
   sessionConflict?: boolean
+  verifyAttachment?: boolean
   pendingEvidence?: readonly Record<string, unknown>[]
   originalRequestId?: string
   ledgerStatus: CandidateLedgerStatus
@@ -1563,9 +1564,12 @@ export function classifyZhilianCardPayload(rawObj: Record<string, unknown> | nul
     title === '当前沟通' ||
     ZHILIAN_CURRENT_JOB_PREFIX_RE.test(receiverText) ||
     ZHILIAN_CURRENT_JOB_PREFIX_RE.test(plainText)
+  const isType177Raw =
+    !isOnlineResumeExport && !isCurrentJobSeparator && hasNumericType && numericType === 177
   const isUnsupportedPlaceholder =
-    visibleText.includes(ZHILIAN_UNSUPPORTED_FALLBACK_TEXT) ||
-    receiverText.includes(ZHILIAN_UNSUPPORTED_FALLBACK_TEXT)
+    !isType177Raw &&
+    (visibleText.includes(ZHILIAN_UNSUPPORTED_FALLBACK_TEXT) ||
+      receiverText.includes(ZHILIAN_UNSUPPORTED_FALLBACK_TEXT))
   const isSystemCard =
     (hasNumericType && ZHILIAN_SYSTEM_CARD_TYPES.has(numericType)) ||
     isCurrentJobSeparator ||
@@ -1883,7 +1887,10 @@ export async function projectCompactInboxOutputDetailed(
     const origin = pickStr(rec, ['origin', 'conversationOrigin', 'source', 'channel'])
     const conversationId = pickStr(rec, ['conversationId', 'sessionId', 'chatId'])
     const candidateState = pickStr(rec, ['candidateState'])
-    const latestMessageId = pickStr(rec, ['latestMessageId', 'latestMsgId']) ?? pickStr(convSummary, ['latestMsgId'])
+    const latestMessageId =
+      pickStr(rec, ['latestMessageId', 'latestMsgId']) ??
+      pickStr(convSummary, ['latestMsgId']) ??
+      pickStr(tryParseJsonRecord(rec.lastSentence), ['idServer', 'id', 'mid', 'msgId', 'messageId'])
     const lastMessageFingerprint =
       pickStr(rec, ['lastMessageFingerprint']) ?? pickStr(convSummary, ['lastMessageFingerprint']) ?? null
     const rawLastMsgType = rec.lastMessageType ?? convSummary?.lastMessageType
@@ -1909,8 +1916,17 @@ export async function projectCompactInboxOutputDetailed(
       ''
     const lastMessage = clampText(lastTextRaw, 120)
 
+    const isExplicitOrIncompleteType177 =
+      platform === 'zhilian' &&
+      !isZhilianOnlineResumeExport &&
+      (lastMessageType === 177 ||
+        directCard?.isExplicitType177Attachment === true ||
+        directCard?.attachmentVerificationRequired === true ||
+        parsedSentence?.hasExplicitAttachmentCard === true ||
+        parsedSentence?.attachmentVerificationRequired === true)
     const isZhilianSystemText =
       platform === 'zhilian' &&
+      !isExplicitOrIncompleteType177 &&
       (ZHILIAN_CURRENT_JOB_PREFIX_RE.test(lastTextRaw.trim()) ||
         lastTextRaw.includes(ZHILIAN_UNSUPPORTED_FALLBACK_TEXT) ||
         directCard?.isSystemCard === true ||
@@ -2084,24 +2100,34 @@ export async function projectCompactInboxOutputDetailed(
           (uid && ledgerIndex.verifiedAttachmentUids.has(uid)) ||
           threadState?.attachmentState === 'downloaded_verified')
     )
+    const isPartialResponse = Boolean(
+      rawData.partial === true ||
+        rawData.partialInbox === true ||
+        rawData.complete === false ||
+        (Array.isArray(rawData.pendingEvidence) && rawData.pendingEvidence.length > 0)
+    )
     const shouldHealLegacyFalsePending = Boolean(
       !isAnomalousReviewItem &&
+        !isPartialResponse &&
+        !hasExplicitAttachmentCard &&
+        !attachmentVerificationRequired &&
         ((threadState?.attachmentState === 'pending_download' &&
           (isHistoryVerifiedNoAttachment ||
             ((lastSenderType === 'STAFF' || lastSenderType === 'SYSTEM' || isConfirmedNonAttachmentMessage) &&
               !hasAttachmentHint &&
               !pendingResumeAccept &&
-              !hasExplicitAttachmentCard &&
-              !attachmentVerificationRequired &&
               threadState.attachmentEvidence !== 'card' &&
               threadState.attachmentEvidence !== 'history' &&
               threadState.attachmentEvidence !== 'accept'))) ||
           (threadState?.attachmentState === 'pending_accept' && isHistoryVerifiedNoAttachment))
     )
-    const effectiveHasAttachmentHint = isHistoryVerifiedNoAttachment ? false : hasAttachmentHint
-    const effectiveHasExplicitAttachmentCard = isHistoryVerifiedNoAttachment
-      ? false
-      : hasExplicitAttachmentCard
+    const effectiveHasExplicitAttachmentCard = hasExplicitAttachmentCard
+    const effectiveHasAttachmentHint =
+      hasExplicitAttachmentCard || attachmentVerificationRequired
+        ? true
+        : isHistoryVerifiedNoAttachment
+          ? false
+          : hasAttachmentHint
     const effectivePendingResumeAccept = isHistoryVerifiedNoAttachment
       ? false
       : pendingResumeAccept
@@ -2193,6 +2219,7 @@ export async function projectCompactInboxOutputDetailed(
     if (effectiveReplyTriageState) item.replyTriageState = effectiveReplyTriageState
     if (rawReviewAction) item.reviewAction = rawReviewAction
     if (isVerifySessionItem) item.sessionConflict = true
+    if (isVerifyAttachmentItem) item.verifyAttachment = true
     if (itemPendingEvidence.length > 0) item.pendingEvidence = itemPendingEvidence.slice(0, 10)
     if (itemOriginalRequestId) item.originalRequestId = itemOriginalRequestId
     if (skipReason) item.skipReason = skipReason

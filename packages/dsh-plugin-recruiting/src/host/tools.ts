@@ -758,10 +758,16 @@ export const channelSearchInputSchema = z
       const rawInp = val.input
       if (rawInp && typeof rawInp === 'object' && !Array.isArray(rawInp)) {
         const obj = rawInp as Record<string, unknown>
-        for (const key of ['jobId', 'jobNumber', 'encryptJobId', 'positionId', 'jobTitle', 'jobName']) {
-          const v = obj[key]
-          if (typeof v === 'string' && v.trim().length > 0) return true
-          if (typeof v === 'number' && Number.isFinite(v)) return true
+        const nestedFilters =
+          obj.filters && typeof obj.filters === 'object' && !Array.isArray(obj.filters)
+            ? (obj.filters as Record<string, unknown>)
+            : null
+        for (const source of nestedFilters ? [obj, nestedFilters] : [obj]) {
+          for (const key of ['jobId', 'jobNumber', 'encryptJobId', 'positionId', 'jobTitle', 'jobName']) {
+            const v = source[key]
+            if (typeof v === 'string' && v.trim().length > 0) return true
+            if (typeof v === 'number' && Number.isFinite(v)) return true
+          }
         }
       }
       return false
@@ -855,7 +861,9 @@ export const channelInboxInputSchema = z.object({
   maxHydrate: z.number().int().min(1).max(1000).optional(),
   mode: z.enum(['reconcile', 'incremental', 'full']).optional(),
   targetJobIds: z.array(z.string().trim().min(1)).min(1).optional(),
-  includeBackstop: z.boolean().optional()
+  includeBackstop: z.boolean().optional(),
+  pendingUserIds: z.array(z.string().trim().min(1)).min(1).max(50).optional(),
+  maxPages: z.number().int().min(1).max(10).optional()
 })
 
 export const channelConversationsInputSchema = z.object({
@@ -5488,7 +5496,8 @@ export function createRecruitingToolRegistry(
         }
       }
 
-      if (input.platform === 'zhilian' && input.schemaOnly !== true && effectiveRawInput) {
+      let zhilianNormalizedSearchFilters: Record<string, unknown> | null = null
+      if (input.platform === 'zhilian' && input.schemaOnly !== true) {
         const previewNormalized = normalizeZhilianChannelInput('search', effectiveRawInput, {
           jobNumber: effectiveInputJobId ?? '',
           pageNo: input.pageNo ?? 1,
@@ -5523,9 +5532,11 @@ export function createRecruitingToolRegistry(
             resolved
           )
         }
+        zhilianNormalizedSearchFilters = asPlainObject(previewNormalized.filters)
       }
 
-      const preInputFiltersObj = asPlainObject(effectiveRawInput?.filters)
+      const preInputFiltersObj =
+        zhilianNormalizedSearchFilters ?? asPlainObject(effectiveRawInput?.filters)
       const preRawSortVal =
         effectiveRawInput?.sort ??
         preInputFiltersObj?.sort ??
@@ -5797,11 +5808,12 @@ export function createRecruitingToolRegistry(
             jobId: effectiveSearchJobId || undefined,
             batchToken
           })
-          const inputFiltersObj = asPlainObject(input.input?.filters)
+          const inputFiltersObj =
+            zhilianNormalizedSearchFilters ?? asPlainObject(effectiveRawInput?.filters)
           const rawSortVal =
-            input.input?.sort ??
+            effectiveRawInput?.sort ??
             inputFiltersObj?.sort ??
-            input.input?.['排序'] ??
+            effectiveRawInput?.['排序'] ??
             inputFiltersObj?.['排序'] ??
             rawObj.sortMode ??
             ''
@@ -6575,7 +6587,9 @@ export function createRecruitingToolRegistry(
               resume: input.resume,
               incremental: input.incremental,
               full: input.full,
-              maxHydrate: input.maxHydrate
+              maxHydrate: input.maxHydrate,
+              pendingUserIds: input.pendingUserIds,
+              maxPages: input.maxPages
             })
         )
         const result = reconcileOutcome.cliResult
@@ -6612,6 +6626,16 @@ export function createRecruitingToolRegistry(
             if (item.resumeNumber) slotInbox.set(item.resumeNumber, meta)
             if (item.conversationId) slotInbox.set(item.conversationId, meta)
           }
+          const isPartialOrIncompleteInbox = Boolean(
+            reconcileOutcome.projected.partial === true ||
+              reconcileOutcome.projected.complete === false ||
+              reconcileOutcome.projected.hasMore === true ||
+              reconcileOutcome.projected.reviewCode === 'COMMUNICATION_REVIEW_REQUIRED' ||
+              reconcileOutcome.projected.requiresOriginalRequestReview === true ||
+              (reconcileOutcome.projected.verifySessionUids?.length ?? 0) > 0 ||
+              (reconcileOutcome.projected.verifyAttachmentUids?.length ?? 0) > 0 ||
+              (reconcileOutcome.projected.pendingEvidenceCount ?? 0) > 0
+          )
           const roundProgress = recordRoundEvent(input.platform, resolved.accountId, {
             kind: 'inbox_reconciled',
             pendingAttachments: reconcileOutcome.pendingAttachmentsCount,
@@ -6620,7 +6644,8 @@ export function createRecruitingToolRegistry(
             unknownUnreadSessions: reconcileOutcome.projected.unknownUnreadSessions,
             pendingHistoryChecks:
               reconcileOutcome.projected.reconcileSummary?.recommendedHistoryChecks?.length ?? 0,
-            backstopCount: reconcileOutcome.projected.reconcileSummary?.backstopCount ?? 0
+            backstopCount: reconcileOutcome.projected.reconcileSummary?.backstopCount ?? 0,
+            isPartialOrIncomplete: isPartialOrIncompleteInbox
           })
           return formatAccountCliToolResult(
             {
@@ -6770,6 +6795,38 @@ export function createRecruitingToolRegistry(
     readOnly: true,
     inputSchema: channelHistoryInputSchema,
     execute: async (input) => {
+      if (input.platform === 'zhilian') {
+        const topUid = input.uid?.trim() || ''
+        const inpUserId = readFirstNonEmptyString(input.input, ['userId']) || ''
+        const inpUid = readFirstNonEmptyString(input.input, ['uid']) || ''
+        const distinctTargetIds = [
+          ...new Set([topUid, inpUserId, inpUid].filter((v): v is string => Boolean(v)))
+        ]
+        if (distinctTargetIds.length > 1) {
+          const msg = `智联 history 目标候选人标识冲突（顶层 uid 与 input.userId/uid 不一致），已拒绝执行且未写回本地状态。`
+          return formatCliToolResult({
+            ok: false,
+            exitCode: 1,
+            category: 'business_error',
+            data: { ok: false, errorCode: 'TARGET_UID_CONFLICT' },
+            errorCode: 'TARGET_UID_CONFLICT',
+            errorMessage: msg,
+            rawStdout: '',
+            rawStderr: msg,
+            signal: {
+              exitCode: 1,
+              category: 'business_error',
+              kind: 'business_error',
+              isRiskBlocked: false,
+              isAuthLost: false,
+              retryable: false,
+              code: 'TARGET_UID_CONFLICT',
+              chineseReason: msg
+            },
+            durationMs: 0
+          })
+        }
+      }
       const resolved = await resolveToolAccount({
         platform: input.platform,
         account: input.account,
@@ -6781,6 +6838,21 @@ export function createRecruitingToolRegistry(
         ],
         isWriteAction: false
       })
+      const histTarget =
+        input.uid ??
+        readFirstNonEmptyString(input.input, ['uid', 'userId']) ??
+        input.candidateRef ??
+        readFirstNonEmptyString(input.input, ['candidateRef', 'resumeNumber'])
+      const preReadThread = histTarget
+        ? await inboxReconcileStore
+            .getThread(input.platform, resolved.accountId, histTarget)
+            .catch(() => null)
+        : null
+      const expectedRecordVersion = preReadThread?.recordVersion ?? 0
+      const expectedLastMsgId = preReadThread ? preReadThread.lastSeenMsgId : null
+      const expectedLastMessageFingerprint = preReadThread
+        ? (preReadThread.lastMessageFingerprint ?? null)
+        : null
       const { result } = await runForResolvedAccount(
         'recruit_channel_history',
         input as unknown as Record<string, unknown>,
@@ -6794,11 +6866,6 @@ export function createRecruitingToolRegistry(
           })
       )
       if (result.ok && result.data) {
-        const histTarget =
-          input.uid ??
-          readFirstNonEmptyString(input.input, ['uid', 'userId']) ??
-          input.candidateRef ??
-          readFirstNonEmptyString(input.input, ['candidateRef', 'resumeNumber'])
         if (histTarget) {
           const histOwnUid = extractPlatformOwnUserId(result.data) ?? resolved.accountId
           const isPartialOrIncompleteHistory = Boolean(
@@ -6813,14 +6880,18 @@ export function createRecruitingToolRegistry(
             histOwnUid,
             {
               isPartialResult: isPartialOrIncompleteHistory,
-              negativeSelfHealAllowed: !isPartialOrIncompleteHistory
+              negativeSelfHealAllowed: !isPartialOrIncompleteHistory,
+              expectedTargetUid: histTarget
             }
           )
           await inboxReconcileStore
             .recordHistoryInspection(input.platform, resolved.accountId, histTarget, {
               ...histSummary,
               candidateRef: histSummary.candidateRef ?? input.candidateRef,
-              sessionId: histSummary.sessionId ?? input.sessionId
+              sessionId: histSummary.sessionId ?? input.sessionId,
+              expectedRecordVersion,
+              expectedLastMsgId,
+              expectedLastMessageFingerprint
             })
             .catch(() => undefined)
         }

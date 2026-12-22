@@ -372,6 +372,8 @@ export interface RecruitingSystemPromptOptions {
    * section at order 110 so agents never receive duplicate tokens).
    */
   readonly includeScheduledRoundSop?: boolean
+  /** Optional deterministic epoch ms for the CST (`UTC+8`) time anchor; defaults to `Date.now()`. */
+  readonly nowMs?: number
 }
 
 export const RECRUITING_SCHEDULED_SOP_SECTION_NAME = 'recruiting:scheduled-sop-v3' as const
@@ -584,14 +586,10 @@ export function buildRecruitingScheduledRoundSopV3(options?: {
   readonly nowMs?: number
 }): string {
   const disabledPlatforms = normalizeDisabledPlatforms(options?.disabledPlatforms)
-  const timeAnchorLine =
-    options?.nowMs !== undefined
-      ? `- 当前时间基准：${formatBeijingTimeAnchor(options.nowMs)}（所有简报时间请统一换算为北京时间 UTC+8）。`
-      : null
+  const effectiveNowMs = options?.nowMs ?? Date.now()
+  const timeAnchorLine = `- 当前时间基准：${formatBeijingTimeAnchor(effectiveNowMs)}（所有简报时间请统一换算为北京时间 UTC+8）。`
   if (disabledPlatforms.length === 0) {
-    return timeAnchorLine
-      ? [RECRUITING_SCHEDULED_ROUND_SOP_V3, timeAnchorLine].join('\n')
-      : RECRUITING_SCHEDULED_ROUND_SOP_V3
+    return [RECRUITING_SCHEDULED_ROUND_SOP_V3, timeAnchorLine].join('\n')
   }
   const enabledPlatforms = getEnabledPlatforms(disabledPlatforms)
   const enabledDesc =
@@ -601,7 +599,7 @@ export function buildRecruitingScheduledRoundSopV3(options?: {
   const disabledDesc = disabledPlatforms.map((p) => PLATFORM_DISPLAY_LABELS[p]).join('、')
   return [
     RECRUITING_SCHEDULED_ROUND_SOP_V3,
-    ...(timeAnchorLine ? [timeAnchorLine] : []),
+    timeAnchorLine,
     `- 本机平台定时范围硬约束：${disabledDesc} 已在本机停用/隐藏，定时轮严格仅执行 ${enabledDesc}，严禁触碰或派单给 ${disabledDesc}。`
   ].join('\n')
 }
@@ -674,7 +672,12 @@ export function buildRecruitingSystemPrompt(
     options?.isCommissionSession !== true &&
     options?.isDingTalkHmSession !== true
   if (includeScheduledRoundSop) {
-    sections.push(buildRecruitingScheduledRoundSopV3({ disabledPlatforms }))
+    sections.push(
+      buildRecruitingScheduledRoundSopV3({
+        disabledPlatforms,
+        ...(options?.nowMs !== undefined ? { nowMs: options.nowMs } : {})
+      })
+    )
   }
   return sections.join('\n')
 }
@@ -2048,6 +2051,15 @@ export function projectRecruitingInboxOutput(
     const resumeLanguage = readStr(rec, ['resumeLanguage'])
     const candidateState = readStr(rec, ['candidateState'])
     const latestMessageId = readStr(rec, ['latestMessageId'])
+    const reviewAction = readStr(rec, ['reviewAction'])
+    const sessionConflict = rec.sessionConflict === true ? true : null
+    const verifyAttachment = rec.verifyAttachment === true ? true : null
+    const attachmentVerificationRequired =
+      rec.attachmentVerificationRequired === true ? true : null
+    const originalRequestId = readStr(rec, ['originalRequestId'])
+    const itemPendingEvidence = Array.isArray(rec.pendingEvidence)
+      ? (rec.pendingEvidence as DshJsonValue[])
+      : null
 
     const item: Record<string, DshJsonValue> = { platform }
     if (uid) item.uid = uid
@@ -2077,6 +2089,16 @@ export function projectRecruitingInboxOutput(
     if (inTargetJobScope !== null) item.inTargetJobScope = inTargetJobScope
     if (attachmentState) item.attachmentState = attachmentState
     if (replyTriageState) item.replyTriageState = replyTriageState
+    if (reviewAction) item.reviewAction = reviewAction
+    if (sessionConflict !== null) item.sessionConflict = sessionConflict
+    if (verifyAttachment !== null) item.verifyAttachment = verifyAttachment
+    if (attachmentVerificationRequired !== null) {
+      item.attachmentVerificationRequired = attachmentVerificationRequired
+    }
+    if (originalRequestId) item.originalRequestId = originalRequestId
+    if (itemPendingEvidence && itemPendingEvidence.length > 0) {
+      item.pendingEvidence = itemPendingEvidence.slice(0, 10)
+    }
     if (ledgerStatus) item.ledgerStatus = ledgerStatus
     if (skipReason) item.skipReason = skipReason
     compactItems.push(item)
@@ -2115,6 +2137,18 @@ export function projectRecruitingInboxOutput(
     'exhausted',
     'cursor',
     'complete',
+    'partial',
+    'partialInbox',
+    'reviewCode',
+    'code',
+    'reportPath',
+    'report',
+    'verifySessionUids',
+    'verifyAttachmentUids',
+    'requiresOriginalRequestReview',
+    'verifyOriginalRequestUids',
+    'pendingEvidenceCount',
+    'pendingEvidence',
     'resolvedFilters',
     'artifactPath',
     'incremental',
@@ -6998,6 +7032,15 @@ export function buildRecruitingDshToolSpecs(
         includeBackstop: {
           type: 'boolean',
           description: '可选：是否在 reconcile 模式附带 0ms 72h 已打招呼无原件账本兜底名单（默认 true）。'
+        },
+        pendingUserIds: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '可选：智联定向补查待核附件/未决会话候选人 uid 列表（最多 50 个，透传 CLI --pending-user-ids）。'
+        },
+        maxPages: {
+          type: 'number',
+          description: '可选：智联 inbox 最大翻页数（1–10，透传 CLI --max-pages）。'
         }
       },
       output: {
@@ -14173,7 +14216,7 @@ export async function apply(
         })
         const scheduledSopText =
           !isDingTalkHmSession && !isLiepinSpecialist
-            ? buildRecruitingScheduledRoundSopV3({ disabledPlatforms })
+            ? buildRecruitingScheduledRoundSopV3({ disabledPlatforms, nowMs: Date.now() })
             : null
 
         // Item #510: Pre-search Calibration Studio Single-Source-of-Truth injection
@@ -14393,7 +14436,7 @@ export async function apply(
             reason: 'applied',
             updatedAt: new Date().toISOString()
           })
-        } catch (err) {
+        } catch {
           roleToolDiagnostics.set(sessionId, {
             sessionId,
             role: 'unknown',
@@ -14401,7 +14444,7 @@ export async function apply(
             applied: false,
             denyCount: 0,
             mergedExistingDenyCount: 0,
-            reason: `restrict_error:${err instanceof Error ? err.message : String(err)}`,
+            reason: 'restrict_error',
             updatedAt: new Date().toISOString()
           })
         }

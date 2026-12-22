@@ -277,6 +277,7 @@ export function analyzeHistoryMessagesForReconcile(
   options: {
     isPartialResult?: boolean
     negativeSelfHealAllowed?: boolean
+    expectedTargetUid?: string | null
   } = {}
 ): HistoryInspectionSummary {
   if (!data) return {}
@@ -299,6 +300,8 @@ export function analyzeHistoryMessagesForReconcile(
 
   const upstreamStateObj = asRecord(data.pendingResumeAcceptState)
   const upstreamInsufficient = upstreamStateObj?.status === 'insufficient_evidence'
+  const hasTopLevelPendingEvidence =
+    Array.isArray(data.pendingEvidence) && data.pendingEvidence.length > 0
   const explicitIncomplete =
     data.complete === false ||
     data.historyComplete === false ||
@@ -306,6 +309,7 @@ export function analyzeHistoryMessagesForReconcile(
     data.truncated === true ||
     data.stoppedEarly === true ||
     Boolean(data.failure) ||
+    hasTopLevelPendingEvidence ||
     options.isPartialResult === true ||
     options.negativeSelfHealAllowed === false ||
     upstreamInsufficient
@@ -404,47 +408,68 @@ export function analyzeHistoryMessagesForReconcile(
     let parsedMsgTypeNum: number | null = null
     let isOnlineExportCard = false
     let isMessageReal177 = false
-    // Zhilian JSON content (distinguish system/request/job/online cards from real type 177 attachments)
-    if (typeof rec.content === 'string' && rec.content.trim().startsWith('{')) {
+    // Zhilian structured card classification — unified across stringified JSON AND native object `content` / `type: 177`
+    if (platform === 'zhilian') {
+      let parsedObj: Record<string, unknown> | null = null
+      if (typeof rec.content === 'string' && rec.content.trim().startsWith('{')) {
+        try {
+          const parsed = JSON.parse(rec.content) as unknown
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            parsedObj = parsed as Record<string, unknown>
+          }
+        } catch {
+          // ignore non-JSON content
+        }
+      } else if (rec.content && typeof rec.content === 'object' && !Array.isArray(rec.content)) {
+        parsedObj = rec.content as Record<string, unknown>
+      }
+      const innerObj = asRecord(parsedObj?.content) ?? parsedObj
+      const rn = readStr(innerObj, ['resumeNumber']) ?? readStr(parsedObj, ['resumeNumber'])
+      if (rn) aliases.add(rn)
+
+      const zlCard = classifyZhilianCardPayload(rec)
+      parsedMsgTypeNum = zlCard.messageType
+      isOnlineExportCard = zlCard.isOnlineResumeExport
+      if (zlCard.attachmentVerificationRequired && !isStaff && !isSystem) {
+        attachmentVerificationRequired = true
+      }
+      if (zlCard.isSystemCard) {
+        isSystem = true
+        isNonAttachmentCustomCard = true
+      } else if (zlCard.isStaffRequestCard) {
+        isStaff = true
+        isNonAttachmentCustomCard = true
+      } else if (zlCard.isNonAttachmentCard) {
+        isNonAttachmentCustomCard = true
+      }
+      const attId =
+        zlCard.attachmentIdText ??
+        readStr(innerObj, ['attachmentIdText', 'attachmentId', 'resumeAttachmentId'])
+      const isRealAttachmentCard =
+        zlCard.isExplicitType177Attachment &&
+        !isStaff &&
+        !isSystem &&
+        !isNonAttachmentCustomCard &&
+        !isOnlineExportCard
+      if (isRealAttachmentCard) {
+        isMessageReal177 = true
+        hasPendingAttachment = true
+        if (attId) validAttachmentIds.add(attId)
+      }
+      if (!msgText && !isSystem && innerObj) {
+        msgText = readStr(innerObj, ['text', 'title', 'fileName', 'filename']) ?? ''
+      }
+    } else if (typeof rec.content === 'string' && rec.content.trim().startsWith('{')) {
       try {
         const parsed = JSON.parse(rec.content) as Record<string, unknown>
         const inner = asRecord(parsed.content) ?? parsed
         const rn = readStr(inner, ['resumeNumber']) ?? readStr(parsed, ['resumeNumber'])
         if (rn) aliases.add(rn)
-
-        const zlCard =
-          platform === 'zhilian' ? classifyZhilianCardPayload(rec) : null
-        if (zlCard) {
-          parsedMsgTypeNum = zlCard.messageType
-          isOnlineExportCard = zlCard.isOnlineResumeExport
-          if (zlCard.attachmentVerificationRequired && !isStaff && !isSystem) {
-            attachmentVerificationRequired = true
-          }
-        }
-        if (zlCard?.isSystemCard) {
-          isSystem = true
-          isNonAttachmentCustomCard = true
-        } else if (zlCard?.isStaffRequestCard) {
-          isStaff = true
-          isNonAttachmentCustomCard = true
-        } else if (zlCard?.isNonAttachmentCard) {
-          isNonAttachmentCustomCard = true
-        }
-
-        const parsedTypeNum = Number(parsed.type)
         const attId = readStr(inner, ['attachmentIdText', 'attachmentId', 'resumeAttachmentId'])
-        const isRealAttachmentCard =
-          Boolean(attId) &&
-          !isStaff &&
-          !isSystem &&
-          !isNonAttachmentCustomCard &&
-          !isOnlineExportCard &&
-          (platform !== 'zhilian' ||
-            (zlCard ? zlCard.isExplicitType177Attachment : !Number.isFinite(parsedTypeNum) || parsedTypeNum === 177))
-        if (isRealAttachmentCard) {
+        if (attId && !isStaff && !isSystem) {
           isMessageReal177 = true
           hasPendingAttachment = true
-          if (attId) validAttachmentIds.add(attId)
+          validAttachmentIds.add(attId)
         }
         if (!msgText && !isSystem) {
           msgText = readStr(inner, ['text', 'title', 'fileName', 'filename']) ?? ''
@@ -499,7 +524,9 @@ export function analyzeHistoryMessagesForReconcile(
     }
 
     // Item #558 P1-3: Record positive per-message non-attachment evidence for Zhilian weak-clue clearing
-    // (excludes real 177 attachments, failed/incomplete 177 cards, and explicit candidate attachment claims).
+    // (strictly requires msgId + valid timestamp + explicit direction + matching participant identity +
+    // non-failed status + substantive text or recognized non-attachment card; excludes real/failed/incomplete 177
+    // cards and explicit candidate attachment claims).
     if (platform === 'zhilian' && !isMessageReal177 && !fileObj && rec.hasAttachment !== true) {
       const explicitTextClaim =
         msgSenderType === 'CANDIDATE' &&
@@ -507,8 +534,67 @@ export function analyzeHistoryMessagesForReconcile(
         /(?:已发(?:送)?了?.{0,8}附件简历|附件简历.{0,6}(?:已发送|请查收)|这是我的附件简历)/.test(msgText)
       const isIncomplete177 =
         parsedMsgTypeNum === 177 || (Number.isFinite(msgTypeNum) && msgTypeNum === 177)
-      if (!explicitTextClaim && !isIncomplete177 && !data.failure) {
-        const msgSessionId = readStr(rec, ['sessionId', 'conversationId']) ?? readStr(data, ['sessionId', 'conversationId'])
+      const msgStatus = readStr(rec, ['status', 'sendStatus', 'state'])?.toLowerCase() ?? ''
+      const isFailedOrUnsettledStatus =
+        msgStatus === 'failed' ||
+        msgStatus === 'error' ||
+        msgStatus === 'cancelled' ||
+        msgStatus === 'canceled' ||
+        msgStatus === 'unknown' ||
+        msgStatus === 'pending' ||
+        msgStatus === 'sending' ||
+        msgStatus === 'recalled'
+      const fromObjCheck = asRecord(rec.from)
+      const toObjCheck = asRecord(rec.to)
+      const fromUidCheck =
+        readStr(fromObjCheck, ['uid']) ?? readStr(rec, ['from', 'senderId', 'sender'])
+      const toUidCheck =
+        readStr(toObjCheck, ['uid']) ?? readStr(rec, ['to', 'receiverId', 'targetId'])
+      const hasExplicitDirection = Boolean(
+        rec.isSelf === true ||
+          rec.fromSelf === true ||
+          rec.isMe === true ||
+          readStr(rec, ['direction', 'senderRole', 'senderType']) ||
+          fromUidCheck ||
+          isStaff ||
+          isSystem
+      )
+      const hasSubstantivePayload = Boolean(
+        isNonAttachmentCustomCard || isOnlineExportCard || msgText.trim().length > 0
+      )
+      const expectedUidClean = options.expectedTargetUid?.trim() || null
+      const participantIdentityMatches = (() => {
+        if (isSystem) return true
+        if (isStaff) {
+          if (effectiveOwnUid && fromUidCheck && fromUidCheck !== effectiveOwnUid) return false
+          if (expectedUidClean && toUidCheck && toUidCheck !== expectedUidClean && !aliases.has(toUidCheck)) {
+            return false
+          }
+          return true
+        }
+        if (expectedUidClean && fromUidCheck && fromUidCheck !== expectedUidClean && !aliases.has(fromUidCheck)) {
+          return false
+        }
+        if (effectiveOwnUid && toUidCheck && toUidCheck !== effectiveOwnUid) {
+          return false
+        }
+        return true
+      })()
+      if (
+        Boolean(msgId) &&
+        msgTs !== null &&
+        msgTs > 0 &&
+        !isFailedOrUnsettledStatus &&
+        hasExplicitDirection &&
+        hasSubstantivePayload &&
+        participantIdentityMatches &&
+        !explicitTextClaim &&
+        !isIncomplete177 &&
+        !data.failure
+      ) {
+        const msgSessionId =
+          readStr(rec, ['sessionId', 'conversationId']) ??
+          readStr(data, ['sessionId', 'conversationId'])
         const msgFingerprint = readStr(rec, ['lastMessageFingerprint', 'messageFingerprint'])
         positiveNonAttachmentEvidence.push({
           ...(msgId ? { msgId } : {}),
@@ -593,7 +679,10 @@ export function analyzeHistoryMessagesForReconcile(
     pendingResumeAccept,
     ...(pendingResumeAcceptState ? { pendingResumeAcceptState } : {}),
     historyComplete,
-    negativeSelfHealAllowed: sessionConflict || verifyAttachment || partialResult ? false : negativeSelfHealAllowed,
+    negativeSelfHealAllowed:
+      sessionConflict || verifyAttachment || hasPendingEvidence || partialResult
+        ? false
+        : negativeSelfHealAllowed,
     hasUnansweredQuestion,
     needsHrDecision,
     candidateDeclined,
@@ -943,6 +1032,8 @@ export interface RunUnifiedInboxReconcileParams {
   incremental?: boolean
   full?: boolean
   maxHydrate?: number
+  pendingUserIds?: string[]
+  maxPages?: number
   nowMs?: number
 }
 
@@ -982,7 +1073,9 @@ export async function runUnifiedInboxReconcile(
       (params.chatStatus && params.chatStatus.length > 0) ||
       params.before ||
       params.input ||
-      params.resume !== undefined
+      params.resume !== undefined ||
+      (params.pendingUserIds && params.pendingUserIds.length > 0) ||
+      params.maxPages !== undefined
   )
   const effectiveMode: InboxReconcileMode =
     params.mode ??
@@ -1019,6 +1112,17 @@ export async function runUnifiedInboxReconcile(
       if (primaryResult.ok && primaryResult.data) {
         const unreadRows = extractRawConversationArray(primaryResult.data)
         let mergedRows = unreadRows
+        let allTabData: Record<string, unknown> | null = null
+        let allTabFailedOrPartial = false
+        const isZhilianRespIncomplete = (d: Record<string, unknown> | null | undefined): boolean =>
+          Boolean(
+            !d ||
+              d.complete === false ||
+              d.partial === true ||
+              d.hasMore === true ||
+              d.code === 'COMMUNICATION_REVIEW_REQUIRED' ||
+              (Array.isArray(d.pendingEvidence) && d.pendingEvidence.length > 0)
+          )
         const shouldAllTabSweep =
           !slotMeta.lastAllTabSweepAtMs ||
           nowMs - slotMeta.lastAllTabSweepAtMs >= ZHILIAN_ALL_TAB_INTERVAL_MS
@@ -1030,17 +1134,38 @@ export async function runUnifiedInboxReconcile(
             workspaceDir
           })
           if (allTabRes.ok && allTabRes.data) {
-            didAllTabSweep = true
+            allTabData = allTabRes.data
+            allTabFailedOrPartial = isZhilianRespIncomplete(allTabRes.data)
+            didAllTabSweep = !allTabFailedOrPartial
             mergedRows = mergeZhilianConversationRows(
               unreadRows,
               extractRawConversationArray(allTabRes.data)
             )
+          } else {
+            allTabFailedOrPartial = true
           }
         }
+        const primaryIncomplete = isZhilianRespIncomplete(primaryResult.data)
+        const combinedIncomplete = primaryIncomplete || allTabFailedOrPartial
+        const combinedPendingEvidence = [
+          ...(Array.isArray(primaryResult.data.pendingEvidence)
+            ? (primaryResult.data.pendingEvidence as unknown[])
+            : []),
+          ...(Array.isArray(allTabData?.pendingEvidence)
+            ? (allTabData.pendingEvidence as unknown[])
+            : [])
+        ]
         rawDataForProjection = {
           ...primaryResult.data,
           items: mergedRows,
-          complete: true
+          complete: !combinedIncomplete,
+          ...(combinedIncomplete ? { partial: true } : {}),
+          ...(primaryResult.data.hasMore === true || allTabData?.hasMore === true
+            ? { hasMore: true }
+            : {}),
+          ...(combinedPendingEvidence.length > 0
+            ? { pendingEvidence: combinedPendingEvidence }
+            : {})
         }
       }
     } else if (platform === 'boss') {
@@ -1121,6 +1246,8 @@ export async function runUnifiedInboxReconcile(
       incremental: effectiveMode === 'full' ? false : params.incremental,
       full: effectiveMode === 'full',
       maxHydrate: params.maxHydrate,
+      pendingUserIds: params.pendingUserIds,
+      maxPages: params.maxPages,
       workspaceDir,
       stateDir
     })
@@ -1185,6 +1312,15 @@ export async function runUnifiedInboxReconcile(
     threadStates: existingThreadMap
   })
 
+  const isPartialRawData = Boolean(
+    rawDataForProjection.partial === true ||
+      rawDataForProjection.partialInbox === true ||
+      rawDataForProjection.complete === false
+  )
+  const hasTopPendingEvidence =
+    Array.isArray(rawDataForProjection.pendingEvidence) &&
+    rawDataForProjection.pendingEvidence.length > 0
+
   // Persist observed threads & aliases to InboxReconcileStore (zero PII, 0600 atomic)
   const observedInputs: ObservedInboxThreadInput[] = initialPass.allItems.map((item) => ({
     uid: item.uid,
@@ -1206,7 +1342,15 @@ export async function runUnifiedInboxReconcile(
     lastMessageFingerprint: item.lastMessageFingerprint ?? null,
     attachmentIdText: item.attachmentIdText ?? null,
     pendingResumeAccept: item.pendingResumeAccept,
-    lastSenderType: item.lastSenderType
+    lastSenderType: item.lastSenderType,
+    sessionConflict: item.sessionConflict === true || item.reviewAction === 'VERIFY_SESSION',
+    verifyAttachment: item.verifyAttachment === true || item.reviewAction === 'VERIFY_ATTACHMENT',
+    hasPendingEvidence: Boolean(
+      (Array.isArray(item.pendingEvidence) && item.pendingEvidence.length > 0) ||
+        hasTopPendingEvidence
+    ),
+    partialResult: isPartialRawData,
+    ownPlatformAccountId: ownPlatformUserId ?? null
   }))
   const updatedThreadMap = await reconcileStore.recordObservedThreads(
     platform,
@@ -1214,7 +1358,9 @@ export async function runUnifiedInboxReconcile(
     observedInputs,
     nowMs
   )
-  await reconcileStore.recordReconcileRun(platform, accountId, { didAllTabSweep, nowMs })
+  if (!isPartialRawData && !hasTopPendingEvidence) {
+    await reconcileStore.recordReconcileRun(platform, accountId, { didAllTabSweep, nowMs })
+  }
 
   // Load muted offline jobs (ONLY for 'boss' and 'zhilian' — zero-touch on Liepin & 51job)
   const offlineJobStates =

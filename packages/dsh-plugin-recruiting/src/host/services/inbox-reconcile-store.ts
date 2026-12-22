@@ -53,6 +53,7 @@ export interface InboxThreadReconcileRecord {
   lastVerifiedFingerprint?: string | null
   downloadedAttachmentIds?: string[]
   downloadedAttachmentFingerprints?: string[]
+  ownPlatformAccountId?: string | null
   recordVersion?: number
   updatedAtMs: number
 }
@@ -116,6 +117,7 @@ export interface ObservedInboxThreadInput {
   verifyAttachment?: boolean
   hasPendingEvidence?: boolean
   partialResult?: boolean
+  ownPlatformAccountId?: string | null
 }
 
 export interface PositiveNonAttachmentMessageEvidence {
@@ -533,6 +535,11 @@ export class InboxReconcileStore {
               )
             }
           : {}),
+        ...(normalizeIdToken(rec.ownPlatformAccountId as string | undefined)
+          ? {
+              ownPlatformAccountId: normalizeIdToken(rec.ownPlatformAccountId as string | undefined)
+            }
+          : {}),
         ...(rec.attachmentVerificationRequired === true ? { attachmentVerificationRequired: true } : {}),
         ...(normalizeIdToken(rec.lastVerifiedFingerprint as string | undefined)
           ? { lastVerifiedFingerprint: normalizeIdToken(rec.lastVerifiedFingerprint as string | undefined) }
@@ -937,10 +944,12 @@ export class InboxReconcileStore {
             verifiedNoAttachmentFingerprint &&
             incomingFingerprint !== verifiedNoAttachmentFingerprint
         )
-        // Never suppress an observation that lacks a timestamp, carries a new msgId at the same timestamp,
-        // OR carries a DIFFERENT lastMessageFingerprint (same-ID updated content)!
+        // Never suppress an observation that carries a strong explicit attachment card / verification requirement,
+        // lacks a timestamp, carries a new msgId at the same timestamp, OR carries a DIFFERENT lastMessageFingerprint!
         const isAlreadyVerifiedNoAttachment = Boolean(
-          !verifiedFpMismatch &&
+          item.hasExplicitAttachmentCard !== true &&
+            item.attachmentVerificationRequired !== true &&
+            !verifiedFpMismatch &&
             historyVerifiedNoAttachmentMsgTimeMs !== null &&
             incomingMsgTimeMs !== null &&
             (incomingMsgTimeMs < historyVerifiedNoAttachmentMsgTimeMs ||
@@ -972,23 +981,17 @@ export class InboxReconcileStore {
           attachmentEvidence !== 'card' &&
           attachmentEvidence !== 'history' &&
           attachmentEvidence !== 'accept'
-        const sameSessionScope = !prev?.sessionId || !rawSession || prev.sessionId === rawSession
+        const sameSessionScope = !prev?.sessionId || (Boolean(rawSession) && prev.sessionId === rawSession)
         const sameMessageVersionForPositiveHeal = Boolean(
           prev &&
             sameSessionScope &&
-            ((prev.lastSeenMsgId &&
-              incomingMsgId &&
-              prev.lastSeenMsgId === incomingMsgId &&
-              (prev.lastSeenMsgTimeMs === null ||
-                incomingMsgTimeMs === null ||
-                incomingMsgTimeMs === prev.lastSeenMsgTimeMs)) ||
-              (!prev.lastSeenMsgId &&
-                prev.lastSeenMsgTimeMs !== null &&
-                incomingMsgTimeMs !== null &&
-                incomingMsgTimeMs === prev.lastSeenMsgTimeMs)) &&
+            prev.lastSeenMsgId &&
+            incomingMsgId &&
+            prev.lastSeenMsgId === incomingMsgId &&
+            (prev.lastSeenMsgTimeMs === null ||
+              (incomingMsgTimeMs !== null && incomingMsgTimeMs === prev.lastSeenMsgTimeMs)) &&
             (!prev.lastMessageFingerprint ||
-              !incomingFingerprint ||
-              prev.lastMessageFingerprint === incomingFingerprint)
+              (Boolean(incomingFingerprint) && prev.lastMessageFingerprint === incomingFingerprint))
         )
 
         if (attachmentState !== 'downloaded_verified') {
@@ -1000,7 +1003,7 @@ export class InboxReconcileStore {
             historyVerifiedNoAttachmentMsgId = null
             historyVerifiedNoAttachmentMsgIds = undefined
             verifiedNoAttachmentFingerprint = null
-          } else if (item.hasExplicitAttachmentCard === true && !isAlreadyVerifiedNoAttachment) {
+          } else if (item.hasExplicitAttachmentCard === true) {
             attachmentState =
               attachmentState === 'pending_accept' ? 'pending_accept' : 'pending_download'
             attachmentEvidence = attachmentEvidence === 'history' ? 'history' : 'card'
@@ -1009,10 +1012,14 @@ export class InboxReconcileStore {
             historyVerifiedNoAttachmentMsgId = null
             historyVerifiedNoAttachmentMsgIds = undefined
             verifiedNoAttachmentFingerprint = null
-          } else if (item.attachmentVerificationRequired === true && !isAlreadyVerifiedNoAttachment) {
+          } else if (item.attachmentVerificationRequired === true) {
             attachmentState =
               attachmentState === 'pending_accept' ? 'pending_accept' : 'pending_download'
             attachmentVerificationRequired = true
+            historyVerifiedNoAttachmentMsgTimeMs = null
+            historyVerifiedNoAttachmentMsgId = null
+            historyVerifiedNoAttachmentMsgIds = undefined
+            verifiedNoAttachmentFingerprint = null
           } else if (
             (item.hasAttachmentHint === true || item.hasAttachmentTextHint === true) &&
             item.lastSenderType !== 'STAFF' &&
@@ -1148,6 +1155,12 @@ export class InboxReconcileStore {
           ...(prev?.downloadedAttachmentFingerprints && prev.downloadedAttachmentFingerprints.length > 0
             ? { downloadedAttachmentFingerprints: prev.downloadedAttachmentFingerprints }
             : {}),
+          ...(normalizeIdToken(item.ownPlatformAccountId) || prev?.ownPlatformAccountId
+            ? {
+                ownPlatformAccountId:
+                  normalizeIdToken(item.ownPlatformAccountId) ?? prev?.ownPlatformAccountId ?? null
+              }
+            : {}),
           recordVersion: (prev?.recordVersion ?? 0) + 1,
           updatedAtMs: ts
         }
@@ -1264,6 +1277,13 @@ export class InboxReconcileStore {
         (summary.expectedLastMessageFingerprint === undefined ||
           (prev?.lastMessageFingerprint ?? null) === summary.expectedLastMessageFingerprint)
 
+      const summaryOwnAcct = normalizeIdToken(summary.ownAccountId)
+      const ownAccountMismatch = Boolean(
+        prev?.ownPlatformAccountId &&
+          summaryOwnAcct &&
+          prev.ownPlatformAccountId !== summaryOwnAcct
+      )
+
       const validAttIds = (summary.validAttachmentIds ?? [])
         .map((x) => normalizeIdToken(x))
         .filter((x): x is string => Boolean(x))
@@ -1274,6 +1294,18 @@ export class InboxReconcileStore {
           downloadedIds.length > 0 &&
           validAttIds.some((id) => !downloadedIds.includes(id))
       )
+      // If a concurrent thread update landed while read-only history was in flight, NEVER let a stale
+      // non-attachment history result mutate or clear the newer thread state!
+      if (
+        !recordVersionMatches &&
+        !hasNewUnverifiedAttInHistory &&
+        summary.hasPendingAttachment !== true &&
+        summary.pendingResumeAccept !== true &&
+        summary.pendingResumeAcceptState !== 'valid' &&
+        summary.attachmentVerificationRequired !== true
+      ) {
+        return prev ?? null
+      }
       if (hasNewUnverifiedAttInHistory) {
         attachmentState = 'pending_download'
         attachmentEvidence = 'history'
@@ -1286,8 +1318,8 @@ export class InboxReconcileStore {
 
       // Item #558 P1-3: Positive-evidence weak-clue correction for Zhilian (works honestly when
       // upstream `history` returns `historyComplete: false` & `negativeSelfHealAllowed: false`).
-      // NEVER clears on empty/incomplete window, NEVER clears real card/history/accept evidence,
-      // NEVER clears when `attachmentVerificationRequired === true` or version drifted!
+      // NEVER clears on empty/incomplete window, NEVER clears timestamp-only legacy records without msgId,
+      // NEVER clears real card/history/accept evidence, NEVER clears when account/session/version drifted!
       const prevIsWeakOrLegacyPending =
         attachmentState === 'pending_download' &&
         attachmentEvidence !== 'card' &&
@@ -1298,6 +1330,7 @@ export class InboxReconcileStore {
         platform === 'zhilian' &&
         prevIsWeakOrLegacyPending &&
         recordVersionMatches &&
+        !ownAccountMismatch &&
         summary.sessionConflict !== true &&
         summary.verifyAttachment !== true &&
         summary.hasPendingEvidence !== true &&
@@ -1309,24 +1342,23 @@ export class InboxReconcileStore {
         Array.isArray(summary.positiveNonAttachmentEvidence)
           ? summary.positiveNonAttachmentEvidence.find((ev) => {
               const evSession = normalizeIdToken(ev.sessionId) ?? summarySessionId
-              if (prev?.sessionId && evSession && prev.sessionId !== evSession) return false
+              if (prev?.sessionId && evSession !== prev.sessionId) return false
               const evMsgId = normalizeIdToken(ev.msgId)
-              const evTs = typeof ev.msgTimeMs === 'number' && Number.isFinite(ev.msgTimeMs) ? ev.msgTimeMs : null
+              const evTs =
+                typeof ev.msgTimeMs === 'number' && Number.isFinite(ev.msgTimeMs)
+                  ? ev.msgTimeMs
+                  : null
               const evFp = normalizeIdToken(ev.fingerprint)
-              if (prev?.lastSeenMsgId) {
-                if (evMsgId !== prev.lastSeenMsgId) return false
-                if (prev.lastSeenMsgTimeMs !== null && evTs !== null && evTs < prev.lastSeenMsgTimeMs) {
-                  return false
-                }
-                if (prev.lastMessageFingerprint && evFp && prev.lastMessageFingerprint !== evFp) {
-                  return false
-                }
-                return true
+              // Legacy records with only timestamp (no lastSeenMsgId) MUST remain pending!
+              if (!prev?.lastSeenMsgId) return false
+              if (evMsgId !== prev.lastSeenMsgId) return false
+              if (prev.lastSeenMsgTimeMs !== null && (evTs === null || evTs !== prev.lastSeenMsgTimeMs)) {
+                return false
               }
-              if (prev?.lastSeenMsgTimeMs !== null && evTs !== null) {
-                return evTs === prev.lastSeenMsgTimeMs
+              if (prev.lastMessageFingerprint) {
+                if (!evFp || prev.lastMessageFingerprint !== evFp) return false
               }
-              return false
+              return true
             }) ?? null
           : null
 
@@ -1351,6 +1383,8 @@ export class InboxReconcileStore {
           historyVerifiedNoAttachmentMsgIds = undefined
           verifiedNoAttachmentFingerprint = null
         } else if (summary.attachmentVerificationRequired === true) {
+          attachmentState =
+            attachmentState === 'pending_accept' ? 'pending_accept' : 'pending_download'
           attachmentVerificationRequired = true
         } else if (matchingPositiveNonAtt) {
           attachmentState = 'none'
@@ -1384,11 +1418,24 @@ export class InboxReconcileStore {
           summary.hasPendingAttachment === false &&
           isCompleteVerifiedHistory &&
           coversCurrentThreadVersion &&
-          recordVersionMatches
+          recordVersionMatches &&
+          !ownAccountMismatch &&
+          summary.sessionConflict !== true &&
+          summary.verifyAttachment !== true &&
+          summary.hasPendingEvidence !== true &&
+          summary.partialResult !== true
         ) {
           const bossAllowsNegativeHeal =
             platform !== 'boss' || summary.pendingResumeAcceptState === 'invalid'
-          if (attachmentState === 'pending_download' && bossAllowsNegativeHeal) {
+          // For Zhilian, complete history MUST enforce the exact same real-attachment protection
+          // as incomplete windows: NEVER wipe strong `card` / `history` type 177 attachments on later text,
+          // and require exact message ID coverage when prevSeenId exists!
+          const zhilianAllowsNegativeHeal =
+            platform !== 'zhilian' ||
+            (prevIsWeakOrLegacyPending &&
+              (!prevSeenId || incomingIds.has(prevSeenId)) &&
+              (!prev?.sessionId || summarySessionId === prev.sessionId))
+          if (attachmentState === 'pending_download' && bossAllowsNegativeHeal && zhilianAllowsNegativeHeal) {
             attachmentState = 'none'
             attachmentEvidence = null
             attachmentVerificationRequired = false
@@ -1404,7 +1451,12 @@ export class InboxReconcileStore {
             attachmentVerificationRequired = false
             healedFromHistory = true
           }
-          if (attachmentState === 'none' && bossAllowsNegativeHeal && incomingLatestTime !== null) {
+          if (
+            attachmentState === 'none' &&
+            bossAllowsNegativeHeal &&
+            zhilianAllowsNegativeHeal &&
+            incomingLatestTime !== null
+          ) {
             historyVerifiedNoAttachmentMsgTimeMs = Math.max(
               historyVerifiedNoAttachmentMsgTimeMs ?? 0,
               incomingLatestTime
@@ -1496,6 +1548,9 @@ export class InboxReconcileStore {
           : {}),
         ...(prev?.downloadedAttachmentFingerprints && prev.downloadedAttachmentFingerprints.length > 0
           ? { downloadedAttachmentFingerprints: prev.downloadedAttachmentFingerprints }
+          : {}),
+        ...(prev?.ownPlatformAccountId || (!ownAccountMismatch && summaryOwnAcct)
+          ? { ownPlatformAccountId: prev?.ownPlatformAccountId ?? summaryOwnAcct ?? null }
           : {}),
         recordVersion: (prev?.recordVersion ?? 0) + 1,
         updatedAtMs: ts
