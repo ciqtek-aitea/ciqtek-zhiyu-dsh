@@ -1165,7 +1165,7 @@ const WORKSPACE_OR_CONFIG_PATTERNS: ReadonlyArray<{
     regex: /\bACCOUNT_ON_HOLD\b|账号处于暂停状态/i,
     fallbackMessage: '账号已进入安全暂停保护，暂时停止自动访问。',
     remediation:
-      '请确认下方官网页面可正常使用、无验证码或风控限制弹窗，然后点击右侧「已确认账号正常，解除暂停并重试」一键恢复。'
+      '请先确认官方页面可正常使用、无验证码或风控限制弹窗，确认后直接在对话中告诉 @zp 核验恢复。'
   },
   {
     code: 'WRITE_LOCK_PRESENT',

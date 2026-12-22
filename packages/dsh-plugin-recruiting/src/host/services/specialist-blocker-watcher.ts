@@ -511,8 +511,8 @@ function classifyStopReason(parsed: Record<string, unknown> | null): {
     isSessionExpiryOnly,
     title: isSessionExpiryOnly ? '登录态失效已暂停' : '触发安全验证/风控暂停',
     recommendedAction: isSessionExpiryOnly
-      ? '请前往左侧对应平台页重新扫码登录，确认恢复后点击「处理完成，继续 AI」。'
-      : '请前往左侧对应平台页完成安全验证或核查页面状态，确认正常后点击「处理完成，继续 AI」。'
+      ? '请在官方平台页重新扫码登录当前账号，完成后直接在对话中告诉 @zp 核验恢复。'
+      : '请在官方平台页完成安全验证或核查页面状态，确认正常后直接在对话中告诉 @zp 核验恢复。'
   }
 }
 
@@ -2090,7 +2090,7 @@ export class SpecialistBlockerWatcher {
           ? `请前往左侧「${platName}」页点击「核对并安全清理残留锁」执行只读对账（reconcile）或安全结案，确认无重复发送后继续。`
           : isQuotaIssue
             ? `请切回 @zp 确认额度状态或调整推进策略。`
-            : `请前往左侧「${platName}」页完成安全验证后点击「处理完成，继续 AI」。`
+            : `请在「${platName}」官方页完成安全验证或核查状态，确认正常后直接在对话中告诉 @zp 核验恢复。`
 
     const lockTelemetrySuffix =
       isLockIssue && params.lockDetails && Object.keys(params.lockDetails).length > 0

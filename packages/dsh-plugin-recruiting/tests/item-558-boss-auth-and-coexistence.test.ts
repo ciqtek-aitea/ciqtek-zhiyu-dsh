@@ -170,9 +170,13 @@ describe('Item #558 Section 5: BOSS auth-expiry single-click recovery, zero poll
           }
         })
       )
+      // Owner subtraction check: renders concise notice + `@zp` chat recovery guidance with NO forced page-click button and NO raw CLI jargon
       expect(html).toContain('⚠ 登录失效')
       expect(html).not.toContain('⚠ 风控暂停')
-      expect(html).toContain('已登录，重新核验')
+      expect(html).not.toContain('boss-intervention-resume-btn')
+      expect(html).not.toContain('已登录，重新核验')
+      expect(html).not.toContain('处理完成，继续 AI')
+      expect(html).toContain('@zp')
       expect(html).not.toContain('recruit-boss')
 
       // 1. Background auto-refresh (`mode=auto`) MUST NOT initiate BOSS recovery (0 whoami, disk=old)!

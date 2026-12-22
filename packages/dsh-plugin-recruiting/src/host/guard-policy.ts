@@ -673,6 +673,39 @@ export interface ChiefOfStaffAccessGuardInput {
  * 5. Read-only actions (`status`, `overview`, `list_failed_pushes`, ledger summary, candidate lookup, Zhiyu query)
  *    are permitted on `@zp` direct and scheduled turns.
  */
+const EXPLICIT_HR_RECOVERY_ACTION_RE =
+  /(?:恢复|解开|解除|解封|重新核验|核验恢复|继续刚才|继续任务|继续跑|继续寻聘|已正常|正常了|已登录|登好了|扫码好了|验证好了|好了|可用了)/i
+
+const NON_RECOVERY_STATUS_OR_QUOTE_RE =
+  /(?:候选人说|求职者说|对方说|引用|转发|状态怎么样|看看状态|查一下状态|查下状态|是否正常|有没有暂停|现在什么状态|情况如何)/i
+
+export function isExplicitHrRecoveryQuoteAllowed(quote?: string | null): boolean {
+  const trimmed = typeof quote === 'string' ? quote.trim() : ''
+  if (!trimmed) return true
+  const hasExplicitAction = EXPLICIT_HR_RECOVERY_ACTION_RE.test(trimmed)
+  if (!hasExplicitAction) return false
+  if (
+    NON_RECOVERY_STATUS_OR_QUOTE_RE.test(trimmed) &&
+    !/(?:帮我|请你|请|直接|麻烦|现在)?(?:恢复|解开|解除|重新核验|核验恢复|继续刚才|继续任务)/.test(
+      trimmed
+    )
+  ) {
+    return false
+  }
+  return true
+}
+
+function isAuthorizedChatRecoverySpecialistHandle(
+  cleanHandle: string,
+  platform?: string | null
+): boolean {
+  const normPlat = typeof platform === 'string' ? platform.trim().toLowerCase() : ''
+  if (normPlat !== 'boss' && normPlat !== 'zhilian') return false
+  if (cleanHandle === normPlat) return true
+  if (cleanHandle.startsWith(`${normPlat}-`) || cleanHandle.startsWith(`${normPlat}_`)) return true
+  return false
+}
+
 export function evaluateChiefOfStaffToolGuard(
   input: ChiefOfStaffAccessGuardInput
 ): { allowed: true } | { allowed: false; code: string; reason: string } {
@@ -680,6 +713,9 @@ export function evaluateChiefOfStaffToolGuard(
   if (!CHIEF_OF_STAFF_TOOL_NAMES.has(cleanName)) {
     return { allowed: true }
   }
+  const action = typeof input.args?.action === 'string' ? input.args.action.trim().toLowerCase() : ''
+  const isChatPauseRecovery =
+    cleanName === CHANNEL_HANDOVER_CONTROL_TOOL_NAME && action === 'verify_and_recover'
   if (input.isDingTalkHmSession === true) {
     return {
       allowed: false,
@@ -700,18 +736,25 @@ export function evaluateChiefOfStaffToolGuard(
   if (input.isTicketSession === true) {
     return {
       allowed: false,
-      code: 'ZP_ONLY_TOOL_FORBIDDEN',
-      reason:
-        '安全红线：招聘大管家工具仅限招聘总控 @zp 主会话调用，严禁在子专员工单会话中调用。'
+      code: isChatPauseRecovery ? 'AUTOMATED_RECOVERY_FORBIDDEN' : 'ZP_ONLY_TOOL_FORBIDDEN',
+      reason: isChatPauseRecovery
+        ? '安全红线：内部派单/工单会话严禁发起本地暂停恢复，仅允许 HR 在直接对话中明确下达恢复指令。'
+        : '安全红线：招聘大管家工具仅限招聘总控 @zp 主会话调用，严禁在子专员工单会话中调用。'
     }
   }
   const isZp = input.isDispatcherSession === true || cleanHandle === 'zp'
-  if (!isZp) {
+  const argPlatform =
+    typeof input.args?.platform === 'string' ? input.args.platform.trim().toLowerCase() : null
+  const isAllowedSpecialistRecovery =
+    isChatPauseRecovery && isAuthorizedChatRecoverySpecialistHandle(cleanHandle, argPlatform)
+  if (!isZp && !isAllowedSpecialistRecovery) {
     const who = cleanHandle ? `@${cleanHandle}` : '非招聘总控会话'
     return {
       allowed: false,
       code: 'ZP_ONLY_TOOL_FORBIDDEN',
-      reason: `安全红线：工具「${cleanName}」仅开放给招聘总控 @zp（当前调用方：${who}），各平台子专员与 @beisen 禁止调用。`
+      reason: isChatPauseRecovery
+        ? `安全红线：本地暂停核验恢复仅允许 @zp 或对应已启用平台专员（BOSS / 智联）在 HR 直接对话中调用（当前调用方：${who}）。`
+        : `安全红线：工具「${cleanName}」仅开放给招聘总控 @zp（当前调用方：${who}），各平台子专员与 @beisen 禁止调用。`
     }
   }
   if (isChiefOfStaffWriteCall(cleanName, input.args)) {
@@ -723,13 +766,41 @@ export function evaluateChiefOfStaffToolGuard(
         return {
           allowed: false,
           code: 'NON_HUMAN_TURN_MUTATION_FORBIDDEN',
-          reason: `安全红线：专员汇报或 Bot 内部消息唤醒回合严禁自动执行托管/定时/工单/校准台写操作${srcLabel}；请等 HR 在主对话中直接回复指令后再执行。`
+          reason: `安全红线：专员汇报或 Bot 内部消息唤醒回合严禁自动执行托管/恢复/定时/工单/校准台写操作${srcLabel}；请等 HR 在主对话中直接回复指令后再执行。`
         }
       }
       return {
         allowed: false,
         code: 'SCHEDULED_TURN_MUTATION_FORBIDDEN',
-        reason: `安全红线：定时任务或后台巡检回合严禁自动执行托管/定时/工单/校准台写操作${srcLabel}；仅允许 HR 在主对话中直接回复指令后由 @zp 执行。`
+        reason: `安全红线：定时任务或后台巡检回合严禁自动执行托管/恢复/定时/工单/校准台写操作${srcLabel}；仅允许 HR 在主对话中直接回复指令后执行。`
+      }
+    }
+  }
+  if (isChatPauseRecovery) {
+    if (input.args?.confirmedByUser !== true) {
+      return {
+        allowed: false,
+        code: 'USER_EXPLICIT_RECOVERY_COMMAND_REQUIRED',
+        reason:
+          '安全红线：发起本地暂停核验恢复必须基于 HR 本轮直接明确的恢复指令，并显式传入 confirmedByUser: true（严禁模型自发、仅问状态或后台触发）。'
+      }
+    }
+    const reasonText = typeof input.args?.reason === 'string' ? input.args.reason.trim() : ''
+    if (reasonText.length < 4) {
+      return {
+        allowed: false,
+        code: 'USER_EXPLICIT_RECOVERY_COMMAND_REQUIRED',
+        reason: '安全红线：发起本地暂停核验恢复必须提供不少于 4 个字符的 HR 指令说明（reason）。'
+      }
+    }
+    const quoteText =
+      typeof input.args?.userCommandQuote === 'string' ? input.args.userCommandQuote.trim() : ''
+    if (quoteText && !isExplicitHrRecoveryQuoteAllowed(quoteText)) {
+      return {
+        allowed: false,
+        code: 'NON_RECOVERY_INTENT_FORBIDDEN',
+        reason:
+          '安全红线：仅询问状态、引用文本或候选人消息不构成恢复授权；请待 HR 直接明确表达恢复指令后再执行核验恢复。'
       }
     }
   }
@@ -1315,7 +1386,7 @@ function detectAntiRiskBypassViolation(
       code: 'FORBIDDEN_BOT_CLEAR_HOLD',
       reason: `风控安全红线：已硬拦截工具「${cleanToolName}」试图自行执行 clear-hold / clear-stop 解除风控暂停锁。严禁 Bot 绕过风控保护或自解暂停状态。`,
       remediation:
-        '请立即 0 重试停止当前平台任务，通知 HR 在桌面端确认官网账号恢复正常后，手动点击「已确认账号正常，解除暂停并重试」解除暂停。',
+        '请立即 0 重试停止当前平台任务，通知 HR 确认官网账号无限制或已重新登录后，直接在对话中告诉 @zp 核验恢复。',
       acquiredLock: false
     }
   }
@@ -1331,7 +1402,7 @@ function detectAntiRiskBypassViolation(
       code: 'FORBIDDEN_PLATFORM_STOP_TAMPER',
       reason: `风控安全红线：已硬拦截工具「${cleanToolName}」试图删除、移动或改写 platform-stop.json 平台安全暂停标记。`,
       remediation:
-        '严禁 Bot 自行清理或修改 platform-stop.json；请立即 0 重试停止，由 HR 在桌面端确认账号恢复正常后手动点击解除暂停。',
+        '严禁 Bot 直接删改 platform-stop.json；请立即 0 重试停止，待 HR 确认官方页面正常后，在对话中通知 @zp 走正规核验恢复。',
       acquiredLock: false
     }
   }
@@ -1365,7 +1436,7 @@ function detectAntiRiskBypassViolation(
       code: 'FORBIDDEN_SQLITE_HOLDS_TAMPER',
       reason: `风控安全红线：已硬拦截工具「${cleanToolName}」试图直接操作 SQLite holds 暂停表或账本数据库以绕过风控保护锁。`,
       remediation:
-        '严禁直接读写 SQLite holds 表或删改招聘账本；请立即 0 重试停止，由 HR 在桌面端人工确认账号正常后再解除暂停。',
+        '严禁直接读写 SQLite holds 表或删改招聘账本；请立即 0 重试停止，待 HR 确认官方页面正常后，在对话中通知 @zp 走正规核验恢复。',
       acquiredLock: false
     }
   }
@@ -2260,7 +2331,7 @@ export async function evaluatePreExecuteGuard(
         reason:
           status.interventionReason ||
           `${accountDisplay}当前处于风控验证或登录态失效待人工介入状态，已暂停 AI 协议工具。`,
-        remediation: `请在常驻${label}官方页切换到对应账号完成安全验证或重新登录，确认页面正常后点击「处理完成，继续 AI」（其他账号仍可正常使用）。`,
+        remediation: `请在${label}官方页面完成安全验证或重新登录，确认正常后直接在对话中告诉 @zp 核验恢复（其他账号仍可正常使用）。`,
         acquiredLock: false,
         platform: targetPlatform,
         accountId: targetAccountId,

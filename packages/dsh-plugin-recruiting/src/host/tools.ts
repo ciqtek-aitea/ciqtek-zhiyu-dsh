@@ -1110,9 +1110,11 @@ export const channelClearDeadLockInputSchema = z.object({
 })
 
 export const channelHandoverControlInputSchema = z.object({
-  action: z.enum(['status', 'takeover_human', 'release_to_ai']),
+  action: z.enum(['status', 'takeover_human', 'release_to_ai', 'verify_and_recover']),
   platform: platformIdSchema.optional(),
   account: optionalAccountField,
+  confirmedByUser: z.boolean().optional(),
+  userCommandQuote: z.string().trim().max(240).optional(),
   reason: z.string().trim().max(200).optional()
 })
 
@@ -4113,7 +4115,7 @@ export function createRecruitingToolRegistry(
   const channelAccountsTool: RecruitingToolDefinition<z.infer<typeof channelAccountsInputSchema>> = {
     name: 'recruit_channel_accounts',
     description:
-      '本地零网络只读列出四平台（猎聘 / BOSS / 智联 / 51job）全部已配置账号槽位、备注名、登录人实名、在线状态、AI 可执行就绪态（aiCanExecute / aiReadyToTakeover / blockedByHuman / blockedReason / stateMeaning）、是否默认、AI 占用状态、风控暂停态与已同步在招岗数量。注意：state: "human_gui" 且 aiCanExecute: true 表示正常空闲就绪（非人工接管阻塞），调用任意寻聘工具时会自动托管执行，严禁要求 HR 点击「处理完成，继续 AI」；仅当 aiCanExecute: false 时按 blockedReason / stateMeaning 汇报真实卡点。',
+      '本地零网络只读列出四平台（猎聘 / BOSS / 智联 / 51job）全部已配置账号槽位、备注名、登录人实名、在线状态、AI 可执行就绪态（aiCanExecute / aiReadyToTakeover / blockedByHuman / blockedReason / stateMeaning）、是否默认、AI 占用状态、风控暂停态与已同步在招岗数量。注意：state: "human_gui" 且 aiCanExecute: true 表示正常空闲就绪（非人工接管阻塞），调用任意寻聘工具时会自动托管执行，严禁催 HR 去页面点恢复按钮；仅当 aiCanExecute: false 时按 blockedReason / stateMeaning 汇报真实卡点。',
     readOnly: true,
     inputSchema: channelAccountsInputSchema,
     execute: async (input) => {
@@ -9415,10 +9417,18 @@ export function createRecruitingToolRegistry(
   > = {
     name: CHANNEL_HANDOVER_CONTROL_TOOL_NAME,
     description:
-      '【@zp 专属】查看四平台账号托管与人工接管状态（status），或在 HR 本轮直接指令下安全切换人工接管（takeover_human）与归还 AI 就绪态（release_to_ai）。铁律：严禁用于解除风控锁/platform-stop.json/验证码/掉登录（遇风控暂停硬拒 BOT_CLEAR_HOLD_FORBIDDEN）；严禁在定时任务或专员回合执行写操作。',
+      '【@zp 与已启用 BOSS/智联专员受控入口】查看账号状态（status）、切换人工接管/归还 AI（takeover_human / release_to_ai，仅 @zp），或在 HR 本轮直接明确回复恢复指令（如「恢复 BOSS」「智联已经正常了，继续刚才的任务」）时执行本地过期暂停正规核验恢复（verify_and_recover，须传 confirmedByUser: true 与 reason）。铁律：仅在同账号同槽经平台正规核验有效且无真实风控/验证码/在途未知写入时解除本地过期暂停，绝不解除真实风控锁、不改绑账号、不自动发起新外联；定时、后台、仅问状态、引用文本或模型自发严禁触发。',
     readOnly: false,
     inputSchema: channelHandoverControlInputSchema,
     execute: async (input) => {
+      const ambient = ambientInvokeToolOptions.getStore()
+      const sessionId = ambient?.sessionId ?? null
+      const resolvedBot = sessionId ? domainResolver?.resolveBotForSession(sessionId) ?? null : null
+      const callerHandle =
+        ambient?.callerBotHandle ??
+        (resolvedBot?.handle ? String(resolvedBot.handle).replace(/^@+/, '').toLowerCase() : null) ??
+        null
+
       assertChiefOfStaffAccess(
         CHANNEL_HANDOVER_CONTROL_TOOL_NAME,
         input as unknown as Record<string, unknown>
@@ -9429,6 +9439,100 @@ export function createRecruitingToolRegistry(
           configStore.getDisabledPlatformsSync()
         )
         return { ok: false, action: input.action, code: PLATFORM_DISABLED_ON_DEVICE_CODE, message: reason }
+      }
+
+      if (input.action === 'verify_and_recover') {
+        if (!input.platform) {
+          return {
+            ok: false,
+            action: 'verify_and_recover',
+            code: 'PLATFORM_REQUIRED',
+            message: '核验恢复必须明确指定目标平台（boss 或 zhilian）。'
+          }
+        }
+        if (input.platform !== 'boss' && input.platform !== 'zhilian') {
+          return {
+            ok: false,
+            action: 'verify_and_recover',
+            platform: input.platform,
+            code: 'PLATFORM_CHAT_RECOVERY_UNSUPPORTED',
+            message: `当前对话核验恢复仅支持 BOSS 直聘与智联招聘，未改动或调用${PLATFORM_DISPLAY_LABELS[input.platform]}。`
+          }
+        }
+        const isZpCaller =
+          Boolean(sessionId && domainResolver?.isDispatcherSession(sessionId)) ||
+          callerHandle === 'zp'
+        let targetAccount = input.account?.trim() || undefined
+        const configuredSlots = configStore.listAllAccountSlotsSync()[input.platform] ?? []
+
+        if (!isZpCaller && callerHandle) {
+          const boundByHandle = accountBotService?.getBindingByHandleSync?.(callerHandle) ?? null
+          if (boundByHandle) {
+            if (boundByHandle.platform !== input.platform) {
+              return {
+                ok: false,
+                action: 'verify_and_recover',
+                platform: input.platform,
+                code: 'CROSS_ACCOUNT_RECOVERY_FORBIDDEN',
+                message: '专员仅可核验恢复自身绑定的平台账号，禁止跨平台恢复。'
+              }
+            }
+            if (
+              targetAccount &&
+              targetAccount.toLowerCase() !== boundByHandle.accountId.toLowerCase()
+            ) {
+              return {
+                ok: false,
+                action: 'verify_and_recover',
+                platform: input.platform,
+                code: 'CROSS_ACCOUNT_RECOVERY_FORBIDDEN',
+                message: '专员仅可核验恢复自身绑定的账号槽位，禁止跨账号恢复。'
+              }
+            }
+            targetAccount = boundByHandle.accountId
+          }
+        }
+
+        if (!targetAccount && configuredSlots.length > 1) {
+          return {
+            ok: false,
+            action: 'verify_and_recover',
+            platform: input.platform,
+            code: 'ACCOUNT_DISAMBIGUATION_REQUIRED',
+            message: `${PLATFORM_DISPLAY_LABELS[input.platform]}当前配置了 ${configuredSlots.length} 个账号，请指定需要核验恢复的具体账号（${configuredSlots.map((s) => `${s.label} (${s.accountId})`).join('、')}）。`,
+            slots: configuredSlots.map((s) => ({
+              platform: s.platform,
+              accountId: s.accountId,
+              label: s.label,
+              state: coordinator.getStatus(s.slotKey).state
+            }))
+          }
+        }
+
+        const resolvedAccountId =
+          targetAccount ??
+          configuredSlots[0]?.accountId ??
+          'default'
+        const matchedSlot =
+          configuredSlots.find(
+            (s) =>
+              s.accountId.toLowerCase() === resolvedAccountId.toLowerCase() ||
+              s.label.trim().toLowerCase() === resolvedAccountId.toLowerCase()
+          ) ??
+          configuredSlots.find((s) => {
+            const st = coordinator.getStatus(s.slotKey)
+            return Boolean(
+              st.accountName &&
+                st.accountName.trim().toLowerCase() === resolvedAccountId.toLowerCase()
+            )
+          })
+        const canonicalAccountId = matchedSlot?.accountId ?? resolvedAccountId
+        return coordinator.verifyAndRecoverLocalPauseFromBot(input.platform, {
+          account: canonicalAccountId,
+          reason: input.reason ?? 'HR 明确指令核验恢复',
+          confirmedByUser: input.confirmedByUser === true,
+          callerBotHandle: callerHandle
+        })
       }
 
       if (input.action === 'status') {
@@ -9539,7 +9643,7 @@ export function createRecruitingToolRegistry(
           accountId: resolved.accountId,
           code: 'BOT_CLEAR_HOLD_FORBIDDEN',
           message:
-            '风控安全红线：该账号当前处于平台风控/安全验证暂停态（含 platform-stop.json），机器人严禁自行解除风控锁或覆盖暂停态；请 HR 先在左侧对应平台页完成安全验证确认正常后，手动点击页面上的「解除暂停」。'
+            '该账号当前处于本地暂停保护态；如需在官方页面确认正常后核验恢复，请由 HR 直接发指令并走 verify_and_recover 受控核验恢复链（禁止用 release_to_ai 直接覆盖暂停态）。'
         }
       }
       if (current.state === 'logged_out') {

@@ -1309,6 +1309,10 @@ export const CHANNEL_HANDOVER_CONTROL_OUTPUT_SCHEMA: DshValueSchemaSpec = {
     lockMode: { type: 'string' },
     aiCanExecute: { type: 'boolean' },
     alreadyAiReady: { type: 'boolean' },
+    recovered: { type: 'boolean' },
+    alreadyHealthy: { type: 'boolean' },
+    noAutoOutbound: { type: 'boolean' },
+    verifiedAccountName: { type: 'string' },
     staleLockCount: { type: 'integer' },
     warning: { type: 'string' },
     count: { type: 'integer' },
@@ -5532,7 +5536,7 @@ export function buildRecruitingDshToolSpecs(
     {
       name: 'recruit_channel_accounts',
       description:
-        '本地零网络列出四平台（猎聘 / BOSS直聘 / 智联招聘 / 前程无忧）全部已配置账号槽位、备注名、登录人实名、在线/锁定/暂停状态、AI 可执行就绪态（aiCanExecute / aiReadyToTakeover / blockedByHuman / blockedReason / stateMeaning）、是否默认槽位与已同步在招岗数；不发网络请求、不占用渠道互斥锁。注意：state: "human_gui" 且 aiCanExecute: true 表示正常空闲就绪（非人工接管阻塞），直接调用寻聘工具会自动切入 AI 托管执行，严禁要求 HR 点击「处理完成，继续 AI」；仅当 aiCanExecute: false 时按 blockedReason / stateMeaning 汇报真卡点。',
+        '本地零网络列出四平台（猎聘 / BOSS直聘 / 智联招聘 / 前程无忧）全部已配置账号槽位、备注名、登录人实名、在线/锁定/暂停状态、AI 可执行就绪态（aiCanExecute / aiReadyToTakeover / blockedByHuman / blockedReason / stateMeaning）、是否默认槽位与已同步在招岗数；不发网络请求、不占用渠道互斥锁。注意：state: "human_gui" 且 aiCanExecute: true 表示正常空闲就绪（非人工接管阻塞），直接调用寻聘工具会自动切入 AI 托管执行，严禁催 HR 去页面点恢复按钮；仅当 aiCanExecute: false 时按 blockedReason / stateMeaning 汇报真卡点。',
       environment: 'independent',
       timeoutMs: 15_000,
       isConcurrencySafe: () => true,
@@ -10473,26 +10477,34 @@ export function buildRecruitingDshToolSpecs(
     {
       name: CHANNEL_HANDOVER_CONTROL_TOOL_NAME,
       description:
-        '【@zp 专属】查看四平台账号托管与人工接管状态（status），或在 HR 本轮直接指令下安全切换人工接管（takeover_human）与归还 AI 就绪态（release_to_ai）。严禁解除风控锁/platform-stop.json/验证码（硬拒 BOT_CLEAR_HOLD_FORBIDDEN）；定时与专员回合严禁写操作。',
+        '【@zp 与已启用 BOSS/智联专员受控入口】查看账号状态（status）、切换人工接管/归还 AI（takeover_human / release_to_ai，仅 @zp），或在 HR 本轮明确回复恢复指令时通过 verify_and_recover（须 confirmedByUser: true 与 reason）执行无须页面点击的正规核验恢复（绝不解除真实风控/验证码/未知写锁，定时与自动回合硬禁）。',
       environment: 'independent',
-      timeoutMs: 15_000,
+      timeoutMs: 30_000,
       isConcurrencySafe: () => false,
       parameters: {
         action: {
           type: 'string',
-          enum: ['status', 'takeover_human', 'release_to_ai'],
+          enum: ['status', 'takeover_human', 'release_to_ai', 'verify_and_recover'],
           required: true,
-          description: 'status 查状态 | takeover_human 切为人工接管 | release_to_ai 归还 AI 就绪态。'
+          description: 'status 查状态 | takeover_human 切人工接管 | release_to_ai 归还 AI | verify_and_recover 按 HR 明确指令正规核验恢复本地过期暂停。'
         },
         platform: {
           type: 'string',
           enum: ['liepin', 'boss', 'zhilian', '51job'],
-          description: '目标招聘平台（status 可省，切换模式必填）。'
+          description: '目标招聘平台（status 可省，切换模式或 verify_and_recover 必填；verify_and_recover 仅支持 boss / zhilian）。'
         },
         account: ACCOUNT_PARAM_SPEC,
+        confirmedByUser: {
+          type: 'boolean',
+          description: '仅在 HR 本轮直接明确要求恢复时传 true（verify_and_recover 必填）。'
+        },
+        userCommandQuote: {
+          type: 'string',
+          description: '可选：HR 本轮明确恢复指令原话摘录（仅用于防问状态/引用误触发校验）。'
+        },
         reason: {
           type: 'string',
-          description: '可选：HR 指令说明（写入本地审计日志）。'
+          description: 'HR 指令说明（verify_and_recover 必填 >=4 字，写入本地审计日志）。'
         }
       },
       output: {

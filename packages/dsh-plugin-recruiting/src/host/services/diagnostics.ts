@@ -165,7 +165,7 @@ export async function runRecruitingDiagnostics(
         : liepinStaleLock || liepinUnresolved
           ? '只读诊断不会清除写锁；请前往左侧「猎聘」页点击「核对并安全清理残留锁」执行受控核验或只读 reconcile。'
           : liepinStop
-            ? '请前往左侧「猎聘」页确认官网状态正常后点击「已确认账号正常，解除暂停并重试」。'
+            ? '请确认猎聘官方页面状态正常后，按平台规则核验恢复。'
             : wsRemediation ||
               '请打开右侧「招聘渠道浏览器」猎聘 Tab 完成扫码登录并点击「单向同步登录态」。'
 
@@ -244,7 +244,7 @@ export async function runRecruitingDiagnostics(
           label: `${label}会话与写锁状态`,
           status: 'fail',
           summary: `存在平台安全暂停记录（${stopInspection?.summary || doctorPlatformStop?.message || doctorPlatformStop?.code || 'PLATFORM_STOPPED'}）`,
-          remediation: `请前往左侧「${label}」页确认官网状态正常后点击「已确认账号正常，解除暂停并重试」。`
+          remediation: `请确认${label}官方页面状态正常后，直接在对话中告诉 @zp 核验恢复。`
         }
       }
 

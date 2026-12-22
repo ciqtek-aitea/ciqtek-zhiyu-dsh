@@ -1458,13 +1458,12 @@ describe('EmbeddedRecruitingSuiteOverlay & 6-tab keep-alive / URL memory / Home 
       await flushMicrotasks()
     })
     expect(mountContainer!.querySelector('[data-testid="liepin-anti-risk-status-tip"]')).toBeNull()
-    const stopNotice = mountContainer!.querySelector(
-      '[data-testid="liepin-stop-risk-hygiene-notice"]'
-    )
-    expect(stopNotice).not.toBeNull()
-    expect(stopNotice?.textContent).toContain(ANTI_RISK_DEVICE_HYGIENE_NOTICE)
+    const stopBanner = mountContainer!.querySelector('[data-testid="liepin-stop-pause-banner"]')
+    expect(stopBanner).not.toBeNull()
+    expect(stopBanner?.textContent).toContain('@zp')
+    expect(mountContainer!.querySelector('[data-testid="liepin-clear-stop-btn"]')).toBeNull()
 
-    // 3. Risk intervention banner -> displays notice inside the amber intervention bar
+    // 3. Risk intervention banner -> concise 1-line notice with NO forced page-click button
     await act(async () => {
       es!.emit(
         'status',
@@ -1478,9 +1477,10 @@ describe('EmbeddedRecruitingSuiteOverlay & 6-tab keep-alive / URL memory / Home 
       await flushMicrotasks()
     })
     expect(mountContainer!.querySelector('[data-testid="liepin-anti-risk-status-tip"]')).toBeNull()
-    const riskNotice = mountContainer!.querySelector('[data-testid="liepin-risk-hygiene-notice"]')
+    const riskNotice = mountContainer!.querySelector('[data-testid="liepin-intervention-notice"]')
     expect(riskNotice).not.toBeNull()
-    expect(riskNotice?.textContent).toContain(ANTI_RISK_DEVICE_HYGIENE_NOTICE)
+    expect(riskNotice?.textContent).toContain('触发猎聘 24 小时安全限制')
+    expect(mountContainer!.querySelector('[data-testid="liepin-intervention-resume-btn"]')).toBeNull()
   })
 
   it('supports multi-account slot switching with keepalive webviews, auto real-name display, independent AI lock, and confirmed partition cleanup', async () => {
@@ -1764,22 +1764,11 @@ describe('EmbeddedRecruitingSuiteOverlay & 6-tab keep-alive / URL memory / Home 
           )
           await flushMicrotasks()
         })
-        const diagStrip = mountContainer!.querySelector('[data-testid="liepin-upstream-risk-details"]')
-        expect(diagStrip).not.toBeNull()
-        expect(diagStrip?.textContent).toContain('HTTP: 403')
-        expect(diagStrip?.textContent).toContain('api/com.liepin.rpo.resume')
-        expect(diagStrip?.textContent).toContain('SEC_40301')
-        expect(diagStrip?.textContent).toContain('访问受限请验证')
-
-        // Button MUST be disabled until HR explicitly checks the human-verified confirmation checkbox!
-        const resumeBtn = mountContainer!.querySelector(
-          '[data-testid="liepin-intervention-resume-btn"]'
-        ) as FakeElement | null
-        const checkbox = mountContainer!.querySelector(
-          '[data-testid="liepin-risk-unlock-confirm-checkbox"]'
-        ) as FakeElement | null
-        expect(resumeBtn?.disabled).toBe(true)
-        expect(checkbox).not.toBeNull()
+        const interventionNotice = mountContainer!.querySelector('[data-testid="liepin-intervention-notice"]')
+        expect(interventionNotice).not.toBeNull()
+        expect(interventionNotice?.textContent).toContain('检测到猎聘疑似风控/安全拒绝')
+        expect(mountContainer!.querySelector('[data-testid="liepin-intervention-resume-btn"]')).toBeNull()
+        expect(mountContainer!.querySelector('[data-testid="liepin-risk-unlock-confirm-checkbox"]')).toBeNull()
 
         // Protective cooldown banner (LIEPIN_SAFETY_BUDGET_REACHED) has NO clear-stop button!
         await act(async () => {
@@ -2077,7 +2066,7 @@ describe('EmbeddedRecruitingSuiteOverlay & 6-tab keep-alive / URL memory / Home 
       })
       const mountDeadline = Date.now() + 1000
       while (
-        !mountContainer!.querySelector('[data-testid="boss-intervention-resume-btn"]') &&
+        !mountContainer!.querySelector('[data-testid="boss-intervention-notice"]') &&
         Date.now() < mountDeadline
       ) {
         await act(async () => {
@@ -2087,29 +2076,29 @@ describe('EmbeddedRecruitingSuiteOverlay & 6-tab keep-alive / URL memory / Home 
       }
 
       const es = FakeEventSource.instances[FakeEventSource.instances.length - 1]!
-      const btn = mountContainer!.querySelector('[data-testid="boss-intervention-resume-btn"]') as FakeElement | null
-      expect(btn).not.toBeNull()
-      expect(btn?.textContent).toContain('已登录，重新核验')
+      // Owner subtraction: NO forced page-click recovery button (`处理完成，继续 AI` / `已登录，重新核验`)!
+      expect(mountContainer!.querySelector('[data-testid="boss-intervention-resume-btn"]')).toBeNull()
+      expect(mountContainer!.querySelector('[data-testid="boss-clear-stop-btn"]')).toBeNull()
+      expect(mountContainer!.textContent).not.toContain('处理完成，继续 AI')
+      expect(mountContainer!.textContent).not.toContain('已登录，重新核验')
       expect(mountContainer!.textContent).toContain('⚠ 登录失效')
       expect(mountContainer!.textContent).not.toContain('⚠ 风控暂停')
       expect(mountContainer!.textContent).not.toContain('recruit-boss')
+      expect(mountContainer!.textContent).toContain('@zp')
 
-      // 1. Click when snapshot unavailable -> 0 whoami, 0 switchChannelMode, stays intervention_required!
-      await act(async () => {
-        btn!.dispatchEvent(new FakeEvent('click', { bubbles: true }))
-        await flushMicrotasks()
-      })
-      expect(whoamiCount).toBe(0)
-      expect(switchModeCount).toBe(0)
-      expect(host.coordinator.getStatus('boss').state).toBe('intervention_required')
-
-      // 2. Enable fresh snapshot and DOUBLE-CLICK synchronously -> ONLY 1 whoami, 0 switchChannelMode!
+      // Recovery happens via Bot chat (`verify_and_recover`) without any page click; UI updates via SSE!
       provideSnapshot = true
-      await act(async () => {
-        btn!.dispatchEvent(new FakeEvent('click', { bubbles: true }))
-        btn!.dispatchEvent(new FakeEvent('click', { bubbles: true }))
-        await flushMicrotasks()
-      })
+      const recoverPromise = host.toolRegistry.invokeTool(
+        'recruit_channel_handover_control',
+        {
+          action: 'verify_and_recover',
+          platform: 'boss',
+          confirmedByUser: true,
+          userCommandQuote: '恢复 BOSS',
+          reason: 'HR 在对话中明确指令恢复 BOSS'
+        },
+        { callerBotHandle: 'zp', sessionId: 'hr-main', isAutomatedTurn: false }
+      )
       const probeDeadline = Date.now() + 1000
       while (whoamiCount === 0 && Date.now() < probeDeadline) {
         await new Promise((r) => setTimeout(r, 15))
@@ -2118,28 +2107,25 @@ describe('EmbeddedRecruitingSuiteOverlay & 6-tab keep-alive / URL memory / Home 
       expect(switchModeCount).toBe(0)
 
       releaseProbe?.()
-      const clearDeadline = Date.now() + 1000
-      while (
-        mountContainer!.querySelector('[data-testid="boss-intervention-resume-btn"]') &&
-        Date.now() < clearDeadline
-      ) {
-        await act(async () => {
-          await new Promise((r) => setTimeout(r, 15))
-          await flushMicrotasks()
-        })
-      }
+      const recoverRes = (await recoverPromise) as { ok?: boolean; recovered?: boolean }
+      expect(recoverRes.ok).toBe(true)
+      expect(recoverRes.recovered).toBe(true)
+      await act(async () => {
+        es.emit('status', host.coordinator.getStatus('boss'))
+        await flushMicrotasks()
+      })
       expect(whoamiCount).toBe(1)
       expect(switchModeCount).toBe(0)
       expect(host.coordinator.getStatus('boss').state).toBe('human_gui')
-      expect(mountContainer!.querySelector('[data-testid="boss-intervention-resume-btn"]')).toBeNull()
+      expect(mountContainer!.querySelector('[data-testid="boss-intervention-notice"]')).toBeNull()
       expect(mountContainer!.textContent).not.toContain('⚠ 登录失效')
 
-      // 3. Delayed stale SSE event (older statusVersion) MUST NOT resurrect the expired banner!
+      // Delayed stale SSE event (older statusVersion) MUST NOT resurrect the expired banner!
       await act(async () => {
         es.emit('status', staleHydratedStatus)
         await flushMicrotasks()
       })
-      expect(mountContainer!.querySelector('[data-testid="boss-intervention-resume-btn"]')).toBeNull()
+      expect(mountContainer!.querySelector('[data-testid="boss-intervention-notice"]')).toBeNull()
       expect(mountContainer!.textContent).not.toContain('⚠ 登录失效')
     } finally {
       host.dispose()
@@ -2324,29 +2310,27 @@ describe('EmbeddedRecruitingSuiteOverlay & 6-tab keep-alive / URL memory / Home 
         })
       }
 
-      // 0. Default slot (missing slotKey) shows banner + button -> 1-click reverify fixes boss:default ONLY and leaves slot-2 untouched
+      // Owner subtraction: coexistence mismatch shows concise 1-line notice with NO forced click button;
+      // recovery executes headlessly via `@zp` chat (`verify_and_recover`) while preserving lock & per-slot isolation!
       const defaultBanner = mountContainer!.querySelector('[data-testid="boss-coexistence-mismatch-banner"]')
-      const defaultBtn = mountContainer!.querySelector(
-        '[data-testid="boss-reverify-coexistence-btn"]'
-      ) as FakeElement | null
       expect(defaultBanner).not.toBeNull()
-      expect(defaultBtn).not.toBeNull()
-      await act(async () => {
-        defaultBtn!.dispatchEvent(new FakeEvent('click', { bubbles: true }))
-        await flushMicrotasks()
-      })
-      const defaultClearDeadline = Date.now() + 1000
-      while (
-        mountContainer!.querySelector('[data-testid="boss-coexistence-mismatch-banner"]') &&
-        Date.now() < defaultClearDeadline
-      ) {
-        await act(async () => {
-          await new Promise((r) => setTimeout(r, 15))
-          await flushMicrotasks()
-        })
-      }
-      expect(reverifyCalls).toBe(1)
-      expect(Boolean(mountContainer!.querySelector('[data-testid="boss-coexistence-mismatch-banner"]'))).toBe(false)
+      expect(mountContainer!.querySelector('[data-testid="boss-reverify-coexistence-btn"]')).toBeNull()
+      expect(defaultBanner?.textContent).toContain('@zp')
+
+      const defaultRecover = (await host.toolRegistry.invokeTool(
+        'recruit_channel_handover_control',
+        {
+          action: 'verify_and_recover',
+          platform: 'boss',
+          account: 'default',
+          confirmedByUser: true,
+          userCommandQuote: '恢复 BOSS 主账号',
+          reason: 'HR 明确要求恢复 BOSS 主账号共存状态'
+        },
+        { callerBotHandle: 'zp', sessionId: 'hr-main', isAutomatedTurn: false }
+      )) as { ok?: boolean; recovered?: boolean }
+      expect(defaultRecover.ok, JSON.stringify(defaultRecover)).toBe(true)
+      expect(defaultRecover.recovered).toBe(true)
       const updatedReceipt1 = JSON.parse(await fsMod.readFile(receipt1Path, 'utf8')) as Record<string, unknown>
       expect(updatedReceipt1.slotKey).toBe('boss:default')
       expect(updatedReceipt1.userId).toBe('100001')
@@ -2362,76 +2346,52 @@ describe('EmbeddedRecruitingSuiteOverlay & 6-tab keep-alive / URL memory / Home 
       })
 
       const banner = mountContainer!.querySelector('[data-testid="boss-coexistence-mismatch-banner"]')
-      const btn = mountContainer!.querySelector(
-        '[data-testid="boss-reverify-coexistence-btn"]'
-      ) as FakeElement | null
       expect(Boolean(banner)).toBe(true)
-      expect(Boolean(btn)).toBe(true)
-      expect(btn?.textContent).toContain('重新核验本槽共存状态')
+      expect(mountContainer!.querySelector('[data-testid="boss-reverify-coexistence-btn"]')).toBeNull()
 
-      // 1. Concurrent active account.lock arrives right before click -> refused (409), receipt untouched, 0 business sends
+      // 1. Concurrent active account.lock arrives -> chat recovery refuses, receipt untouched, 0 business sends
       await fsMod.writeFile(lockPath, JSON.stringify({ pid: process.pid, phase: 'write' }), 'utf8')
-      await act(async () => {
-        btn!.dispatchEvent(new FakeEvent('click', { bubbles: true }))
-        await new Promise((r) => setTimeout(r, 40))
-        await flushMicrotasks()
-      })
-      expect(reverifyCalls).toBe(2)
+      const lockBlocked = (await host.toolRegistry.invokeTool(
+        'recruit_channel_handover_control',
+        {
+          action: 'verify_and_recover',
+          platform: 'boss',
+          account: 'slot-2',
+          confirmedByUser: true,
+          userCommandQuote: '恢复 BOSS 副号',
+          reason: 'HR 明确要求恢复 BOSS 副号'
+        },
+        { callerBotHandle: 'zp', sessionId: 'hr-main', isAutomatedTurn: false }
+      )) as { ok?: boolean; code?: string }
+      expect(lockBlocked.ok).toBe(false)
+      expect(lockBlocked.code).toBe('UNRESOLVED_WRITE_OR_LOCK_BLOCKED')
       expect(await fsMod.readFile(receiptPath, 'utf8')).toBe(badReceiptBytes)
-      expect(seenCli).toEqual(['whoami', 'whoami'])
 
-      // 2. Remove lock, refresh slot-2 status, then double-click synchronously -> ONLY 1 additional POST, banner clears, new receipt has boss:slot-2, 0 business sends!
+      // 2. Remove lock -> chat recovery succeeds for slot-2, writes boss:slot-2 receipt, 0 business sends!
       await fsMod.unlink(lockPath)
-      const defaultPill = mountContainer!.querySelector(
-        '[data-testid="channel-account-pill-boss:default"]'
-      ) as FakeElement | null
+      const slot2Recover = (await host.toolRegistry.invokeTool(
+        'recruit_channel_handover_control',
+        {
+          action: 'verify_and_recover',
+          platform: 'boss',
+          account: 'slot-2',
+          confirmedByUser: true,
+          userCommandQuote: '恢复 BOSS 副号',
+          reason: 'HR 明确要求恢复 BOSS 副号'
+        },
+        { callerBotHandle: 'zp', sessionId: 'hr-main', isAutomatedTurn: false }
+      )) as { ok?: boolean; recovered?: boolean }
+      expect(slot2Recover.ok).toBe(true)
+      expect(slot2Recover.recovered).toBe(true)
+      expect(reverifyCalls).toBe(0)
       await act(async () => {
-        defaultPill?.dispatchEvent(new FakeEvent('click', { bubbles: true }))
+        await wiredApiClient.getChannels()
         await flushMicrotasks()
       })
-      await act(async () => {
-        slot2Pill!.dispatchEvent(new FakeEvent('click', { bubbles: true }))
-        await new Promise((r) => setTimeout(r, 40))
-        await flushMicrotasks()
-      })
-      const restoreDeadline = Date.now() + 1000
-      while (
-        !mountContainer!.querySelector('[data-testid="boss-reverify-coexistence-btn"]') &&
-        Date.now() < restoreDeadline
-      ) {
-        await act(async () => {
-          await new Promise((r) => setTimeout(r, 20))
-          await flushMicrotasks()
-        })
-      }
-      const btn2 = mountContainer!.querySelector(
-        '[data-testid="boss-reverify-coexistence-btn"]'
-      ) as FakeElement | null
-      expect(Boolean(btn2)).toBe(true)
-      await act(async () => {
-        btn2!.dispatchEvent(new FakeEvent('click', { bubbles: true }))
-        btn2!.dispatchEvent(new FakeEvent('click', { bubbles: true }))
-        await new Promise((r) => setTimeout(r, 40))
-        await flushMicrotasks()
-      })
-      const clearDeadline = Date.now() + 1000
-      while (
-        mountContainer!.querySelector('[data-testid="boss-coexistence-mismatch-banner"]') &&
-        Date.now() < clearDeadline
-      ) {
-        await act(async () => {
-          await new Promise((r) => setTimeout(r, 20))
-          await flushMicrotasks()
-        })
-      }
-      expect(reverifyCalls).toBe(3)
-      expect(
-        Boolean(mountContainer!.querySelector('[data-testid="boss-coexistence-mismatch-banner"]'))
-      ).toBe(false)
       const updatedReceipt = JSON.parse(await fsMod.readFile(receiptPath, 'utf8')) as Record<string, unknown>
       expect(updatedReceipt.slotKey).toBe('boss:slot-2')
       expect(updatedReceipt.userId).toBe('200002')
-      expect(seenCli).toEqual(['whoami', 'whoami', 'whoami'])
+      expect(seenCli).toEqual(['whoami', 'whoami'])
       expect(seenCli.filter((c) => c === 'send' || c === 'greet')).toEqual([])
     } finally {
       if (!hadProto && protoSha) allowlistMut.delete(protoSha)
