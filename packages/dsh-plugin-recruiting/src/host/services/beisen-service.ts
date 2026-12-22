@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import fsSync from 'node:fs'
 import fs from 'node:fs/promises'
 import os from 'node:os'
@@ -5,6 +6,7 @@ import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import type {
   BeisenDualStatusResponse,
+  BeisenOpenApiHealthState,
   BeisenPersonalWebStatus,
   BeisenStatusSsePayload
 } from '../../shared/types.js'
@@ -20,7 +22,13 @@ import {
 import { BeisenOfferProtocolService } from './beisen-offer-protocol-service.js'
 import type { ConfigStore } from './config-store.js'
 import { getPluginPackageRoot } from './cli-runtime-manager.js'
+import {
+  normalizeJsonArrayElementsToolArg,
+  normalizeJsonToolArg
+} from './json-tool-arg.js'
 import { redactSecrets } from './secret-store.js'
+
+export { normalizeJsonArrayElementsToolArg, normalizeJsonToolArg }
 
 export type BeisenWorkflowGroup =
   | 'demand'
@@ -537,12 +545,291 @@ interface WorkflowApiModule {
   loadRegistry: () => { endpoints: BeisenRegistryEndpoint[] }
 }
 
+interface RecruitmentApiClientLike {
+  token: () => Promise<string>
+}
+
 interface RecruitmentApiModule {
   BeisenClient: new (options?: {
     env?: NodeJS.ProcessEnv
     fetchImpl?: typeof globalThis.fetch
     cachePath?: string
-  }) => unknown
+  }) => RecruitmentApiClientLike
+}
+
+function resolveEndpointRefSchema(
+  schema: Record<string, unknown> | undefined,
+  components: Record<string, unknown> | undefined
+): Record<string, unknown> | undefined {
+  let cur = schema
+  const seen = new Set<string>()
+  while (
+    cur &&
+    typeof cur === 'object' &&
+    (typeof cur.$ref === 'string' || typeof cur.ref === 'string')
+  ) {
+    const refStr = typeof cur.$ref === 'string' ? cur.$ref : String(cur.ref)
+    const key = refStr.split('/').pop() ?? ''
+    if (!key || seen.has(key)) break
+    seen.add(key)
+    const next = components?.[key]
+    if (!next || typeof next !== 'object') break
+    cur = next as Record<string, unknown>
+  }
+  return cur
+}
+
+/**
+ * Safely unwraps an accidental single-layer `{"body": ...}` shell ONLY when the Beisen OpenAPI
+ * endpoint defines a top-level body parameter whose schema does not itself contain a `body` field.
+ */
+export function unwrapBeisenSingleBodyShell(
+  entry: Pick<BeisenRegistryEndpoint, 'action' | 'parameters' | 'components'>,
+  params: Record<string, unknown> | unknown[] | undefined
+): Record<string, unknown> | unknown[] | undefined {
+  if (!params || typeof params !== 'object' || Array.isArray(params)) {
+    return params
+  }
+  const keys = Object.keys(params)
+  if (keys.length !== 1 || keys[0] !== 'body') {
+    return params
+  }
+
+  const hasQueryNamedBody = entry.parameters.some((p) => p.in === 'query' && p.name === 'body')
+  if (hasQueryNamedBody) {
+    return params
+  }
+
+  const bodyParam = entry.parameters.find((p) => p.in === 'body')
+  if (!bodyParam) {
+    throw new Error(
+      `BEISEN_INVALID_ARGS: 接口「${entry.action}」无 body 参数，请直接传扁平查询参数对象作为 params（不要外包 {"body": ...}）。`
+    )
+  }
+
+  const resolvedSchema = resolveEndpointRefSchema(
+    bodyParam.schema as Record<string, unknown> | undefined,
+    entry.components
+  )
+  const props = resolvedSchema?.properties
+  if (props && typeof props === 'object' && Object.hasOwn(props, 'body')) {
+    return params
+  }
+
+  let inner: unknown = (params as Record<string, unknown>).body
+  if (typeof inner === 'string') {
+    const parsedInner = normalizeJsonToolArg(inner, {
+      fieldName: 'params.body',
+      expect: 'object_or_array',
+      allowEmpty: false
+    })
+    if (!parsedInner.ok) {
+      throw new Error(`BEISEN_INVALID_ARGS: ${parsedInner.error}`)
+    }
+    inner = parsedInner.value
+  }
+
+  const expectedBodyType =
+    typeof resolvedSchema?.type === 'string' ? resolvedSchema.type.toLowerCase() : ''
+  if (expectedBodyType === 'array') {
+    if (Array.isArray(inner)) return inner
+    throw new Error(
+      `BEISEN_INVALID_ARGS: 接口「${entry.action}」请直接传扁平 JSON 数组作为 params（如 ["..."]），不要外包 {"body": ...}。`
+    )
+  }
+  if (expectedBodyType === 'object') {
+    if (inner && typeof inner === 'object' && !Array.isArray(inner)) {
+      return inner as Record<string, unknown>
+    }
+    throw new Error(
+      `BEISEN_INVALID_ARGS: 接口「${entry.action}」请直接传扁平 JSON 对象作为 params，不要外包 {"body": ...}。`
+    )
+  }
+  if (inner && typeof inner === 'object') {
+    return inner as Record<string, unknown> | unknown[]
+  }
+  throw new Error(
+    `BEISEN_INVALID_ARGS: 接口「${entry.action}」请直接传扁平 JSON 参数作为 params，不要外包 {"body": ...}。`
+  )
+}
+
+interface BeisenOpenApiHealthSnapshot {
+  readonly fingerprint: string | null
+  readonly health: BeisenOpenApiHealthState
+  readonly lastErrorCode: string | null
+  readonly lastErrorSummary: string | null
+  readonly lastCheckedAt: string | null
+}
+
+const TRUSTED_IP_ERR_RE = /ip|白名单|受信|whitelist|trusted_ip/i
+const LOCAL_ARG_VALIDATION_ERR_RE =
+  /^(?:UNKNOWN_FIELD:|UNKNOWN_QUERY:|REQUIRED:|OBJECT:|ARRAY:|ARRAY_REQUIRED:|ARRAY_LIMIT:|INTEGER:|NUMBER:|BOOLEAN:|STRING:|GUID:|DATE:|ENUM:|NULL:|MIN_ITEMS:|MAX_ITEMS:|TIME_RANGE|FIELD_SELECTION_REQUIRED|FIELD_SCOPE|MODULE_SCOPE|SEARCH_IDENTIFIER_REQUIRED|USER_SCOPE:|BATCH_LIMIT:|WRITE_NOT_AUTHORIZED|PURPOSE_REQUIRED|OFFICIAL_HOST_REQUIRED|BASE_URL:|BEISEN_INVALID_ARGS|BEISEN_PURPOSE_REQUIRED|BEISEN_VIDEO_|BEISEN_CALENDAR_|BEISEN_TENCENT_MEETING_|BEISEN_CUSTOM_VIDEO_|UNKNOWN_BEISEN_ACTION)/
+
+function computeOpenApiCredentialFingerprint(env: NodeJS.ProcessEnv): string | null {
+  const key = env.BEISEN_APP_KEY?.trim()
+  const secret = env.BEISEN_APP_SECRET?.trim()
+  if (!key || !secret) return null
+  const baseUrl = (env.BEISEN_BASE_URL || 'https://openapi.italent.cn').trim().replace(/\/$/, '')
+  return createHash('sha256').update(`${key}\0${secret}\0${baseUrl}`).digest('hex')
+}
+
+function classifyOpenApiHealthFromSummary(
+  summary: Record<string, unknown>,
+  isOk: boolean
+): {
+  health: BeisenOpenApiHealthState
+  lastErrorCode: string | null
+  lastErrorSummary: string | null
+} | null {
+  const http = Number(summary.http)
+  const bizCode = Number(summary.code ?? summary.businessCode)
+  const statusStr = String(summary.status ?? '')
+  const reasonStr = String(summary.reason ?? '')
+  const msgStr = String(summary.message ?? '')
+
+  if (isOk) {
+    return {
+      health: 'healthy',
+      lastErrorCode: null,
+      lastErrorSummary: null
+    }
+  }
+
+  if (
+    statusStr === 'AUTHORIZATION_REQUIRED' ||
+    http === 401 ||
+    http === 403 ||
+    bizCode === 401 ||
+    bizCode === 403
+  ) {
+    const isExplicitIpBlock =
+      reasonStr === 'CHECK_TRUSTED_IP' ||
+      TRUSTED_IP_ERR_RE.test(msgStr) ||
+      ((http === 403 || bizCode === 403) &&
+        reasonStr !== 'CHECK_EXACT_INTERFACE_ENTITY_FIELDS_AND_TOKEN' &&
+        (!msgStr || /forbidden|access denied/i.test(msgStr)))
+    if (isExplicitIpBlock) {
+      return {
+        health: 'ip_blocked',
+        lastErrorCode: 'BEISEN_OPENAPI_IP_BLOCKED',
+        lastErrorSummary: '当前网络出口 IP 不在北森受信白名单（403）'
+      }
+    }
+    if (http === 401 || bizCode === 401) {
+      return {
+        health: 'auth_failed',
+        lastErrorCode: 'BEISEN_OPENAPI_AUTH_FAILED',
+        lastErrorSummary: '北森 OpenAPI 鉴权失败（401）'
+      }
+    }
+    return {
+      health: 'auth_failed',
+      lastErrorCode: 'BEISEN_OPENAPI_FORBIDDEN',
+      lastErrorSummary: '北森 OpenAPI 接口权限不足（403）'
+    }
+  }
+
+  if (Number.isFinite(http) && http >= 500) {
+    return {
+      health: 'error',
+      lastErrorCode: `BEISEN_OPENAPI_HTTP_${http}`,
+      lastErrorSummary: `北森 OpenAPI 服务端异常（HTTP ${http}）`
+    }
+  }
+
+  if (statusStr === 'RESPONSE_SHAPE_ERROR') {
+    return {
+      health: 'error',
+      lastErrorCode: 'BEISEN_OPENAPI_RESPONSE_SHAPE_ERROR',
+      lastErrorSummary: '北森 OpenAPI 返回响应结构异常'
+    }
+  }
+
+  // Non-auth HTTP 200 business/parameter errors (e.g. bad query value) do not indicate broken auth/IP.
+  return null
+}
+
+function sanitizeBeisenOpenApiErrorText(input: string, env: NodeJS.ProcessEnv): string {
+  let safe = redactSecrets(input)
+    .replace(/https?:\/\/[^\s"'<>)]+/gi, (match) => {
+      const qIdx = match.indexOf('?')
+      return qIdx >= 0 ? `${match.slice(0, qIdx)}?[REDACTED]` : match
+    })
+    .replace(
+      /([?&](?:access_token|app_secret|quark_s|token|sig|signature)=)[^&\s"'<>)]+/gi,
+      '$1[REDACTED]'
+    )
+    .replace(
+      /((?:access_token|app_secret|quark_s)["']?\s*[:=]\s*["']?)[^\s&"',;}\])]+/gi,
+      '$1[REDACTED]'
+    )
+    .replace(/((?:set-cookie|cookie)\s*[:=]\s*)[^\r\n]+/gi, '$1[REDACTED]')
+  for (const secretVal of [env.BEISEN_APP_KEY, env.BEISEN_APP_SECRET]) {
+    const trimmed = (secretVal ?? '').trim()
+    if (trimmed.length >= 6) {
+      safe = safe.split(trimmed).join('[REDACTED]')
+    }
+  }
+  return safe
+}
+
+function classifyOpenApiHealthFromError(
+  rawMessage: string
+): {
+  health: BeisenOpenApiHealthState
+  lastErrorCode: string
+  lastErrorSummary: string
+} | null {
+  const msg = rawMessage.trim()
+  if (!msg || LOCAL_ARG_VALIDATION_ERR_RE.test(msg)) {
+    return null
+  }
+  const tokenMatch = /TOKEN_AUTH_FAILED:http=(\d+)(?::([a-z0-9_]+))?/i.exec(msg)
+  if (tokenMatch) {
+    const status = Number(tokenMatch[1])
+    const tag = (tokenMatch[2] ?? '').toLowerCase()
+    if (status === 403 || tag === 'trusted_ip') {
+      return {
+        health: 'ip_blocked',
+        lastErrorCode: 'BEISEN_OPENAPI_IP_BLOCKED',
+        lastErrorSummary: '当前网络出口 IP 不在北森受信白名单（403）'
+      }
+    }
+    return {
+      health: 'auth_failed',
+      lastErrorCode: status === 401 ? 'BEISEN_OPENAPI_AUTH_FAILED' : `BEISEN_OPENAPI_TOKEN_HTTP_${status}`,
+      lastErrorSummary:
+        status === 401
+          ? '北森 OpenAPI 鉴权失败（401）'
+          : `北森 OpenAPI 令牌获取失败（HTTP ${status}）`
+    }
+  }
+  if (/TOKEN_AUTH_FAILED|CREDENTIALS_MISSING/i.test(msg)) {
+    return {
+      health: 'auth_failed',
+      lastErrorCode: 'BEISEN_OPENAPI_AUTH_FAILED',
+      lastErrorSummary: '北森 OpenAPI 鉴权失败（401）'
+    }
+  }
+  if (/NON_JSON_RESPONSE:http=403/i.test(msg)) {
+    return {
+      health: 'ip_blocked',
+      lastErrorCode: 'BEISEN_OPENAPI_IP_BLOCKED',
+      lastErrorSummary: '当前网络出口 IP 不在北森受信白名单（403）'
+    }
+  }
+  if (/NON_JSON_RESPONSE:http=401/i.test(msg)) {
+    return {
+      health: 'auth_failed',
+      lastErrorCode: 'BEISEN_OPENAPI_AUTH_FAILED',
+      lastErrorSummary: '北森 OpenAPI 鉴权失败（401）'
+    }
+  }
+  return {
+    health: 'error',
+    lastErrorCode: 'BEISEN_OPENAPI_TRANSPORT_ERROR',
+    lastErrorSummary: '北森 OpenAPI 请求失败（网络异常或超时）'
+  }
 }
 
 export function resolveBeisenAssetsDir(overrideDir?: string): string {
@@ -566,6 +853,14 @@ export class BeisenWorkflowService {
   private registryCache: BeisenRegistryEndpoint[] | null = null
   private workflowModPromise: Promise<WorkflowApiModule> | null = null
   private recruitmentModPromise: Promise<RecruitmentApiModule> | null = null
+  private readonly statusListeners = new Set<(payload: BeisenStatusSsePayload) => void>()
+  private openApiHealthState: BeisenOpenApiHealthSnapshot = {
+    fingerprint: null,
+    health: 'unknown',
+    lastErrorCode: null,
+    lastErrorSummary: null,
+    lastCheckedAt: null
+  }
   readonly webProtocol: BeisenWebProtocolService
   readonly offerWeb: BeisenOfferProtocolService
   readonly interviewReadback: BeisenInterviewReadbackService
@@ -605,13 +900,92 @@ export class BeisenWorkflowService {
     })
   }
 
+  private getEffectiveOpenApiHealth(env: NodeJS.ProcessEnv): {
+    configured: boolean
+    openApiHealth: BeisenOpenApiHealthState
+    openApiLastErrorCode: string | null
+    openApiLastErrorSummary: string | null
+    openApiLastCheckedAt: string | null
+  } {
+    const fp = computeOpenApiCredentialFingerprint(env)
+    if (!fp) {
+      return {
+        configured: false,
+        openApiHealth: 'unknown',
+        openApiLastErrorCode: null,
+        openApiLastErrorSummary: null,
+        openApiLastCheckedAt: null
+      }
+    }
+    if (this.openApiHealthState.fingerprint !== null && this.openApiHealthState.fingerprint !== fp) {
+      this.openApiHealthState = {
+        fingerprint: fp,
+        health: 'unknown',
+        lastErrorCode: null,
+        lastErrorSummary: null,
+        lastCheckedAt: null
+      }
+    }
+    return {
+      configured: true,
+      openApiHealth: this.openApiHealthState.health,
+      openApiLastErrorCode: this.openApiHealthState.lastErrorCode,
+      openApiLastErrorSummary: this.openApiHealthState.lastErrorSummary,
+      openApiLastCheckedAt: this.openApiHealthState.lastCheckedAt
+    }
+  }
+
+  private emitStatusPayload(payload: BeisenStatusSsePayload): void {
+    for (const listener of this.statusListeners) {
+      try {
+        listener(payload)
+      } catch {
+        // Never break state transitions due to listener errors
+      }
+    }
+  }
+
+  private recordOpenApiHealth(
+    env: NodeJS.ProcessEnv,
+    update: {
+      health: BeisenOpenApiHealthState
+      lastErrorCode: string | null
+      lastErrorSummary: string | null
+      checkedAt: string
+    }
+  ): void {
+    const fp = computeOpenApiCredentialFingerprint(env)
+    this.openApiHealthState = {
+      fingerprint: fp,
+      health: update.health,
+      lastErrorCode: update.lastErrorCode,
+      lastErrorSummary: update.lastErrorSummary,
+      lastCheckedAt: update.checkedAt
+    }
+    this.emitStatusPayload({
+      personalWeb: this.webProtocol.getStatus(),
+      openApiConfigured: Boolean(fp),
+      openApiHealth: this.openApiHealthState.health,
+      openApiLastErrorCode: this.openApiHealthState.lastErrorCode,
+      openApiLastErrorSummary: this.openApiHealthState.lastErrorSummary,
+      openApiLastCheckedAt: this.openApiHealthState.lastCheckedAt,
+      updatedAt: update.checkedAt
+    })
+  }
+
   subscribeWebStatus(listener: (payload: BeisenStatusSsePayload) => void): () => void {
-    return this.webProtocol.subscribe((personalWeb: BeisenPersonalWebStatus) => {
+    this.statusListeners.add(listener)
+    const unsubscribeWeb = this.webProtocol.subscribe((personalWeb: BeisenPersonalWebStatus) => {
       void this.resolveCredentialsEnv()
         .then((env) => {
+          const oa = this.getEffectiveOpenApiHealth(env)
           listener({
             personalWeb,
-            openApiConfigured: Boolean(env.BEISEN_APP_KEY?.trim() && env.BEISEN_APP_SECRET?.trim()),
+            openApiConfigured: oa.configured,
+            openApiHealth: oa.openApiHealth,
+            openApiLastErrorCode: oa.openApiLastErrorCode,
+            openApiLastErrorSummary: oa.openApiLastErrorSummary,
+            openApiLastCheckedAt: oa.openApiLastCheckedAt,
             updatedAt: new Date().toISOString()
           })
         })
@@ -619,10 +993,18 @@ export class BeisenWorkflowService {
           listener({
             personalWeb,
             openApiConfigured: false,
+            openApiHealth: 'unknown',
+            openApiLastErrorCode: null,
+            openApiLastErrorSummary: null,
+            openApiLastCheckedAt: null,
             updatedAt: new Date().toISOString()
           })
         })
     })
+    return () => {
+      this.statusListeners.delete(listener)
+      unsubscribeWeb()
+    }
   }
 
   dispose(): void {
@@ -677,8 +1059,14 @@ export class BeisenWorkflowService {
     return HARD_BLOCKED_BEISEN_ACTIONS.has(clean) || ALWAYS_HITL_BEISEN_ACTIONS.has(clean)
   }
 
+  /**
+   * Resolves OpenAPI credentials with strict atomic-pair precedence:
+   * explicit `this.envOverride` (unit tests / DI) > DSH managed `beisen-openapi.env` > ambient `process.env`.
+   * `(BEISEN_APP_KEY, BEISEN_APP_SECRET)` are resolved atomically from a single source so a partial
+   * `beisen-openapi.env` or `envOverride` NEVER mixes half a credential pair with stale `process.env`.
+   * `BEISEN_BASE_URL` follows independent `envOverride > fileEnv > process.env` precedence.
+   */
   private async resolveCredentialsEnv(): Promise<NodeJS.ProcessEnv> {
-    const baseEnv = this.envOverride ?? process.env
     let fileEnv: Record<string, string> = {}
     try {
       const raw = await fs.readFile(this.envFilePath, 'utf8')
@@ -686,23 +1074,109 @@ export class BeisenWorkflowService {
     } catch {
       fileEnv = {}
     }
-    return {
-      ...baseEnv,
-      ...(fileEnv.BEISEN_APP_KEY && !baseEnv.BEISEN_APP_KEY
-        ? { BEISEN_APP_KEY: fileEnv.BEISEN_APP_KEY }
-        : {}),
-      ...(fileEnv.BEISEN_APP_SECRET && !baseEnv.BEISEN_APP_SECRET
-        ? { BEISEN_APP_SECRET: fileEnv.BEISEN_APP_SECRET }
-        : {}),
-      ...(fileEnv.BEISEN_BASE_URL && !baseEnv.BEISEN_BASE_URL
-        ? { BEISEN_BASE_URL: fileEnv.BEISEN_BASE_URL }
-        : {})
+
+    const overrideKey = this.envOverride?.BEISEN_APP_KEY?.trim() || undefined
+    const overrideSecret = this.envOverride?.BEISEN_APP_SECRET?.trim() || undefined
+    const overrideDeclaresCreds =
+      this.envOverride !== undefined &&
+      (Boolean(overrideKey || overrideSecret) ||
+        Object.hasOwn(this.envOverride, 'BEISEN_APP_KEY') ||
+        Object.hasOwn(this.envOverride, 'BEISEN_APP_SECRET'))
+
+    const fileKey = fileEnv.BEISEN_APP_KEY?.trim() || undefined
+    const fileSecret = fileEnv.BEISEN_APP_SECRET?.trim() || undefined
+    const fileDeclaresCreds = Boolean(fileKey || fileSecret)
+
+    let appKey: string | undefined
+    let appSecret: string | undefined
+
+    if (overrideDeclaresCreds) {
+      appKey = overrideKey
+      appSecret = overrideSecret
+    } else if (fileDeclaresCreds) {
+      appKey = fileKey
+      appSecret = fileSecret
+    } else if (this.envOverride === undefined) {
+      appKey = process.env.BEISEN_APP_KEY?.trim() || undefined
+      appSecret = process.env.BEISEN_APP_SECRET?.trim() || undefined
     }
+
+    const baseUrl =
+      this.envOverride !== undefined
+        ? this.envOverride.BEISEN_BASE_URL?.trim() || fileEnv.BEISEN_BASE_URL?.trim() || undefined
+        : fileEnv.BEISEN_BASE_URL?.trim() || process.env.BEISEN_BASE_URL?.trim() || undefined
+
+    const resolvedEnv: NodeJS.ProcessEnv =
+      this.envOverride !== undefined ? { ...this.envOverride } : { ...process.env }
+
+    if (appKey !== undefined) resolvedEnv.BEISEN_APP_KEY = appKey
+    else delete resolvedEnv.BEISEN_APP_KEY
+    if (appSecret !== undefined) resolvedEnv.BEISEN_APP_SECRET = appSecret
+    else delete resolvedEnv.BEISEN_APP_SECRET
+    if (baseUrl !== undefined) resolvedEnv.BEISEN_BASE_URL = baseUrl
+    else delete resolvedEnv.BEISEN_BASE_URL
+
+    return resolvedEnv
   }
 
-  async getStatus(options?: { verifyWebLive?: boolean }): Promise<BeisenStatusSummary> {
-    const { ready: registryReady, endpoints } = this.tryLoadEndpointsSync()
+  /**
+   * Read-only OAuth client_credentials probe against `POST /token` to verify active credentials
+   * and trusted-IP eligibility without mutating any business records.
+   */
+  async probeOpenApiHealth(): Promise<{
+    configured: boolean
+    openApiHealth: BeisenOpenApiHealthState
+    openApiLastErrorCode: string | null
+    openApiLastErrorSummary: string | null
+    openApiLastCheckedAt: string | null
+  }> {
+    const checkedAt = new Date().toISOString()
     const env = await this.resolveCredentialsEnv()
+    if (!env.BEISEN_APP_KEY?.trim() || !env.BEISEN_APP_SECRET?.trim()) {
+      return this.getEffectiveOpenApiHealth(env)
+    }
+    const recruitmentMod = await this.loadRecruitmentModule()
+    const tokenCachePath = path.join(this.configStore.getWorkbenchDir(), 'beisen-token-cache.json')
+    const client = new recruitmentMod.BeisenClient({
+      env,
+      fetchImpl: this.fetchImpl ?? globalThis.fetch,
+      cachePath: tokenCachePath
+    })
+    try {
+      await client.token()
+      this.recordOpenApiHealth(env, {
+        health: 'healthy',
+        lastErrorCode: null,
+        lastErrorSummary: null,
+        checkedAt
+      })
+    } catch (err) {
+      const rawMsg = err instanceof Error ? err.message : String(err)
+      const classified = classifyOpenApiHealthFromError(rawMsg) ?? {
+        health: 'error' as const,
+        lastErrorCode: 'BEISEN_OPENAPI_PROBE_FAILED',
+        lastErrorSummary: '北森 OpenAPI 探活失败（网络或服务异常）'
+      }
+      this.recordOpenApiHealth(env, {
+        health: classified.health,
+        lastErrorCode: classified.lastErrorCode,
+        lastErrorSummary: classified.lastErrorSummary,
+        checkedAt
+      })
+    }
+    return this.getEffectiveOpenApiHealth(env)
+  }
+
+  async getStatus(options?: {
+    verifyWebLive?: boolean
+    verifyOpenApiLive?: boolean
+  }): Promise<BeisenStatusSummary> {
+    const { ready: registryReady, endpoints } = this.tryLoadEndpointsSync()
+    if (options?.verifyOpenApiLive) {
+      await this.probeOpenApiHealth()
+    }
+    const env = await this.resolveCredentialsEnv()
+    const oaHealth = this.getEffectiveOpenApiHealth(env)
     const workflows: Record<string, number> = {}
     const hardBlockedSet = new Set<string>(HARD_BLOCKED_BEISEN_ACTIONS)
     for (const ep of endpoints) {
@@ -715,7 +1189,7 @@ export class BeisenWorkflowService {
       ? (await this.webProtocol.verifyLive()).personalWeb
       : this.webProtocol.getStatus()
     return {
-      configured: Boolean(env.BEISEN_APP_KEY?.trim() && env.BEISEN_APP_SECRET?.trim()),
+      configured: oaHealth.configured,
       registryReady,
       envFilePath: this.envFilePath,
       baseUrl: (env.BEISEN_BASE_URL || 'https://openapi.italent.cn').trim(),
@@ -723,6 +1197,10 @@ export class BeisenWorkflowService {
       workflows,
       hitlProtectedActions: [...ALWAYS_HITL_BEISEN_ACTIONS].sort(),
       hardBlockedActions: [...hardBlockedSet].sort(),
+      openApiHealth: oaHealth.openApiHealth,
+      openApiLastErrorCode: oaHealth.openApiLastErrorCode,
+      openApiLastErrorSummary: oaHealth.openApiLastErrorSummary,
+      openApiLastCheckedAt: oaHealth.openApiLastCheckedAt,
       tenantHints: {
         timezone: 'Asia/Shanghai',
         dateTimeFormat: 'YYYY-MM-DDTHH:mm:ss',
@@ -847,13 +1325,27 @@ export class BeisenWorkflowService {
   async callAction(options: BeisenCallOptions): Promise<BeisenCallResult> {
     const checkedAt = new Date().toISOString()
     const entry = this.describeAction(options.action)
-    const params = options.params ?? {}
-    const query = options.query ?? {}
-    const hitl = evaluateBeisenHitlGuard(entry, params)
 
-    // 0. Code-level Tier X HARD BAN: Official OpenAPI Offer writes are unconditionally blocked
+    // Defensive JSON normalization (handles stringified / double-escaped params & query even on direct service calls)
+    const normalizedParamsRes = normalizeJsonToolArg(options.params as unknown, {
+      fieldName: 'params',
+      expect: 'object_or_array'
+    })
+    if (!normalizedParamsRes.ok) {
+      throw new Error(`BEISEN_INVALID_ARGS: ${normalizedParamsRes.error}`)
+    }
+    const normalizedQueryRes = normalizeJsonToolArg(options.query as unknown, {
+      fieldName: 'query',
+      expect: 'object'
+    })
+    if (!normalizedQueryRes.ok) {
+      throw new Error(`BEISEN_INVALID_ARGS: ${normalizedQueryRes.error}`)
+    }
+
+    // 0. Code-level Tier X HARD BAN BEFORE any schema/body checks so Offer writes are unconditionally blocked
     //    (0 network requests, even if executeWrite=true AND confirmedByUser=true!)
-    if (hitl.tier === 'hard_blocked') {
+    if (isHardBlockedBeisenAction(entry)) {
+      const hardHitl = evaluateBeisenHitlGuard(entry, normalizedParamsRes.value)
       return {
         ok: false,
         mode: 'hard_blocked',
@@ -863,11 +1355,16 @@ export class BeisenWorkflowService {
         write: true,
         hitlTier: 'hard_blocked',
         requiresUserConfirmation: false,
-        blockedCode: hitl.code ?? BEISEN_OFFER_WRITE_HARD_BLOCKED_CODE,
-        blockedReason: hitl.reason ?? BEISEN_OFFER_WRITE_HARD_BLOCKED_REASON,
+        blockedCode: hardHitl.code ?? BEISEN_OFFER_WRITE_HARD_BLOCKED_CODE,
+        blockedReason: hardHitl.reason ?? BEISEN_OFFER_WRITE_HARD_BLOCKED_REASON,
         checkedAt
       }
     }
+
+    const unwrappedParams = unwrapBeisenSingleBodyShell(entry, normalizedParamsRes.value)
+    const params = unwrappedParams ?? {}
+    const query = normalizedQueryRes.value ?? {}
+    const hitl = evaluateBeisenHitlGuard(entry, params)
 
     // Strict Asia/Shanghai bare datetime & <30-day window guard for Calendar queries
     validateBeisenCalendarQueryParams(entry.action, params)
@@ -980,6 +1477,13 @@ export class BeisenWorkflowService {
       const isOk = !['BUSINESS_ERROR', 'AUTHORIZATION_REQUIRED', 'RATE_LIMITED', 'SEMANTIC_INVALID', 'RESPONSE_SHAPE_ERROR'].includes(
         statusStr
       )
+      const healthUpdate = classifyOpenApiHealthFromSummary(sanitizedSummary, isOk)
+      if (healthUpdate) {
+        this.recordOpenApiHealth(env, {
+          ...healthUpdate,
+          checkedAt
+        })
+      }
       return {
         ok: isOk,
         mode: entry.write ? 'executed' : 'read',
@@ -995,13 +1499,15 @@ export class BeisenWorkflowService {
         checkedAt
       }
     } catch (err) {
-      let safeMsg = redactSecrets(err instanceof Error ? err.message : String(err))
-      for (const secretVal of [env.BEISEN_APP_KEY, env.BEISEN_APP_SECRET]) {
-        const trimmed = (secretVal ?? '').trim()
-        if (trimmed.length >= 6) {
-          safeMsg = safeMsg.split(trimmed).join('[REDACTED]')
-        }
+      const rawErrMsg = err instanceof Error ? err.message : String(err)
+      const healthErr = classifyOpenApiHealthFromError(rawErrMsg)
+      if (healthErr) {
+        this.recordOpenApiHealth(env, {
+          ...healthErr,
+          checkedAt
+        })
       }
+      const safeMsg = sanitizeBeisenOpenApiErrorText(rawErrMsg, env)
       throw new Error(`BEISEN_CALL_FAILED (${entry.action}): ${safeMsg}`)
     }
   }

@@ -70,8 +70,9 @@ export function safeSummary(capability,http,payload) {
   const s={capability,interfaceId:e?.interface_id,endpoint:e?.path,http,businessCode:payload?.code,checkedAt:new Date().toISOString()};
   const code=Number(payload?.code);
   if(http===401 || code===401 || http===403 || code===403) {
+    const rawMsg=String(payload?.message||payload?.Message||'');
     s.status='AUTHORIZATION_REQUIRED';
-    s.reason=/ip|白名单|受信/i.test(payload?.message||'')?'CHECK_TRUSTED_IP':'CHECK_EXACT_INTERFACE_ENTITY_FIELDS_AND_TOKEN'; return s;
+    s.reason=/ip|白名单|受信|whitelist/i.test(rawMsg)?'CHECK_TRUSTED_IP':'CHECK_EXACT_INTERFACE_ENTITY_FIELDS_AND_TOKEN'; return s;
   }
   if(http===429 || code===429){s.status='RATE_LIMITED';return s;}
   if(http<200 || http>=300 || code!==200){s.status=code===400?'PARAMETER_ERROR':'BUSINESS_ERROR';return s;}
@@ -126,8 +127,12 @@ export class BeisenClient {
         method:'POST',headers:{'content-type':'application/x-www-form-urlencoded'},redirect:'error',
         body:new URLSearchParams({grant_type:'client_credentials',app_key:this.env.BEISEN_APP_KEY,app_secret:this.env.BEISEN_APP_SECRET}),signal:AbortSignal.timeout(25000)
       });
-      const data=await response.json();
-      if(!response.ok || !data.access_token) fail('TOKEN_AUTH_FAILED:http='+response.status);
+      let data={};try{data=await response.json();}catch{}
+      if(!response.ok || !data.access_token){
+        const rawDetail=typeof data?.message==='string'?data.message:typeof data?.error_description==='string'?data.error_description:typeof data?.error==='string'?data.error:'';
+        const ipHint=/ip|白名单|受信|whitelist|forbidden/i.test(rawDetail)?':trusted_ip':'';
+        fail('TOKEN_AUTH_FAILED:http='+response.status+ipHint);
+      }
       c={fingerprint:this.fingerprint,token:data.access_token,expiresAt:Date.now()+Math.min(Number(data.expires_in)||3600,7200)*1000};
       if(this.cachePath){const temp=this.cachePath+'.'+process.pid+'.tmp';fs.writeFileSync(temp,JSON.stringify(c),{mode:0o600,flag:'wx'});fs.renameSync(temp,this.cachePath);}
       this.cached=c;return c.token;

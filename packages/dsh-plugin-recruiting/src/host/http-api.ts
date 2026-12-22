@@ -3067,7 +3067,9 @@ export function createRecruitingHttpRouter(
             return jsonError(503, 'BEISEN_SERVICE_UNAVAILABLE', '当前环境未启用北森 OpenAPI 流程服务')
           }
           const verifyWebLive = req.query?.verify === '1' || req.query?.verify === 'true'
-          const status = await deps.beisenService.getStatus({ verifyWebLive })
+          const verifyOpenApiLive =
+            req.query?.verifyOpenApi === '1' || req.query?.verifyOpenApi === 'true'
+          const status = await deps.beisenService.getStatus({ verifyWebLive, verifyOpenApiLive })
           return jsonOk({ ok: true, data: status, ...status })
         }
 
@@ -3369,7 +3371,12 @@ export function createRecruitingHttpRouter(
               degradedSubsystems.push('beisen')
             } else {
               const beisenStatus = await deps.beisenService.getStatus({ verifyWebLive: false })
-              beisenOpenApiReady = Boolean(beisenStatus?.configured)
+              beisenOpenApiReady = Boolean(
+                beisenStatus?.configured &&
+                  beisenStatus.openApiHealth !== 'auth_failed' &&
+                  beisenStatus.openApiHealth !== 'ip_blocked' &&
+                  beisenStatus.openApiHealth !== 'error'
+              )
               beisenPersonalWebState = beisenStatus?.personalWeb?.state ?? 'logged_out'
               beisenPersonalWebReady = beisenPersonalWebState === 'online'
             }

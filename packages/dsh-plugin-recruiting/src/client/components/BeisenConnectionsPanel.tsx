@@ -153,6 +153,16 @@ export function BeisenConnectionsPanel({
         const next: BeisenDualStatusResponse = {
           ...prev,
           configured: payload.openApiConfigured,
+          ...(payload.openApiHealth !== undefined ? { openApiHealth: payload.openApiHealth } : {}),
+          ...(payload.openApiLastErrorCode !== undefined
+            ? { openApiLastErrorCode: payload.openApiLastErrorCode }
+            : {}),
+          ...(payload.openApiLastErrorSummary !== undefined
+            ? { openApiLastErrorSummary: payload.openApiLastErrorSummary }
+            : {}),
+          ...(payload.openApiLastCheckedAt !== undefined
+            ? { openApiLastCheckedAt: payload.openApiLastCheckedAt }
+            : {}),
           personalWeb: payload.personalWeb
         }
         onStatusChange?.(next)
@@ -185,21 +195,50 @@ export function BeisenConnectionsPanel({
 
   const openApiTone: PillTone = !status
     ? 'red'
-    : status.configured && status.registryReady
-      ? 'green'
-      : status.configured
-        ? 'amber'
-        : 'red'
+    : !status.configured
+      ? 'red'
+      : status.openApiHealth === 'auth_failed' || status.openApiHealth === 'ip_blocked'
+        ? 'red'
+        : status.openApiHealth === 'error' || status.openApiHealth === 'unknown'
+          ? 'amber'
+          : status.registryReady
+            ? 'green'
+            : 'amber'
 
   const openApiLabel = !status
     ? loading
       ? '检测中…'
       : '未配置'
-    : status.configured && status.registryReady
-      ? '已连接'
-      : status.configured
-        ? '注册表未就绪'
-        : '未配置'
+    : !status.configured
+      ? '未配置'
+      : status.openApiHealth === 'auth_failed'
+        ? status.openApiLastErrorCode === 'BEISEN_OPENAPI_FORBIDDEN'
+          ? '权限不足 (403)'
+          : '鉴权失败 (401)'
+        : status.openApiHealth === 'ip_blocked'
+          ? 'IP 受限 (403)'
+          : status.openApiHealth === 'error'
+            ? '调用异常'
+            : !status.registryReady
+              ? '注册表未就绪'
+              : status.openApiHealth === 'unknown'
+                ? '已配置 · 待验证'
+                : '已连接'
+
+  const openApiAlertSummary =
+    status?.configured &&
+    (status.openApiHealth === 'auth_failed' ||
+      status.openApiHealth === 'ip_blocked' ||
+      status.openApiHealth === 'error')
+      ? status.openApiLastErrorSummary?.trim() ||
+        (status.openApiHealth === 'auth_failed'
+          ? status.openApiLastErrorCode === 'BEISEN_OPENAPI_FORBIDDEN'
+            ? '北森 OpenAPI 接口权限不足（403），请核对北森开放平台接口授权。'
+            : '北森 OpenAPI 鉴权失败（401），请核对本机 beisen-openapi.env 凭据。'
+          : status.openApiHealth === 'ip_blocked'
+            ? '当前网络出口 IP 不在北森受信白名单（403），请联系 IT 放行出口 IP 或切换公司网络。'
+            : '北森 OpenAPI 最近一次调用异常，请稍后重试。')
+      : null
 
   const pw = status?.personalWeb ?? null
   const personalWebTone: PillTone = !pw
@@ -379,6 +418,23 @@ export function BeisenConnectionsPanel({
             <div style={{ marginTop: 3 }}>
               覆盖范围：候选人/申请只读查询、面试官日历、固定时段约面（HITL-2 确认）与面试评价回读。
             </div>
+            {status?.openApiLastCheckedAt ? (
+              <div style={{ marginTop: 3 }}>
+                最近校验时间：{formatDateTimeShort(status.openApiLastCheckedAt)}
+              </div>
+            ) : null}
+            {openApiAlertSummary ? (
+              <div
+                data-beisen-openapi-error="true"
+                style={{
+                  marginTop: 5,
+                  color: status?.openApiHealth === 'error' ? '#f59e0b' : '#ef4444',
+                  fontWeight: 500
+                }}
+              >
+                {openApiAlertSummary}
+              </div>
+            ) : null}
           </div>
 
           {/* Green Shield Badge: Hard-Blocked Offer Writes */}

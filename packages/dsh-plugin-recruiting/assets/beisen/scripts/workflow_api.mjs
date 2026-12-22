@@ -39,7 +39,7 @@ export function classifyResult(e,http,payload){
  const rawMsg=typeof payload?.message==='string'?payload.message.trim():typeof payload?.Message==='string'?payload.Message.trim():'';
  const safeMsg=rawMsg?rawMsg.replace(/https?:\/\/\S+/g,'[URL]').replace(/[\r\n]+/g,' ').slice(0,240):'';
  const s={action:e.action,interfaceId:e.interfaceId,http,code:payload?.code};const c=Number(payload?.code),d=payload?.data;
- if([401,403].includes(http)||[401,403].includes(c))return {...s,status:'AUTHORIZATION_REQUIRED',...(safeMsg?{message:safeMsg}:{})};
+ if([401,403].includes(http)||[401,403].includes(c))return {...s,status:'AUTHORIZATION_REQUIRED',...( /ip|白名单|受信|whitelist/i.test(safeMsg)?{reason:'CHECK_TRUSTED_IP'}:{}),...(safeMsg?{message:safeMsg}:{})};
  if(http===429||c===429)return {...s,status:'RATE_LIMITED',...(safeMsg?{message:safeMsg}:{})};
  if(http<200||http>=300||c!==200)return {...s,status:'BUSINESS_ERROR',...(safeMsg?{message:safeMsg}:{})};
  if(e.write)return {...s,status:'ACCEPTED_NEEDS_READBACK'};
@@ -59,7 +59,8 @@ export async function invoke(entry,params,options={}){
  const {url,...init}=request;const headers={authorization:'Bearer '+await client.token()};if(init.body)headers['content-type']='application/json';
  // Never retry a write automatically; an interrupted request may already have committed.
  const r=await (options.fetchImpl??fetch)(url,{...init,headers,redirect:'error',signal:AbortSignal.timeout(25000)});
- const payload=await r.json();return {summary:classifyResult(entry,r.status,payload),data:payload.data};
+ const rawText=await r.text();let payload;try{payload=rawText?JSON.parse(rawText):{};}catch{payload={code:r.status,message:rawText.replace(/<[^>]+>/g,' ').trim().slice(0,240)};}
+ return {summary:classifyResult(entry,r.status,payload),data:payload?.data};
 }
 export function loadRegistry(){return JSON.parse(fs.readFileSync(new URL('../assets/data/recruitment_workflows.json',import.meta.url),'utf8'));}
 async function main(){

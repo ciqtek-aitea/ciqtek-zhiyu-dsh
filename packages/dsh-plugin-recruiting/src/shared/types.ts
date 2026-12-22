@@ -2296,6 +2296,13 @@ export interface BeisenPersonalWebStatus {
   remediation: string | null
 }
 
+export type BeisenOpenApiHealthState =
+  | 'unknown'
+  | 'healthy'
+  | 'auth_failed'
+  | 'ip_blocked'
+  | 'error'
+
 export interface BeisenDualStatusResponse {
   configured: boolean
   registryReady: boolean
@@ -2305,6 +2312,10 @@ export interface BeisenDualStatusResponse {
   workflows: Record<string, number>
   hitlProtectedActions: string[]
   hardBlockedActions: string[]
+  openApiHealth?: BeisenOpenApiHealthState
+  openApiLastErrorCode?: string | null
+  openApiLastErrorSummary?: string | null
+  openApiLastCheckedAt?: string | null
   tenantHints: {
     timezone: string
     dateTimeFormat: string
@@ -2337,6 +2348,10 @@ export interface BeisenWebVerifyResponse {
 export interface BeisenStatusSsePayload {
   personalWeb: BeisenPersonalWebStatus
   openApiConfigured: boolean
+  openApiHealth?: BeisenOpenApiHealthState
+  openApiLastErrorCode?: string | null
+  openApiLastErrorSummary?: string | null
+  openApiLastCheckedAt?: string | null
   updatedAt: string
 }
 

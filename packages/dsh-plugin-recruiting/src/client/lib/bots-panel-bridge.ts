@@ -3,6 +3,7 @@ import { createRoot, type Root } from 'react-dom/client'
 import { isKnownPlatformId, normalizeDisabledPlatforms } from '../../shared/channels.js'
 import type {
   BeisenDualStatusResponse,
+  BeisenOpenApiHealthState,
   BeisenPersonalWebStatus,
   BeisenStatusSsePayload,
   BlockerAlertItem,
@@ -542,18 +543,21 @@ export function resolveBeisenHeaderDotTones(
     | {
         configured?: boolean
         registryReady?: boolean
+        openApiHealth?: BeisenOpenApiHealthState
         personalWeb?: Pick<BeisenPersonalWebStatus, 'state' | 'verified' | 'busy'> | null
       }
     | null
     | undefined
 ): { openApi: BeisenHeaderDotTone; personalWeb: BeisenHeaderDotTone } {
-  const openApi: BeisenHeaderDotTone = !status
+  const openApi: BeisenHeaderDotTone = !status || !status.configured
     ? 'red'
-    : status.configured && status.registryReady !== false
-      ? 'green'
-      : status.configured
+    : status.openApiHealth === 'auth_failed' || status.openApiHealth === 'ip_blocked'
+      ? 'red'
+      : status.openApiHealth === 'error' || status.openApiHealth === 'unknown'
         ? 'amber'
-        : 'red'
+        : status.registryReady !== false
+          ? 'green'
+          : 'amber'
   const pw = status?.personalWeb
   const personalWeb: BeisenHeaderDotTone = !pw
     ? 'red'
@@ -565,6 +569,35 @@ export function resolveBeisenHeaderDotTones(
           ? 'amber'
           : 'red'
   return { openApi, personalWeb }
+}
+
+/**
+ * Formats a concise human-readable OpenAPI health label for the `@beisen` header pill tooltip.
+ */
+export function formatBeisenOpenApiStatusLabel(
+  status:
+    | {
+        configured?: boolean
+        registryReady?: boolean
+        openApiHealth?: BeisenOpenApiHealthState
+        openApiLastErrorSummary?: string | null
+      }
+    | null
+    | undefined
+): string {
+  if (!status || !status.configured) return '未配置'
+  if (status.openApiHealth === 'auth_failed') {
+    return status.openApiLastErrorSummary?.trim() || '北森 OpenAPI 鉴权失败（401）'
+  }
+  if (status.openApiHealth === 'ip_blocked') {
+    return status.openApiLastErrorSummary?.trim() || '当前网络出口 IP 不在北森受信白名单（403）'
+  }
+  if (status.openApiHealth === 'error') {
+    return status.openApiLastErrorSummary?.trim() || '北森 OpenAPI 调用异常'
+  }
+  if (status.registryReady === false) return '注册表未就绪'
+  if (status.openApiHealth === 'unknown') return '已配置（待调用验证）'
+  return '已连接'
 }
 
 /**
@@ -1482,6 +1515,8 @@ export function installBotsPanelCalibrationBridge(
   let beisenStatusCache: BeisenDualStatusResponse | null = null
   let beisenPersonalWebCache: BeisenPersonalWebStatus | null = null
   let beisenOpenApiConfigured: boolean | null = null
+  let beisenOpenApiHealth: BeisenOpenApiHealthState | undefined = undefined
+  let beisenOpenApiLastErrorSummary: string | null = null
   let beisenStatusFetching = false
   let beisenStatusLoadedAt = 0
   let moreExpanded = readStoredMoreOpen()
@@ -2344,29 +2379,72 @@ export function installBotsPanelCalibrationBridge(
     )
   }
 
+  const applyBeisenFullStatusCache = (st: BeisenDualStatusResponse) => {
+    beisenStatusCache = st
+    beisenPersonalWebCache = st.personalWeb
+    beisenOpenApiConfigured = st.configured
+    beisenOpenApiHealth = st.openApiHealth
+    beisenOpenApiLastErrorSummary = st.openApiLastErrorSummary ?? null
+    beisenStatusLoadedAt = Date.now()
+  }
+
+  const applyBeisenSsePayloadCache = (payload: BeisenStatusSsePayload) => {
+    beisenPersonalWebCache = payload.personalWeb
+    beisenOpenApiConfigured = payload.openApiConfigured
+    if (payload.openApiHealth !== undefined) {
+      beisenOpenApiHealth = payload.openApiHealth
+    }
+    if (payload.openApiLastErrorSummary !== undefined) {
+      beisenOpenApiLastErrorSummary = payload.openApiLastErrorSummary
+    }
+    if (beisenStatusCache) {
+      beisenStatusCache = {
+        ...beisenStatusCache,
+        configured: payload.openApiConfigured,
+        ...(payload.openApiHealth !== undefined ? { openApiHealth: payload.openApiHealth } : {}),
+        ...(payload.openApiLastErrorCode !== undefined
+          ? { openApiLastErrorCode: payload.openApiLastErrorCode }
+          : {}),
+        ...(payload.openApiLastErrorSummary !== undefined
+          ? { openApiLastErrorSummary: payload.openApiLastErrorSummary }
+          : {}),
+        ...(payload.openApiLastCheckedAt !== undefined
+          ? { openApiLastCheckedAt: payload.openApiLastCheckedAt }
+          : {}),
+        personalWeb: payload.personalWeb
+      }
+    }
+  }
+
   const renderBeisenHeaderPill = () => {
     if (!beisenHeaderButton || !beisenOpenApiDot || !beisenPersonalWebDot) return
-    const tones = resolveBeisenHeaderDotTones(
+    const effectiveStatus =
       beisenStatusCache ??
-        (beisenPersonalWebCache || beisenOpenApiConfigured !== null
-          ? {
-              configured: beisenOpenApiConfigured ?? false,
-              registryReady: true,
-              personalWeb: beisenPersonalWebCache
-            }
-          : null)
-    )
+      (beisenPersonalWebCache || beisenOpenApiConfigured !== null
+        ? {
+            configured: beisenOpenApiConfigured ?? false,
+            registryReady: true,
+            openApiHealth: beisenOpenApiHealth,
+            openApiLastErrorSummary: beisenOpenApiLastErrorSummary,
+            personalWeb: beisenPersonalWebCache
+          }
+        : null)
+    const tones = resolveBeisenHeaderDotTones(effectiveStatus)
     const colorOf = (t: BeisenHeaderDotTone) =>
       t === 'green' ? '#10b981' : t === 'amber' ? '#f59e0b' : '#ef4444'
     beisenOpenApiDot.style.background = colorOf(tones.openApi)
     beisenPersonalWebDot.style.background = colorOf(tones.personalWeb)
+    const hasOpenApiAlert =
+      effectiveStatus?.openApiHealth === 'auth_failed' ||
+      effectiveStatus?.openApiHealth === 'ip_blocked'
+    beisenHeaderButton.style.background = hasOpenApiAlert
+      ? 'rgba(239, 68, 68, 0.12)'
+      : 'rgba(16, 185, 129, 0.1)'
+    beisenHeaderButton.style.border = hasOpenApiAlert
+      ? '1px solid rgba(239, 68, 68, 0.4)'
+      : '1px solid rgba(16, 185, 129, 0.32)'
     const pw = beisenStatusCache?.personalWeb ?? beisenPersonalWebCache
-    const openApiLabel =
-      tones.openApi === 'green'
-        ? '已连接'
-        : tones.openApi === 'amber'
-          ? '注册表未就绪'
-          : '未配置'
+    const openApiLabel = formatBeisenOpenApiStatusLabel(effectiveStatus)
     const personalLabel = pw?.busy
       ? '协议执行中'
       : pw?.state === 'online' && pw.verified
@@ -2395,10 +2473,7 @@ export function installBotsPanelCalibrationBridge(
       .getBeisenStatus(false)
       .then((st) => {
         if (disposed) return
-        beisenStatusCache = st
-        beisenPersonalWebCache = st.personalWeb
-        beisenOpenApiConfigured = st.configured
-        beisenStatusLoadedAt = Date.now()
+        applyBeisenFullStatusCache(st)
         renderBadgeAndDots()
         renderBeisenHeaderPill()
       })
@@ -2524,10 +2599,7 @@ export function installBotsPanelCalibrationBridge(
         apiClient: options.apiClient,
         initialStatus: beisenStatusCache,
         onStatusChange: (st) => {
-          beisenStatusCache = st
-          beisenPersonalWebCache = st.personalWeb
-          beisenOpenApiConfigured = st.configured
-          beisenStatusLoadedAt = Date.now()
+          applyBeisenFullStatusCache(st)
           renderBadgeAndDots()
           renderBeisenHeaderPill()
         },
@@ -3047,10 +3119,7 @@ export function installBotsPanelCalibrationBridge(
           .getBeisenStatus(false)
           .then((st) => {
             if (disposed) return
-            beisenStatusCache = st
-            beisenPersonalWebCache = st.personalWeb
-            beisenOpenApiConfigured = st.configured
-            beisenStatusLoadedAt = Date.now()
+            applyBeisenFullStatusCache(st)
           })
           .catch(() => undefined)
       )
@@ -3817,15 +3886,7 @@ export function installBotsPanelCalibrationBridge(
           renderBadgeAndDots()
         },
         onBeisenStatusChanged: (payload) => {
-          beisenPersonalWebCache = payload.personalWeb
-          beisenOpenApiConfigured = payload.openApiConfigured
-          if (beisenStatusCache) {
-            beisenStatusCache = {
-              ...beisenStatusCache,
-              configured: payload.openApiConfigured,
-              personalWeb: payload.personalWeb
-            }
-          }
+          applyBeisenSsePayloadCache(payload)
           renderBadgeAndDots()
           renderBeisenHeaderPill()
         },
@@ -4050,15 +4111,7 @@ export function installBotsPanelCalibrationBridge(
           void refreshLiveStatuses()
           return
         }
-        beisenPersonalWebCache = payload.personalWeb
-        beisenOpenApiConfigured = payload.openApiConfigured
-        if (beisenStatusCache) {
-          beisenStatusCache = {
-            ...beisenStatusCache,
-            configured: payload.openApiConfigured,
-            personalWeb: payload.personalWeb
-          }
-        }
+        applyBeisenSsePayloadCache(payload)
         renderBadgeAndDots()
         renderBeisenHeaderPill()
       })

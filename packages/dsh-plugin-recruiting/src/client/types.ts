@@ -608,6 +608,14 @@ export function parseBeisenStatusSsePayload(raw: string): BeisenStatusSsePayload
     ) {
       return null
     }
+    const validOpenApiHealth =
+      parsed.openApiHealth === 'unknown' ||
+      parsed.openApiHealth === 'healthy' ||
+      parsed.openApiHealth === 'auth_failed' ||
+      parsed.openApiHealth === 'ip_blocked' ||
+      parsed.openApiHealth === 'error'
+        ? parsed.openApiHealth
+        : undefined
     return {
       personalWeb: {
         state: pw.state,
@@ -623,6 +631,31 @@ export function parseBeisenStatusSsePayload(raw: string): BeisenStatusSsePayload
         remediation: typeof pw.remediation === 'string' ? pw.remediation : null
       },
       openApiConfigured: Boolean(parsed.openApiConfigured),
+      ...(validOpenApiHealth !== undefined ? { openApiHealth: validOpenApiHealth } : {}),
+      ...(parsed.openApiLastErrorCode !== undefined
+        ? {
+            openApiLastErrorCode:
+              typeof parsed.openApiLastErrorCode === 'string' && parsed.openApiLastErrorCode.trim()
+                ? parsed.openApiLastErrorCode.trim()
+                : null
+          }
+        : {}),
+      ...(parsed.openApiLastErrorSummary !== undefined
+        ? {
+            openApiLastErrorSummary:
+              typeof parsed.openApiLastErrorSummary === 'string' && parsed.openApiLastErrorSummary.trim()
+                ? parsed.openApiLastErrorSummary.trim()
+                : null
+          }
+        : {}),
+      ...(parsed.openApiLastCheckedAt !== undefined
+        ? {
+            openApiLastCheckedAt:
+              typeof parsed.openApiLastCheckedAt === 'string' && parsed.openApiLastCheckedAt.trim()
+                ? parsed.openApiLastCheckedAt.trim()
+                : null
+          }
+        : {}),
       updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString()
     }
   } catch {

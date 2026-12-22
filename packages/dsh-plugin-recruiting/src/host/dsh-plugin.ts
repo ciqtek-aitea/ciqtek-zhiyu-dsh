@@ -78,7 +78,13 @@ import {
 import type { DshSessionControllerLike } from './services/specialist-blocker-watcher.js'
 import type { SourcingActivityHandle } from './services/capture-batch-store.js'
 import type { BeisenWorkflowGroup } from './services/beisen-service.js'
+import {
+  normalizeJsonArrayElementsToolArg,
+  normalizeJsonToolArg
+} from './services/json-tool-arg.js'
 import { BeisenWebProtocolError } from './services/beisen-web-quark.js'
+
+export { normalizeJsonArrayElementsToolArg, normalizeJsonToolArg }
 import { sanitizeBeisenPhoneText } from './services/beisen-mavens-phone-service.js'
 import { redactBeisenWebText } from './services/beisen-web-protocol-service.js'
 import {
@@ -8063,7 +8069,7 @@ export function buildRecruitingDshToolSpecs(
     {
       name: 'recruit_beisen_call',
       description:
-        '调用北森官方 OpenAPI 招聘流程接口（仅允许 https://openapi.italent.cn）。只读动作直接返回数据（含 Offer/待入职只读查询与日历查询 <30 天 Asia/Shanghai 裸格式校验）；写操作默认 executeWrite=false 仅做预览；真发固定时段面试邀约通知、SendInfoCollection、正式 Entry、黑名单与主数据变更受代码级 HITL-2 硬门禁保护（需传 confirmedByUser=true）；所有官方 OpenAPI 建/改/发 Offer 写动作（CreateOfferInfo/UpdateOfferInfo/SendOffer 等）已代码级硬封禁（BEISEN_OFFER_WRITE_HARD_BLOCKED）。',
+        '调用北森官方 OpenAPI 招聘流程接口（仅允许 https://openapi.italent.cn）。params / query 必须直接传最简扁平 JSON 对象或数组（切勿外包 {"body": ...} 壳，切勿把对象再转义为字符串），常用示例：GetApplicantIds -> {"mobile":"18155746434"}；GetJobListByCodes -> {"jobCodes":["J10172"]}；GetApplyListByApplicantId -> {"applicantIds":["<applicantId-guid>"]}。只读动作直接返回数据（含 Offer/待入职只读查询与日历查询 <30 天 Asia/Shanghai 裸格式校验）；写操作默认 executeWrite=false 仅做预览；真发固定时段面试邀约通知、SendInfoCollection、正式 Entry、黑名单与主数据变更受代码级 HITL-2 硬门禁保护（需传 confirmedByUser=true）；所有官方 OpenAPI 建/改/发 Offer 写动作（CreateOfferInfo/UpdateOfferInfo/SendOffer 等）已代码级硬封禁（BEISEN_OFFER_WRITE_HARD_BLOCKED）。',
       environment: 'independent',
       timeoutMs: 60_000,
       isConcurrencySafe: () => false,
@@ -8076,11 +8082,11 @@ export function buildRecruitingDshToolSpecs(
         params: {
           type: 'json',
           description:
-            '请求参数（对象或数组，日期须统一使用 Asia/Shanghai 裸格式 YYYY-MM-DDTHH:mm:ss，严禁混用 UTC Z；ArrangeSingleInterview/EditSingleInterview 选择视频面试 interviewWayId=3 时必须显式传 videoTool，国仪量子默认腾讯会议为 videoTool: { videoWay: 4 }）。'
+            '请求参数：直接传扁平 JSON 对象或数组（不要外包 {"body": ...} 壳、不要套多层字符串转义）。示例：GetApplicantIds 传 {"mobile":"18155746434"}；GetJobListByCodes 传 {"jobCodes":["J10172"]}；GetApplyListByApplicantId 传 {"applicantIds":["<guid>"]}。日期统一使用 Asia/Shanghai 裸格式 YYYY-MM-DDTHH:mm:ss，严禁混用 UTC Z；ArrangeSingleInterview/EditSingleInterview 选择视频面试 interviewWayId=3 时必须显式传 videoTool，国仪量子默认腾讯会议为 videoTool: { videoWay: 4 }。'
         },
         query: {
           type: 'json',
-          description: '可选：当 params 为数组但接口同时需要 query 参数时传入。'
+          description: '可选：当 params 为数组但接口同时需要 query 参数时直接传扁平 JSON 对象（如 {"contentScene":1}）。'
         },
         executeWrite: {
           type: 'boolean',
@@ -8118,24 +8124,42 @@ export function buildRecruitingDshToolSpecs(
         if (!actionName) {
           throw new ToolArgsErrorCtor(['action: 北森动作名不能为空'])
         }
-        const res = await host.beisenService.callAction({
-          action: actionName,
-          params: args.params as Record<string, unknown> | unknown[] | undefined,
-          query:
-            args.query && typeof args.query === 'object' && !Array.isArray(args.query)
-              ? (args.query as Record<string, unknown>)
-              : undefined,
-          executeWrite: args.executeWrite === true,
-          confirmedByUser: args.confirmedByUser === true,
-          purpose: typeof args.purpose === 'string' ? args.purpose : undefined,
-          maxBatches: typeof args.maxBatches === 'number' ? args.maxBatches : undefined
+        const normalizedParams = normalizeJsonToolArg(args.params, {
+          fieldName: 'params',
+          expect: 'object_or_array'
         })
-        return {
-          ok: res.ok,
-          mode: res.mode,
-          action: res.action,
-          hitlTier: res.hitlTier,
-          result: JSON.parse(JSON.stringify(res)) as DshJsonValue
+        if (!normalizedParams.ok) {
+          throw new ToolArgsErrorCtor([normalizedParams.error])
+        }
+        const normalizedQuery = normalizeJsonToolArg(args.query, {
+          fieldName: 'query',
+          expect: 'object'
+        })
+        if (!normalizedQuery.ok) {
+          throw new ToolArgsErrorCtor([normalizedQuery.error])
+        }
+        try {
+          const res = await host.beisenService.callAction({
+            action: actionName,
+            params: normalizedParams.value,
+            query: normalizedQuery.value,
+            executeWrite: args.executeWrite === true,
+            confirmedByUser: args.confirmedByUser === true,
+            purpose: typeof args.purpose === 'string' ? args.purpose : undefined,
+            maxBatches: typeof args.maxBatches === 'number' ? args.maxBatches : undefined
+          })
+          return {
+            ok: res.ok,
+            mode: res.mode,
+            action: res.action,
+            hitlTier: res.hitlTier,
+            result: JSON.parse(JSON.stringify(res)) as DshJsonValue
+          }
+        } catch (err) {
+          if (err instanceof Error && err.message.startsWith('BEISEN_INVALID_ARGS:')) {
+            throw new ToolArgsErrorCtor([err.message])
+          }
+          throw err
         }
       },
       presentCall: (args) => ({
@@ -8171,6 +8195,10 @@ export function buildRecruitingDshToolSpecs(
             operatorUserId: { oneOf: [{ type: 'integer' }, { type: 'null' }], required: true },
             operatorName: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
             openApiConfigured: { type: 'boolean', required: true },
+            openApiHealth: { type: 'string', required: true },
+            openApiLastErrorCode: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
+            openApiLastErrorSummary: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
+            openApiLastCheckedAt: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
             lastSyncedAt: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
             lastVerifiedAt: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
             errorCode: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
@@ -8192,6 +8220,10 @@ export function buildRecruitingDshToolSpecs(
           operatorUserId: pw.operatorUserId,
           operatorName: pw.operatorName,
           openApiConfigured: dual.configured,
+          openApiHealth: dual.openApiHealth ?? 'unknown',
+          openApiLastErrorCode: dual.openApiLastErrorCode ?? null,
+          openApiLastErrorSummary: dual.openApiLastErrorSummary ?? null,
+          openApiLastCheckedAt: dual.openApiLastCheckedAt ?? null,
           lastSyncedAt: pw.lastSyncedAt,
           lastVerifiedAt: pw.lastVerifiedAt,
           errorCode: pw.errorCode,
@@ -8962,6 +8994,13 @@ export function buildRecruitingDshToolSpecs(
       execute: async (args) => {
         const action = String(args.action ?? '').trim() as 'create' | 'update' | 'delete'
         const execute = args.execute === true
+        const normalizedFields = normalizeJsonToolArg(args.fields, {
+          fieldName: 'fields',
+          expect: 'object'
+        })
+        if (!normalizedFields.ok) {
+          throw new ToolArgsErrorCtor([normalizedFields.error])
+        }
         try {
           const res = await host.beisenService.offerWeb.manageDraft({
             action,
@@ -8969,10 +9008,7 @@ export function buildRecruitingDshToolSpecs(
             applyId: typeof args.applyId === 'string' ? args.applyId : undefined,
             applicantId: typeof args.applicantId === 'string' ? args.applicantId : undefined,
             offerId: typeof args.offerId === 'string' ? args.offerId : undefined,
-            fields:
-              args.fields && typeof args.fields === 'object' && !Array.isArray(args.fields)
-                ? (args.fields as Record<string, unknown>)
-                : undefined,
+            fields: normalizedFields.value,
             execute,
             purpose: typeof args.purpose === 'string' ? args.purpose : undefined
           })
@@ -9079,6 +9115,13 @@ export function buildRecruitingDshToolSpecs(
         if (!offerId) {
           throw new ToolArgsErrorCtor(['offerId: 目标 Offer GUID 不能为空'])
         }
+        const normalizedFields = normalizeJsonToolArg(args.fields, {
+          fieldName: 'fields',
+          expect: 'object'
+        })
+        if (!normalizedFields.ok) {
+          throw new ToolArgsErrorCtor([normalizedFields.error])
+        }
         try {
           const res = await host.beisenService.offerWeb.previewOrPredict({
             action,
@@ -9088,10 +9131,7 @@ export function buildRecruitingDshToolSpecs(
             language: typeof args.language === 'string' ? args.language : undefined,
             pdfTemplateCode:
               typeof args.pdfTemplateCode === 'string' ? args.pdfTemplateCode : undefined,
-            fields:
-              args.fields && typeof args.fields === 'object' && !Array.isArray(args.fields)
-                ? (args.fields as Record<string, unknown>)
-                : undefined
+            fields: normalizedFields.value
           })
           return {
             ok: Boolean(res.ok),
@@ -9272,6 +9312,31 @@ export function buildRecruitingDshToolSpecs(
           | 'void_offer'
           | 'transfer_offer_status'
           | 'enter_official_hire'
+        const normalizedFields = normalizeJsonToolArg(args.fields, {
+          fieldName: 'fields',
+          expect: 'object'
+        })
+        if (!normalizedFields.ok) {
+          throw new ToolArgsErrorCtor([normalizedFields.error])
+        }
+        let notifyTypes: string[] | string | undefined
+        if (Array.isArray(args.notifyTypes)) {
+          notifyTypes = args.notifyTypes.map(String)
+        } else if (typeof args.notifyTypes === 'string') {
+          const trimmedNotify = args.notifyTypes.trim()
+          if (trimmedNotify.startsWith('[')) {
+            const parsedNotify = normalizeJsonToolArg(trimmedNotify, {
+              fieldName: 'notifyTypes',
+              expect: 'array'
+            })
+            if (!parsedNotify.ok) {
+              throw new ToolArgsErrorCtor([parsedNotify.error])
+            }
+            notifyTypes = parsedNotify.value?.map(String)
+          } else {
+            notifyTypes = args.notifyTypes
+          }
+        }
         try {
           const res = await host.beisenService.offerWeb.runTier2Action({
             action,
@@ -9282,11 +9347,7 @@ export function buildRecruitingDshToolSpecs(
             approvalObjectId:
               typeof args.approvalObjectId === 'string' ? args.approvalObjectId : undefined,
             templateCode: typeof args.templateCode === 'string' ? args.templateCode : undefined,
-            notifyTypes: Array.isArray(args.notifyTypes)
-              ? args.notifyTypes.map(String)
-              : typeof args.notifyTypes === 'string'
-                ? args.notifyTypes
-                : undefined,
+            notifyTypes,
             notifyLanguage:
               typeof args.notifyLanguage === 'string' ? args.notifyLanguage : undefined,
             status: typeof args.status === 'string' ? args.status : undefined,
@@ -9301,10 +9362,7 @@ export function buildRecruitingDshToolSpecs(
             beforePhaseId: typeof args.beforePhaseId === 'string' ? args.beforePhaseId : undefined,
             beforeStatusId:
               typeof args.beforeStatusId === 'string' ? args.beforeStatusId : undefined,
-            fields:
-              args.fields && typeof args.fields === 'object' && !Array.isArray(args.fields)
-                ? (args.fields as Record<string, unknown>)
-                : undefined,
+            fields: normalizedFields.value,
             execute: args.execute === true,
             confirmedByUser: args.confirmedByUser === true,
             confirmationHash:
@@ -9803,15 +9861,28 @@ export function buildRecruitingDshToolSpecs(
               ? 'execute'
               : 'preview'
         const action = rawAction as 'preview' | 'execute' | 'continue' | 'cancel'
+        const normalizedPhoneArgs: Record<string, unknown> = { ...(args as Record<string, unknown>) }
+        for (const arrayField of ['reservableTimes', 'answers', 'applyIds'] as const) {
+          if (args[arrayField] !== undefined) {
+            const norm = normalizeJsonArrayElementsToolArg(args[arrayField], {
+              fieldName: arrayField,
+              parseStringElements: arrayField !== 'applyIds'
+            })
+            if (!norm.ok) {
+              throw new ToolArgsErrorCtor([norm.error])
+            }
+            normalizedPhoneArgs[arrayField] = norm.value
+          }
+        }
         try {
           const res =
             action === 'preview'
-              ? await host.beisenMavensPhoneService.previewCall(args as Record<string, unknown>)
+              ? await host.beisenMavensPhoneService.previewCall(normalizedPhoneArgs)
               : action === 'execute'
-                ? await host.beisenMavensPhoneService.executeCall(args as Record<string, unknown>)
+                ? await host.beisenMavensPhoneService.executeCall(normalizedPhoneArgs)
                 : action === 'continue'
-                  ? await host.beisenMavensPhoneService.continueCall(args as Record<string, unknown>)
-                  : await host.beisenMavensPhoneService.cancelCall(args as Record<string, unknown>)
+                  ? await host.beisenMavensPhoneService.continueCall(normalizedPhoneArgs)
+                  : await host.beisenMavensPhoneService.cancelCall(normalizedPhoneArgs)
           return {
             ...res,
             questions: res.questions
@@ -10924,7 +10995,29 @@ export function buildRecruitingDshToolSpecs(
         render: renderJsonText
       },
       execute: async (args, exec) => {
-        const parsed = calibrationManageInputSchema.safeParse(args)
+        const normalizedArgs: Record<string, unknown> = { ...(args as Record<string, unknown>) }
+        for (const jsonArrKey of ['items', 'communicationConfirmations', 'reviewerProfiles'] as const) {
+          if (args[jsonArrKey] !== undefined) {
+            const norm = normalizeJsonArrayElementsToolArg(args[jsonArrKey], {
+              fieldName: jsonArrKey
+            })
+            if (!norm.ok) {
+              throw new ToolArgsErrorCtor([norm.error])
+            }
+            normalizedArgs[jsonArrKey] = norm.value
+          }
+        }
+        if (args.handoffProfile !== undefined) {
+          const normHandoff = normalizeJsonToolArg(args.handoffProfile, {
+            fieldName: 'handoffProfile',
+            expect: 'object'
+          })
+          if (!normHandoff.ok) {
+            throw new ToolArgsErrorCtor([normHandoff.error])
+          }
+          normalizedArgs.handoffProfile = normHandoff.value
+        }
+        const parsed = calibrationManageInputSchema.safeParse(normalizedArgs)
         if (!parsed.success) {
           throw new ToolArgsErrorCtor(parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`))
         }
@@ -14010,6 +14103,10 @@ export async function apply(
           `event: beisen_status\ndata: ${JSON.stringify({
             personalWeb: st.personalWeb,
             openApiConfigured: st.configured,
+            openApiHealth: st.openApiHealth ?? 'unknown',
+            openApiLastErrorCode: st.openApiLastErrorCode ?? null,
+            openApiLastErrorSummary: st.openApiLastErrorSummary ?? null,
+            openApiLastCheckedAt: st.openApiLastCheckedAt ?? null,
             updatedAt: new Date().toISOString()
           })}\n\n`
         )

@@ -844,6 +844,14 @@ export const beisenPersonalWebStatusSchema = z.object({
   remediation: z.string().min(1).nullable()
 })
 
+export const beisenOpenApiHealthStateSchema = z.enum([
+  'unknown',
+  'healthy',
+  'auth_failed',
+  'ip_blocked',
+  'error'
+])
+
 export const beisenDualStatusResponseSchema = z.object({
   configured: z.boolean(),
   registryReady: z.boolean(),
@@ -853,6 +861,10 @@ export const beisenDualStatusResponseSchema = z.object({
   workflows: z.record(z.string(), z.number().int().nonnegative()),
   hitlProtectedActions: z.array(z.string()),
   hardBlockedActions: z.array(z.string()),
+  openApiHealth: beisenOpenApiHealthStateSchema.optional(),
+  openApiLastErrorCode: z.string().min(1).nullable().optional(),
+  openApiLastErrorSummary: z.string().min(1).nullable().optional(),
+  openApiLastCheckedAt: z.string().min(1).nullable().optional(),
   tenantHints: z.object({
     timezone: z.string().min(1),
     dateTimeFormat: z.string().min(1),
@@ -877,6 +889,10 @@ export const beisenWebVerifyRequestSchema = z.object({}).passthrough()
 export const beisenStatusSsePayloadSchema = z.object({
   personalWeb: beisenPersonalWebStatusSchema,
   openApiConfigured: z.boolean(),
+  openApiHealth: beisenOpenApiHealthStateSchema.optional(),
+  openApiLastErrorCode: z.string().min(1).nullable().optional(),
+  openApiLastErrorSummary: z.string().min(1).nullable().optional(),
+  openApiLastCheckedAt: z.string().min(1).nullable().optional(),
   updatedAt: z.string().min(1)
 })
 

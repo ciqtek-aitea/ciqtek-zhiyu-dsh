@@ -29,6 +29,12 @@ description: 北森（Beisen）双引擎招聘流程手册（官方 OpenAPI 查�
 | **个人登录态 · Mavens+ AI 电话** | `recruit_beisen_phone_readback` | **只读优先**：先查 `GetAsyncTaskListByCursor` + `GetTaskHistoryV2` 历史缓存（0 写入）；仅当 `CompletedUnread` 且历史缺失时按 `operationId` 单次拉取 `viewResultPrompt`（绝不重拨） |
 | **个人登录态 · Mavens+ AI 电话** | `recruit_beisen_phone_call` | **两段式 HITL 强制确认**：受控发起自助约面 AI 外呼（`self_reservation_call`，≤15 个时段）或求职意向/信息收集外呼（`intention_call`，需北森后台已启用模板）；硬禁裸手机号、批量外呼、非 09:00–21:00、定时自动发起与自动代答 |
 
+> **`recruit_beisen_call` 传参规范（严禁外包 `{"body": ...}` 壳，严禁把对象再转义为字符串）**：
+> - `params` / `query` 一律直接传**最简扁平 JSON 对象**（或数组），切勿因 `recruit_beisen_describe` 中参数名为 `body` 而外包 `{"body": {...}}`：
+>   - 按手机号/邮箱/Cid 查应聘者 ID：`recruit_beisen_call({ action: "GetApplicantIds", params: { "mobile": "18155746434" } })`
+>   - 按职位编码查职位详情：`recruit_beisen_call({ action: "GetJobListByCodes", params: { "jobCodes": ["J10172"] } })`
+>   - 按应聘者 GUID 查申请列表：`recruit_beisen_call({ action: "GetApplyListByApplicantId", params: { "applicantIds": ["00373ba2-34e6-400d-ac68-d564c863b353"] } })`
+
 ---
 
 ## 二、四级权限与代码级硬护栏
