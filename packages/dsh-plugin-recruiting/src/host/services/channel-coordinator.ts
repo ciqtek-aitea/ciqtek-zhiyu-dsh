@@ -19,6 +19,7 @@ import {
   ensureBossChatCoexistenceReceiptForSlot,
   inspectExistingBossCoexistenceReceiptForSlot,
   reverifyBossChatCoexistenceReceiptForSlot,
+  validateAuthoritativeWhoamiPayload,
   type ReverifyBossCoexistenceResult
 } from './boss-coexistence-receipt.js'
 import { DEFAULT_CHANNEL_REGISTRY, getChannelDescriptor } from '../../shared/schemas.js'
@@ -1826,10 +1827,10 @@ const TRANSIENT_WHOAMI_TEXT_RE =
   /\b(?:ACCOUNT_BUSY|ACCOUNT_LOCKED|SQLITE_BUSY|DATABASE_LOCKED|CLI_TIMEOUT|CLI_ABORTED|ETIMEDOUT|ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|EPIPE|EHOSTUNREACH|ENETUNREACH|FETCH_FAILED|NETWORK_ERROR|SOCKET_HANG_UP)\b|fetch failed|socket hang up|network error|timed?\s*out|请求超时|网络(?:异常|错误|超时)|账号锁|锁(?:定|占用)/i
 
 const UNAUTHENTICATED_WHOAMI_CODE_RE =
-  /(?:COOKIES_INCOMPLETE|AUTH_REQUIRED|AUTH_EXPIRED|UNAUTHENTICATED|UNAUTHORIZED|NOT_LOGGED_IN|LOGGED_OUT|LOGIN_REQUIRED|LOGIN_EXPIRED|LOGIN_TOKEN_MISSING|SESSION_EXPIRED|SESSION_INVALID|SESSION_MISSING|SESSION_NOT_FOUND|SESSION_REQUIRED|COOKIE_EXPIRED|COOKIE_INVALID|COOKIE_MISSING|NO_SESSION)/i
+  /(?:COOKIES_INCOMPLETE|AUTH_REQUIRED|AUTH_EXPIRED|UNAUTHENTICATED|UNAUTHORIZED|NOT_LOGGED_IN|LOGGED_OUT|LOGIN_REQUIRED|LOGIN_EXPIRED|LOGIN_TOKEN_MISSING|SESSION_EXPIRED|SESSION_INVALID|SESSION_MISSING|SESSION_NOT_FOUND|SESSION_REQUIRED|COOKIE_EXPIRED|COOKIE_INVALID|COOKIE_MISSING|NO_SESSION|BOSS_IDENTITY_UNVERIFIED|BOSS_PROBE_IDENTITY_UNVERIFIED|BOSS_RELOGIN_REQUIRED|ACCOUNT_IDENTITY_CONFLICT|ACCOUNT_IDENTITY_MISSING)/i
 
 const UNAUTHENTICATED_WHOAMI_TEXT_RE =
-  /未登录|登录(?:态)?(?:已)?(?:失效|过期)|缺少.*(?:核心\s*Cookie|Cookie|会话)|重新登录|扫码登录/i
+  /未登录|登录(?:态)?(?:已)?(?:失效|过期)|登录态验证失败|缺少.*(?:核心\s*Cookie|Cookie|会话)|重新登录|扫码登录/i
 
 function sleep(ms: number): Promise<void> {
   if (ms <= 0) return Promise.resolve()
@@ -4570,6 +4571,12 @@ export class ChannelSessionCoordinator {
       return this.getStatus(slotKey)
     }
     if (res.ok) {
+      const authCheck = validateAuthoritativeWhoamiPayload(platform, res.data, {
+        requireNonEmptyIdentity: platform === 'boss'
+      })
+      if (!authCheck.ok) {
+        return this.getStatus(slotKey)
+      }
       const identity = extractWhoamiIdentity(res.data ?? {})
       const label = platformDisplayName(platform)
       const resolvedAccountName =
@@ -4874,6 +4881,36 @@ export class ChannelSessionCoordinator {
         }
 
         if (whoamiRes.ok) {
+          const authCheck = validateAuthoritativeWhoamiPayload(platform, whoamiRes.data, {
+            requireNonEmptyIdentity: platform === 'boss'
+          })
+          if (!authCheck.ok) {
+            if (authCheck.isRiskBlocked) {
+              this.hydratedDiskSessions.delete(slotKey)
+              this.enterInterventionRequired(
+                slotKey,
+                authCheck.reasonCode ?? 'BOSS_RISK_CONFIRMATION_REQUIRED',
+                authCheck.detail ?? `${platformDisplayName(platform)}触发风控验证，请在平台页完成人工处理`,
+                'risk_or_auth'
+              )
+            } else if (authCheck.isAuthLost) {
+              this.hydratedDiskSessions.delete(slotKey)
+              this.transition(slotKey, {
+                state: 'logged_out',
+                accountName: null,
+                accountId: null,
+                companyName: null,
+                quotaSummary: null,
+                lastSyncedAt: null,
+                interventionKind: 'risk_or_auth',
+                interventionCode: authCheck.reasonCode ?? 'SESSION_INVALID',
+                interventionReason: authCheck.detail ?? `${platformDisplayName(platform)}登录态未通过核验，请重新登录。`,
+                officialViewLocked: false,
+                protocolAllowed: false
+              })
+            }
+            return
+          }
           const identity = extractWhoamiIdentity(whoamiRes.data ?? {})
           const defaultLabel = `${platformDisplayName(platform)}账号`
           const resolvedAccountName =
@@ -5354,11 +5391,11 @@ export class ChannelSessionCoordinator {
         : null
     const boundExpectedUserId = pickNonEmptyString(accountObj?.expectedUserId)
     const verifiedUserId = pickNonEmptyString(identity?.accountId)
-    const effectiveCoexistenceUserId = verifiedUserId || boundExpectedUserId
     const effectiveCoexistenceSessionPath =
       resolvedSessionPath ?? pickNonEmptyString(runtimeObj.sessionCache)
     let coexistenceWarning: ChannelWorkspaceWarning | null = null
-    if (effectiveCoexistenceUserId && effectiveCoexistenceSessionPath && this.recruitingSkillsPath) {
+    const inspectUserId = verifiedUserId || boundExpectedUserId
+    if (inspectUserId && effectiveCoexistenceSessionPath && this.recruitingSkillsPath) {
       const resolvedStateRoot = path.dirname(
         path.resolve(expandHomeDir(effectiveCoexistenceSessionPath))
       )
@@ -5373,7 +5410,7 @@ export class ChannelSessionCoordinator {
         const existingCheck = await inspectExistingBossCoexistenceReceiptForSlot({
           stateRoot: resolvedStateRoot,
           slotKey: options.slotKey,
-          expectedUserId: boundExpectedUserId || effectiveCoexistenceUserId
+          expectedUserId: boundExpectedUserId || inspectUserId
         })
         if (!existingCheck.ok) {
           coexistenceWarning = {
@@ -5382,11 +5419,13 @@ export class ChannelSessionCoordinator {
               existingCheck.detail ??
               'BOSS 共存收据与当前槽位或账号不匹配，已原样保留旧凭证并阻断外发，请通过正规共存复验流程重新核验。'
           }
-        } else {
+        } else if (verifiedUserId) {
+          // Item #558 (msg_4edb0395fd72): ONLY issue a new baseline coexistence receipt AFTER
+          // authoritative `whoami` has confirmed `verifiedUserId` (NEVER during pre-whoami init)!
           const coexRes = await ensureBossChatCoexistenceReceiptForSlot({
             stateRoot: resolvedStateRoot,
-            userId: effectiveCoexistenceUserId,
-            expectedUserId: boundExpectedUserId || effectiveCoexistenceUserId,
+            userId: verifiedUserId,
+            expectedUserId: boundExpectedUserId || verifiedUserId,
             recruitingSkillsPath: this.recruitingSkillsPath,
             slotKey: options.slotKey,
             requireExplicitSlotKey: true
@@ -6684,6 +6723,27 @@ export class ChannelSessionCoordinator {
         protocolAllowed: false
       })
     }
+    if (!whoamiRes.ok && isUnauthenticatedWhoamiFailure(whoamiRes)) {
+      const priorSt = this.getStatus(slotKey)
+      if (priorSt.state === 'intervention_required') {
+        return priorSt
+      }
+      return this.transition(slotKey, {
+        state: 'logged_out',
+        accountName: null,
+        accountId: null,
+        companyName: null,
+        quotaSummary: null,
+        lastSyncedAt: null,
+        interventionKind: null,
+        interventionReason: null,
+        interventionCode: null,
+        workspaceWarning: null,
+        officialViewLocked: false,
+        protocolAllowed: false,
+        sessionTurnActive: false
+      })
+    }
     if (whoamiRes.signal.category === 'workspace_or_config') {
       const warning = await this.buildEnrichedWorkspaceWarning(
         slotKey,
@@ -6691,11 +6751,12 @@ export class ChannelSessionCoordinator {
         whoamiRes.errorMessage || whoamiRes.signal.chineseReason,
         whoamiRes.signal.remediation
       )
+      const priorSt = this.getStatus(slotKey)
       return this.transition(slotKey, {
-        state: 'human_gui',
-        interventionKind: null,
-        interventionReason: null,
-        interventionCode: null,
+        state: priorSt.state === 'logged_out' ? 'logged_out' : priorSt.state === 'intervention_required' ? 'intervention_required' : 'human_gui',
+        interventionKind: priorSt.state === 'intervention_required' ? priorSt.interventionKind : null,
+        interventionReason: priorSt.state === 'intervention_required' ? priorSt.interventionReason : null,
+        interventionCode: priorSt.state === 'intervention_required' ? priorSt.interventionCode : null,
         workspaceWarning: warning,
         aiStartedAt: null,
         officialViewLocked: false,
@@ -6703,23 +6764,6 @@ export class ChannelSessionCoordinator {
       })
     }
     if (!whoamiRes.ok) {
-      if (isUnauthenticatedWhoamiFailure(whoamiRes)) {
-        return this.transition(slotKey, {
-          state: 'logged_out',
-          accountName: null,
-          accountId: null,
-          companyName: null,
-          quotaSummary: null,
-          lastSyncedAt: null,
-          interventionKind: null,
-          interventionReason: null,
-          interventionCode: null,
-          workspaceWarning: null,
-          officialViewLocked: false,
-          protocolAllowed: false,
-          sessionTurnActive: false
-        })
-      }
       const warning = await this.buildEnrichedWorkspaceWarning(
         slotKey,
         whoamiRes.errorCode || whoamiRes.signal.code || 'WHOAMI_FAILED',
@@ -6728,11 +6772,12 @@ export class ChannelSessionCoordinator {
           `${platformDisplayName(platform)}身份核验失败，请稍后重试。`,
         whoamiRes.signal.remediation
       )
+      const priorSt = this.getStatus(slotKey)
       return this.transition(slotKey, {
-        state: 'human_gui',
-        interventionKind: null,
-        interventionReason: null,
-        interventionCode: null,
+        state: priorSt.state === 'logged_out' ? 'logged_out' : priorSt.state === 'intervention_required' ? 'intervention_required' : 'human_gui',
+        interventionKind: priorSt.state === 'intervention_required' ? priorSt.interventionKind : null,
+        interventionReason: priorSt.state === 'intervention_required' ? priorSt.interventionReason : null,
+        interventionCode: priorSt.state === 'intervention_required' ? priorSt.interventionCode : null,
         workspaceWarning: warning,
         aiStartedAt: null,
         officialViewLocked: false,
@@ -6902,6 +6947,51 @@ export class ChannelSessionCoordinator {
     }
 
     if (isStaleSync()) return this.getStatus(slotKey)
+    const authoritativeAuthCheck = validateAuthoritativeWhoamiPayload(platform, whoamiRes.data, {
+      expectedUserId: frozenExpectedUserId,
+      requireNonEmptyIdentity:
+        platform === 'boss' || hadSessionExpiryStop || Boolean(frozenExpectedUserId)
+    })
+    if (!authoritativeAuthCheck.ok) {
+      const failCode = authoritativeAuthCheck.reasonCode ?? 'ACCOUNT_IDENTITY_MISSING'
+      const failDetail =
+        authoritativeAuthCheck.detail ??
+        `${platformDisplayName(platform)}身份核验未通过权威校验，已拒绝提交并保留原有状态。`
+      if (authoritativeAuthCheck.isRiskBlocked) {
+        return this.enterInterventionRequired(slotKey, failCode, failDetail, 'risk_or_auth', {
+          lastSyncedAt: this.getStatus(slotKey).lastSyncedAt
+        })
+      }
+      if (failCode === 'LOGIN_IDENTITY_MISMATCH') {
+        throw createCodedError('LOGIN_IDENTITY_MISMATCH', failDetail)
+      }
+      if (hadSessionExpiryStop || this.getStatus(slotKey).state === 'intervention_required') {
+        return this.enterInterventionRequired(slotKey, failCode, failDetail, 'risk_or_auth', {
+          lastSyncedAt: this.getStatus(slotKey).lastSyncedAt
+        })
+      }
+      if (this.getStatus(slotKey).state === 'logged_out') {
+        return this.transition(slotKey, {
+          state: 'logged_out',
+          accountName: null,
+          accountId: null,
+          companyName: null,
+          quotaSummary: null,
+          lastSyncedAt: null,
+          interventionKind: null,
+          interventionReason: null,
+          interventionCode: null,
+          workspaceWarning: {
+            code: failCode,
+            message: failDetail
+          },
+          officialViewLocked: false,
+          protocolAllowed: false,
+          sessionTurnActive: false
+        })
+      }
+      throw createCodedError(failCode, failDetail)
+    }
     const whoamiIdentity = extractWhoamiIdentity(whoamiRes.data ?? {})
 
     // Item #558 e6457 / msg_c523c2114bb1: Fail closed on empty authoritative identity whenever
@@ -7000,6 +7090,63 @@ export class ChannelSessionCoordinator {
             sessionTurnActive: false
           })
           throw createCodedError('DUPLICATE_PLATFORM_ACCOUNT', dupMsg)
+        }
+      }
+    }
+
+    // Pre-bind risk/stop/scope guard (Item #558): NEVER run autoBindBossWorkspaceAfterWhoami or issue
+    // a coexistence receipt if ANY risk probe file, active non-session-expiry stop, or binding drift exists!
+    if (isStaleSync()) return this.getStatus(slotKey)
+    const currentExpectedPreBind = await readBoundExpectedUserId()
+    const currentStateRootPreBind = await normalizeRealPathOrResolve(
+      platform === 'boss'
+        ? path.dirname(path.resolve(expandHomeDir(this.getPlatformSessionPath(slotKey))))
+        : this.getSlotStateDir(slotKey)
+    )
+    if (
+      (frozenExpectedUserId && currentExpectedPreBind !== frozenExpectedUserId) ||
+      currentStateRootPreBind !== frozenStateRoot
+    ) {
+      return this.enterInterventionRequired(
+        slotKey,
+        'BINDING_CHANGED_DURING_SYNC',
+        `核验提交前检测到${platformDisplayName(platform)}账号绑定或状态目录发生变化，已中止本次同步并保留原有状态。`,
+        'risk_or_auth',
+        { lastSyncedAt: this.getStatus(slotKey).lastSyncedAt }
+      )
+    }
+    if (platform === 'boss') {
+      const preBindRisk = await inspectBossSessionProbeRiskFiles(
+        [frozenStateRoot, frozenStopDir, this.getSlotStateDir(slotKey)],
+        frozenStopHash
+      )
+      if (preBindRisk.riskPresent) {
+        if (isStaleSync()) return this.getStatus(slotKey)
+        const riskCode = preBindRisk.code || 'BOSS_RISK_CONFIRMATION_REQUIRED'
+        const riskMsg = preBindRisk.unreadable
+          ? '同步前读取 BOSS 直聘风险限制证据失败，已保留暂停状态并拒绝授予新凭证。'
+          : '同步前检测到 BOSS 直聘新增风险限制，已优先保留暂停状态并拒绝授予新凭证。'
+        return this.enterInterventionRequired(slotKey, riskCode, riskMsg, 'risk_or_auth', {
+          lastSyncedAt: this.getStatus(slotKey).lastSyncedAt
+        })
+      }
+      if (!hadSessionExpiryStop) {
+        const preBindStop = await inspectPlatformStopFile(
+          'boss',
+          this.platformStateRoot,
+          stopAccountId,
+          explicitSlotStateRoot,
+          stopScope
+        ).catch(() => ({ isSessionExpiryOnly: false, code: 'PLATFORM_STOP_READ_FAILED', summary: '读取 BOSS 停机保护文件失败，保守暂停。' } as PlatformStopInspection))
+        if (preBindStop) {
+          const stopCode = preBindStop.code || 'BOSS_PLATFORM_PAUSED'
+          return this.enterInterventionRequired(
+            slotKey,
+            stopCode,
+            preBindStop.summary || '检测到 BOSS 直聘停机保护记录，已保留暂停状态并拒绝授予新凭证。',
+            'risk_or_auth',
+            { lastSyncedAt: this.getStatus(slotKey).lastSyncedAt }
+          )
         }
       }
     }
@@ -7601,14 +7748,36 @@ export class ChannelSessionCoordinator {
           { upstreamDetails: sanitizeUpstreamDetails(whoamiRes.errorMeta) }
         )
       }
+      if (!whoamiRes.ok && isUnauthenticatedWhoamiFailure(whoamiRes)) {
+        return this.transition(slotKey, {
+          state: 'logged_out',
+          accountName: null,
+          accountId: null,
+          companyName: null,
+          quotaSummary: null,
+          lastSyncedAt: null,
+          aiStartedAt: null,
+          activeToolName: null,
+          activeActionLabel: null,
+          lockMode: 'idle',
+          interventionKind: null,
+          interventionReason: null,
+          interventionCode: null,
+          workspaceWarning: null,
+          officialViewLocked: false,
+          protocolAllowed: false,
+          sessionTurnActive: false
+        })
+      }
       if (whoamiRes.signal.category === 'workspace_or_config') {
         const warning: ChannelWorkspaceWarning = {
           code: whoamiRes.errorCode || whoamiRes.signal.code,
           message: whoamiRes.errorMessage || whoamiRes.signal.chineseReason,
           remediation: whoamiRes.signal.remediation
         }
+        const priorMode = this.getStatus(slotKey)
         this.transition(slotKey, {
-          state: 'human_gui',
+          state: priorMode.state === 'logged_out' ? 'logged_out' : 'human_gui',
           workspaceWarning: warning,
           officialViewLocked: false,
           protocolAllowed: false
@@ -7618,27 +7787,6 @@ export class ChannelSessionCoordinator {
         throw err
       }
       if (!whoamiRes.ok) {
-        if (isUnauthenticatedWhoamiFailure(whoamiRes)) {
-          return this.transition(slotKey, {
-            state: 'logged_out',
-            accountName: null,
-            accountId: null,
-            companyName: null,
-            quotaSummary: null,
-            lastSyncedAt: null,
-            aiStartedAt: null,
-            activeToolName: null,
-            activeActionLabel: null,
-            lockMode: 'idle',
-            interventionKind: null,
-            interventionReason: null,
-            interventionCode: null,
-            workspaceWarning: null,
-            officialViewLocked: false,
-            protocolAllowed: false,
-            sessionTurnActive: false
-          })
-        }
         if (
           isPersistentWhoamiTransportFailure(whoamiRes) ||
           isTransportErrorCodeOrMeta(whoamiRes.errorCode || whoamiRes.signal.code, whoamiRes.errorMeta)
@@ -7653,9 +7801,9 @@ export class ChannelSessionCoordinator {
             `${platformDisplayName(platform)}身份核验失败，请稍后重试。`,
           whoamiRes.signal.remediation
         )
-        // Preserve existing lastSyncedAt & account identity on transport/lock failures (do NOT demote to logged_out)
+        const priorMode = this.getStatus(slotKey)
         this.transition(slotKey, {
-          state: 'human_gui',
+          state: priorMode.state === 'logged_out' ? 'logged_out' : 'human_gui',
           aiStartedAt: null,
           activeToolName: null,
           activeActionLabel: null,
@@ -7668,6 +7816,19 @@ export class ChannelSessionCoordinator {
           protocolAllowed: false
         })
         throw createCodedError(warning.code, warning.message)
+      }
+      const enterAiAuthCheck = validateAuthoritativeWhoamiPayload(platform, whoamiRes.data, {
+        requireNonEmptyIdentity: platform === 'boss'
+      })
+      if (!enterAiAuthCheck.ok) {
+        const code = enterAiAuthCheck.reasonCode ?? 'ACCOUNT_IDENTITY_MISSING'
+        const detail =
+          enterAiAuthCheck.detail ??
+          `${platformDisplayName(platform)}身份核验未通过权威校验，已拒绝切入 AI 托管。`
+        this.enterInterventionRequired(slotKey, code, detail, 'risk_or_auth', {
+          lastSyncedAt: this.getStatus(slotKey).lastSyncedAt
+        })
+        throw createCodedError(code, detail)
       }
       this.lastWhoamiTransportFailureAt.delete(slotKey)
       this.recordFreshWhoamiResult(slotKey, whoamiRes)
@@ -9049,20 +9210,58 @@ export class ChannelSessionCoordinator {
       }
     }
 
-    const probeRisk = await inspectBossSessionProbeRiskFiles([slotDir, this.getSlotStateDir(slotKey)])
-    if (probeRisk.riskPresent) {
+    const status = this.getStatus('boss', targetAccountId)
+    if (status.state === 'intervention_required') {
       return {
         ok: false,
         status: 'blocked',
         reason: 'PLATFORM_STOP_PRESENT',
+        preservedExisting: true,
         slotKey,
         accountId: targetAccountId,
-        detail: '当前 BOSS 槽位存在风险限制记录，禁止执行共存复验，旧凭证已原样保留。'
+        detail: '当前 BOSS 槽位处于人工介入/暂停保护状态，禁止执行共存复验，旧凭证已原样保留。'
       }
     }
 
-    let expectedUserId = ''
-    if (slotWorkspace) {
+    const stopOpts = this.getSlotStopOptions(slotKey)
+    const stopScope = await this.resolveSlotStopScope(slotKey)
+    const checkCurrentStopOrRisk = async (): Promise<string | null> => {
+      try {
+        const activeStop = await inspectPlatformStopFile(
+          'boss',
+          this.platformStateRoot,
+          stopOpts.accountId,
+          stopOpts.explicitSlotStateRoot,
+          stopScope
+        )
+        if (activeStop) {
+          return activeStop.summary || '当前 BOSS 槽位存在平台停机/登录失效保护记录，禁止执行共存复验，旧凭证已原样保留。'
+        }
+      } catch {
+        return '读取当前 BOSS 槽位停机保护记录失败，保守拒绝共存复验并原样保留旧凭证。'
+      }
+      const pr = await inspectBossSessionProbeRiskFiles([slotDir, this.getSlotStateDir(slotKey)])
+      if (pr.riskPresent) {
+        return '当前 BOSS 槽位存在风险限制记录，禁止执行共存复验，旧凭证已原样保留。'
+      }
+      return null
+    }
+
+    const preRiskDetail = await checkCurrentStopOrRisk()
+    if (preRiskDetail) {
+      return {
+        ok: false,
+        status: 'blocked',
+        reason: 'PLATFORM_STOP_PRESENT',
+        preservedExisting: true,
+        slotKey,
+        accountId: targetAccountId,
+        detail: preRiskDetail
+      }
+    }
+
+    const readBoundBossExpectedUserId = async (): Promise<string> => {
+      if (!slotWorkspace) return ''
       try {
         const rawCfg = await fs.readFile(
           path.join(slotWorkspace, '招聘配置', 'boss', '当前配置.json'),
@@ -9071,42 +9270,104 @@ export class ChannelSessionCoordinator {
         const parsed = JSON.parse(rawCfg) as Record<string, unknown> | null
         const acc = parsed?.account as Record<string, unknown> | undefined
         if (acc?.expectedUserId != null) {
-          expectedUserId = String(acc.expectedUserId).trim()
+          return String(acc.expectedUserId).trim()
         }
       } catch {
         // Workspace config may not exist yet before first bind
       }
+      return ''
     }
 
-    const status = this.getStatus('boss', targetAccountId)
-    let verifiedUserId = ''
+    const expectedUserId = await readBoundBossExpectedUserId()
+
     const client = this.protocolClients.get(slotKey)
-    if (client) {
-      const whoRes = await client.whoami()
-      const identity = whoRes.ok ? extractWhoamiIdentity(whoRes.data ?? {}) : null
-      if (!whoRes.ok || !identity?.accountId) {
-        return {
-          ok: false,
-          status: 'blocked',
-          reason: 'INVALID_USER_ID',
-          slotKey,
-          accountId: targetAccountId,
-          detail:
-            whoRes.errorMessage ||
-            'BOSS 当前槽位未登录或实活校验失败，请先由 HR 完成正规登录后再执行共存复验。'
-        }
+    if (!client) {
+      return {
+        ok: false,
+        status: 'blocked',
+        reason: 'WHOAMI_CLIENT_UNAVAILABLE',
+        preservedExisting: true,
+        slotKey,
+        accountId: targetAccountId,
+        detail: '当前 BOSS 槽位缺少在线核验通道，禁止在未核验身份的情况下替换共存凭证，旧凭证已原样保留。'
       }
-      verifiedUserId = identity.accountId
-    } else if (status.accountId) {
-      verifiedUserId = String(status.accountId).trim()
-    } else {
-      verifiedUserId = expectedUserId
+    }
+
+    const whoRes = await client.whoami()
+    if (!whoRes.ok || whoRes.signal.isRiskBlocked || whoRes.signal.isAuthLost) {
+      return {
+        ok: false,
+        status: 'blocked',
+        reason: whoRes.signal.isRiskBlocked
+          ? 'PLATFORM_STOP_PRESENT'
+          : whoRes.errorCode === 'BOSS_SESSION_INVALID' ||
+              whoRes.errorCode === 'ACCOUNT_IDENTITY_CONFLICT' ||
+              whoRes.errorCode === 'ACCOUNT_IDENTITY_MISSING' ||
+              whoRes.errorCode === 'LOGIN_IDENTITY_MISMATCH' ||
+              whoRes.errorCode === 'SESSION_EXPIRED'
+            ? whoRes.errorCode
+            : 'BOSS_IDENTITY_UNVERIFIED',
+        preservedExisting: true,
+        slotKey,
+        accountId: targetAccountId,
+        detail:
+          whoRes.errorMessage ||
+          whoRes.signal.chineseReason ||
+          'BOSS 当前槽位未登录或权威身份核验失败，旧凭证已原样保留，请先完成本账号正规登录后再核验。'
+      }
+    }
+
+    const authCheck = validateAuthoritativeWhoamiPayload('boss', whoRes.data, {
+      expectedUserId: expectedUserId || null,
+      requireNonEmptyIdentity: true,
+      requireNumericBossUserId: true
+    })
+    if (!authCheck.ok || !authCheck.accountId) {
+      return {
+        ok: false,
+        status: 'blocked',
+        reason: authCheck.isRiskBlocked
+          ? 'PLATFORM_STOP_PRESENT'
+          : authCheck.reasonCode ?? 'BOSS_IDENTITY_UNVERIFIED',
+        preservedExisting: true,
+        slotKey,
+        accountId: targetAccountId,
+        detail:
+          authCheck.detail ??
+          'BOSS 当前槽位身份核验未通过权威一致性校验，旧凭证已原样保留。'
+      }
+    }
+    const verifiedUserId = authCheck.accountId
+
+    const postExpectedUserId = await readBoundBossExpectedUserId()
+    if ((expectedUserId && postExpectedUserId !== expectedUserId) || (postExpectedUserId && postExpectedUserId !== verifiedUserId)) {
+      return {
+        ok: false,
+        status: 'blocked',
+        reason: 'USER_ID_MISMATCH',
+        preservedExisting: true,
+        slotKey,
+        accountId: targetAccountId,
+        detail: '复验期间检测到当前槽位绑定账号发生变化或不匹配，已中止替换并原样保留旧凭证。'
+      }
+    }
+    const postRiskDetail = await checkCurrentStopOrRisk()
+    if (postRiskDetail) {
+      return {
+        ok: false,
+        status: 'blocked',
+        reason: 'PLATFORM_STOP_PRESENT',
+        preservedExisting: true,
+        slotKey,
+        accountId: targetAccountId,
+        detail: postRiskDetail
+      }
     }
 
     const res = await reverifyBossChatCoexistenceReceiptForSlot({
       stateRoot: slotDir,
       userId: verifiedUserId,
-      expectedUserId: expectedUserId || verifiedUserId,
+      expectedUserId: postExpectedUserId || verifiedUserId,
       recruitingSkillsPath: this.recruitingSkillsPath,
       slotKey,
       requireExplicitSlotKey: true,
@@ -11184,6 +11445,23 @@ export class ChannelSessionCoordinator {
       throw err
     }
     if (whoamiRes.ok) {
+      const clearAuthCheck = validateAuthoritativeWhoamiPayload(platform, whoamiRes.data, {
+        requireNonEmptyIdentity: platform === 'boss'
+      })
+      if (!clearAuthCheck.ok) {
+        const status = await this.enterInterventionRequired(
+          slotKey,
+          clearAuthCheck.reasonCode ?? 'SESSION_INVALID',
+          clearAuthCheck.detail ?? `${platformDisplayName(platform)}身份核验未通过权威校验，已保持人工介入拦截。`,
+          'risk_or_auth'
+        )
+        return {
+          status,
+          archived: archiveRes.archived,
+          archivedPath: archiveRes.archivedPath,
+          ...buildClearedIdentityMeta()
+        }
+      }
       const identity = extractWhoamiIdentity(whoamiRes.data ?? {})
       const defaultLabel = `${label}账号`
       const resolvedAccountName =

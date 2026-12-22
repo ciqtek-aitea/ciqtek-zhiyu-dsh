@@ -7,6 +7,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { pathToFileURL } from 'node:url'
 import { afterEach, describe, expect, it } from 'vitest'
 import { createRecruitingHostPlugin } from '../src/host/index.js'
+import { buildConfiguredAccountsSnapshot } from '../src/host/services/configured-accounts-projector.js'
 import { resolveActiveRecruitingSkillsPathSync } from '../src/host/services/cli-runtime-manager.js'
 import { RecruitingMobileBridge } from '../src/host/services/recruiting-mobile-bridge.js'
 import { defaultCommandExecutor } from '../src/host/services/node-cli-runner.js'
@@ -46,7 +47,7 @@ describe.skipIf(!HAS_BUNDLED_0C54B8C)(
         'utf8'
       )
       const manifest = JSON.parse(manifestRaw) as Record<string, unknown>
-      expect(manifest.commitSha).toBe('0c54b8c54280')
+      expect(manifest.commitSha).toBe('1f996939da16')
       expect(
         fsSync.existsSync(
           path.join(BUNDLED_SKILLS, 'packages', 'zhilian', 'scripts', 'communication-recovery.mjs')
@@ -57,6 +58,14 @@ describe.skipIf(!HAS_BUNDLED_0C54B8C)(
           path.join(BUNDLED_SKILLS, 'packages', 'boss', 'scripts', 'session-stop-probe.mjs')
         )
       ).toBe(true)
+      const mqttSha = createHash('sha256')
+        .update(
+          await fs.readFile(
+            path.join(BUNDLED_SKILLS, 'packages', 'boss', 'protocol', 'scripts', 'boss', 'lib', 'chat-mqtt.mjs')
+          )
+        )
+        .digest('hex')
+      expect(mqttSha).toBe('8c664ac7a55d01c5c95e1ed2b1e87c574945bf2c697a89cfc0d552dd4027e918')
       const isolatedWs = await makeRealTempDir('runtime-select ')
       const active = resolveActiveRecruitingSkillsPathSync({
         hrWorkspace: isolatedWs,
@@ -272,6 +281,279 @@ describe.skipIf(!HAS_BUNDLED_0C54B8C)(
         expect(stAfter.interventionKind).toBeNull()
       } finally {
         restarted.dispose()
+      }
+    }, 30_000)
+
+    it('enforces real bundled 1f996939 (5daa87b BOSS) ordinary sync-snapshot + reverify-coexistence rejection on code=0 isLoggedIn=false and id/userId conflict, never grants allowSend on failed initial secondary sync, blocks send/mark-read before CLI stub, and succeeds on valid same-account', async () => {
+      const root = await makeRealTempDir('boss 5daa87b ordinary ')
+      const mockPreload = path.join(root, 'mock-boss-5daa87b.mjs')
+      const callsLog = path.join(root, 'boss-5daa87b-calls.log')
+      await fs.writeFile(
+        mockPreload,
+        [
+          'import { appendFileSync } from "node:fs";',
+          'const cfg = JSON.parse(process.env.ITEM558_BOSS_ORD_MOCK || "{}");',
+          'globalThis.fetch = async (url, opts) => {',
+          '  const pathname = new URL(String(url)).pathname;',
+          '  appendFileSync(cfg.callsLog, `${opts?.method || "GET"} ${pathname}\\n`);',
+          '  if (cfg.mode === "code0_logged_out") {',
+          '    return Response.json({ code: 0, isLoggedIn: false, zpData: { id: cfg.uid, userId: cfg.uid, name: "FakeHR" } });',
+          '  }',
+          '  if (cfg.mode === "code0_id_conflict") {',
+          '    return Response.json({ code: 0, isLoggedIn: true, zpData: { id: cfg.uid, userId: "999888", name: "ConflictHR" } });',
+          '  }',
+          '  return Response.json({ code: 0, isLoggedIn: true, success: true, zpData: { id: cfg.uid, userId: cfg.uid, name: "ValidSecondaryHR", companyId: "8801" } });',
+          '};'
+        ].join('\n'),
+        { mode: 0o600 }
+      )
+
+      const runMode = { current: 'code0_logged_out' as 'code0_logged_out' | 'code0_id_conflict' | 'code0_ok' }
+      const seenWriteSubcommands: string[] = []
+      const uid = '200002'
+      const makeHost = (wsRoot: string) =>
+        createRecruitingHostPlugin({
+          hrWorkspace: wsRoot,
+          platformStateRoot: path.join(wsRoot, 'state root'),
+          recruitingSkillsPath: BUNDLED_SKILLS,
+          nodeBinaryPath: NODE_BIN,
+          secretStoreOptions: { mode: 'memory' },
+          skipMobileBridge: true,
+          handoverCooldownRangeMs: [0, 0],
+          isPidAlive: () => false,
+          sleep: async () => {},
+          cliExecutor: async (opts) => {
+            const sub = opts.args.find((a) => a === 'send' || a === 'mark-read')
+            if (sub) seenWriteSubcommands.push(sub)
+            const stRoot = opts.env?.RECRUITING_STATE_ROOT || path.join(wsRoot, 'state root', 'boss-operations')
+            const sessDir = path.join(stRoot, 'account-sessions')
+            fsSync.mkdirSync(sessDir, { recursive: true, mode: 0o700 })
+            const past = JSON.stringify({ completedAt: Date.now() - 120_000 })
+            fsSync.writeFileSync(path.join(stRoot, 'last-request.json'), past, { mode: 0o600 })
+            fsSync.writeFileSync(
+              path.join(sessDir, `${createHash('sha256').update(uid).digest('hex')}.last-request.json`),
+              past,
+              { mode: 0o600 }
+            )
+            return defaultCommandExecutor({
+              ...opts,
+              env: {
+                ...opts.env,
+                HOME: wsRoot,
+                USERPROFILE: wsRoot,
+                TMPDIR: wsRoot,
+                BOSS_ZP_TOKEN: 'synthetic-zp-token',
+                NODE_OPTIONS: `--import=${pathToFileURL(mockPreload).href}`,
+                ITEM558_BOSS_ORD_MOCK: JSON.stringify({ mode: runMode.current, uid, callsLog })
+              }
+            })
+          }
+        })
+
+      // Part A: Initial secondary slot WITHOUT coexistence receipt
+      const wsRootA = path.join(root, 'part a')
+      await fs.mkdir(wsRootA, { recursive: true, mode: 0o700 })
+      const host = makeHost(wsRootA)
+      try {
+        await host.configStore.updateConfig({ disabledPlatforms: ['liepin', '51job'] })
+        const slot2 = await host.configStore.addChannelAccountSlot('boss', {
+          accountId: 'slot-2',
+          label: '副号'
+        })
+        host.coordinator.registerAccountSlot(slot2)
+        const ws2 = host.coordinator.getSlotWorkspaceDir('boss:slot-2')
+        const sd2 = host.coordinator.getSlotStateDir('boss:slot-2')
+        const sess2 = host.coordinator.getPlatformSessionPath('boss:slot-2')
+        const receipt2 = path.join(sd2, 'chat-coexistence-verification.json')
+        await fs.mkdir(path.join(ws2, '招聘配置', 'boss'), { recursive: true, mode: 0o700 })
+        await fs.mkdir(sd2, { recursive: true, mode: 0o700 })
+        await fs.chmod(sd2, 0o700)
+        await fs.writeFile(
+          path.join(ws2, '招聘配置', 'boss', '当前配置.json'),
+          JSON.stringify({
+            schemaVersion: 1,
+            workspaceId: 'ws-slot-2',
+            roles: [],
+            account: { expectedUserId: uid, label: '副号' },
+            runtime: { sessionCache: sess2 }
+          }),
+          { mode: 0o600 }
+        )
+        await fs.writeFile(
+          path.join(ws2, '招聘配置', 'boss', '面试分流.json'),
+          JSON.stringify({ rules: [] }),
+          { mode: 0o600 }
+        )
+
+        for (const badMode of ['code0_logged_out', 'code0_id_conflict'] as const) {
+          runMode.current = badMode
+          const syncRes = await host.httpRouter.handleRequest({
+            method: 'POST',
+            path: '/api/recruiting/channels/boss/sync-snapshot',
+            body: {
+              accountId: 'slot-2',
+              url: 'https://www.zhipin.com/web/chat/index',
+              userAgent: 'Mozilla/5.0 Chrome/134.0',
+              cookies: [
+                { name: 'wt2', value: `bad-${badMode}`, domain: '.zhipin.com', path: '/' },
+                { name: 'zp_stoken', value: `stoken-${badMode}`, domain: '.zhipin.com', path: '/' }
+              ]
+            }
+          })
+          const status = host.coordinator.getStatus('boss:slot-2')
+          expect(status.state).not.toBe('human_gui')
+          expect(status.state).not.toBe('ai_running')
+          expect(fsSync.existsSync(receipt2)).toBe(false)
+          expect(fsSync.existsSync(sess2)).toBe(false)
+          expect(syncRes.status).toBeLessThan(500)
+
+          const snap = await buildConfiguredAccountsSnapshot({
+            configStore: host.configStore,
+            coordinator: host.coordinator,
+            isPidAlive: () => false
+          })
+          const s2View = snap.boss?.find((s) => s.accountId === 'slot-2')
+          expect(s2View?.schedulable).toBe(false)
+          expect(s2View?.loginState).toBe('logged_out')
+
+          const modeRes = await host.httpRouter.handleRequest({
+            method: 'POST',
+            path: '/api/recruiting/channels/boss/mode',
+            body: { mode: 'ai_running', accountId: 'slot-2' }
+          })
+          expect(host.coordinator.getStatus('boss:slot-2').state).not.toBe('ai_running')
+          expect(modeRes.status).toBeGreaterThanOrEqual(400)
+
+          const sendRes = (await host.toolRegistry
+            .invokeTool('recruit_channel_send', {
+              platform: 'boss',
+              account: 'slot-2',
+              execute: true,
+              input: { candidateRef: 'cand-1', securityId: 'sec-1', message: 'hello' }
+            })
+            .catch((e: Error) => ({ ok: false, error: e.message }))) as { ok?: boolean }
+          expect(sendRes.ok).toBe(false)
+
+          const mrRes = (await host.toolRegistry
+            .invokeTool('recruit_channel_mark_read', {
+              platform: 'boss',
+              account: 'slot-2',
+              execute: true,
+              input: { candidateRef: 'cand-1', securityId: 'sec-1' }
+            })
+            .catch((e: Error) => ({ ok: false, error: e.message }))) as { ok?: boolean }
+          expect(mrRes.ok).toBe(false)
+          expect(seenWriteSubcommands).toEqual([])
+          expect(fsSync.existsSync(receipt2)).toBe(false)
+        }
+      } finally {
+        host.dispose()
+      }
+
+      // Part B + C: Clean hydrated secondary slot with legacy mismatched receipt -> reverify rejects deny/conflict, then valid same-account succeeds cleanly in 1 shot!
+      const wsRootB = path.join(root, 'part b')
+      await fs.mkdir(wsRootB, { recursive: true, mode: 0o700 })
+      const hostB = makeHost(wsRootB)
+      try {
+        await hostB.configStore.updateConfig({ disabledPlatforms: ['liepin', '51job'] })
+        const slot2 = await hostB.configStore.addChannelAccountSlot('boss', {
+          accountId: 'slot-2',
+          label: '副号'
+        })
+        hostB.coordinator.registerAccountSlot(slot2)
+        const ws2 = hostB.coordinator.getSlotWorkspaceDir('boss:slot-2')
+        const sd2 = hostB.coordinator.getSlotStateDir('boss:slot-2')
+        const sess2 = hostB.coordinator.getPlatformSessionPath('boss:slot-2')
+        const receipt2 = path.join(sd2, 'chat-coexistence-verification.json')
+        await fs.mkdir(path.join(ws2, '招聘配置', 'boss'), { recursive: true, mode: 0o700 })
+        await fs.mkdir(sd2, { recursive: true, mode: 0o700 })
+        await fs.chmod(sd2, 0o700)
+        await fs.writeFile(
+          path.join(ws2, '招聘配置', 'boss', '当前配置.json'),
+          JSON.stringify({
+            schemaVersion: 1,
+            workspaceId: 'ws-slot-2',
+            roles: [],
+            account: { expectedUserId: uid, label: '副号' },
+            runtime: { sessionCache: sess2 }
+          }),
+          { mode: 0o600 }
+        )
+        await fs.writeFile(
+          path.join(ws2, '招聘配置', 'boss', '面试分流.json'),
+          JSON.stringify({ rules: [] }),
+          { mode: 0o600 }
+        )
+        const legacyBadReceipt = JSON.stringify({
+          schemaVersion: 1,
+          slotKey: 'boss:default',
+          userId: uid,
+          protocolSha256: '8c664ac7a55d01c5c95e1ed2b1e87c574945bf2c697a89cfc0d552dd4027e918'
+        })
+        await fs.writeFile(receipt2, legacyBadReceipt, { mode: 0o600 })
+        await fs.writeFile(
+          sess2,
+          JSON.stringify({ source: 'dsh-browser-oneway-sync', updatedAt: new Date().toISOString(), cookie: 'wt2=w; zp_stoken=s', userAgent: 'Mozilla/5.0' }),
+          { mode: 0o600 }
+        )
+        await hostB.coordinator.hydrateFromExistingSession('boss:slot-2')
+        expect(hostB.coordinator.getStatus('boss:slot-2').state).toBe('human_gui')
+        expect(hostB.coordinator.getStatus('boss:slot-2').workspaceWarning?.code).toBe(
+          'BOSS_SLOT_COEXISTENCE_MISMATCH'
+        )
+        for (const badMode of ['code0_logged_out', 'code0_id_conflict'] as const) {
+          runMode.current = badMode
+          const revRes = await hostB.httpRouter.handleRequest({
+            method: 'POST',
+            path: '/api/recruiting/channels/boss/reverify-coexistence',
+            body: { accountId: 'slot-2', reason: `test_${badMode}` }
+          })
+          expect(revRes.status).toBe(409)
+          expect(await fs.readFile(receipt2, 'utf8')).toBe(legacyBadReceipt)
+          expect(seenWriteSubcommands).toEqual([])
+        }
+
+        // Valid same-account sync preserves legacy receipt (never auto-overwrites), then 1-click reverify archives & reissues boss:slot-2!
+        runMode.current = 'code0_ok'
+        const okSync = await hostB.httpRouter.handleRequest({
+          method: 'POST',
+          path: '/api/recruiting/channels/boss/sync-snapshot',
+          body: {
+            accountId: 'slot-2',
+            url: 'https://www.zhipin.com/web/chat/index',
+            userAgent: 'Mozilla/5.0 Chrome/134.0',
+            cookies: [
+              { name: 'wt2', value: 'valid-wt2', domain: '.zhipin.com', path: '/' },
+              { name: 'zp_stoken', value: 'valid-stoken', domain: '.zhipin.com', path: '/' }
+            ]
+          }
+        })
+        expect(okSync.status).toBe(200)
+        expect(await fs.readFile(receipt2, 'utf8')).toBe(legacyBadReceipt)
+        expect(hostB.coordinator.getStatus('boss:slot-2').workspaceWarning?.code).toBe(
+          'BOSS_SLOT_COEXISTENCE_MISMATCH'
+        )
+        const okRev = await hostB.httpRouter.handleRequest({
+          method: 'POST',
+          path: '/api/recruiting/channels/boss/reverify-coexistence',
+          body: { accountId: 'slot-2', reason: 'valid_reverify' }
+        })
+        expect(okRev.status).toBe(200)
+        const issued = JSON.parse(await fs.readFile(receipt2, 'utf8')) as Record<string, unknown>
+        expect(issued.slotKey).toBe('boss:slot-2')
+        expect(issued.userId).toBe(uid)
+        expect(hostB.coordinator.getStatus('boss:slot-2').workspaceWarning).toBeNull()
+        const okSnap = await buildConfiguredAccountsSnapshot({
+          configStore: hostB.configStore,
+          coordinator: hostB.coordinator,
+          isPidAlive: () => false
+        })
+        const okView = okSnap.boss?.find((s) => s.accountId === 'slot-2')
+        expect(okView?.schedulable).toBe(true)
+        expect(okView?.healthStatus).toBe('healthy')
+        expect(seenWriteSubcommands).toEqual([])
+      } finally {
+        hostB.dispose()
       }
     }, 30_000)
 

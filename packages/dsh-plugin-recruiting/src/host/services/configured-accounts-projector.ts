@@ -49,7 +49,8 @@ export interface DoctorReadOnlySnapshot {
   readonly unresolvedRequests?: readonly { requestId?: string | null; action?: string | null; status?: string | null }[]
 }
 
-const AUTH_EXPIRED_CODE_RE = /(?:LOGIN|AUTH|EXPIRED|SESSION_REQUIRED|COOKIE|401|UNAUTHORIZED)/i
+const AUTH_EXPIRED_CODE_RE =
+  /(?:LOGIN|AUTH|EXPIRED|SESSION_REQUIRED|SESSION_INVALID|IDENTITY_UNVERIFIED|IDENTITY_CONFLICT|IDENTITY_MISSING|RELOGIN_REQUIRED|COOKIE|401|UNAUTHORIZED)/i
 
 /**
  * Builds the read-only `configuredAccounts` projection snapshot for all enabled platforms
@@ -167,7 +168,11 @@ export async function buildConfiguredAccountsSnapshot(deps: {
           liveStatus.state === 'ai_running' ||
           liveStatus.state === 'syncing_to_ai'
         ) {
-          loginState = 'logged_in'
+          if (warningCode && AUTH_EXPIRED_CODE_RE.test(warningCode)) {
+            loginState = 'logged_out'
+          } else {
+            loginState = 'logged_in'
+          }
         } else if (liveStatus.state === 'intervention_required') {
           if (interventionCode && AUTH_EXPIRED_CODE_RE.test(interventionCode)) {
             loginState = 'logged_out'
@@ -296,6 +301,14 @@ export async function buildConfiguredAccountsSnapshot(deps: {
           writeBlockKind = 'unknown_read_error'
           writeBlockCode = missingLedgerError.code
           writeBlockReason = missingLedgerError.message
+          requiresManualReview = true
+        } else if (warningCode === 'BOSS_SLOT_COEXISTENCE_MISMATCH') {
+          writeBlocked = true
+          writeBlockKind = 'unresolved_intent'
+          writeBlockCode = 'BOSS_SLOT_COEXISTENCE_MISMATCH'
+          writeBlockReason =
+            liveStatus?.workspaceWarning?.message ??
+            'BOSS 共存凭证与当前槽位或账号不匹配，已阻断调度与外发，请完成单槽共存复验。'
           requiresManualReview = true
         } else if (isLiveWriteLockCode) {
           writeBlocked = true

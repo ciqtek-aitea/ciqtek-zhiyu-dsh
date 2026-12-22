@@ -32,6 +32,15 @@ export type BossCoexistenceBlockReason =
   | 'RECEIPT_INCOMPLETE_REVIEW_REQUIRED'
   | 'RECEIPT_CONCURRENT_MODIFICATION'
   | 'LEGACY_BRIDGE_BASELINE_UNSUPPORTED'
+  | 'WHOAMI_CLIENT_UNAVAILABLE'
+  | 'BOSS_COEXISTENCE_UNVERIFIED'
+  | 'BOSS_IDENTITY_UNVERIFIED'
+  | 'BOSS_SESSION_INVALID'
+  | 'ACCOUNT_IDENTITY_MISSING'
+  | 'ACCOUNT_IDENTITY_CONFLICT'
+  | 'LOGIN_IDENTITY_MISMATCH'
+  | 'SESSION_EXPIRED'
+  | 'BOSS_RISK_CONFIRMATION_REQUIRED'
   | 'WRITE_FAILED'
 
 const BOSS_SLOT_KEY_RE = /^boss:[A-Za-z0-9][A-Za-z0-9._-]*$/
@@ -1036,5 +1045,294 @@ export async function reverifyBossChatCoexistenceReceiptForSlot(
       filePath: receiptPath,
       detail: err instanceof Error ? err.message : String(err)
     }
+  }
+}
+
+export interface AuthoritativeWhoamiValidationOptions {
+  expectedUserId?: string | null
+  requireNonEmptyIdentity?: boolean
+  requireNumericBossUserId?: boolean
+}
+
+export interface AuthoritativeWhoamiValidationResult {
+  ok: boolean
+  accountId: string | null
+  accountName: string | null
+  companyId: string | null
+  companyName: string | null
+  reasonCode:
+    | 'ACCOUNT_IDENTITY_MISSING'
+    | 'ACCOUNT_IDENTITY_CONFLICT'
+    | 'BOSS_IDENTITY_UNVERIFIED'
+    | 'BOSS_SESSION_INVALID'
+    | 'SESSION_EXPIRED'
+    | 'BOSS_RISK_CONFIRMATION_REQUIRED'
+    | 'LOGIN_IDENTITY_MISMATCH'
+    | null
+  detail: string | null
+  isAuthLost: boolean
+  isRiskBlocked: boolean
+}
+
+function deniesAuthoritativeSuccess(value: unknown): boolean {
+  if (value === false || value === 0) return true
+  if (typeof value === 'string') {
+    const trimmed = value.trim().toLowerCase()
+    if (trimmed === 'false' || trimmed === '0') return true
+  }
+  return false
+}
+
+function hasWhoamiRestrictionFlag(platform: string, obj: Record<string, unknown>): boolean {
+  for (const [key, value] of Object.entries(obj)) {
+    const isRiskKey =
+      /^(?:risk|riskHold|onHold|platformStopPresent)$/i.test(key) ||
+      (platform === 'boss'
+        ? /captcha|challenge|verifyRequired|needVerify|restricted|banned|rateLimited/i.test(key)
+        : /^(?:captcha|challenge|verifyRequired|needVerify|restricted|banned|rateLimited)$/i.test(key))
+    if (!isRiskKey) continue
+    if (
+      value !== false &&
+      value !== 0 &&
+      value !== '0' &&
+      value !== '' &&
+      value !== null &&
+      value !== undefined
+    ) {
+      return true
+    }
+  }
+  return false
+}
+
+function pickFirstStringField(
+  containers: Array<Record<string, unknown>>,
+  keys: readonly string[]
+): string | null {
+  for (const container of containers) {
+    for (const key of keys) {
+      const val = container[key]
+      if (typeof val === 'string' && val.trim().length > 0) return val.trim()
+      if (typeof val === 'number' && Number.isFinite(val)) return String(val)
+    }
+  }
+  return null
+}
+
+/**
+ * Unified fail-closed authoritative `whoami` payload validator shared by CLI runner,
+ * coordinator sync/reverify/AI-entry, and coexistence issuance (Item #558).
+ */
+export function validateAuthoritativeWhoamiPayload(
+  platform: string,
+  rawData: unknown,
+  options: AuthoritativeWhoamiValidationOptions = {}
+): AuthoritativeWhoamiValidationResult {
+  const isBoss = platform === 'boss'
+  const fail = (
+    reasonCode: NonNullable<AuthoritativeWhoamiValidationResult['reasonCode']>,
+    detail: string,
+    flags: { isAuthLost?: boolean; isRiskBlocked?: boolean } = {}
+  ): AuthoritativeWhoamiValidationResult => ({
+    ok: false,
+    accountId: null,
+    accountName: null,
+    companyId: null,
+    companyName: null,
+    reasonCode,
+    detail,
+    isAuthLost: flags.isAuthLost === true,
+    isRiskBlocked: flags.isRiskBlocked === true
+  })
+
+  if (!isPlainRecord(rawData)) {
+    return fail(
+      'ACCOUNT_IDENTITY_MISSING',
+      `${isBoss ? 'BOSS直聘' : '平台'}身份核验返回为空或结构异常，已拒绝本次操作并保留原有状态。`,
+      { isAuthLost: true }
+    )
+  }
+
+  const root = rawData
+  const identitySub = isPlainRecord(root.identity) ? root.identity : null
+  const userSub = isPlainRecord(root.user) ? root.user : null
+  const rawSub = isPlainRecord(root.raw) ? root.raw : null
+  const zpDataSub = isPlainRecord(root.zpData)
+    ? root.zpData
+    : isPlainRecord(rawSub?.zpData)
+      ? (rawSub.zpData as Record<string, unknown>)
+      : null
+  const probedStopSub = isPlainRecord(root.probedSessionStop) ? root.probedSessionStop : null
+
+  const allContainers = [root, identitySub, userSub, rawSub, zpDataSub].filter(
+    (c): c is Record<string, unknown> => Boolean(c)
+  )
+
+  for (const container of allContainers) {
+    if (hasWhoamiRestrictionFlag(platform, container)) {
+      return fail(
+        'BOSS_RISK_CONFIRMATION_REQUIRED',
+        `${isBoss ? 'BOSS直聘' : '平台'}身份核验返回风控/验证限制信号，已拒绝提交并保留暂停状态。`,
+        { isRiskBlocked: true }
+      )
+    }
+  }
+
+  const rawStopCategory = pickFirstStringField(
+    probedStopSub ? [root, probedStopSub] : [root],
+    ['stopCategory']
+  )?.toLowerCase()
+  if (rawStopCategory && rawStopCategory !== 'session_expired') {
+    return fail(
+      'BOSS_RISK_CONFIRMATION_REQUIRED',
+      `${isBoss ? 'BOSS直聘' : '平台'}停机分类为非会话过期（${rawStopCategory}），已拒绝自动恢复并保留暂停状态。`,
+      { isRiskBlocked: true }
+    )
+  }
+
+  for (const container of allContainers) {
+    if (
+      deniesAuthoritativeSuccess(container.isLoggedIn) ||
+      deniesAuthoritativeSuccess(container.loggedIn) ||
+      deniesAuthoritativeSuccess(container.authenticated)
+    ) {
+      return fail(
+        isBoss ? 'BOSS_SESSION_INVALID' : 'SESSION_EXPIRED',
+        `${isBoss ? 'BOSS直聘' : '平台'}身份核验明确返回未登录状态，已拒绝提交或替换既有凭证。`,
+        { isAuthLost: true }
+      )
+    }
+    if (
+      deniesAuthoritativeSuccess(container.success) ||
+      deniesAuthoritativeSuccess(container.isSuccess) ||
+      deniesAuthoritativeSuccess(container.ok) ||
+      deniesAuthoritativeSuccess(container.businessOk) ||
+      container.blocked === true ||
+      (typeof container.status === 'string' && container.status.trim().toLowerCase() === 'blocked')
+    ) {
+      return fail(
+        isBoss ? 'BOSS_IDENTITY_UNVERIFIED' : 'SESSION_EXPIRED',
+        `${isBoss ? 'BOSS直聘' : '平台'}身份核验未通过权威成功校验，已拒绝提交并保留原有状态。`,
+        { isAuthLost: true }
+      )
+    }
+    if (isBoss && container.code !== undefined && container.code !== null && container.code !== '') {
+      const numCode = Number(container.code)
+      if (!Number.isFinite(numCode) || numCode !== 0) {
+        return fail(
+          'BOSS_SESSION_INVALID',
+          `BOSS直聘身份核验业务码异常（code=${String(container.code)}），已拒绝提交并保留原有状态。`,
+          { isAuthLost: true }
+        )
+      }
+    }
+  }
+
+  const idContainers = [root, identitySub, userSub, ...(isBoss && zpDataSub ? [zpDataSub] : [])].filter(
+    (c): c is Record<string, unknown> => Boolean(c)
+  )
+  const idKeys = ['accountId', 'userId', 'id', 'uid', 'hruid'] as const
+  const distinctIds = new Set<string>()
+  let hasExplicitInvalidId = false
+
+  for (const container of idContainers) {
+    for (const key of idKeys) {
+      if (!Object.prototype.hasOwnProperty.call(container, key)) continue
+      const val = container[key]
+      if (val === undefined) continue
+      if (val === null) {
+        if (isBoss) hasExplicitInvalidId = true
+        continue
+      }
+      if (typeof val === 'number') {
+        if (!Number.isFinite(val) || (isBoss && !Number.isSafeInteger(val))) {
+          hasExplicitInvalidId = true
+          continue
+        }
+        distinctIds.add(String(val))
+        continue
+      }
+      if (typeof val === 'string') {
+        const trimmed = val.trim()
+        if (!trimmed) {
+          if (isBoss) hasExplicitInvalidId = true
+          continue
+        }
+        distinctIds.add(trimmed)
+        continue
+      }
+      if (isBoss) hasExplicitInvalidId = true
+    }
+  }
+
+  if (distinctIds.size > 1 || hasExplicitInvalidId) {
+    return fail(
+      'ACCOUNT_IDENTITY_CONFLICT',
+      `${isBoss ? 'BOSS直聘' : '平台'}身份核验返回矛盾或无效的账号标识（id / userId 不一致），已拒绝提交并保留原有凭证与状态。`,
+      { isAuthLost: true }
+    )
+  }
+
+  const accountId = distinctIds.size === 1 ? [...distinctIds][0]! : null
+  const expected =
+    typeof options.expectedUserId === 'string' && options.expectedUserId.trim().length > 0
+      ? options.expectedUserId.trim()
+      : null
+
+  if (options.requireNumericBossUserId && isBoss) {
+    if (!accountId || !isValidNumericBossUserId(accountId)) {
+      return fail(
+        'BOSS_IDENTITY_UNVERIFIED',
+        'BOSS直聘身份核验未返回有效的数字账号标识，已拒绝共存复验并保留原有凭证。',
+        { isAuthLost: true }
+      )
+    }
+  }
+
+  if ((options.requireNonEmptyIdentity || expected) && !accountId) {
+    return fail(
+      'ACCOUNT_IDENTITY_MISSING',
+      `${isBoss ? 'BOSS直聘' : '平台'}身份核验未返回有效账号身份，已拒绝提交并保留原有状态。`,
+      { isAuthLost: true }
+    )
+  }
+
+  if (expected && accountId && accountId !== expected) {
+    return fail(
+      'LOGIN_IDENTITY_MISMATCH',
+      `${isBoss ? 'BOSS直聘' : '平台'}当前核验账号与本槽位绑定账号不一致，已拒绝覆盖本地状态与既有凭证。`,
+      { isAuthLost: false }
+    )
+  }
+
+  const nameContainers = [root, identitySub, userSub, zpDataSub].filter(
+    (c): c is Record<string, unknown> => Boolean(c)
+  )
+  const accountName = pickFirstStringField(nameContainers, [
+    'accountName',
+    'userName',
+    'name',
+    'user',
+    'hruser'
+  ])
+  const companyId = pickFirstStringField(nameContainers, [
+    'companyId',
+    'orgId',
+    'ctmid',
+    'bossComId',
+    'comId'
+  ])
+  const companyName = pickFirstStringField(nameContainers, ['companyName', 'orgName', 'company'])
+
+  return {
+    ok: true,
+    accountId,
+    accountName,
+    companyId,
+    companyName,
+    reasonCode: null,
+    detail: null,
+    isAuthLost: false,
+    isRiskBlocked: false
   }
 }

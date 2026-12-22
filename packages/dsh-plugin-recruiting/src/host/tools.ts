@@ -8629,13 +8629,106 @@ export function createRecruitingToolRegistry(
         'recruit_channel_mark_read',
         { ...(input as unknown as Record<string, unknown>), input: effectiveInput },
         resolved,
-        () =>
-          cliRunner.channelMarkRead(input.platform, {
+        async () => {
+          const resolvedDirs = coordinator.resolveEffectiveSlotStateDirs
+            ? await coordinator.resolveEffectiveSlotStateDirs(resolved.slotKey)
+            : {
+                primaryDir: coordinator.getSlotStateDir(resolved.slotKey),
+                allDirs: [coordinator.getSlotStateDir(resolved.slotKey)],
+                bindingError: null
+              }
+          const stateRootOverride = coordinator.getPlatformStateRoot?.() ?? null
+          let diskStop: Awaited<ReturnType<typeof inspectPlatformStopFile>> = null
+          try {
+            for (const dirPath of resolvedDirs.allDirs) {
+              const found = await inspectPlatformStopFile(
+                input.platform,
+                stateRootOverride,
+                resolved.accountId,
+                dirPath,
+                {
+                  boundStateDir: dirPath !== resolved.slot.stateRoot ? dirPath : null,
+                  disableAllBindingsScan: true
+                }
+              )
+              if (found) {
+                diskStop = found
+                break
+              }
+            }
+            if (!diskStop) {
+              diskStop = await inspectPlatformStopFile(
+                input.platform,
+                stateRootOverride,
+                resolved.accountId,
+                resolvedDirs.primaryDir
+              )
+            }
+          } catch (stopReadErr) {
+            const msg = `读取${PLATFORM_DISPLAY_LABELS[input.platform]}停机保护文件失败（${stopReadErr instanceof Error ? stopReadErr.message : String(stopReadErr)}），保守拦截标记已读。`
+            return {
+              ok: false,
+              exitCode: 1,
+              category: 'business_error' as const,
+              data: { ok: false, errorCode: 'PLATFORM_STOP_READ_FAILED', operation: 'mark-read' },
+              errorCode: 'PLATFORM_STOP_READ_FAILED',
+              errorMessage: msg,
+              rawStdout: '',
+              rawStderr: msg,
+              signal: {
+                exitCode: 1,
+                category: 'business_error' as const,
+                kind: 'business_error' as const,
+                isRiskBlocked: false,
+                isAuthLost: false,
+                retryable: false,
+                code: 'PLATFORM_STOP_READ_FAILED',
+                chineseReason: msg
+              },
+              durationMs: 0
+            }
+          }
+          if (diskStop) {
+            const isAuthExpiry = diskStop.isSessionExpiryOnly === true
+            const stopCode = isAuthExpiry
+              ? input.platform === 'zhilian'
+                ? 'ZHILIAN_SESSION_INVALID'
+                : input.platform === 'boss'
+                  ? 'BOSS_SESSION_INVALID'
+                  : 'SESSION_EXPIRED'
+              : diskStop.code || 'PLATFORM_STOP_PRESENT'
+            const msg = isAuthExpiry
+              ? `磁盘检测到${PLATFORM_DISPLAY_LABELS[input.platform]}登录态已失效（${diskStop.summary}），严禁在未重新登录核验前标记已读。`
+              : `磁盘检测到${PLATFORM_DISPLAY_LABELS[input.platform]}平台风控/安全暂停记录（${stopCode}），严禁标记已读。`
+            return {
+              ok: false,
+              exitCode: 2,
+              category: isAuthExpiry ? ('auth_required' as const) : ('risk_blocked' as const),
+              data: { ok: false, errorCode: stopCode, operation: 'mark-read' },
+              errorCode: stopCode,
+              errorMessage: msg,
+              rawStdout: '',
+              rawStderr: msg,
+              signal: {
+                exitCode: 2,
+                category: isAuthExpiry ? ('auth_required' as const) : ('risk_blocked' as const),
+                kind: 'risk_or_auth' as const,
+                isRiskBlocked: !isAuthExpiry,
+                isAuthLost: isAuthExpiry,
+                retryable: false,
+                code: stopCode,
+                chineseReason: msg
+              },
+              durationMs: 0
+            }
+          }
+          return cliRunner.channelMarkRead(input.platform, {
             input: effectiveInput,
             execute: input.execute,
             preflight: input.preflight,
             requestId: input.requestId
           })
+        }
       )
       if (result.ok && input.execute === true) {
         const mrTarget = extractWriteCandidateHints(effectiveInput)[0]

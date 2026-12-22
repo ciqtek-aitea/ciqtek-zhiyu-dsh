@@ -10,6 +10,7 @@ import { DatabaseSync } from 'node:sqlite'
 import {
   ensureBossChatCoexistenceReceiptForSlot,
   inspectExistingBossCoexistenceReceiptForSlot,
+  validateAuthoritativeWhoamiPayload,
   type EnsureBossCoexistenceResult
 } from './boss-coexistence-receipt.js'
 import {
@@ -1248,6 +1249,10 @@ const AUTH_LOST_PATTERNS = [
   /\bLIEPIN_AUTH_REQUIRED\b/i,
   /\bLIEPIN_SESSION_EXPIRED\b/i,
   /\bBOSS_SESSION_INVALID\b/i,
+  /\bBOSS_IDENTITY_UNVERIFIED\b/i,
+  /\bBOSS_PROBE_IDENTITY_UNVERIFIED\b/i,
+  /\bBOSS_RELOGIN_REQUIRED\b/i,
+  /\bACCOUNT_IDENTITY_CONFLICT\b/i,
   /\bZHILIAN_AUTH_EXPIRED\b/i,
   /\bZHILIAN_SESSION_EXPIRED\b/i,
   /\bZHILIAN_SESSION_INVALID\b/i,
@@ -1255,12 +1260,14 @@ const AUTH_LOST_PATTERNS = [
   /\bFIFTYONEJOB_LOGIN_REQUIRED\b/i,
   /\bFIFTYONEJOB_LOGIN_EXPIRED\b/i,
   /\bFIFTYONEJOB_LOGIN_TOKEN_MISSING\b/i,
+  /\bSESSION_INVALID\b/i,
   /\bSESSION_EXPIRED\b/i,
   /\bLOGIN_REQUIRED\b/i,
   /\bNOT_LOGGED_IN\b/i,
   /\bCOOKIE_EXPIRED\b/i,
   /登录已失效/,
   /登录态失效/,
+  /登录态验证失败/,
   /被踢下线/,
   /需要重新登录/
 ]
@@ -7216,7 +7223,6 @@ export class NodeCliRunner {
     }
 
     // 0-HTTP fail-closed slot & account check against any existing on-disk coexistence receipt
-    // (covers slotKey mismatch, missing slotKey, userId mismatch, corrupt JSON, and symlink).
     const existingCoexCheck = await inspectExistingBossCoexistenceReceiptForSlot({
       stateRoot: bossStateRoot,
       slotKey,
@@ -7235,29 +7241,133 @@ export class NodeCliRunner {
       }
     }
 
-    let userId = expectedUserId
-    if (!userId && !options.skipWhoamiFallback && this.executor === defaultCommandExecutor) {
-      try {
-        const whoRes = await this.channelWhoami('boss', workspaceDir)
-        const ident = isPlainRecord(whoRes.data?.identity) ? whoRes.data.identity : null
-        const rawUid = ident?.userId ?? whoRes.data?.userId ?? whoRes.data?.accountId
-        if (rawUid !== undefined && rawUid !== null) {
-          userId = String(rawUid).trim()
+    try {
+      const stopStat = await fs.lstat(path.join(bossStateRoot, 'platform-stop.json')).catch(() => null)
+      if (stopStat) {
+        return {
+          ok: false,
+          status: 'blocked',
+          reason: 'PLATFORM_STOP_PRESENT',
+          filePath: existingCoexCheck.filePath,
+          preservedExisting: existingCoexCheck.exists,
+          detail: 'BOSS 当前槽位存在平台停机/登录失效保护记录，已阻断写入/标已读且不授予新共存凭证。'
         }
-      } catch {
-        // Non-fatal: let recruit-boss send report its own auth/coexistence diagnostic
+      }
+      const dirEntries = await fs.readdir(bossStateRoot).catch(() => [] as string[])
+      if (dirEntries.some((name) => /^session-probe-risk-.*\.json$/i.test(name))) {
+        return {
+          ok: false,
+          status: 'blocked',
+          reason: 'PLATFORM_STOP_PRESENT',
+          filePath: existingCoexCheck.filePath,
+          preservedExisting: existingCoexCheck.exists,
+          detail: 'BOSS 当前槽位存在风险探测记录，已阻断写入/标已读且不授予新共存凭证。'
+        }
+      }
+    } catch {
+      return {
+        ok: false,
+        status: 'blocked',
+        reason: 'PLATFORM_STOP_PRESENT',
+        filePath: existingCoexCheck.filePath,
+        preservedExisting: existingCoexCheck.exists,
+        detail: '读取 BOSS 槽位停机状态目录失败，保守阻断写入/标已读。'
       }
     }
-    if (!/^[1-9]\d*$/.test(userId)) return null
+
+    if (existingCoexCheck.exists) {
+      return null
+    }
+
+    // Item #558 (msg_4edb0395fd72): NEVER fabricate a new `allowSend=true` baseline receipt solely
+    // from config `expectedUserId` before authoritative live `whoami` has verified this slot!
+    if (options.skipWhoamiFallback) {
+      return {
+        ok: false,
+        status: 'blocked',
+        reason: 'BOSS_COEXISTENCE_UNVERIFIED',
+        filePath: existingCoexCheck.filePath,
+        preservedExisting: false,
+        detail: 'BOSS 当前槽位尚无已核验的共存收据且本次跳过在线核验，已阻断写入/标已读，请先完成正规登录同步。'
+      }
+    }
+
+    let verifiedUserId = ''
+    try {
+      const whoRes = await this.channelWhoami('boss', workspaceDir)
+      if (!whoRes.ok || whoRes.signal.isRiskBlocked || whoRes.signal.isAuthLost) {
+        return {
+          ok: false,
+          status: 'blocked',
+          reason: whoRes.signal.isRiskBlocked
+            ? 'PLATFORM_STOP_PRESENT'
+            : whoRes.errorCode === 'BOSS_SESSION_INVALID' ||
+                whoRes.errorCode === 'ACCOUNT_IDENTITY_CONFLICT' ||
+                whoRes.errorCode === 'ACCOUNT_IDENTITY_MISSING' ||
+                whoRes.errorCode === 'LOGIN_IDENTITY_MISMATCH' ||
+                whoRes.errorCode === 'SESSION_EXPIRED'
+              ? whoRes.errorCode
+              : 'BOSS_IDENTITY_UNVERIFIED',
+          filePath: existingCoexCheck.filePath,
+          preservedExisting: false,
+          detail:
+            whoRes.errorMessage ||
+            'BOSS 当前槽位登录身份未通过权威核验，严禁授予共存可写凭证并已阻断写入/标已读。'
+        }
+      }
+      const authCheck = validateAuthoritativeWhoamiPayload('boss', whoRes.data, {
+        expectedUserId: expectedUserId || null,
+        requireNonEmptyIdentity: true,
+        requireNumericBossUserId: true
+      })
+      if (!authCheck.ok || !authCheck.accountId) {
+        return {
+          ok: false,
+          status: 'blocked',
+          reason: authCheck.reasonCode ?? 'BOSS_IDENTITY_UNVERIFIED',
+          filePath: existingCoexCheck.filePath,
+          preservedExisting: false,
+          detail:
+            authCheck.detail ??
+            'BOSS 当前槽位身份核验不一致或未登录，严禁授予共存可写凭证并已阻断写入/标已读。'
+        }
+      }
+      verifiedUserId = authCheck.accountId
+    } catch {
+      return {
+        ok: false,
+        status: 'blocked',
+        reason: 'BOSS_IDENTITY_UNVERIFIED',
+        filePath: existingCoexCheck.filePath,
+        preservedExisting: false,
+        detail: 'BOSS 在线身份核验异常，严禁授予共存可写凭证并已阻断写入/标已读。'
+      }
+    }
+    if (!/^[1-9]\d*$/.test(verifiedUserId)) {
+      return {
+        ok: false,
+        status: 'blocked',
+        reason: 'BOSS_IDENTITY_UNVERIFIED',
+        filePath: existingCoexCheck.filePath,
+        preservedExisting: false,
+        detail: 'BOSS 身份核验未返回有效数字账号，已阻断写入/标已读。'
+      }
+    }
 
     return ensureBossChatCoexistenceReceiptForSlot({
       stateRoot: bossStateRoot,
-      userId,
-      expectedUserId: expectedUserId || userId,
+      userId: verifiedUserId,
+      expectedUserId: expectedUserId || verifiedUserId,
       recruitingSkillsPath: this.recruitingSkillsPath,
       slotKey,
       requireExplicitSlotKey: true
-    }).catch(() => null)
+    }).catch((): EnsureBossCoexistenceResult => ({
+      ok: false,
+      status: 'blocked',
+      reason: 'WRITE_FAILED',
+      filePath: existingCoexCheck.filePath,
+      detail: '签发 BOSS 共存收据失败，保守阻断写入/标已读。'
+    }))
   }
 
   /**
@@ -10582,6 +10692,32 @@ export class NodeCliRunner {
           errorCode: 'RECOVERY_PROBE_UNSUPPORTED',
           errorMessage:
             `${platLabel}当前运行组件尚不支持在不删除停机记录的情况下进行登录核验，已保留原有保护状态，请联系管理员升级组件后再核验。`
+        }
+      }
+    }
+    if (res.ok) {
+      const authCheck = validateAuthoritativeWhoamiPayload(platform, res.data, {
+        requireNonEmptyIdentity: platform === 'boss'
+      })
+      if (!authCheck.ok) {
+        const errCode = authCheck.reasonCode ?? (platform === 'boss' ? 'BOSS_IDENTITY_UNVERIFIED' : 'SESSION_EXPIRED')
+        const errMsg = authCheck.detail ?? '平台身份核验未通过权威一致性校验。'
+        return {
+          ...res,
+          ok: false,
+          category: authCheck.isRiskBlocked ? 'risk_blocked' : 'auth_required',
+          errorCode: errCode,
+          errorMessage: errMsg,
+          signal: {
+            ...res.signal,
+            category: authCheck.isRiskBlocked ? 'risk_blocked' : 'auth_required',
+            kind: 'risk_or_auth',
+            isRiskBlocked: authCheck.isRiskBlocked,
+            isAuthLost: authCheck.isAuthLost,
+            retryable: false,
+            code: errCode,
+            chineseReason: errMsg
+          }
         }
       }
     }
@@ -14445,26 +14581,29 @@ export class NodeCliRunner {
         const coexRes = await this.ensureBossCoexistenceReceiptBeforeSend(params.workspaceDir, {
           skipWhoamiFallback: subcommand === 'mark-read' && params.isAutoMarkRead === true
         })
-        if (
-          coexRes &&
-          !coexRes.ok &&
-          (coexRes.reason === 'SLOT_KEY_MISMATCH' ||
+        if (coexRes && !coexRes.ok) {
+          const isMismatch =
+            coexRes.reason === 'SLOT_KEY_MISMATCH' ||
             coexRes.reason === 'INVALID_SLOT_KEY' ||
             coexRes.reason === 'USER_ID_MISMATCH' ||
             coexRes.reason === 'RECEIPT_INCOMPLETE_REVIEW_REQUIRED' ||
-            coexRes.reason === 'RECEIPT_SYMLINK_FORBIDDEN')
-        ) {
+            coexRes.reason === 'RECEIPT_SYMLINK_FORBIDDEN'
+          const blockCode = isMismatch
+            ? 'BOSS_SLOT_COEXISTENCE_MISMATCH'
+            : coexRes.reason || 'BOSS_COEXISTENCE_UNVERIFIED'
           const blockMsg =
             coexRes.detail ??
-            'BOSS 槽位共存收据与当前绑定槽位不匹配，已原样保留旧凭证并安全阻断；请按正规复验流程重新完成该槽位共存核验。'
+            (isMismatch
+              ? 'BOSS 槽位共存收据与当前绑定槽位不匹配，已原样保留旧凭证并安全阻断；请按正规复验流程重新完成该槽位共存核验。'
+              : 'BOSS 槽位尚未完成权威身份与共存核验，已安全阻断写入/标已读。')
           const signal = classifyPlatformSignal(
             'boss',
-            `BOSS_SLOT_COEXISTENCE_MISMATCH: ${blockMsg}`,
+            `${blockCode}: ${blockMsg}`,
             1,
             {
               ok: false,
               error: {
-                code: 'BOSS_SLOT_COEXISTENCE_MISMATCH',
+                code: blockCode,
                 reason: coexRes.reason,
                 preservedExisting: coexRes.preservedExisting === true,
                 message: blockMsg
@@ -14475,14 +14614,18 @@ export class NodeCliRunner {
           return {
             ok: false,
             exitCode: 1,
-            category: 'business_error',
+            category: signal.isRiskBlocked
+              ? 'risk_blocked'
+              : signal.isAuthLost
+                ? 'auth_required'
+                : 'business_error',
             data: {
               ok: false,
-              errorCode: 'BOSS_SLOT_COEXISTENCE_MISMATCH',
+              errorCode: blockCode,
               reason: coexRes.reason,
               preservedExisting: coexRes.preservedExisting === true
             },
-            errorCode: 'BOSS_SLOT_COEXISTENCE_MISMATCH',
+            errorCode: blockCode,
             errorMessage: blockMsg,
             rawStdout: '',
             rawStderr: blockMsg,
