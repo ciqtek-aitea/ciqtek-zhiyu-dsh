@@ -1,8 +1,12 @@
+import { createHash } from 'node:crypto'
+import fsSync from 'node:fs'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
+  ALL_RECRUITING_TOOL_NAMES,
   buildRecruitingDshToolSpecs,
   createFallbackDshToolsModule,
   createRecruitingHostPlugin,
@@ -11,7 +15,9 @@ import {
 import {
   ALWAYS_HITL_BEISEN_ACTIONS,
   BEISEN_DEFAULT_TENANT_VIDEO_WAY,
+  BEISEN_NO_MEETING_ROOM_RUNTIME_NOTICE,
   BEISEN_OFFER_WRITE_HARD_BLOCKED_CODE,
+  BEISEN_TENANT_ONSITE_MEETING_ROOMS_BOUND,
   BEISEN_VIDEO_WAY_OPTIONS,
   BeisenWorkflowService,
   doesBeisenPayloadTriggerExternalNotice,
@@ -19,6 +25,7 @@ import {
   HARD_BLOCKED_BEISEN_ACTIONS,
   isHardBlockedBeisenAction,
   validateBeisenCalendarQueryParams,
+  validateBeisenInterviewMeetingRoomParams,
   validateBeisenInterviewVideoParams
 } from '../src/host/services/beisen-service.js'
 import { ConfigStore } from '../src/host/services/config-store.js'
@@ -248,6 +255,7 @@ describe('BeisenWorkflowService: Offer Hard Block, Strict HITL Gate & Calendar G
       action: 'ArrangeSingleInterview',
       params: VALID_INTERVIEW_PARAMS_WITH_NOTICE,
       executeWrite: true,
+      confirmNoMeetingRoom: true,
       purpose: 'arrange interview with email notice'
     })
     expect(blockedNotice.ok).toBe(false)
@@ -260,6 +268,7 @@ describe('BeisenWorkflowService: Offer Hard Block, Strict HITL Gate & Calendar G
       action: 'ArrangeSingleInterview',
       params: VALID_INTERVIEW_PARAMS_SILENT,
       executeWrite: true,
+      confirmNoMeetingRoom: true,
       purpose: 'create silent interview draft'
     })
     expect(silentRes.ok).toBe(true)
@@ -272,6 +281,7 @@ describe('BeisenWorkflowService: Offer Hard Block, Strict HITL Gate & Calendar G
       params: VALID_INTERVIEW_PARAMS_WITH_NOTICE,
       executeWrite: true,
       confirmedByUser: true,
+      confirmNoMeetingRoom: true,
       purpose: 'HR confirmed fixed-slot formal interview invitation'
     })
     expect(confirmedNotice.ok).toBe(true)
@@ -591,5 +601,349 @@ describe('BeisenWorkflowService: Offer Hard Block, Strict HITL Gate & Calendar G
     expect(String(errRes.summary?.message ?? '')).toContain('[URL]')
     expect(String(errRes.summary?.message ?? '')).not.toContain('test_secret_video789')
     expect(String(errRes.summary?.message ?? '')).not.toContain('token=abc')
+  })
+
+  it('Item #614: enforces onsite meeting room anti-omission & triplet guard without regressing video interviews, 59/59 tool parity, or frozen registry SHA-256', async () => {
+    const dir = await makeTempDir()
+    const envPath = path.join(dir, 'beisen-openapi.env')
+    await fs.writeFile(
+      envPath,
+      'BEISEN_APP_KEY=test_key_room614\nBEISEN_APP_SECRET=test_secret_room614\nBEISEN_BASE_URL=https://openapi.italent.cn\n',
+      { mode: 0o600 }
+    )
+    const dshHome = path.join(dir, 'dsh-home')
+    const botsJsonPath = path.join(dshHome, 'bots.json')
+    await fs.mkdir(dshHome, { recursive: true })
+    await fs.writeFile(botsJsonPath, JSON.stringify({ bots: [] }), 'utf8')
+
+    const sentBodies: Array<{ url: string; body: Record<string, unknown> }> = []
+    const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url.includes('/token')) {
+        return new Response(
+          JSON.stringify({ access_token: 'mock_beisen_tok_room614', expires_in: 3600 }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        )
+      }
+      if (typeof init?.body === 'string') {
+        sentBodies.push({ url, body: JSON.parse(init.body) as Record<string, unknown> })
+      }
+      return new Response(
+        JSON.stringify({
+          code: 200,
+          message: '安排成功',
+          data: {
+            interviewArrangementId: '11111111-2222-3333-4444-555555555614',
+            interviewScheduleId: '11111111-2222-3333-4444-555555555615',
+            interviewId: '11111111-2222-3333-4444-555555555616'
+          }
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      )
+    })
+
+    const configStore = new ConfigStore({ hrWorkspace: path.join(dir, 'workbench') })
+    const service = new BeisenWorkflowService({
+      configStore,
+      beisenOpenApiMode: 'direct',
+      envFilePath: envPath,
+      envOverride: {},
+      fetchImpl: fetchMock as unknown as typeof globalThis.fetch
+    })
+
+    const VALID_TRIPLET = {
+      meetingRoomId: 'omm_63a57e6eee9b37b6d65c49e7ccc1a699',
+      meetingRoomName: '合肥-希尔伯特-南301',
+      thirdMeetingAccountId: 'b519880c-6001-4cba-bdb3-71d49d2aacad'
+    }
+    const baseOnsiteArrange = {
+      ...VALID_INTERVIEW_PARAMS_SILENT,
+      interviewWayId: 1,
+      interviewLocation: '合肥市高新区量子科仪谷3楼希尔伯特南301'
+    }
+    const baseOnsiteEdit = {
+      interviewArrangementId: '11111111-2222-3333-4444-555555555614',
+      interviewSubject: '生产测试工程师现场面试',
+      elinkTabs: ['1', '2'],
+      interviewStartTime: '2026-12-23T14:00:00',
+      interviewEndTime: '2026-12-23T15:00:00',
+      evaluationTableId: '11111111-2222-3333-4444-555555555556',
+      interviewWayId: 1,
+      interviewLocation: '合肥市高新区量子科仪谷3楼希尔伯特南301',
+      applicantNoticeSetting: [],
+      interviewerNoticeSetting: []
+    }
+
+    // 1. describeAction surfaces onsite meeting room contract & CIQTEK unbound tenant truth
+    for (const action of ['ArrangeSingleInterview', 'EditSingleInterview'] as const) {
+      const desc = service.describeAction(action)
+      expect(desc.tenantInterviewDefaults).toMatchObject({
+        onsiteMeetingRoomTripletRequired: true,
+        onsiteTenantMeetingRoomsBound: BEISEN_TENANT_ONSITE_MEETING_ROOMS_BOUND,
+        onsiteMeetingRoomLookupAction: 'GetInterviewLocationList'
+      })
+      const dtoKey =
+        action === 'ArrangeSingleInterview'
+          ? 'Beisen.RecruitV6OpenAPI.ServiceInterface.Model.ArrangeSingleInterviewDto'
+          : 'Beisen.RecruitV6OpenAPI.ServiceInterface.Model.EditSingleInterviewDto'
+      const dto = desc.components?.[dtoKey] as
+        | { properties?: Record<string, { description?: string }> }
+        | undefined
+      expect(dto?.properties?.meetingRoomId?.description).toContain('confirmNoMeetingRoom')
+      expect(dto?.properties?.thirdMeetingAccountId?.description).toContain('GetInterviewLocationList')
+    }
+
+    // 2. Missing meeting room on onsite interview (Arrange & Edit) is blocked pre-network (0 network calls)
+    await expect(
+      service.callAction({
+        action: 'ArrangeSingleInterview',
+        params: baseOnsiteArrange,
+        executeWrite: false
+      })
+    ).rejects.toThrow(/BEISEN_MEETING_ROOM_CONFIRMATION_REQUIRED.*GetInterviewLocationList/)
+
+    await expect(
+      service.callAction({
+        action: 'EditSingleInterview',
+        params: baseOnsiteEdit,
+        executeWrite: false
+      })
+    ).rejects.toThrow(/BEISEN_MEETING_ROOM_CONFIRMATION_REQUIRED/)
+
+    // EditSingleInterview with isRemoveMeetingRoom=true (even when interviewWayId omitted) requires explicit confirmation
+    expect(() =>
+      validateBeisenInterviewMeetingRoomParams('EditSingleInterview', {
+        interviewArrangementId: '11111111-2222-3333-4444-555555555614',
+        isRemoveMeetingRoom: true
+      })
+    ).toThrow(/BEISEN_MEETING_ROOM_CONFIRMATION_REQUIRED/)
+
+    // 3. Partial triplet & invalid field checks ALWAYS fail-closed (even if confirmNoMeetingRoom=true!)
+    expect(() =>
+      validateBeisenInterviewMeetingRoomParams(
+        'ArrangeSingleInterview',
+        { ...baseOnsiteArrange, meetingRoomId: VALID_TRIPLET.meetingRoomId },
+        { confirmNoMeetingRoom: true }
+      )
+    ).toThrow(/BEISEN_MEETING_ROOM_TRIPLET_INCOMPLETE.*meetingRoomName, thirdMeetingAccountId/)
+
+    expect(() =>
+      validateBeisenInterviewMeetingRoomParams(
+        'EditSingleInterview',
+        {
+          ...baseOnsiteEdit,
+          meetingRoomId: VALID_TRIPLET.meetingRoomId,
+          meetingRoomName: VALID_TRIPLET.meetingRoomName
+        },
+        { confirmNoMeetingRoom: true }
+      )
+    ).toThrow(/BEISEN_MEETING_ROOM_TRIPLET_INCOMPLETE.*thirdMeetingAccountId/)
+
+    expect(() =>
+      validateBeisenInterviewMeetingRoomParams('ArrangeSingleInterview', {
+        ...baseOnsiteArrange,
+        meetingRoomId: '   ',
+        meetingRoomName: VALID_TRIPLET.meetingRoomName,
+        thirdMeetingAccountId: VALID_TRIPLET.thirdMeetingAccountId
+      })
+    ).toThrow(/BEISEN_MEETING_ROOM_FIELD_INVALID/)
+
+    expect(() =>
+      validateBeisenInterviewMeetingRoomParams('ArrangeSingleInterview', {
+        ...baseOnsiteArrange,
+        ...VALID_TRIPLET,
+        thirdMeetingAccountId: 'not-a-valid-guid'
+      })
+    ).toThrow(/BEISEN_MEETING_ROOM_FIELD_INVALID.*GUID/)
+
+    expect(() =>
+      validateBeisenInterviewMeetingRoomParams('ArrangeSingleInterview', {
+        ...VALID_INTERVIEW_PARAMS_SILENT,
+        interviewWayId: 3,
+        videoTool: { videoWay: 4 },
+        ...VALID_TRIPLET
+      })
+    ).toThrow(/BEISEN_MEETING_ROOM_WAY_MISMATCH/)
+
+    expect(() =>
+      validateBeisenInterviewMeetingRoomParams('ArrangeSingleInterview', {
+        ...VALID_INTERVIEW_PARAMS_SILENT,
+        interviewWayId: 2,
+        ...VALID_TRIPLET
+      })
+    ).toThrow(/BEISEN_MEETING_ROOM_WAY_MISMATCH/)
+
+    expect(fetchMock).not.toHaveBeenCalled()
+
+    // 4. Complete valid triplet passes preview & execute cleanly on both Arrange & Edit
+    const tripletPreview = await service.callAction({
+      action: 'ArrangeSingleInterview',
+      params: { ...baseOnsiteArrange, ...VALID_TRIPLET },
+      executeWrite: false
+    })
+    expect(tripletPreview.ok).toBe(true)
+    expect(tripletPreview.mode).toBe('preview')
+    expect(tripletPreview.meetingRoomNotice).toBeUndefined()
+
+    const tripletExec = await service.callAction({
+      action: 'ArrangeSingleInterview',
+      params: { ...baseOnsiteArrange, ...VALID_TRIPLET },
+      executeWrite: true,
+      purpose: 'arrange onsite interview with bound meeting room triplet'
+    })
+    expect(tripletExec.ok).toBe(true)
+    expect(tripletExec.mode).toBe('executed')
+    expect(tripletExec.meetingRoomNotice).toBeUndefined()
+    expect(sentBodies.at(-1)?.body).toMatchObject(VALID_TRIPLET)
+
+    const editTripletPreview = await service.callAction({
+      action: 'EditSingleInterview',
+      params: { ...baseOnsiteEdit, ...VALID_TRIPLET },
+      executeWrite: false
+    })
+    expect(editTripletPreview.ok).toBe(true)
+    expect(editTripletPreview.mode).toBe('preview')
+
+    // 5. Explicit confirmNoMeetingRoom=true passes preview & execute, returns reminder notice, and NEVER leaks local flags into OpenAPI body
+    const confirmedNoRoomPreview = await service.callAction({
+      action: 'ArrangeSingleInterview',
+      params: baseOnsiteArrange,
+      executeWrite: false,
+      confirmNoMeetingRoom: true,
+      noMeetingRoomReason: '国仪北森暂未绑定钉钉会议室，已提醒HR在钉钉另订'
+    })
+    expect(confirmedNoRoomPreview.ok).toBe(true)
+    expect(confirmedNoRoomPreview.mode).toBe('preview')
+    expect(confirmedNoRoomPreview.meetingRoomNotice).toBe(BEISEN_NO_MEETING_ROOM_RUNTIME_NOTICE)
+
+    const confirmedNoRoomExec = await service.callAction({
+      action: 'ArrangeSingleInterview',
+      params: baseOnsiteArrange,
+      executeWrite: true,
+      confirmNoMeetingRoom: true,
+      noMeetingRoomReason: '国仪北森暂未绑定钉钉会议室，已提醒HR在钉钉另订',
+      purpose: 'arrange onsite interview after reminding HR to book DingTalk room'
+    })
+    expect(confirmedNoRoomExec.ok).toBe(true)
+    expect(confirmedNoRoomExec.mode).toBe('executed')
+    expect(confirmedNoRoomExec.meetingRoomNotice).toBe(BEISEN_NO_MEETING_ROOM_RUNTIME_NOTICE)
+    expect(sentBodies.at(-1)?.body).not.toHaveProperty('confirmNoMeetingRoom')
+    expect(sentBodies.at(-1)?.body).not.toHaveProperty('noMeetingRoomReason')
+
+    // EditSingleInterview without interviewWayId (subject/time tweak) remains allowed without confirmNoMeetingRoom
+    expect(
+      validateBeisenInterviewMeetingRoomParams('EditSingleInterview', {
+        interviewArrangementId: '11111111-2222-3333-4444-555555555614',
+        interviewSubject: '仅调整主题'
+      })
+    ).toEqual({ status: 'not_applicable' })
+
+    // 6. Video (interviewWayId=3) & phone (interviewWayId=2) interviews remain completely unaffected
+    const videoPreview = await service.callAction({
+      action: 'ArrangeSingleInterview',
+      params: {
+        ...VALID_INTERVIEW_PARAMS_SILENT,
+        interviewWayId: 3,
+        videoTool: { videoWay: 4 }
+      },
+      executeWrite: false
+    })
+    expect(videoPreview.ok).toBe(true)
+    expect(videoPreview.meetingRoomNotice).toBeUndefined()
+
+    const phonePreview = await service.callAction({
+      action: 'ArrangeSingleInterview',
+      params: {
+        ...VALID_INTERVIEW_PARAMS_SILENT,
+        interviewWayId: 2
+      },
+      executeWrite: false
+    })
+    expect(phonePreview.ok).toBe(true)
+    expect(phonePreview.meetingRoomNotice).toBeUndefined()
+
+    // 7. End-to-end tool wiring via recruit_beisen_call + 59/59 tool count & @xs tools.deny=59/59 + frozen registry SHA-256 parity
+    const host = createRecruitingHostPlugin({
+      hrWorkspace: path.join(dir, 'host-wb'),
+      commissionOptions: { dshHome, botsJsonPath },
+      beisenOpenApiMode: 'direct',
+      fetchImpl: fetchMock as unknown as typeof globalThis.fetch
+    })
+    try {
+      const specs = buildRecruitingDshToolSpecs(host, createFallbackDshToolsModule().ToolArgsError)
+      expect(ALL_RECRUITING_TOOL_NAMES).toHaveLength(59)
+      expect(specs).toHaveLength(59)
+      const ensured = await host.commissionRuntimeManager.ensureCommissionBot()
+      expect(ensured.deniedToolCount).toBe(59)
+
+      const callTool = specs.find((s) => s.name === 'recruit_beisen_call')!
+      expect(callTool.parameters.confirmNoMeetingRoom?.type).toBe('boolean')
+      expect(callTool.parameters.noMeetingRoomReason?.type).toBe('string')
+
+      // Missing room via recruit_beisen_call tool throws guard error pre-network
+      await expect(
+        callTool.execute(
+          {
+            action: 'ArrangeSingleInterview',
+            params: baseOnsiteArrange,
+            executeWrite: false
+          },
+          {} as never
+        )
+      ).rejects.toThrow(/BEISEN_MEETING_ROOM_CONFIRMATION_REQUIRED/)
+
+      // Explicit confirmNoMeetingRoom=true via recruit_beisen_call succeeds in preview mode with reminder
+      const toolPreview = (await callTool.execute(
+        {
+          action: 'ArrangeSingleInterview',
+          params: baseOnsiteArrange,
+          executeWrite: false,
+          confirmNoMeetingRoom: true,
+          noMeetingRoomReason: '国仪北森暂未绑定钉钉会议室'
+        },
+        {} as never
+      )) as { ok: boolean; mode: string; result: { meetingRoomNotice?: string } }
+      expect(toolPreview.ok).toBe(true)
+      expect(toolPreview.mode).toBe('preview')
+      expect(toolPreview.result.meetingRoomNotice).toBe(BEISEN_NO_MEETING_ROOM_RUNTIME_NOTICE)
+    } finally {
+      host.dispose()
+    }
+
+    // 8. Frozen Item #574 dual-repo JSON SHA-256 unchanged (zero drift!)
+    const pkgRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+    const workflowsSha = createHash('sha256')
+      .update(
+        fsSync.readFileSync(
+          path.join(pkgRoot, 'assets', 'beisen', 'assets', 'data', 'recruitment_workflows.json')
+        )
+      )
+      .digest('hex')
+    const readonlySha = createHash('sha256')
+      .update(
+        fsSync.readFileSync(
+          path.join(pkgRoot, 'assets', 'beisen', 'assets', 'data', 'recruitment_readonly.json')
+        )
+      )
+      .digest('hex')
+    expect(workflowsSha).toBe('3b9a980348b2adad0c6c4a58156823463460833c998359b6646487d4867e64f2')
+    expect(readonlySha).toBe('4dab344c3d20509a408988d562cc2196aea66e88ade723d68f2270ac3a2cb702')
+
+    // 9. Presets manuals honestly document CIQTEK unbound tenant state & DingTalk reminder SOP
+    const repoRoot = path.resolve(pkgRoot, '..', '..')
+    const beisenManual = await fs.readFile(
+      path.join(repoRoot, 'presets', 'skills', 'beisen-flow-manual', 'SKILL.md'),
+      'utf8'
+    )
+    expect(beisenManual).toContain('GetInterviewLocationList')
+    expect(beisenManual).toContain('meetingRooms: null')
+    expect(beisenManual).toContain('confirmNoMeetingRoom: true')
+    expect(beisenManual).toContain('钉钉')
+
+    const zpPlaybook = await fs.readFile(
+      path.join(repoRoot, 'presets', 'skills', 'zp-dispatch-playbook', 'SKILL.md'),
+      'utf8'
+    )
+    expect(zpPlaybook).toContain('暂未绑定钉钉会议室')
   })
 })

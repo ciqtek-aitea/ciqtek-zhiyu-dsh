@@ -68,6 +68,13 @@ description: 北森（Beisen）双引擎招聘流程手册（官方 OpenAPI 查�
    - **【视频面试必传 `videoTool` 红线】**：只要 `interviewWayId: 3`（视频面试），在 `ArrangeSingleInterview` 或 `EditSingleInterview` 中**必须显式传 `videoTool`**，严禁省略（省略会导致北森按 `videoWay: 0`「其他」建单，**不会自动生成腾讯会议链接**）：
      - **国仪量子默认腾讯会议**：传 `videoTool: { videoWay: 4 }`（系统自动为候选人和面试官分别生成 `https://meeting.tencent.com/dm/...` 入会链接；无需传 `videoAppAccountId`；单场面试官 `≤ 10` 人；开始时间不可选过去）。
      - **官方 `VideoWay` 枚举（`Recruitment.InterviewArrangement.VideoWay`）**：`4=腾讯会议`、`1=北森视频面试`、`2=牛客视频面试`、`3=赛码视频面试`、`5=飞书视频面试`、`6=如流`、`7=ShowMeBug`、`8=Teams`、`9=钉钉视频面试`、`10=Zoom`、`0=其他（自定义外链，必须手填 videoUrl/interviewerVideoUrl/applicantVideoUrl/meetingNumber，不会自动创建腾讯会议）`。**严禁盲猜 `videoWay: 2`（`2` 是牛客，不是腾讯会议）**。
+   - **【现场面试会议室防漏订红线（国仪租户实测结论）】**：
+     - **国仪租户现状（已只读实测）**：国仪量子北森租户当前 `GetInterviewLocationList` 仅返回 1 条地点 `P001 量子科仪谷` 且 **`meetingRooms: null`（暂未在北森后台绑定钉钉/第三方会议室）**，且北森 181 官方接口**不提供**会议室实时空闲/冲突查询接口（`GetByOwnerAndTime` 仅查面试官个人日历）。
+     - **严禁误以为写地点文本=自动订房**：在 `ArrangeSingleInterview` / `EditSingleInterview` 仅填 `interviewLocation` 文本（如「合肥市高新区量子科仪谷3楼希尔伯特南301」）**绝对不会在钉钉日历自动预约或占房**！
+     - **代码级硬护栏 + 双分支 SOP**：
+       1. 安排或改期现场面试（`interviewWayId: 1`）前，先调 `GetInterviewLocationList` 核查租户是否已绑定第三方会议室；
+       2. **当前国仪未绑定态（`meetingRooms: null`）**：严禁编造或猜填 `meetingRoomId`/`meetingRoomName`/`thirdMeetingAccountId`；必须在 HITL-2 确认卡片与发送成功后的回执中**显式提醒 HR「⚠️ 国仪北森暂未绑定钉钉会议室，仅写地点文本不会自动占房，请确认已在/将在钉钉另行预约并核实该时段会议室空闲」**，并在 `recruit_beisen_call` 显式传 `confirmNoMeetingRoom: true`（可选附 `noMeetingRoomReason`）放行；
+       3. **若未来租户已在北森后台绑定钉钉会议室（`GetInterviewLocationList` 返回真实 `meetingRooms`）**：必须完整传入 `meetingRoomId` + `meetingRoomName` + `thirdMeetingAccountId` 三元组（代码层硬拦截任何半截三元组与非 GUID 账号 ID，且 `confirmNoMeetingRoom` 不可绕过半截校验），并提醒核实时间段冲突、写后回读核验。
    - 先以 `executeWrite: false` 校验参数（可同步调用 `recruit_beisen_describe` 核对完整枚举 `fieldOptions`）。
 3. **输出 HITL-2 强制确认卡片（发正式通知前必做）**：
    ```markdown
@@ -75,11 +82,11 @@ description: 北森（Beisen）双引擎招聘流程手册（官方 OpenAPI 查�
    - 候选人：<姓名>（<职位名称>）
    - 面试官：<面试官姓名>
    - 固定时间：<YYYY-MM-DD HH:mm - HH:mm（北京时间）>
-   - 面试方式与地点：<现场地点 / 视频面试（腾讯会议，系统自动生成入会链接） / 电话面试>
+   - 面试方式与地点：<现场面试（地点文本｜⚠️ 北森未联动钉钉订房，请确认已在钉钉另订会议室并核实空闲；或已绑定三元组会议室名） / 视频面试（腾讯会议，系统自动生成入会链接） / 电话面试>
    - 通知方式与模板：<候选人邮件/短信、面试官通知｜模板名称>
    请确认信息无误后回复「确认发送」，或告知需要调整的内容。
    ```
-4. **确认后发送并回读**：仅在 HR 明确回复确认后，携带 `executeWrite: true, confirmedByUser: true` 与 `purpose` 调用 `ArrangeSingleInterview`，保存 `interviewArrangementId` / `interviewScheduleId` / `interviewId`，并立即回读 `GetInterviewArrangementById`（及 `GetInterviewsByApplyId`）核验：若为视频面试（腾讯会议），**必须核验返回 `videoWay === 4` 且 `videoLinks` 已生成有效会议链接**；可顺手询问是否开启面试结束 2 小时后的自动评价回读巡检（`recruit_beisen_interview_summary({ action: "schedule_watch", ... })`）。
+4. **确认后发送并回读**：仅在 HR 明确回复确认后，携带 `executeWrite: true, confirmedByUser: true` 与 `purpose`（现场面试未绑定第三方会议室时同步携带 `confirmNoMeetingRoom: true`）调用 `ArrangeSingleInterview`，保存 `interviewArrangementId` / `interviewScheduleId` / `interviewId`，并立即回读 `GetInterviewArrangementById`（及 `GetInterviewsByApplyId`）核验：若为视频面试（腾讯会议），**必须核验返回 `videoWay === 4` 且 `videoLinks` 已生成有效会议链接**；若为现场面试且未通过北森联动订房，**必须在回执中再次明确提醒 HR 在钉钉另行预约并核实会议室空闲，不得让 HR 误以为北森已自动订房**；可顺手询问是否开启面试结束 2 小时后的自动评价回读巡检（`recruit_beisen_interview_summary({ action: "schedule_watch", ... })`）。
 
 ### 场景 3：面试结果与评价自动回读 + Offer 只读追踪
 

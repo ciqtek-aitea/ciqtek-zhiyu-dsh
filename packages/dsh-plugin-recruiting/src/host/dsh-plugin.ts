@@ -8082,7 +8082,7 @@ export function buildRecruitingDshToolSpecs(
         params: {
           type: 'json',
           description:
-            '请求参数：直接传扁平 JSON 对象或数组（不要外包 {"body": ...} 壳、不要套多层字符串转义）。示例：GetApplicantIds 传 {"mobile":"18155746434"}；GetJobListByCodes 传 {"jobCodes":["J10172"]}；GetApplyListByApplicantId 传 {"applicantIds":["<guid>"]}。日期统一使用 Asia/Shanghai 裸格式 YYYY-MM-DDTHH:mm:ss，严禁混用 UTC Z；ArrangeSingleInterview/EditSingleInterview 选择视频面试 interviewWayId=3 时必须显式传 videoTool，国仪量子默认腾讯会议为 videoTool: { videoWay: 4 }。'
+            '请求参数：直接传扁平 JSON 对象或数组（不要外包 {"body": ...} 壳、不要套多层字符串转义）。示例：GetApplicantIds 传 {"mobile":"18155746434"}；GetJobListByCodes 传 {"jobCodes":["J10172"]}；GetApplyListByApplicantId 传 {"applicantIds":["<guid>"]}。日期统一使用 Asia/Shanghai 裸格式 YYYY-MM-DDTHH:mm:ss，严禁混用 UTC Z；ArrangeSingleInterview/EditSingleInterview 选择视频面试 interviewWayId=3 时必须显式传 videoTool（国仪默认腾讯会议 { videoWay: 4 }）；选择现场面试 interviewWayId=1 时若传第三方会议室须提供完整三元组（meetingRoomId+meetingRoomName+thirdMeetingAccountId，严禁半截参数），无绑定会议室时（国仪当前 GetInterviewLocationList 返回 meetingRooms=null）须传 confirmNoMeetingRoom=true 并显式提醒 HR 在钉钉另订会议室。'
         },
         query: {
           type: 'json',
@@ -8095,6 +8095,16 @@ export function buildRecruitingDshToolSpecs(
         confirmedByUser: {
           type: 'boolean',
           description: 'HR 显式人工确认开关（真发固定时段面试邀约通知、正式 Entry 等高影响动作必须经 HR 确认后传 true；Offer 写入已硬封禁无法绕过）。'
+        },
+        confirmNoMeetingRoom: {
+          type: 'boolean',
+          description:
+            '现场面试（interviewWayId=1）未提供第三方会议室三元组时的显式确认开关：仅在核查 GetInterviewLocationList 确认暂未绑定第三方会议室（国仪当前 meetingRooms=null）或确认无需北森联动订房，且在确认卡与回执中显式提醒 HR 在钉钉另行预约并核实会议室空闲后传 true（严禁绕过半截三元组校验）。'
+        },
+        noMeetingRoomReason: {
+          type: 'string',
+          description:
+            '可选：配合 confirmNoMeetingRoom=true 记录无需北森联动订房的原因（仅本地护栏留痕，不透传至北森接口体）。'
         },
         purpose: {
           type: 'string',
@@ -8149,6 +8159,9 @@ export function buildRecruitingDshToolSpecs(
             query: normalizedQuery.value,
             executeWrite: args.executeWrite === true,
             confirmedByUser: args.confirmedByUser === true,
+            confirmNoMeetingRoom: args.confirmNoMeetingRoom === true,
+            noMeetingRoomReason:
+              typeof args.noMeetingRoomReason === 'string' ? args.noMeetingRoomReason : undefined,
             purpose: typeof args.purpose === 'string' ? args.purpose : undefined,
             maxBatches: typeof args.maxBatches === 'number' ? args.maxBatches : undefined,
             idempotencyKey:

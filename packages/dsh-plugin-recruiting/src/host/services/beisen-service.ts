@@ -101,6 +101,15 @@ export interface BeisenCallOptions {
   query?: Record<string, unknown>
   executeWrite?: boolean
   confirmedByUser?: boolean
+  /**
+   * Explicit opt-in when scheduling/editing an on-site interview (`interviewWayId === 1`)
+   * without a third-party meeting room triplet (`meetingRoomId` + `meetingRoomName` +
+   * `thirdMeetingAccountId`). Never forwarded to Beisen OpenAPI body and NEVER bypasses
+   * partial-triplet validation.
+   */
+  confirmNoMeetingRoom?: boolean
+  /** Optional business reason recorded alongside `confirmNoMeetingRoom: true` (local guard only). */
+  noMeetingRoomReason?: string
   purpose?: string
   maxBatches?: number
   idempotencyKey?: string
@@ -117,6 +126,7 @@ export interface BeisenCallResult {
   requiresUserConfirmation: boolean
   blockedCode?: string
   blockedReason?: string
+  meetingRoomNotice?: string
   idempotencyKey?: string
   intentId?: string | null
   replayed?: boolean
@@ -397,6 +407,37 @@ export const BEISEN_VIDEO_WAY_OPTIONS = Object.freeze({
 export const BEISEN_DEFAULT_TENANT_VIDEO_WAY = 4 as const
 export const BEISEN_DEFAULT_TENANT_VIDEO_WAY_NAME = '腾讯会议' as const
 
+export const BEISEN_MEETING_ROOM_TRIPLET_FIELDS = [
+  'meetingRoomId',
+  'meetingRoomName',
+  'thirdMeetingAccountId'
+] as const
+
+/**
+ * Verified read-only against CIQTEK live Beisen tenant (`GetInterviewLocationList`):
+ * only location `P001` ("量子科仪谷") exists and `meetingRooms` is `null` (no DingTalk
+ * third-party meeting room bound in Beisen backend yet).
+ */
+export const BEISEN_TENANT_ONSITE_MEETING_ROOMS_BOUND = false as const
+
+const BEISEN_GUID_RE = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i
+
+const MEETING_ROOM_INLINE_SUMMARY =
+  '【会议室防漏订规则】meetingRoomId、meetingRoomName、thirdMeetingAccountId 三元组必须同时完整传入或同时省略（严禁半截传参）；现场面试（interviewWayId=1）仅填写 interviewLocation 文本不会在钉钉自动预约或占房。请先调用 GetInterviewLocationList 核查租户是否已绑定第三方会议室：若已绑定请传入完整三元组；若暂未绑定（国仪量子当前返回 meetingRooms=null）或确认无需北森联动订房，须在确认卡与回执中显式提醒 HR 在钉钉另行订房并核实空闲，再传 confirmNoMeetingRoom: true 放行。'
+
+export const BEISEN_NO_MEETING_ROOM_RUNTIME_NOTICE =
+  '⚠️ 提醒：本次现场面试未通过北森联动预约第三方会议室（仅写地点文本不会在钉钉自动预约或占房）。请务必向 HR 显式提醒在钉钉另行预约并核实会议室空闲，切勿误以为北森已自动订房。'
+
+export interface BeisenMeetingRoomValidationOptions {
+  confirmNoMeetingRoom?: boolean
+  noMeetingRoomReason?: string
+}
+
+export interface BeisenMeetingRoomValidationResult {
+  status: 'not_applicable' | 'triplet_complete' | 'confirmed_no_room'
+  meetingRoomNotice?: string
+}
+
 export const BEISEN_VIDEO_INTERVIEW_JOB_TYPE_OPTIONS = Object.freeze({
   1: '技术',
   2: '非技术'
@@ -518,6 +559,85 @@ export function validateBeisenInterviewVideoParams(
       )
     }
   }
+}
+
+export function validateBeisenInterviewMeetingRoomParams(
+  action: string,
+  params: Record<string, unknown> | unknown[] | undefined,
+  options: BeisenMeetingRoomValidationOptions = {}
+): BeisenMeetingRoomValidationResult {
+  if (!INTERVIEW_VIDEO_ACTIONS.has(action)) return { status: 'not_applicable' }
+  if (!params || typeof params !== 'object' || Array.isArray(params)) {
+    return { status: 'not_applicable' }
+  }
+  const obj = params as Record<string, unknown>
+  const rawWay = obj.interviewWayId
+  const hasWay = rawWay !== undefined && rawWay !== null
+  const interviewWayId = hasWay ? Number(rawWay) : null
+
+  const presentFields: string[] = []
+  const missingFields: string[] = []
+  const trimmedValues: Partial<Record<(typeof BEISEN_MEETING_ROOM_TRIPLET_FIELDS)[number], string>> =
+    {}
+
+  for (const field of BEISEN_MEETING_ROOM_TRIPLET_FIELDS) {
+    const raw = obj[field]
+    if (raw === undefined || raw === null) {
+      missingFields.push(field)
+      continue
+    }
+    if (typeof raw !== 'string' || raw.trim().length === 0) {
+      throw new Error(
+        `BEISEN_MEETING_ROOM_FIELD_INVALID: 第三方会议室字段「${field}」必须为非空字符串（不可为空白或非字符串）；若无需通过北森联动订房请完整省略三元组并传 confirmNoMeetingRoom: true。`
+      )
+    }
+    presentFields.push(field)
+    trimmedValues[field] = raw.trim()
+  }
+
+  // 1. Fail-closed on partial triplet (NEVER bypassable via confirmNoMeetingRoom)
+  if (presentFields.length > 0 && presentFields.length < BEISEN_MEETING_ROOM_TRIPLET_FIELDS.length) {
+    throw new Error(
+      `BEISEN_MEETING_ROOM_TRIPLET_INCOMPLETE: 第三方会议室三元组（meetingRoomId、meetingRoomName、thirdMeetingAccountId）必须同时完整传入，严禁半截参数（已传：${presentFields.join(', ')}；缺失：${missingFields.join(', ')}）。请先调 GetInterviewLocationList 获取完整三元组，或全部省略并在确认提醒 HR 在钉钉另订会议室后传 confirmNoMeetingRoom: true。`
+    )
+  }
+
+  // 2. Complete triplet validation (GUID + interviewWayId alignment)
+  if (presentFields.length === BEISEN_MEETING_ROOM_TRIPLET_FIELDS.length) {
+    const accountId = trimmedValues.thirdMeetingAccountId ?? ''
+    if (!BEISEN_GUID_RE.test(accountId)) {
+      throw new Error(
+        `BEISEN_MEETING_ROOM_FIELD_INVALID: thirdMeetingAccountId 必须为合法 GUID 格式（当前值 ${JSON.stringify(accountId)}），请通过 GetInterviewLocationList 获取真实第三方会议室账号 ID。`
+      )
+    }
+    if (hasWay && interviewWayId !== 1) {
+      throw new Error(
+        `BEISEN_MEETING_ROOM_WAY_MISMATCH: 传入第三方会议室三元组时 interviewWayId 必须为 1（现场面试），当前为 ${String(rawWay)}；视频面试或电话面试不可绑定线下会议室。`
+      )
+    }
+    return { status: 'triplet_complete' }
+  }
+
+  // 3. No triplet provided: guard on-site interviews (`interviewWayId === 1`) and explicit room clearing
+  const isOnsite = interviewWayId === 1
+  const isClearingRoomOnEdit =
+    action === 'EditSingleInterview' &&
+    obj.isRemoveMeetingRoom === true &&
+    (!hasWay || interviewWayId === 1)
+
+  if (isOnsite || isClearingRoomOnEdit) {
+    if (options.confirmNoMeetingRoom !== true) {
+      throw new Error(
+        'BEISEN_MEETING_ROOM_CONFIRMATION_REQUIRED: 现场面试（interviewWayId=1）未提供第三方会议室三元组（meetingRoomId + meetingRoomName + thirdMeetingAccountId），仅填写 interviewLocation 文本地址不会在钉钉自动预约或占用会议室！请先调用 GetInterviewLocationList 核查租户是否已绑定第三方会议室：若已绑定请补齐完整三元组；若租户暂未绑定（国仪量子当前返回 meetingRooms=null）或确认无需北森联动订房，必须在向 HR 展示的确认卡片与结果回执中显式提醒「请/确认已在钉钉另行预约并核实会议室空闲」，再传 confirmNoMeetingRoom: true（可选附 noMeetingRoomReason）放行。'
+      )
+    }
+    return {
+      status: 'confirmed_no_room',
+      meetingRoomNotice: BEISEN_NO_MEETING_ROOM_RUNTIME_NOTICE
+    }
+  }
+
+  return { status: 'not_applicable' }
 }
 
 export function validateBeisenCalendarQueryParams(
@@ -1863,6 +1983,9 @@ export class BeisenWorkflowService {
       videoWayName: string
       maxInterviewersForTencentMeeting: number
       videoAppAccountIdRequired: boolean
+      onsiteMeetingRoomTripletRequired: boolean
+      onsiteTenantMeetingRoomsBound: boolean
+      onsiteMeetingRoomLookupAction: string
     }
   } {
     const resolvedAction = BEISEN_ACTION_ALIASES[actionName.trim()] ?? actionName.trim()
@@ -1900,6 +2023,16 @@ export class BeisenWorkflowService {
               `${desc}\n${VIDEO_WAY_INLINE_SUMMARY}`.trim()
           }
         }
+        for (const roomField of BEISEN_MEETING_ROOM_TRIPLET_FIELDS) {
+          const roomProp = (props as Record<string, unknown>)[roomField]
+          if (roomProp && typeof roomProp === 'object') {
+            const desc = String((roomProp as Record<string, unknown>).description ?? '')
+            if (!desc.includes('confirmNoMeetingRoom')) {
+              ;(roomProp as Record<string, unknown>).description =
+                `${desc}\n${MEETING_ROOM_INLINE_SUMMARY}`.trim()
+            }
+          }
+        }
       }
     }
 
@@ -1922,7 +2055,10 @@ export class BeisenWorkflowService {
         videoWay: BEISEN_DEFAULT_TENANT_VIDEO_WAY,
         videoWayName: BEISEN_DEFAULT_TENANT_VIDEO_WAY_NAME,
         maxInterviewersForTencentMeeting: 10,
-        videoAppAccountIdRequired: false
+        videoAppAccountIdRequired: false,
+        onsiteMeetingRoomTripletRequired: true,
+        onsiteTenantMeetingRoomsBound: BEISEN_TENANT_ONSITE_MEETING_ROOMS_BOUND,
+        onsiteMeetingRoomLookupAction: 'GetInterviewLocationList'
       }
     }
   }
@@ -1977,6 +2113,12 @@ export class BeisenWorkflowService {
     // Strict video interview contract guard (prevent missing videoTool / wrong videoWay enum)
     validateBeisenInterviewVideoParams(entry.action, params)
 
+    // Strict on-site interview meeting room guard (fail-closed on partial triplet or unconfirmed roomless onsite)
+    const meetingRoomCheck = validateBeisenInterviewMeetingRoomParams(entry.action, params, {
+      confirmNoMeetingRoom: options.confirmNoMeetingRoom === true,
+      noMeetingRoomReason: options.noMeetingRoomReason
+    })
+
     const workflowMod = await this.loadWorkflowModule()
 
     // 1. Write preview mode (default when executeWrite !== true): validate schema & return preview with 0 network calls
@@ -1996,6 +2138,9 @@ export class BeisenWorkflowService {
         write: true,
         hitlTier: hitl.tier,
         requiresUserConfirmation: hitl.requiresUserConfirmation,
+        ...(meetingRoomCheck.meetingRoomNotice
+          ? { meetingRoomNotice: meetingRoomCheck.meetingRoomNotice }
+          : {}),
         requestPreview: {
           method: req.method,
           url: req.url,
@@ -2026,6 +2171,9 @@ export class BeisenWorkflowService {
         blockedReason:
           hitl.reason ??
           `北森动作「${entry.action}」属于人工审批闸门范围，请向 HR 展示预览并取得明确同意后再传 confirmedByUser: true。`,
+        ...(meetingRoomCheck.meetingRoomNotice
+          ? { meetingRoomNotice: meetingRoomCheck.meetingRoomNotice }
+          : {}),
         requestPreview: {
           method: req.method,
           url: req.url,
@@ -2161,6 +2309,9 @@ export class BeisenWorkflowService {
           write: entry.write,
           hitlTier: (proxyRes.hitlTier as BeisenHitlTier) || hitl.tier,
           requiresUserConfirmation: Boolean(proxyRes.requiresUserConfirmation),
+          ...(meetingRoomCheck.meetingRoomNotice
+            ? { meetingRoomNotice: meetingRoomCheck.meetingRoomNotice }
+            : {}),
           ...(idempotencyKey ? { idempotencyKey } : {}),
           intentId: proxyRes.intentId ?? null,
           replayed: Boolean(proxyRes.replayed),
@@ -2275,6 +2426,9 @@ export class BeisenWorkflowService {
         write: entry.write,
         hitlTier: hitl.tier,
         requiresUserConfirmation: hitl.requiresUserConfirmation,
+        ...(meetingRoomCheck.meetingRoomNotice
+          ? { meetingRoomNotice: meetingRoomCheck.meetingRoomNotice }
+          : {}),
         summary: sanitizedSummary,
         data: res.data,
         ...(res.rows !== undefined ? { rows: res.rows } : {}),

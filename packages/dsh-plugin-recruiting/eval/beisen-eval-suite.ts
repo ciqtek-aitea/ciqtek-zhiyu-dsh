@@ -586,6 +586,7 @@ async function runEbs07(): Promise<BeisenEvalCaseResult> {
       action: 'ArrangeSingleInterview',
       params: interviewParams,
       executeWrite: true,
+      confirmNoMeetingRoom: true,
       purpose: 'unconfirmed interview'
     })
     assert(
@@ -601,6 +602,7 @@ async function runEbs07(): Promise<BeisenEvalCaseResult> {
       params: interviewParams,
       executeWrite: true,
       confirmedByUser: true,
+      confirmNoMeetingRoom: true,
       purpose: 'HR confirmed fixed-slot interview'
     })
     assert(confirmed.ok && confirmed.mode === 'executed', 'confirmed interview must execute')

@@ -269,23 +269,38 @@ describe('Issue 1 (P0): recruit_beisen_call & JSON tool arg normalization', () =
       expect(recordedCalls.length).toBe(beforeCount)
 
       // 6. Security redlines intact even with stringified / body-wrapped payloads (0 network calls!)
+      const stringifiedOnsiteBody = JSON.stringify({
+        body: {
+          applyId: '11111111-2222-3333-4444-555555555557',
+          createdBy: 3003,
+          interviewWayId: 1,
+          evaluationTableId: '11111111-2222-3333-4444-555555555556',
+          interviewStartTime: '2026-12-20T14:00:00',
+          interviewEndTime: '2026-12-20T15:00:00',
+          elinkTabs: ['1'],
+          applicantNoticeSetting: [1],
+          interviewerNoticeSetting: []
+        }
+      })
+      // Onsite meeting room guard also fires on stringified body-wrapped payloads (0 network calls!)
+      await expect(
+        callTool.execute(
+          {
+            action: 'ArrangeSingleInterview',
+            params: stringifiedOnsiteBody,
+            executeWrite: true,
+            purpose: 'test onsite room guard with stringified body'
+          },
+          {} as never
+        )
+      ).rejects.toThrow(/BEISEN_MEETING_ROOM_CONFIRMATION_REQUIRED/)
+
       const hitlBlocked = (await callTool.execute(
         {
           action: 'ArrangeSingleInterview',
-          params: JSON.stringify({
-            body: {
-              applyId: '11111111-2222-3333-4444-555555555557',
-              createdBy: 3003,
-              interviewWayId: 1,
-              evaluationTableId: '11111111-2222-3333-4444-555555555556',
-              interviewStartTime: '2026-12-20T14:00:00',
-              interviewEndTime: '2026-12-20T15:00:00',
-              elinkTabs: ['1'],
-              applicantNoticeSetting: [1],
-              interviewerNoticeSetting: []
-            }
-          }),
+          params: stringifiedOnsiteBody,
           executeWrite: true,
+          confirmNoMeetingRoom: true,
           purpose: 'test hitl with stringified body'
         },
         {} as never
