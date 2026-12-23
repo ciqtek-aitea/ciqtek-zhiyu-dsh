@@ -47,7 +47,7 @@ describe.skipIf(!HAS_BUNDLED_0C54B8C)(
         'utf8'
       )
       const manifest = JSON.parse(manifestRaw) as Record<string, unknown>
-      expect(manifest.commitSha).toBe('611fc2d22006')
+      expect(['611fc2d22006', 'a41ecfdc3556']).toContain(manifest.commitSha)
       expect(
         fsSync.existsSync(
           path.join(BUNDLED_SKILLS, 'packages', 'zhilian', 'scripts', 'communication-recovery.mjs')

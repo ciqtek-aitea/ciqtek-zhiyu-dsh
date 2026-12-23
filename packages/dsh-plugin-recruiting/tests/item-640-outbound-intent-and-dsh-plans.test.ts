@@ -1,6 +1,8 @@
+import fsSync from 'node:fs'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
   NodeCliRunner,
@@ -1242,3 +1244,115 @@ describe('Item #640 Horizontal 4-platform consistency (boss, zhilian, liepin, 51
     expect(calls).toBe(1)
   })
 })
+
+const BUNDLED_SKILLS_ROOT = path.resolve(import.meta.dirname, '..', 'vendor', 'recruiting-skills')
+const HAS_BUNDLED_ZHILIAN_CLI = fsSync.existsSync(
+  path.join(BUNDLED_SKILLS_ROOT, 'packages', 'zhilian', 'bin', 'recruit-zhilian.mjs')
+)
+
+describe.skipIf(!HAS_BUNDLED_ZHILIAN_CLI)(
+  'Item #640 Real Bundled Vendor Integration (recruiting-skills@a41ecfdc3556, zero external network)',
+  () => {
+    it('verifies bundled manifest SHA, NIM p2p-<uid> history scope fix, and real recruit-zhilian offline CLI execution', async () => {
+      const manifest = JSON.parse(
+        await fs.readFile(path.join(BUNDLED_SKILLS_ROOT, 'cli-bundle-manifest.json'), 'utf8')
+      ) as { commitSha?: string }
+      expect(manifest.commitSha).toBe('a41ecfdc3556')
+
+      // Verify Worker 1 NIM history scope helpers are present and live inside bundled vendor/
+      const imMessagesMod = (await import(
+        pathToFileURL(
+          path.join(
+            BUNDLED_SKILLS_ROOT,
+            'packages',
+            'zhilian',
+            'scripts',
+            'protocol',
+            'domain',
+            'im-messages.mjs'
+          )
+        ).href
+      )) as {
+        messageSessionMatches: (
+          msg: Record<string, unknown>,
+          scope: { uid: string; sessionId: string; sessionType?: string }
+        ) => boolean
+      }
+      const contactMod = (await import(
+        pathToFileURL(
+          path.join(BUNDLED_SKILLS_ROOT, 'packages', 'zhilian', 'scripts', 'contact.mjs')
+        ).href
+      )) as {
+        historyResponseMatchesPeer: (
+          data: Record<string, unknown>,
+          uid: string,
+          sessionId: string,
+          opts?: { sessionType?: string }
+        ) => boolean
+      }
+
+      const nimPayload = {
+        targetId: '1009988',
+        messages: [
+          {
+            sessionId: 'p2p-1009988',
+            scene: 'p2p',
+            target: '1009988',
+            from: '1009988',
+            text: '您好，已发附件简历'
+          }
+        ]
+      }
+      expect(
+        imMessagesMod.messageSessionMatches(nimPayload.messages[0]!, {
+          uid: '1009988',
+          sessionId: 'a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4',
+          sessionType: 'USER'
+        })
+      ).toBe(true)
+      expect(
+        contactMod.historyResponseMatchesPeer(
+          nimPayload,
+          '1009988',
+          'a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4',
+          { sessionType: 'USER' }
+        )
+      ).toBe(true)
+      // Cross-peer message MUST still be rejected fail-closed!
+      expect(
+        contactMod.historyResponseMatchesPeer(
+          {
+            targetId: '1009988',
+            messages: [
+              {
+                sessionId: 'p2p-9999999',
+                scene: 'p2p',
+                target: '9999999',
+                from: '9999999',
+                text: 'wrong peer'
+              }
+            ]
+          },
+          '1009988',
+          'a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4',
+          { sessionType: 'USER' }
+        )
+      ).toBe(false)
+
+      // Real bundled `recruit-zhilian capabilities` via NodeCliRunner (zero external network)
+      const dir = await makeTempDir('item640-real-vendor-')
+      const runner = new NodeCliRunner({
+        recruitingSkillsPath: BUNDLED_SKILLS_ROOT,
+        hrWorkspace: dir,
+        nodeBinaryPath: process.execPath
+      })
+      const capRes = await runner.runChannelCommand<Record<string, unknown>>(
+        'zhilian',
+        ['capabilities'],
+        { skipWorkspaceFlag: true }
+      )
+      expect(capRes.ok).toBe(true)
+      expect(capRes.exitCode).toBe(0)
+    })
+  }
+)
