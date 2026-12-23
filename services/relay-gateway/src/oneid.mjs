@@ -13,6 +13,8 @@ import {
 
 const TX_TTL_MS = 5 * 60_000;
 const ACCESS_TTL_MS = 15 * 60_000;
+const WEB_CODE_TTL_MS = 60_000;
+const WEB_DOWNLOAD_ACCESS_TTL_MS = 60 * 60_000;
 const CLOCK_SKEW_SEC = 30;
 const DEEP_LINK_BASE = 'dshbots://oneid';
 const DEFAULT_ZHIYU_MOBILE_SSO_URL = 'https://zhiyu.ciqtek.com/auth/oneid/mobile-sso';
@@ -171,6 +173,16 @@ function isUserActive(userinfo) {
   return isActiveUserStatus(userinfo.status);
 }
 
+function deriveBaseFromRedirectUri(redirectUri) {
+  if (typeof redirectUri !== 'string') return '';
+  const trimmed = redirectUri.trim().replace(/\/+$/, '');
+  const suffix = '/auth/oneid/callback';
+  if (trimmed.endsWith(suffix)) {
+    return trimmed.slice(0, -suffix.length);
+  }
+  return '';
+}
+
 function isTransientUpstreamError(err) {
   if (!err || typeof err !== 'object') return false;
   if (err.transient === true) return true;
@@ -215,6 +227,7 @@ export function createOneIdBff({
   clientId,
   clientSecret,
   redirectUri,
+  publicBaseUrl = '',
   sessionSecret,
   zhiyuMobileSsoSecret = '',
   zhiyuMobileSsoUrl = '',
@@ -223,6 +236,10 @@ export function createOneIdBff({
   logger = console,
 }) {
   const normalizedIssuer = String(issuer ?? '').replace(/\/+$/, '');
+  const normalizedPublicBaseUrl =
+    typeof publicBaseUrl === 'string' && publicBaseUrl.trim()
+      ? publicBaseUrl.trim().replace(/\/+$/, '')
+      : deriveBaseFromRedirectUri(redirectUri);
   const aesKey = deriveAesKey(sessionSecret || randomBytes(32).toString('hex'));
   const normalizedZhiyuSsoSecret =
     typeof zhiyuMobileSsoSecret === 'string' ? zhiyuMobileSsoSecret.trim() : '';
@@ -263,6 +280,13 @@ export function createOneIdBff({
       updated_at INTEGER NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_mobile_sessions_prev_refresh ON mobile_sessions(previous_refresh_hash);
+    CREATE TABLE IF NOT EXISTS oneid_web_codes (
+      code_hash TEXT PRIMARY KEY,
+      session_id TEXT NOT NULL,
+      expires_at INTEGER NOT NULL,
+      consumed INTEGER NOT NULL DEFAULT 0,
+      created_at INTEGER NOT NULL
+    );
   `);
 
   const sessionCols = new Set(db.prepare('PRAGMA table_info(mobile_sessions)').all().map((c) => c.name));
@@ -308,6 +332,22 @@ export function createOneIdBff({
       WHERE session_id = ? AND refresh_token_hash = ? AND revoked = 0
     `),
     revokeSession: db.prepare('UPDATE mobile_sessions SET revoked = 1, updated_at = ? WHERE session_id = ?'),
+    activateSessionAccess: db.prepare(`
+      UPDATE mobile_sessions
+      SET access_token_hash = ?, access_expires_at = ?, updated_at = ?
+      WHERE session_id = ? AND revoked = 0
+    `),
+    insertWebCode: db.prepare(`
+      INSERT INTO oneid_web_codes(code_hash, session_id, expires_at, consumed, created_at)
+      VALUES(?, ?, ?, 0, ?)
+    `),
+    getWebCode: db.prepare('SELECT * FROM oneid_web_codes WHERE code_hash = ?'),
+    consumeWebCode: db.prepare(`
+      UPDATE oneid_web_codes
+      SET consumed = 1
+      WHERE code_hash = ? AND consumed = 0 AND expires_at >= ?
+    `),
+    pruneWebCodes: db.prepare('DELETE FROM oneid_web_codes WHERE expires_at < ?'),
   };
 
   let discoveryCache = null;
@@ -489,11 +529,49 @@ export function createOneIdBff({
   // Serializes refresh operations per session_id to avoid concurrent rotation races.
   const refreshLocks = new Map();
 
+  function resolveDownloadPageUrl(req) {
+    if (normalizedPublicBaseUrl) {
+      return `${normalizedPublicBaseUrl}/download`;
+    }
+    const rawProto = Array.isArray(req.headers['x-forwarded-proto'])
+      ? req.headers['x-forwarded-proto'][0]
+      : req.headers['x-forwarded-proto'];
+    const firstProto = String(rawProto ?? '').split(',')[0].trim().toLowerCase();
+    const proto = firstProto === 'https' || firstProto === 'http'
+      ? firstProto
+      : (req.socket?.encrypted ? 'https' : 'http');
+    const rawHost = Array.isArray(req.headers.host) ? req.headers.host[0] : req.headers.host;
+    const host = String(rawHost ?? '127.0.0.1').trim().replace(/\/+$/, '');
+    return `${proto}://${host}/download`;
+  }
+
+  function redirectAfterCallback(res, req, tx, { ok = false, status = 'error', reason = '', webCode = '' }) {
+    if (tx?.mode === 'web_download') {
+      const target = resolveDownloadPageUrl(req);
+      if (ok && webCode) {
+        return sendRedirect(res, `${target}#code=${encodeURIComponent(webCode)}`);
+      }
+      return sendRedirect(res, `${target}#auth_error=${encodeURIComponent(reason || status || 'auth_failed')}`);
+    }
+    if (ok) {
+      return sendRedirect(res, `${DEEP_LINK_BASE}?status=ok`);
+    }
+    if (reason) {
+      return sendRedirect(res, `${DEEP_LINK_BASE}?status=${encodeURIComponent(status)}&reason=${encodeURIComponent(reason)}`);
+    }
+    return sendRedirect(res, `${DEEP_LINK_BASE}?status=${encodeURIComponent(status)}`);
+  }
+
   async function handle(req, res, pathname, url) {
     if (pathname === '/auth/oneid/start' && req.method === 'POST') {
       const body = await readJsonBody(req);
       if (!body) return sendJson(res, 400, { ok: false, reason: 'invalid_json' });
-      const mode = body.mode === 'silent' ? 'silent' : 'interactive';
+      const mode =
+        body.mode === 'silent'
+          ? 'silent'
+          : body.mode === 'web_download'
+            ? 'web_download'
+            : 'interactive';
       q.pruneTx.run(now() - 60_000);
 
       let disc;
@@ -526,6 +604,15 @@ export function createOneIdBff({
       authUrl.searchParams.set('code_challenge_method', 'S256');
       if (mode === 'silent') authUrl.searchParams.set('prompt', 'none');
 
+      if (mode === 'web_download') {
+        return sendJson(res, 200, {
+          ok: true,
+          mode,
+          expiresAt,
+          authorizeUrl: authUrl.toString(),
+        });
+      }
+
       return sendJson(res, 200, {
         ok: true,
         loginId,
@@ -544,25 +631,27 @@ export function createOneIdBff({
 
       const tx = q.getTxByState.get(sha256Hex(state));
       if (!tx || tx.status !== 'pending' || now() > tx.expires_at) {
-        return sendRedirect(res, `${DEEP_LINK_BASE}?status=error&reason=invalid_or_expired_state`);
+        return redirectAfterCallback(res, req, tx, { status: 'error', reason: 'invalid_or_expired_state' });
       }
 
       if (oauthError) {
         const nextStatus = oauthError === 'login_required' ? 'login_required' : 'error';
         const consumed = q.consumeTxPending.run(nextStatus, oauthError, null, tx.login_id);
-        if (consumed.changes === 0) return sendRedirect(res, `${DEEP_LINK_BASE}?status=error&reason=state_replayed`);
-        return sendRedirect(res, `${DEEP_LINK_BASE}?status=${encodeURIComponent(nextStatus)}&reason=${encodeURIComponent(oauthError)}`);
+        if (consumed.changes === 0) {
+          return redirectAfterCallback(res, req, tx, { status: 'error', reason: 'state_replayed' });
+        }
+        return redirectAfterCallback(res, req, tx, { status: nextStatus, reason: oauthError });
       }
 
       if (!code) {
         q.consumeTxPending.run('error', 'missing_code', null, tx.login_id);
-        return sendRedirect(res, `${DEEP_LINK_BASE}?status=error&reason=missing_code`);
+        return redirectAfterCallback(res, req, tx, { status: 'error', reason: 'missing_code' });
       }
 
       const verifier = decryptText(tx.pkce_verifier_enc, aesKey);
       if (!verifier) {
         q.consumeTxPending.run('error', 'verifier_error', null, tx.login_id);
-        return sendRedirect(res, `${DEEP_LINK_BASE}?status=error&reason=verifier_error`);
+        return redirectAfterCallback(res, req, tx, { status: 'error', reason: 'verifier_error' });
       }
 
       try {
@@ -582,7 +671,7 @@ export function createOneIdBff({
         if (userinfo.sub && userinfo.sub !== accessClaims.sub) throw new Error('userinfo_sub_mismatch');
         if (!isUserActive(userinfo)) {
           q.consumeTxPending.run('error', 'user_disabled', null, tx.login_id);
-          return sendRedirect(res, `${DEEP_LINK_BASE}?status=error&reason=user_disabled`);
+          return redirectAfterCallback(res, req, tx, { status: 'error', reason: 'user_disabled' });
         }
 
         const displayName = String(userinfo.name || userinfo.nickname || userinfo.preferred_username || accessClaims.sub).trim();
@@ -593,7 +682,7 @@ export function createOneIdBff({
         const gwRefresh = b64u(randomBytes(32));
         const ts = now();
 
-        // Store placeholder session; actual plaintext tokens are minted on single-use /exchange!
+        // Store placeholder session; actual plaintext tokens are minted on single-use /exchange or /download/session!
         q.insertSession.run(
           sessionId,
           accessClaims.sub,
@@ -603,7 +692,7 @@ export function createOneIdBff({
           employeeNo,
           String(userinfo.status || 'active'),
           sha256Hex(gwAccess),
-          ts + ACCESS_TTL_MS,
+          ts + (tx.mode === 'web_download' ? WEB_DOWNLOAD_ACCESS_TTL_MS : ACCESS_TTL_MS),
           sha256Hex(gwRefresh),
           tokens.refresh_token ? encryptText(tokens.refresh_token, aesKey) : null,
           encryptText(tokens.access_token, aesKey),
@@ -613,13 +702,21 @@ export function createOneIdBff({
         const consumed = q.consumeTxPending.run('authorized', null, sessionId, tx.login_id);
         if (consumed.changes === 0) {
           q.revokeSession.run(now(), sessionId);
-          return sendRedirect(res, `${DEEP_LINK_BASE}?status=error&reason=state_replayed`);
+          return redirectAfterCallback(res, req, tx, { status: 'error', reason: 'state_replayed' });
         }
-        return sendRedirect(res, `${DEEP_LINK_BASE}?status=ok`);
+
+        if (tx.mode === 'web_download') {
+          q.pruneWebCodes.run(ts - 10 * 60_000);
+          const webCode = b64u(randomBytes(32));
+          q.insertWebCode.run(sha256Hex(webCode), sessionId, ts + WEB_CODE_TTL_MS, ts);
+          return redirectAfterCallback(res, req, tx, { ok: true, webCode });
+        }
+
+        return redirectAfterCallback(res, req, tx, { ok: true });
       } catch (err) {
         logger?.warn?.(`[oneid] callback auth failed: ${err?.message || err}`);
         q.consumeTxPending.run('error', String(err?.message || 'auth_failed').slice(0, 64), null, tx.login_id);
-        return sendRedirect(res, `${DEEP_LINK_BASE}?status=error&reason=auth_failed`);
+        return redirectAfterCallback(res, req, tx, { status: 'error', reason: 'auth_failed' });
       }
     }
 
@@ -637,7 +734,7 @@ export function createOneIdBff({
         return sendJson(res, 400, { ok: false, reason: 'missing_credentials' });
       }
       const tx = q.getTxByLogin.get(body.loginId);
-      if (!tx || !safeEqualHex(tx.poll_token_hash, sha256Hex(body.pollToken))) {
+      if (!tx || tx.mode === 'web_download' || !safeEqualHex(tx.poll_token_hash, sha256Hex(body.pollToken))) {
         return sendJson(res, 401, { ok: false, reason: 'unauthorized' });
       }
       if (tx.status === 'pending') {
@@ -921,5 +1018,56 @@ export function createOneIdBff({
     };
   }
 
-  return { handle, verifySessionAccessToken };
+  function exchangeWebDownloadCode(rawCode) {
+    const code = typeof rawCode === 'string' ? rawCode.trim() : '';
+    if (!code || code.length > 256) {
+      return { ok: false, status: 400, code: 'MISSING_CODE', reason: 'missing_code' };
+    }
+    const ts = now();
+    q.pruneWebCodes.run(ts - 10 * 60_000);
+    const codeHash = sha256Hex(code);
+    const rec = q.getWebCode.get(codeHash);
+    if (!rec) {
+      return { ok: false, status: 401, code: 'INVALID_CODE', reason: 'invalid_code' };
+    }
+    if (rec.consumed) {
+      return { ok: false, status: 401, code: 'CODE_REPLAYED', reason: 'code_replayed' };
+    }
+    if (ts > rec.expires_at) {
+      return { ok: false, status: 401, code: 'CODE_EXPIRED', reason: 'code_expired' };
+    }
+    const claimed = q.consumeWebCode.run(codeHash, ts);
+    if (claimed.changes === 0) {
+      return { ok: false, status: 401, code: 'CODE_REPLAYED', reason: 'code_replayed' };
+    }
+    const session = q.getSessionById.get(rec.session_id);
+    if (!session || session.revoked) {
+      return { ok: false, status: 401, code: 'SESSION_REVOKED', reason: 'session_revoked' };
+    }
+    if (!isActiveUserStatus(session.user_status)) {
+      q.revokeSession.run(ts, session.session_id);
+      return { ok: false, status: 403, code: 'USER_DISABLED', reason: 'user_disabled' };
+    }
+
+    const accessToken = b64u(randomBytes(32));
+    const accessExpiresAt = ts + WEB_DOWNLOAD_ACCESS_TTL_MS;
+    const activated = q.activateSessionAccess.run(sha256Hex(accessToken), accessExpiresAt, ts, session.session_id);
+    if (activated.changes === 0) {
+      return { ok: false, status: 401, code: 'SESSION_REVOKED', reason: 'session_revoked' };
+    }
+    return {
+      ok: true,
+      accessToken,
+      expiresAt: accessExpiresAt,
+      user: {
+        sub: session.oneid_sub,
+        name: session.display_name,
+        email: session.email || '',
+        employeeNo: session.employee_no || '',
+        status: session.user_status,
+      },
+    };
+  }
+
+  return { handle, verifySessionAccessToken, exchangeWebDownloadCode };
 }

@@ -3,11 +3,26 @@ import { createReadStream, lstatSync, readFileSync, realpathSync } from 'node:fs
 import { join, resolve, sep } from 'node:path';
 import { clientIp } from './protocol.mjs';
 
-export const SAFE_FILENAME_RE = /^[A-Za-z0-9._-]{1,128}\.(apk|ipa)$/;
+export const SAFE_FILENAME_RE = /^[A-Za-z0-9._-]{1,128}\.(apk|ipa|dmg|pkg|exe|msi|zip)$/;
 
-const VALID_PLATFORMS = new Set(['android', 'ios']);
+const MOBILE_PLATFORMS = new Set(['android', 'ios']);
+const DESKTOP_PLATFORMS = new Set(['macos', 'windows']);
+const ALL_PLATFORMS = new Set(['macos', 'windows', 'android', 'ios']);
+const PLATFORM_EXTS = {
+  android: new Set(['.apk']),
+  ios: new Set(['.ipa']),
+  macos: new Set(['.dmg', '.pkg', '.zip']),
+  windows: new Set(['.exe', '.msi', '.zip']),
+};
+const DEFAULT_ARCH_BY_PLATFORM = {
+  macos: 'arm64',
+  windows: 'x64',
+  android: 'arm64-v8a',
+  ios: 'arm64',
+};
 const B64URL_RE = /^[A-Za-z0-9_-]+$/;
 const DEFAULT_TICKET_TTL_MS = 5 * 60_000;
+const DEFAULT_DESKTOP_TICKET_TTL_MS = 20 * 60_000;
 const DEFAULT_RATE_LIMIT_PER_MIN = 30;
 const MAX_JSON_BODY_BYTES = 16_384;
 
@@ -113,10 +128,23 @@ function isValidTestFlightUrl(rawUrl) {
 }
 
 export function isSafeReleaseFilename(platform, filename) {
-  if (!VALID_PLATFORMS.has(platform) || typeof filename !== 'string') return false;
+  if (!ALL_PLATFORMS.has(platform) || typeof filename !== 'string') return false;
+  if (filename.startsWith('.') || filename.includes('..')) return false;
   if (!SAFE_FILENAME_RE.test(filename)) return false;
-  const expectedExt = platform === 'android' ? '.apk' : '.ipa';
-  return filename.endsWith(expectedExt);
+  const dotIdx = filename.lastIndexOf('.');
+  if (dotIdx <= 0) return false;
+  const ext = filename.slice(dotIdx).toLowerCase();
+  return Boolean(PLATFORM_EXTS[platform]?.has(ext));
+}
+
+function contentTypeForRelease(platform, filename) {
+  const lower = String(filename ?? '').toLowerCase();
+  if (platform === 'android' || lower.endsWith('.apk')) return 'application/vnd.android.package-archive';
+  if (lower.endsWith('.dmg')) return 'application/x-apple-diskimage';
+  if (lower.endsWith('.msi')) return 'application/x-msi';
+  if (lower.endsWith('.exe')) return 'application/vnd.microsoft.portable-executable';
+  if (lower.endsWith('.zip')) return 'application/zip';
+  return 'application/octet-stream';
 }
 
 function resolveReleaseFile(releasesDir, platform, filename) {
@@ -262,6 +290,7 @@ export function createAppUpdateHandler({
   publicBaseUrl = '',
   oneidBff = null,
   ticketTtlMs = DEFAULT_TICKET_TTL_MS,
+  desktopTicketTtlMs = DEFAULT_DESKTOP_TICKET_TTL_MS,
   rateLimitPerMin = DEFAULT_RATE_LIMIT_PER_MIN,
   now = () => Date.now(),
   logger = console,
@@ -289,12 +318,18 @@ export function createAppUpdateHandler({
     return `${proto}://${host}`;
   }
 
-  function signTicket({ platform, build, filename, sub }) {
-    const expiresAt = now() + ticketTtlMs;
+  function signTicket({ platform, build, filename, sub, ttlMs }) {
+    const effectiveTtlMs =
+      typeof ttlMs === 'number' && Number.isFinite(ttlMs) && ttlMs > 0
+        ? ttlMs
+        : DESKTOP_PLATFORMS.has(platform)
+          ? desktopTicketTtlMs
+          : ticketTtlMs;
+    const expiresAt = now() + effectiveTtlMs;
     const payload = { p: platform, b: build, f: filename, s: sub, exp: expiresAt };
     const payloadB64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
     const sigB64 = createHmac('sha256', secretBuf).update(payloadB64).digest('base64url');
-    return { ticket: `${payloadB64}.${sigB64}`, expiresAt };
+    return { ticket: `${payloadB64}.${sigB64}`, expiresAt, ttlMs: effectiveTtlMs };
   }
 
   function verifyTicket(rawTicket) {
@@ -325,7 +360,7 @@ export function createAppUpdateHandler({
     if (
       !payload ||
       typeof payload !== 'object' ||
-      !VALID_PLATFORMS.has(payload.p) ||
+      !ALL_PLATFORMS.has(payload.p) ||
       !Number.isInteger(payload.b) ||
       payload.b <= 0 ||
       !isSafeReleaseFilename(payload.p, payload.f) ||
@@ -355,14 +390,28 @@ export function createAppUpdateHandler({
     return { ok: true, sub: verification.sub };
   }
 
+  function readManifestMeta() {
+    const manifest = loadVersionManifest(normalizedReleasesDir, logger);
+    return {
+      updatedAt: typeof manifest?.updatedAt === 'string' ? manifest.updatedAt.trim() : '',
+    };
+  }
+
   function readPlatformRelease(platform) {
+    if (!ALL_PLATFORMS.has(platform)) return null;
     const manifest = loadVersionManifest(normalizedReleasesDir, logger);
     if (!manifest) return null;
     const entry = manifest[platform];
     if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return null;
     const version = typeof entry.version === 'string' ? entry.version.trim() : '';
-    const build = Number(entry.build);
-    if (!version || !Number.isInteger(build) || build <= 0) return null;
+    if (!version) return null;
+
+    const rawBuild = Number(entry.build);
+    const isDesktop = DESKTOP_PLATFORMS.has(platform);
+    const build = Number.isInteger(rawBuild) && rawBuild > 0
+      ? rawBuild
+      : (isDesktop ? 1 : NaN);
+    if (!Number.isInteger(build) || build <= 0) return null;
 
     const minSupportedBuildRaw = Number(entry.minSupportedBuild ?? 0);
     const minSupportedBuild = Number.isInteger(minSupportedBuildRaw) && minSupportedBuildRaw >= 0 ? minSupportedBuildRaw : 0;
@@ -372,11 +421,15 @@ export function createAppUpdateHandler({
       : (typeof manifest.updatedAt === 'string' ? manifest.updatedAt.trim() : '');
     const filename = typeof entry.filename === 'string' ? entry.filename.trim() : '';
     const sha256 = typeof entry.sha256 === 'string' ? entry.sha256.trim() : '';
+    const arch = typeof entry.arch === 'string' && entry.arch.trim()
+      ? entry.arch.trim()
+      : (DEFAULT_ARCH_BY_PLATFORM[platform] || '');
     const iosInstallMode = platform === 'ios'
       ? (entry.installMode === 'testflight' ? 'testflight' : 'ota')
       : null;
     const bundleId = typeof entry.bundleId === 'string' ? entry.bundleId.trim() : '';
-    const title = typeof entry.title === 'string' && entry.title.trim() ? entry.title.trim() : 'DSH Bots';
+    const defaultTitle = isDesktop ? '知遇 AI 招聘桌面版' : 'DSH Bots';
+    const title = typeof entry.title === 'string' && entry.title.trim() ? entry.title.trim() : defaultTitle;
     const testflightUrl = typeof entry.testflightUrl === 'string' ? entry.testflightUrl.trim() : '';
 
     const filenameUnsafe = Boolean(filename) && !isSafeReleaseFilename(platform, filename);
@@ -391,18 +444,19 @@ export function createAppUpdateHandler({
       : (fileInfo?.size ?? 0);
 
     let hasDownload = false;
-    if (platform === 'android') {
-      hasDownload = Boolean(fileInfo);
-    } else if (iosInstallMode === 'testflight') {
-      hasDownload = isValidTestFlightUrl(testflightUrl);
+    if (platform === 'ios') {
+      hasDownload = iosInstallMode === 'testflight'
+        ? isValidTestFlightUrl(testflightUrl)
+        : Boolean(fileInfo && bundleId);
     } else {
-      hasDownload = Boolean(fileInfo && bundleId);
+      hasDownload = Boolean(fileInfo);
     }
 
     return {
       platform,
       version,
       build,
+      arch,
       minSupportedBuild,
       changelog,
       publishedAt,
@@ -419,6 +473,92 @@ export function createAppUpdateHandler({
     };
   }
 
+  function issueTicketForPlatform(req, platform, sub, { includePortalMeta = false } = {}) {
+    const release = readPlatformRelease(platform);
+    if (!release) {
+      return { ok: false, status: 404, body: { ok: false, code: 'RELEASE_NOT_FOUND', reason: 'release_not_found' } };
+    }
+
+    if (platform === 'ios' && release.iosInstallMode === 'testflight') {
+      if (!isValidTestFlightUrl(release.testflightUrl)) {
+        return { ok: false, status: 404, body: { ok: false, code: 'RELEASE_UNAVAILABLE', reason: 'invalid_testflight_url' } };
+      }
+      const body = {
+        ok: true,
+        mode: 'testflight',
+        externalUrl: release.testflightUrl,
+        build: release.build,
+        version: release.version,
+      };
+      if (includePortalMeta) {
+        body.platform = platform;
+      }
+      return { ok: true, status: 200, body };
+    }
+
+    if (release.filenameUnsafe || !isSafeReleaseFilename(platform, release.filename)) {
+      return { ok: false, status: 400, body: { ok: false, code: 'INVALID_FILENAME', reason: 'unsafe_release_filename' } };
+    }
+    if (!release.fileInfo) {
+      return { ok: false, status: 404, body: { ok: false, code: 'RELEASE_FILE_MISSING', reason: 'release_file_missing' } };
+    }
+    if (platform === 'ios' && !release.bundleId) {
+      return { ok: false, status: 404, body: { ok: false, code: 'RELEASE_UNAVAILABLE', reason: 'missing_bundle_id' } };
+    }
+
+    const { ticket, expiresAt, ttlMs } = signTicket({
+      platform,
+      build: release.build,
+      filename: release.filename,
+      sub,
+    });
+    const base = resolvePublicBaseUrl(req);
+    const downloadUrl = `${base}/app/download/${ticket}/${encodeURIComponent(release.filename)}`;
+
+    if (platform === 'ios') {
+      const manifestUrl = `${base}/app/ota/${ticket}/manifest.plist`;
+      const itmsUrl = `itms-services://?action=download-manifest&url=${encodeURIComponent(manifestUrl)}`;
+      const fallbackPageUrl = `${base}/app/ota/${ticket}/install.html`;
+      const body = {
+        ok: true,
+        mode: 'ota',
+        manifestUrl,
+        itmsUrl,
+        fallbackPageUrl,
+        build: release.build,
+        version: release.version,
+        expiresAt,
+      };
+      if (includePortalMeta) {
+        body.platform = platform;
+        body.filename = release.filename;
+        body.sha256 = release.sha256;
+        body.sizeBytes = release.sizeBytes;
+        body.ttlSeconds = Math.round(ttlMs / 1000);
+      }
+      return { ok: true, status: 200, body };
+    }
+
+    const mode = platform === 'android' ? 'apk' : 'file';
+    const body = {
+      ok: true,
+      mode,
+      downloadUrl,
+      filename: release.filename,
+      sha256: release.sha256,
+      sizeBytes: release.sizeBytes,
+      build: release.build,
+      version: release.version,
+      expiresAt,
+    };
+    if (includePortalMeta) {
+      body.platform = platform;
+      body.arch = release.arch;
+      body.ttlSeconds = Math.round(ttlMs / 1000);
+    }
+    return { ok: true, status: 200, body };
+  }
+
   async function handle(req, res, pathname, url) {
     // Route 1: GET /app/version?platform=android|ios
     if (pathname === '/app/version' && req.method === 'GET') {
@@ -426,7 +566,7 @@ export function createAppUpdateHandler({
       if (!auth.ok) return true;
 
       const platform = String(url.searchParams.get('platform') ?? '').trim().toLowerCase();
-      if (!VALID_PLATFORMS.has(platform)) {
+      if (!MOBILE_PLATFORMS.has(platform)) {
         sendJson(res, 400, { ok: false, code: 'INVALID_PLATFORM', reason: 'invalid_platform' });
         return true;
       }
@@ -472,81 +612,13 @@ export function createAppUpdateHandler({
       }
 
       const platform = String(body.platform ?? '').trim().toLowerCase();
-      if (!VALID_PLATFORMS.has(platform)) {
+      if (!MOBILE_PLATFORMS.has(platform)) {
         sendJson(res, 400, { ok: false, code: 'INVALID_PLATFORM', reason: 'invalid_platform' });
         return true;
       }
 
-      const release = readPlatformRelease(platform);
-      if (!release) {
-        sendJson(res, 404, { ok: false, code: 'RELEASE_NOT_FOUND', reason: 'release_not_found' });
-        return true;
-      }
-
-      if (platform === 'ios' && release.iosInstallMode === 'testflight') {
-        if (!isValidTestFlightUrl(release.testflightUrl)) {
-          sendJson(res, 404, { ok: false, code: 'RELEASE_UNAVAILABLE', reason: 'invalid_testflight_url' });
-          return true;
-        }
-        sendJson(res, 200, {
-          ok: true,
-          mode: 'testflight',
-          externalUrl: release.testflightUrl,
-          build: release.build,
-          version: release.version,
-        });
-        return true;
-      }
-
-      if (release.filenameUnsafe || !isSafeReleaseFilename(platform, release.filename)) {
-        sendJson(res, 400, { ok: false, code: 'INVALID_FILENAME', reason: 'unsafe_release_filename' });
-        return true;
-      }
-      if (!release.fileInfo) {
-        sendJson(res, 404, { ok: false, code: 'RELEASE_FILE_MISSING', reason: 'release_file_missing' });
-        return true;
-      }
-      if (platform === 'ios' && !release.bundleId) {
-        sendJson(res, 404, { ok: false, code: 'RELEASE_UNAVAILABLE', reason: 'missing_bundle_id' });
-        return true;
-      }
-
-      const { ticket, expiresAt } = signTicket({
-        platform,
-        build: release.build,
-        filename: release.filename,
-        sub: auth.sub,
-      });
-      const base = resolvePublicBaseUrl(req);
-
-      if (platform === 'android') {
-        sendJson(res, 200, {
-          ok: true,
-          mode: 'apk',
-          downloadUrl: `${base}/app/download/${ticket}/${encodeURIComponent(release.filename)}`,
-          filename: release.filename,
-          sha256: release.sha256,
-          sizeBytes: release.sizeBytes,
-          build: release.build,
-          version: release.version,
-          expiresAt,
-        });
-        return true;
-      }
-
-      const manifestUrl = `${base}/app/ota/${ticket}/manifest.plist`;
-      const itmsUrl = `itms-services://?action=download-manifest&url=${encodeURIComponent(manifestUrl)}`;
-      const fallbackPageUrl = `${base}/app/ota/${ticket}/install.html`;
-      sendJson(res, 200, {
-        ok: true,
-        mode: 'ota',
-        manifestUrl,
-        itmsUrl,
-        fallbackPageUrl,
-        build: release.build,
-        version: release.version,
-        expiresAt,
-      });
+      const issued = issueTicketForPlatform(req, platform, auth.sub, { includePortalMeta: false });
+      sendJson(res, issued.status, issued.body);
       return true;
     }
 
@@ -579,9 +651,7 @@ export function createAppUpdateHandler({
         return true;
       }
 
-      const contentType = payload.p === 'android'
-        ? 'application/vnd.android.package-archive'
-        : 'application/octet-stream';
+      const contentType = contentTypeForRelease(payload.p, payload.f);
       const baseHeaders = {
         ...SECURITY_HEADERS,
         'content-type': contentType,
@@ -709,5 +779,11 @@ export function createAppUpdateHandler({
     handle,
     signTicket,
     verifyTicket,
+    readPlatformRelease,
+    readManifestMeta,
+    issueTicketForPlatform,
+    allowTicketRate,
+    ticketTtlMs,
+    desktopTicketTtlMs,
   };
 }

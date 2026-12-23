@@ -3,6 +3,7 @@ import { createServer } from 'node:http';
 import { dirname, join } from 'node:path';
 import { WebSocketServer } from 'ws';
 import { createAppUpdateHandler } from './app-update.mjs';
+import { createDownloadPortalHandler } from './download-portal.mjs';
 import { createIncidentManager } from './incidents.mjs';
 import { createOneIdBff } from './oneid.mjs';
 import {
@@ -69,6 +70,7 @@ export function createGateway({
   appUpdateTicketSecret = null,
   appUpdatePublicBaseUrl = null,
   appUpdateTicketTtlMs = 5 * 60_000,
+  appUpdateDesktopTicketTtlMs = 20 * 60_000,
   appUpdateRateLimitPerMin = 30,
   appUpdateNow = undefined,
   incidentWebhookUrl = process.env.ORCA_INCIDENT_WEBHOOK_URL || '',
@@ -95,10 +97,16 @@ export function createGateway({
   const allowRate = createRateLimiter(rateLimitPerMin);
   const resolvedZhiyuSsoSecret = oneidConfig?.zhiyuMobileSsoSecret ?? zhiyuMobileSsoSecret ?? '';
   const resolvedZhiyuSsoUrl = oneidConfig?.zhiyuMobileSsoUrl ?? zhiyuMobileSsoUrl ?? '';
+  const resolvedPublicBaseUrl =
+    (typeof appUpdatePublicBaseUrl === 'string' && appUpdatePublicBaseUrl.trim()
+      ? appUpdatePublicBaseUrl.trim().replace(/\/+$/, '')
+      : derivePublicBaseFromRedirectUri(oneidConfig?.redirectUri));
+
   const oneidBff = oneidConfig?.issuer && oneidConfig?.clientId && oneidConfig?.clientSecret
     ? createOneIdBff({
         db: store.db,
         ...oneidConfig,
+        publicBaseUrl: resolvedPublicBaseUrl,
         zhiyuMobileSsoSecret: resolvedZhiyuSsoSecret,
         zhiyuMobileSsoUrl: resolvedZhiyuSsoUrl,
         logger,
@@ -114,10 +122,6 @@ export function createGateway({
     (oneidConfig?.sessionSecret
       ? createHmac('sha256', String(oneidConfig.sessionSecret)).update('app-update-ticket-v1').digest()
       : null);
-  const resolvedPublicBaseUrl =
-    (typeof appUpdatePublicBaseUrl === 'string' && appUpdatePublicBaseUrl.trim()
-      ? appUpdatePublicBaseUrl.trim().replace(/\/+$/, '')
-      : derivePublicBaseFromRedirectUri(oneidConfig?.redirectUri));
 
   const appUpdateHandler = createAppUpdateHandler({
     releasesDir: resolvedReleasesDir,
@@ -125,9 +129,17 @@ export function createGateway({
     publicBaseUrl: resolvedPublicBaseUrl,
     oneidBff,
     ticketTtlMs: appUpdateTicketTtlMs,
+    desktopTicketTtlMs: appUpdateDesktopTicketTtlMs,
     rateLimitPerMin: appUpdateRateLimitPerMin,
     ...(typeof appUpdateNow === 'function' ? { now: appUpdateNow } : {}),
     logger,
+  });
+
+  const downloadPortalHandler = createDownloadPortalHandler({
+    oneidBff,
+    appUpdateHandler,
+    rateLimitPerMin: appUpdateRateLimitPerMin,
+    ...(typeof appUpdateNow === 'function' ? { now: appUpdateNow } : {}),
   });
 
   /** @type {Map<string, { ws: import('ws').WebSocket, alive: boolean, inflight: Map<string, { res: import('node:http').ServerResponse, started: boolean, bytesWritten: number }> }>} */
@@ -327,6 +339,20 @@ export function createGateway({
       return;
     }
 
+    if (pathname === '/download' || pathname.startsWith('/download/')) {
+      Promise.resolve(downloadPortalHandler.handle(req, res, pathname, url))
+        .then((handled) => {
+          if (handled === false && !res.headersSent) {
+            sendJson(res, 404, { ok: false, reason: 'not_found' });
+          }
+        })
+        .catch((err) => {
+          logger?.error?.(`[download-portal] unhandled error: ${err?.message || err}`);
+          if (!res.headersSent) sendJson(res, 500, { ok: false, reason: 'internal_error' });
+        });
+      return;
+    }
+
     if (pathname.startsWith('/app/')) {
       Promise.resolve(appUpdateHandler.handle(req, res, pathname, url))
         .then((handled) => {
@@ -492,6 +518,7 @@ export function createGateway({
     sessions,
     oneidBff,
     appUpdateHandler,
+    downloadPortalHandler,
     incidentManager,
     disconnectHost,
     async listen(port = 18788, host = '127.0.0.1') {
