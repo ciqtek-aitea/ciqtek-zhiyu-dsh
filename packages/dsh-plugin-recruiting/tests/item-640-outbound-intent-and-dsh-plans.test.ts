@@ -10,6 +10,7 @@ import {
   type CliCommandRequest
 } from '../src/host/services/node-cli-runner.js'
 import { RETRY_DUPLICATE_OUTBOUND_BLOCKED_CODE } from '../src/host/services/cold-start-turn-guard.js'
+import { classifyOutboundIntentObservation } from '../src/host/services/outbound-intent.js'
 import type { PlatformId } from '../src/shared/types.js'
 
 const tempDirs: string[] = []
@@ -1356,3 +1357,902 @@ describe.skipIf(!HAS_BUNDLED_ZHILIAN_CLI)(
     })
   }
 )
+
+describe('Item #640 Round 2 P1-C: strict fail-closed on all 8 safety-audit counterexamples', () => {
+  it('reproduces all 8 counterexamples (unbound, malformedId, stepsWithOffline, partial, checkout, unknownEnvelope, savedUnavailable, innerSteps) and keeps EVERY ONE dispatched_unverified', async () => {
+    const dir = await makeTempDir('item640-p1c-')
+    const expectedId = 'req_audit_p1c_12345678'
+
+    const validSaved = path.join(dir, 'valid-saved.json')
+    await writeJson(validSaved, {
+      requestId: expectedId,
+      outcome: 'blocked-before-send',
+      effectConfirmed: false,
+      steps: []
+    })
+
+    const savedWithInnerSteps = path.join(dir, 'saved-inner-steps.json')
+    await writeJson(savedWithInnerSteps, {
+      requestId: expectedId,
+      outcome: 'blocked-before-send',
+      effectConfirmed: false,
+      steps: [],
+      result: { steps: [{ stage: 'dispatch' }] }
+    })
+
+    const savedWithCheckout = path.join(dir, 'saved-checkout.json')
+    await writeJson(savedWithCheckout, {
+      requestId: expectedId,
+      outcome: 'blocked-before-send',
+      effectConfirmed: false,
+      cashPurchaseExecuted: true,
+      steps: []
+    })
+
+    const corruptSaved = path.join(dir, 'corrupt-saved.json')
+    await fs.writeFile(corruptSaved, '{not-valid-json', 'utf8')
+
+    const outsideDir = await makeTempDir('item640-p1c-outside-')
+    const outsideReceipt = path.join(outsideDir, 'outside.json')
+    await writeJson(outsideReceipt, {
+      requestId: expectedId,
+      outcome: 'blocked-before-send',
+      effectConfirmed: false,
+      steps: []
+    })
+    const symlinkSaved = path.join(dir, 'symlink-saved.json')
+    await fs.symlink(outsideReceipt, symlinkSaved)
+
+    const counterexamples: Array<{
+      label: string
+      platform: PlatformId
+      exitCode: number
+      errorCode: string
+      payload: Record<string, unknown>
+      data: unknown
+    }> = [
+      // 1. unbound: missing requestId on receipt/data (even with valid saved or meta.network=false)
+      {
+        label: 'unbound-inline',
+        platform: 'zhilian',
+        exitCode: 3,
+        errorCode: 'HISTORY_BOUNDARIES_UNVERIFIED',
+        payload: {
+          ok: false,
+          status: 'blocked',
+          meta: { network: false },
+          error: { code: 'HISTORY_BOUNDARIES_UNVERIFIED' }
+        },
+        data: { outcome: 'blocked-before-send', effectConfirmed: false, steps: [] }
+      },
+      {
+        label: 'unbound-with-saved',
+        platform: 'zhilian',
+        exitCode: 3,
+        errorCode: 'HISTORY_BOUNDARIES_UNVERIFIED',
+        payload: {
+          ok: false,
+          status: 'blocked',
+          meta: { network: false },
+          error: { code: 'HISTORY_BOUNDARIES_UNVERIFIED' }
+        },
+        data: { saved: validSaved }
+      },
+      // 2. malformedId: non-string, whitespace-padded, path traversal, or mismatched requestId
+      {
+        label: 'malformedId-padded',
+        platform: 'zhilian',
+        exitCode: 3,
+        errorCode: 'HISTORY_BOUNDARIES_UNVERIFIED',
+        payload: {
+          ok: false,
+          status: 'blocked',
+          meta: { network: false },
+          error: { code: 'HISTORY_BOUNDARIES_UNVERIFIED', requestId: ` ${expectedId} ` }
+        },
+        data: {
+          requestId: ` ${expectedId} `,
+          outcome: 'blocked-before-send',
+          effectConfirmed: false,
+          steps: []
+        }
+      },
+      {
+        label: 'malformedId-numeric',
+        platform: 'boss',
+        exitCode: 1,
+        errorCode: 'PREFLIGHT_FAILED_NOT_SENT',
+        payload: {
+          ok: false,
+          status: 'failed',
+          meta: { network: false },
+          error: { code: 'PREFLIGHT_FAILED_NOT_SENT' }
+        },
+        data: {
+          requestId: 12345,
+          outcome: 'failure',
+          definitiveNoEffect: true,
+          notSent: true,
+          platformAccepted: false
+        }
+      },
+      {
+        label: 'malformedId-error-mismatch',
+        platform: 'zhilian',
+        exitCode: 3,
+        errorCode: 'HISTORY_BOUNDARIES_UNVERIFIED',
+        payload: {
+          ok: false,
+          status: 'blocked',
+          error: { code: 'HISTORY_BOUNDARIES_UNVERIFIED', requestId: 'req_other_9999' }
+        },
+        data: {
+          requestId: expectedId,
+          outcome: 'blocked-before-send',
+          effectConfirmed: false,
+          steps: []
+        }
+      },
+      // 3. stepsWithOffline: non-empty steps even when meta.network === false
+      {
+        label: 'stepsWithOffline',
+        platform: 'zhilian',
+        exitCode: 3,
+        errorCode: 'HISTORY_BOUNDARIES_UNVERIFIED',
+        payload: {
+          ok: false,
+          status: 'blocked',
+          meta: { network: false },
+          error: { code: 'HISTORY_BOUNDARIES_UNVERIFIED', requestId: expectedId }
+        },
+        data: {
+          requestId: expectedId,
+          outcome: 'blocked-before-send',
+          effectConfirmed: false,
+          steps: [{ stage: 'search-card-order' }]
+        }
+      },
+      // 4. partial: partial status or partial flag on payload/meta/data
+      {
+        label: 'partial-payload-flag',
+        platform: 'zhilian',
+        exitCode: 3,
+        errorCode: 'HISTORY_BOUNDARIES_UNVERIFIED',
+        payload: {
+          ok: false,
+          status: 'blocked',
+          partial: true,
+          meta: { network: false },
+          error: { code: 'HISTORY_BOUNDARIES_UNVERIFIED', requestId: expectedId }
+        },
+        data: {
+          requestId: expectedId,
+          outcome: 'blocked-before-send',
+          effectConfirmed: false,
+          steps: []
+        }
+      },
+      {
+        label: 'partial-data-flag',
+        platform: '51job',
+        exitCode: 1,
+        errorCode: 'OPERATION_ABORTED',
+        payload: {
+          ok: false,
+          status: 'failed',
+          meta: { network: false },
+          error: { code: 'OPERATION_ABORTED', requestId: expectedId }
+        },
+        data: {
+          requestId: expectedId,
+          status: 'failed',
+          notSent: true,
+          partial: true
+        }
+      },
+      // 5. checkout: cashPurchaseExecuted / checkoutFallbackExecuted / existingSearchCardCheckoutExecuted
+      {
+        label: 'checkout-cashPurchaseExecuted',
+        platform: 'zhilian',
+        exitCode: 3,
+        errorCode: 'CONTACT_FAILED',
+        payload: {
+          ok: false,
+          status: 'blocked',
+          meta: { network: false },
+          error: { code: 'CONTACT_FAILED', requestId: expectedId }
+        },
+        data: {
+          requestId: expectedId,
+          outcome: 'blocked-before-send',
+          effectConfirmed: false,
+          cashPurchaseExecuted: true,
+          steps: []
+        }
+      },
+      {
+        label: 'checkout-checkoutFallbackExecuted',
+        platform: 'zhilian',
+        exitCode: 3,
+        errorCode: 'CONTACT_FAILED',
+        payload: {
+          ok: false,
+          status: 'blocked',
+          error: { code: 'CONTACT_FAILED', requestId: expectedId }
+        },
+        data: {
+          requestId: expectedId,
+          outcome: 'blocked-before-send',
+          effectConfirmed: false,
+          checkoutFallbackExecuted: true,
+          steps: []
+        }
+      },
+      {
+        label: 'checkout-in-saved-receipt',
+        platform: 'zhilian',
+        exitCode: 3,
+        errorCode: 'CONTACT_FAILED',
+        payload: {
+          ok: false,
+          status: 'blocked',
+          error: { code: 'CONTACT_FAILED', requestId: expectedId }
+        },
+        data: { requestId: expectedId, saved: savedWithCheckout }
+      },
+      // 6. unknownEnvelope: status missing, unknown, unrecognized, or payload.ok !== false
+      {
+        label: 'unknownEnvelope-missing-status',
+        platform: 'zhilian',
+        exitCode: 3,
+        errorCode: 'HISTORY_BOUNDARIES_UNVERIFIED',
+        payload: {
+          ok: false,
+          meta: { network: false },
+          error: { code: 'HISTORY_BOUNDARIES_UNVERIFIED', requestId: expectedId }
+        },
+        data: {
+          requestId: expectedId,
+          outcome: 'blocked-before-send',
+          effectConfirmed: false,
+          steps: []
+        }
+      },
+      {
+        label: 'unknownEnvelope-status-unknown',
+        platform: 'zhilian',
+        exitCode: 3,
+        errorCode: 'HISTORY_BOUNDARIES_UNVERIFIED',
+        payload: {
+          ok: false,
+          status: 'unknown',
+          meta: { network: false },
+          error: { code: 'HISTORY_BOUNDARIES_UNVERIFIED', requestId: expectedId }
+        },
+        data: {
+          requestId: expectedId,
+          outcome: 'blocked-before-send',
+          effectConfirmed: false,
+          steps: []
+        }
+      },
+      {
+        label: 'unknownEnvelope-ok-true-contradiction',
+        platform: 'zhilian',
+        exitCode: 3,
+        errorCode: 'HISTORY_BOUNDARIES_UNVERIFIED',
+        payload: {
+          ok: true,
+          status: 'blocked',
+          error: { code: 'HISTORY_BOUNDARIES_UNVERIFIED', requestId: expectedId }
+        },
+        data: {
+          requestId: expectedId,
+          outcome: 'blocked-before-send',
+          effectConfirmed: false,
+          steps: []
+        }
+      },
+      // 7. savedUnavailable: data.saved missing, corrupt, symlink, or outside workspace (even with inline zero-write!)
+      {
+        label: 'savedUnavailable-missing-file',
+        platform: 'zhilian',
+        exitCode: 3,
+        errorCode: 'HISTORY_BOUNDARIES_UNVERIFIED',
+        payload: {
+          ok: false,
+          status: 'blocked',
+          meta: { network: false },
+          error: { code: 'HISTORY_BOUNDARIES_UNVERIFIED', requestId: expectedId }
+        },
+        data: {
+          requestId: expectedId,
+          saved: path.join(dir, 'does-not-exist.json'),
+          outcome: 'blocked-before-send',
+          effectConfirmed: false,
+          steps: []
+        }
+      },
+      {
+        label: 'savedUnavailable-corrupt-json',
+        platform: 'zhilian',
+        exitCode: 3,
+        errorCode: 'HISTORY_BOUNDARIES_UNVERIFIED',
+        payload: {
+          ok: false,
+          status: 'blocked',
+          meta: { network: false },
+          error: { code: 'HISTORY_BOUNDARIES_UNVERIFIED', requestId: expectedId }
+        },
+        data: {
+          requestId: expectedId,
+          saved: corruptSaved,
+          outcome: 'blocked-before-send',
+          effectConfirmed: false,
+          steps: []
+        }
+      },
+      {
+        label: 'savedUnavailable-symlink',
+        platform: 'zhilian',
+        exitCode: 3,
+        errorCode: 'HISTORY_BOUNDARIES_UNVERIFIED',
+        payload: {
+          ok: false,
+          status: 'blocked',
+          meta: { network: false },
+          error: { code: 'HISTORY_BOUNDARIES_UNVERIFIED', requestId: expectedId }
+        },
+        data: {
+          requestId: expectedId,
+          saved: symlinkSaved,
+          outcome: 'blocked-before-send',
+          effectConfirmed: false,
+          steps: []
+        }
+      },
+      // 8. innerSteps: nested non-empty steps inside data.result / data.details / savedReceipt.result
+      {
+        label: 'innerSteps-in-data-result',
+        platform: 'liepin',
+        exitCode: 3,
+        errorCode: 'EXISTING_CONVERSATION_REQUIRED',
+        payload: {
+          ok: false,
+          status: 'blocked',
+          meta: { network: false },
+          error: { code: 'EXISTING_CONVERSATION_REQUIRED', requestId: expectedId }
+        },
+        data: {
+          requestId: expectedId,
+          status: 'blocked',
+          notSent: true,
+          result: { status: 'blocked', notSent: true, steps: [{ stage: 'wire-send' }] }
+        }
+      },
+      {
+        label: 'innerSteps-in-saved-receipt',
+        platform: 'zhilian',
+        exitCode: 3,
+        errorCode: 'HISTORY_BOUNDARIES_UNVERIFIED',
+        payload: {
+          ok: false,
+          status: 'blocked',
+          error: { code: 'HISTORY_BOUNDARIES_UNVERIFIED', requestId: expectedId }
+        },
+        data: { requestId: expectedId, saved: savedWithInnerSteps }
+      },
+      {
+        label: 'steps-on-payload-envelope',
+        platform: 'zhilian',
+        exitCode: 3,
+        errorCode: 'HISTORY_BOUNDARIES_UNVERIFIED',
+        payload: {
+          ok: false,
+          status: 'blocked',
+          steps: [{ stage: 'wire-send' }],
+          error: { code: 'HISTORY_BOUNDARIES_UNVERIFIED', requestId: expectedId }
+        },
+        data: {
+          requestId: expectedId,
+          outcome: 'blocked-before-send',
+          effectConfirmed: false,
+          steps: []
+        }
+      },
+      {
+        label: 'malformedId-payload-mismatch',
+        platform: 'zhilian',
+        exitCode: 3,
+        errorCode: 'HISTORY_BOUNDARIES_UNVERIFIED',
+        payload: {
+          ok: false,
+          status: 'blocked',
+          requestId: 'req_mismatch_envelope',
+          error: { code: 'HISTORY_BOUNDARIES_UNVERIFIED', requestId: expectedId }
+        },
+        data: {
+          requestId: expectedId,
+          outcome: 'blocked-before-send',
+          effectConfirmed: false,
+          steps: []
+        }
+      }
+    ]
+
+    for (const tc of counterexamples) {
+      const resolution = await classifyOutboundIntentObservation(
+        {
+          platform: tc.platform,
+          ok: false,
+          exitCode: tc.exitCode,
+          signalCategory: 'business_error',
+          errorCode: tc.errorCode,
+          payload: tc.payload,
+          data: tc.data,
+          workspaceDir: dir
+        },
+        expectedId,
+        [dir]
+      )
+      expect(resolution, `counterexample ${tc.label} MUST stay fail-closed`).toBe(
+        'dispatched_unverified'
+      )
+    }
+
+    // Positive sanity check: genuine Zhilian HISTORY_BOUNDARIES_UNVERIFIED `blocked-before-send`
+    // carrying read-only `beforeHistory: { partial: true, historyComplete: false }` STILL releases cleanly.
+    const savedWithBeforeHistory = path.join(dir, 'saved-before-history.json')
+    await writeJson(savedWithBeforeHistory, {
+      requestId: expectedId,
+      outcome: 'blocked-before-send',
+      effectConfirmed: false,
+      cashPurchaseExecuted: false,
+      checkoutFallbackExecuted: false,
+      steps: [],
+      beforeHistory: {
+        partial: true,
+        historyComplete: false,
+        response: { data: { messages: [] } }
+      }
+    })
+    const positiveResolution = await classifyOutboundIntentObservation(
+      {
+        platform: 'zhilian',
+        ok: false,
+        exitCode: 3,
+        signalCategory: 'business_error',
+        errorCode: 'HISTORY_BOUNDARIES_UNVERIFIED',
+        payload: {
+          ok: false,
+          status: 'blocked',
+          error: { code: 'HISTORY_BOUNDARIES_UNVERIFIED', requestId: expectedId }
+        },
+        data: { requestId: expectedId, saved: savedWithBeforeHistory },
+        workspaceDir: dir
+      },
+      expectedId,
+      [dir]
+    )
+    expect(positiveResolution).toBe('released_zero_write')
+
+    // End-to-end verification through NodeCliRunner: `stepsWithOffline` keeps tombstone and blocks retry!
+    const e2eDir = await makeTempDir('item640-p1c-e2e-')
+    const planPath = path.join(e2eDir, 'p1c.plan.json')
+    await writeJson(planPath, { action: 'send-message', uid: '640100' })
+    let calls = 0
+    const runner = new NodeCliRunner({
+      recruitingSkillsPath: path.join(e2eDir, 'mock-skills'),
+      hrWorkspace: e2eDir,
+      autoMarkRead: false,
+      executor: async () => {
+        calls += 1
+        return {
+          exitCode: 3,
+          stdout: JSON.stringify({
+            ok: false,
+            status: 'blocked',
+            meta: { network: false },
+            data: {
+              requestId: expectedId,
+              outcome: 'blocked-before-send',
+              effectConfirmed: false,
+              steps: [{ stage: 'order' }]
+            },
+            error: { code: 'HISTORY_BOUNDARIES_UNVERIFIED', message: 'steps non-empty', requestId: expectedId }
+          }),
+          stderr: ''
+        }
+      }
+    })
+    const r1 = await runner.channelSend('zhilian', {
+      execute: true,
+      requestId: expectedId,
+      input: { uid: '640100', message: '您好', plan: planPath }
+    })
+    expect(r1.ok).toBe(false)
+    const r2 = await runner.channelSend('zhilian', {
+      execute: true,
+      requestId: expectedId,
+      input: { uid: '640100', message: '您好', plan: planPath }
+    })
+    expect(r2.ok).toBe(false)
+    expect(r2.errorCode).toBe(RETRY_DUPLICATE_OUTBOUND_BLOCKED_CODE)
+    expect(calls).toBe(1)
+  })
+})
+
+describe('Item #640 Round 2 P1-D: Zhilian requests/<requestId>.json failed_no_effect retry minting & fail-closed guards', () => {
+  it('mints fresh retry requestId when zhilian-operations/requests/<reqId>.json is proven failed_no_effect so wx exclusive create succeeds without OUTPUT_EXISTS', async () => {
+    const dir = await makeTempDir('item640-p1d-ok-')
+    const stateRoot = path.join(dir, 'state')
+    const zlStateDir = path.join(stateRoot, 'zhilian-operations')
+    const requestsDir = path.join(zlStateDir, 'requests')
+    const cliActionsDir = path.join(dir, '招聘档案', 'zhilian', 'runs', 'cli-actions')
+    const planPath = path.join(dir, 'p1d.plan.json')
+    await writeJson(planPath, { action: 'send-message', uid: '640200' })
+    await fs.mkdir(requestsDir, { recursive: true, mode: 0o700 })
+
+    const origReqId = 'req_p1d_failed_no_eff_1'
+    const seenRequestIds: string[] = []
+
+    const runner = new NodeCliRunner({
+      recruitingSkillsPath: path.join(dir, 'mock-skills'),
+      hrWorkspace: dir,
+      platformStateRoot: stateRoot,
+      autoMarkRead: false,
+      executor: async ({ args }): Promise<CliCommandExecution> => {
+        const rid = readFlag(args, '--request-id')!
+        seenRequestIds.push(rid)
+        const intentFile = path.join(requestsDir, `${rid}.json`)
+        const outFile = readFlag(args, '--out') ?? path.join(cliActionsDir, `send-${rid}.json`)
+
+        // Simulate real `zhilian.mjs:writePrivate(intent, { flag: 'wx' })` -> OUTPUT_EXISTS on collision!
+        try {
+          await fs.mkdir(path.dirname(intentFile), { recursive: true, mode: 0o700 })
+          await fs.writeFile(
+            intentFile,
+            JSON.stringify({ status: 'submitted_or_unknown', requestId: rid }),
+            { flag: 'wx', mode: 0o600 }
+          )
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code === 'EEXIST') {
+            return {
+              exitCode: 1,
+              stdout: JSON.stringify({
+                ok: false,
+                status: 'failed',
+                platform: 'zhilian',
+                command: 'send',
+                data: null,
+                error: { code: 'OUTPUT_EXISTS', message: `目标文件或锁已存在，未覆盖：${intentFile}` },
+                retryPolicy: 'fix-input'
+              }),
+              stderr: ''
+            }
+          }
+          throw err
+        }
+
+        if (seenRequestIds.length === 1) {
+          // Simulate `contact.mjs:538-545`: write failed-no-effect receipt AND overwrite requests/<rid>.json with failed_no_effect
+          await writeJson(outFile, {
+            action: 'send-message',
+            requestId: rid,
+            uid: '640200',
+            effectConfirmed: false,
+            notSent: true,
+            cashPurchaseExecuted: false,
+            checkoutFallbackExecuted: false,
+            steps: [],
+            outcome: 'failed-no-effect',
+            error: { code: 'OPERATION_ABORTED' }
+          })
+          await fs.writeFile(
+            intentFile,
+            JSON.stringify({
+              status: 'failed_no_effect',
+              notSent: true,
+              errorCode: 'OPERATION_ABORTED',
+              accountId: 'acc_640200',
+              uid: '640200',
+              jobNumber: 'CC640200',
+              requestId: rid,
+              action: 'send-message',
+              at: new Date().toISOString(),
+              result: path.resolve(outFile)
+            }),
+            { mode: 0o600 }
+          )
+          return {
+            exitCode: 1,
+            stdout: JSON.stringify({
+              ok: false,
+              status: 'failed',
+              platform: 'zhilian',
+              command: 'send',
+              data: { saved: outFile, requestId: rid, uid: '640200' },
+              error: { code: 'OPERATION_ABORTED', message: '发送前取消', requestId: rid },
+              retryPolicy: 'retry-safe'
+            }),
+            stderr: ''
+          }
+        }
+
+        // Retry with freshly minted requestId succeeds!
+        await writeJson(outFile, {
+          action: 'send-message',
+          requestId: rid,
+          uid: '640200',
+          effectConfirmed: true,
+          outcome: 'confirmed',
+          steps: []
+        })
+        await fs.writeFile(
+          intentFile,
+          JSON.stringify({
+            status: 'confirmed',
+            requestId: rid,
+            uid: '640200',
+            action: 'send-message',
+            result: path.resolve(outFile)
+          }),
+          { mode: 0o600 }
+        )
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            ok: true,
+            status: 'succeeded',
+            platform: 'zhilian',
+            command: 'send',
+            data: { saved: outFile, requestId: rid, ok: true, uid: '640200', outcome: 'confirmed' },
+            error: null
+          }),
+          stderr: ''
+        }
+      }
+    })
+
+    // 1. Attempt 1 writes immutable `requests/<origReqId>.json` (`failed_no_effect`) and releases outbound-intents
+    const r1 = await runner.channelSend('zhilian', {
+      execute: true,
+      requestId: origReqId,
+      input: { uid: '640200', message: '您好，欢迎了解岗位', plan: planPath }
+    })
+    expect(r1.ok).toBe(false)
+    expect(seenRequestIds).toEqual([origReqId])
+    expect(await listAllOutboundIntentEntries(dir)).toEqual([])
+
+    // 2. Attempt 2 retries with SAME origReqId -> mints fresh retry requestId, avoids wx OUTPUT_EXISTS, succeeds!
+    const r2 = await runner.channelSend('zhilian', {
+      execute: true,
+      requestId: origReqId,
+      input: { uid: '640200', message: '您好，欢迎了解岗位', plan: planPath }
+    })
+    expect(r2.ok).toBe(true)
+    expect(seenRequestIds).toHaveLength(2)
+    expect(seenRequestIds[1]).toMatch(new RegExp(`^${origReqId}-r-[0-9a-f]{8}$`))
+    expect(r2.data?.retriedFromRequestId).toBe(origReqId)
+    const rows = await readOutboundIntentRows(dir)
+    expect(rows).toHaveLength(1)
+    expect(rows[0]?.status).toBe('confirmed')
+    expect(rows[0]?.requestId).toBe(seenRequestIds[1])
+
+    // 3. Attempt 3 retries AGAIN with original origReqId -> blocked with RETRY_DUPLICATE_OUTBOUND_BLOCKED
+    const r3 = await runner.channelSend('zhilian', {
+      execute: true,
+      requestId: origReqId,
+      input: { uid: '640200', message: '您好，欢迎了解岗位', plan: planPath }
+    })
+    expect(r3.ok).toBe(false)
+    expect(r3.errorCode).toBe(RETRY_DUPLICATE_OUTBOUND_BLOCKED_CODE)
+    expect(seenRequestIds).toHaveLength(2)
+  })
+
+  it('STRICTLY REFUSES to mint a fresh requestId when requests/<reqId>.json is submitted_or_unknown, confirmed, rejected, malformed, symlink, or lacks notSent:true', async () => {
+    const unsafeCases: Array<{
+      name: string
+      seed: (requestsDir: string, reqId: string, dir: string) => Promise<void>
+    }> = [
+      {
+        name: 'submitted_or_unknown',
+        seed: async (requestsDir, reqId) => {
+          await writeJson(path.join(requestsDir, `${reqId}.json`), {
+            status: 'submitted_or_unknown',
+            requestId: reqId,
+            uid: '640300'
+          })
+        }
+      },
+      {
+        name: 'confirmed',
+        seed: async (requestsDir, reqId) => {
+          await writeJson(path.join(requestsDir, `${reqId}.json`), {
+            status: 'confirmed',
+            requestId: reqId,
+            uid: '640300'
+          })
+        }
+      },
+      {
+        name: 'post-send platform rejected',
+        seed: async (requestsDir, reqId) => {
+          await writeJson(path.join(requestsDir, `${reqId}.json`), {
+            status: 'rejected',
+            requestId: reqId,
+            uid: '640300'
+          })
+        }
+      },
+      {
+        name: 'failed_no_effect missing notSent:true',
+        seed: async (requestsDir, reqId) => {
+          await writeJson(path.join(requestsDir, `${reqId}.json`), {
+            status: 'failed_no_effect',
+            requestId: reqId,
+            uid: '640300'
+          })
+        }
+      },
+      {
+        name: 'failed_no_effect with missing referenced result receipt',
+        seed: async (requestsDir, reqId, dir) => {
+          await writeJson(path.join(requestsDir, `${reqId}.json`), {
+            status: 'failed_no_effect',
+            notSent: true,
+            requestId: reqId,
+            result: path.join(dir, 'missing-receipt.json')
+          })
+        }
+      },
+      {
+        name: 'malformed JSON',
+        seed: async (requestsDir, reqId) => {
+          await fs.mkdir(requestsDir, { recursive: true })
+          await fs.writeFile(path.join(requestsDir, `${reqId}.json`), '{broken-json', 'utf8')
+        }
+      },
+      {
+        name: 'symlink request file',
+        seed: async (requestsDir, reqId, dir) => {
+          await fs.mkdir(requestsDir, { recursive: true })
+          const target = path.join(dir, 'real-failed-no-effect.json')
+          await writeJson(target, {
+            status: 'failed_no_effect',
+            notSent: true,
+            requestId: reqId
+          })
+          await fs.symlink(target, path.join(requestsDir, `${reqId}.json`))
+        }
+      },
+      {
+        name: 'active account.lock matching requestId',
+        seed: async (requestsDir, reqId) => {
+          await writeJson(path.join(requestsDir, `${reqId}.json`), {
+            status: 'failed_no_effect',
+            notSent: true,
+            requestId: reqId
+          })
+          await writeJson(path.join(path.dirname(requestsDir), 'account.lock'), {
+            requestId: reqId,
+            pid: process.pid
+          })
+        }
+      },
+      {
+        name: 'search-card checkout stage file present',
+        seed: async (requestsDir, reqId) => {
+          await writeJson(path.join(requestsDir, `${reqId}.json`), {
+            status: 'failed_no_effect',
+            notSent: true,
+            requestId: reqId
+          })
+          await writeJson(path.join(requestsDir, `${reqId}.search-card-order.json`), {
+            stage: 'order'
+          })
+        }
+      }
+    ]
+
+    for (const tc of unsafeCases) {
+      const dir = await makeTempDir('item640-p1d-refuse-')
+      const stateRoot = path.join(dir, 'state')
+      const requestsDir = path.join(stateRoot, 'zhilian-operations', 'requests')
+      const planPath = path.join(dir, 'p1d.plan.json')
+      await writeJson(planPath, { action: 'send-message', uid: '640300' })
+      const reqId = 'req_p1d_unsafe_123456'
+      await tc.seed(requestsDir, reqId, dir)
+
+      let observedReqId: string | null = null
+      const runner = new NodeCliRunner({
+        recruitingSkillsPath: path.join(dir, 'mock-skills'),
+        hrWorkspace: dir,
+        platformStateRoot: stateRoot,
+        autoMarkRead: false,
+        executor: async ({ args }) => {
+          observedReqId = readFlag(args, '--request-id')
+          return {
+            exitCode: 1,
+            stdout: JSON.stringify({
+              ok: false,
+              status: 'failed',
+              data: null,
+              error: { code: 'OUTPUT_EXISTS', message: '目标文件已存在，未覆盖' }
+            }),
+            stderr: ''
+          }
+        }
+      })
+
+      const res = await runner.channelSend('zhilian', {
+        execute: true,
+        requestId: reqId,
+        input: { uid: '640300', message: '您好', plan: planPath }
+      })
+      expect(res.ok, `${tc.name}: must stay fail-closed`).toBe(false)
+      expect(observedReqId, `${tc.name}: MUST NOT mint fresh requestId`).toBe(reqId)
+    }
+  })
+
+  it('locks original requestId via aliasRequestIds when a minted retry ends unverified so subsequent retries even with modified text stay blocked', async () => {
+    const dir = await makeTempDir('item640-p1d-alias-lock-')
+    const stateRoot = path.join(dir, 'state')
+    const requestsDir = path.join(stateRoot, 'zhilian-operations', 'requests')
+    const origReqId = 'req_p1d_alias_lock_01'
+    await writeJson(path.join(requestsDir, `${origReqId}.json`), {
+      status: 'failed_no_effect',
+      notSent: true,
+      requestId: origReqId,
+      uid: '640400',
+      action: 'send-message'
+    })
+    const planPath1 = path.join(dir, 'p1d-alias-1.plan.json')
+    const planPath2 = path.join(dir, 'p1d-alias-2.plan.json')
+    await writeJson(planPath1, { action: 'send-message', uid: '640400' })
+    await writeJson(planPath2, { action: 'send-message', uid: '640400' })
+
+    const seenIds: string[] = []
+    const runner = new NodeCliRunner({
+      recruitingSkillsPath: path.join(dir, 'mock-skills'),
+      hrWorkspace: dir,
+      platformStateRoot: stateRoot,
+      autoMarkRead: false,
+      executor: async ({ args }) => {
+        const rid = readFlag(args, '--request-id')!
+        seenIds.push(rid)
+        // Simulate crash/timeout BEFORE Zhilian even writes requests/<mintedId>.json!
+        return {
+          exitCode: 4,
+          stdout: JSON.stringify({
+            ok: false,
+            status: 'unknown',
+            data: { requestId: rid, outcome: 'unknown' },
+            error: { code: 'WRITE_OUTCOME_UNKNOWN', message: '写入结果不明', requestId: rid }
+          }),
+          stderr: ''
+        }
+      }
+    })
+
+    // Retry #1 mints a fresh ID and crashes/returns unknown (leaves business key + minted ID + alias origReqId locked)
+    const r1 = await runner.channelSend('zhilian', {
+      execute: true,
+      requestId: origReqId,
+      input: { uid: '640400', message: '第一版文案', plan: planPath1 }
+    })
+    expect(r1.ok).toBe(false)
+    expect(seenIds).toHaveLength(1)
+    expect(seenIds[0]).toMatch(new RegExp(`^${origReqId}-r-[0-9a-f]{8}$`))
+
+    // Retry #2 reuses origReqId EVEN with a DIFFERENT plan & DIFFERENT message -> MUST stay blocked!
+    const r2 = await runner.channelSend('zhilian', {
+      execute: true,
+      requestId: origReqId,
+      input: { uid: '640400', message: '第二版文案', plan: planPath2 }
+    })
+    expect(r2.ok).toBe(false)
+    expect(r2.errorCode).toBe(RETRY_DUPLICATE_OUTBOUND_BLOCKED_CODE)
+    expect(seenIds).toHaveLength(1)
+  })
+})

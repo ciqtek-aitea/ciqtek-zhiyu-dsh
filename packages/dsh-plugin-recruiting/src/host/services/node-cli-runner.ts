@@ -1,5 +1,7 @@
 import {
   claimOutboundIntent,
+  hasOutboundIntentIdRecord,
+  isProvenZhilianZeroWriteRequestFile,
   isVerifiedZhilianZeroWriteReceiptFile,
   type OutboundIntent,
   type OutboundIntentClaim,
@@ -9354,6 +9356,215 @@ export class NodeCliRunner {
     return baseOpDir
   }
 
+  /**
+   * Resolves Zhilian's effective `stateRoot` (matching `account-state.mjs:resolveAccountState`,
+   * including explicit slot `stateRoot` and optional `account-state-bindings.json`), returning
+   * `null` fail-closed whenever bindings are corrupt/ambiguous.
+   */
+  private async resolveZhilianEffectiveStateDir(targetWs: string): Promise<string | null> {
+    const activeSlot = this.resolveActiveSlot('zhilian')
+    const baseStateDir = this.resolvePlatformStateDir('zhilian')
+    if (activeSlot?.stateRoot?.trim() || (activeSlot?.accountId && activeSlot.accountId !== DEFAULT_ACCOUNT_SLOT_ID)) {
+      return baseStateDir
+    }
+    const bindingsPath = path.join(baseStateDir, 'account-state-bindings.json')
+    try {
+      const bStat = await fs.lstat(bindingsPath)
+      if (!bStat.isFile() || bStat.isSymbolicLink()) return null
+      const parsed = JSON.parse(await fs.readFile(bindingsPath, 'utf8')) as unknown
+      if (!isPlainRecord(parsed) || parsed.version !== 1 || !Array.isArray(parsed.accounts)) {
+        return null
+      }
+      let expectedAccountId = ''
+      let expectedWorkspaceId = ''
+      try {
+        const cfgRaw = await fs.readFile(
+          path.join(targetWs, '招聘配置', 'zhilian', '当前配置.json'),
+          'utf8'
+        )
+        const cfg = JSON.parse(cfgRaw) as unknown
+        if (isPlainRecord(cfg)) {
+          if (cfg.accountId !== undefined && cfg.accountId !== null) {
+            expectedAccountId = String(cfg.accountId).trim()
+          }
+          if (typeof cfg.workspaceId === 'string') {
+            expectedWorkspaceId = cfg.workspaceId.trim()
+          }
+        }
+      } catch {
+        // Workspace config absent
+      }
+      const matches = parsed.accounts.filter(
+        (b): b is Record<string, unknown> =>
+          isPlainRecord(b) && expectedAccountId.length > 0 && String(b.accountId) === expectedAccountId
+      )
+      if (matches.length === 0) return baseStateDir
+      if (matches.length !== 1) return null
+      const binding = matches[0]!
+      const boundDir = typeof binding.directory === 'string' ? binding.directory : ''
+      const boundWsRoot = typeof binding.workspaceRoot === 'string' ? binding.workspaceRoot : ''
+      if (!boundDir || !path.isAbsolute(boundDir) || !expectedWorkspaceId || binding.workspaceId !== expectedWorkspaceId) {
+        return null
+      }
+      const realTargetWs = await fs.realpath(targetWs)
+      if (realTargetWs !== boundWsRoot) return null
+      const dirStat = await fs.lstat(boundDir)
+      if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) return null
+      return boundDir
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return baseStateDir
+      return null
+    }
+  }
+
+  /**
+   * P1-D: Zhilian retains immutable `failed_no_effect` / `rejected_no_change` files in
+   * `zhilian-operations/.../requests/<requestId>.json` and uses `wx` exclusive creation on retry,
+   * which would trigger `OUTPUT_EXISTS` if the same `--request-id` is reused.
+   *
+   * Strictly FAIL-CLOSED: mints a fresh retry `requestId` (`<base>-r-<8hex>`) ONLY when the
+   * existing `requests/<explicitRequestId>.json` (and any sibling `<base>-r-*.json` retry files)
+   * are positively proven terminal zero-write (`failed_no_effect` with `notSent: true` or
+   * `rejected_no_change`), no `account.lock` / search-card checkout / ledger write / outbound-intent
+   * ID record exists for `explicitRequestId`, and all referenced receipt files verify cleanly.
+   * Returns `null` (keep original ID / fail closed) on confirmed, submitted_or_unknown, unknown,
+   * rejected, unreadable, malformed, symlink, or any ambiguity.
+   */
+  private async resolveZhilianZeroWriteRetryRequestId(params: {
+    explicitRequestId: string
+    subcommand: string
+    targetWs: string
+  }): Promise<string | null> {
+    const { explicitRequestId, subcommand, targetWs } = params
+    if (!/^[a-zA-Z0-9_-]{8,100}$/.test(explicitRequestId)) return null
+    const slotKey = this.resolveActiveSlotKey('zhilian')
+    if (await hasOutboundIntentIdRecord(this.hrWorkspace, slotKey, subcommand, explicitRequestId)) {
+      return null
+    }
+    const stateDir = await this.resolveZhilianEffectiveStateDir(targetWs)
+    if (!stateDir) return null
+    try {
+      const sStat = await fs.lstat(stateDir)
+      if (!sStat.isDirectory() || sStat.isSymbolicLink()) return null
+    } catch {
+      return null
+    }
+    const requestsDir = path.join(stateDir, 'requests')
+    try {
+      const rStat = await fs.lstat(requestsDir)
+      if (!rStat.isDirectory() || rStat.isSymbolicLink()) return null
+    } catch {
+      return null
+    }
+    const intentFile = path.join(requestsDir, `${explicitRequestId}.json`)
+    if (path.dirname(path.resolve(intentFile)) !== path.resolve(requestsDir)) return null
+    try {
+      const iStat = await fs.lstat(intentFile)
+      if (!iStat.isFile() || iStat.isSymbolicLink()) return null
+      const realReqDir = await fs.realpath(requestsDir)
+      const realIntentFile = await fs.realpath(intentFile)
+      if (path.dirname(realIntentFile) !== realReqDir) return null
+    } catch {
+      // No existing request file (or unreadable) -> do not mint
+      return null
+    }
+
+    const retrySuffix = `-r-${randomUUID().slice(0, 8)}`
+    const safeBase = explicitRequestId.slice(0, 100 - retrySuffix.length)
+    const siblingPrefix = `${safeBase}-r-`
+    const checkoutPrefix = `${explicitRequestId}.search-card-`
+
+    // Refuse if account.lock exists and is unreadable/symlink or references this requestId / any sibling retry
+    const lockFile = path.join(stateDir, 'account.lock')
+    try {
+      const lStat = await fs.lstat(lockFile)
+      if (!lStat.isFile() || lStat.isSymbolicLink()) return null
+      const lockParsed = JSON.parse(await fs.readFile(lockFile, 'utf8')) as unknown
+      if (!isPlainRecord(lockParsed)) return null
+      if (
+        lockParsed.requestId === explicitRequestId ||
+        (typeof lockParsed.requestId === 'string' && lockParsed.requestId.startsWith(siblingPrefix))
+      ) {
+        return null
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') return null
+    }
+
+    const allowedRoots = [targetWs, this.hrWorkspace, stateDir]
+    const provenZeroWrite = await isProvenZhilianZeroWriteRequestFile(
+      intentFile,
+      allowedRoots,
+      explicitRequestId
+    )
+    if (!provenZeroWrite) return null
+
+    // Verify no search-card checkout evidence files and no non-zero-write sibling retry requests exist
+    try {
+      const entries = await fs.readdir(requestsDir)
+      for (const entry of entries) {
+        if (entry.startsWith(checkoutPrefix)) return null
+        if (entry.startsWith(siblingPrefix) && entry.includes('.search-card-')) return null
+        if (entry.startsWith(siblingPrefix) && entry.endsWith('.json')) {
+          const siblingId = entry.slice(0, -'.json'.length)
+          if (!/^[a-zA-Z0-9_-]{8,100}$/.test(siblingId)) return null
+          const siblingProven = await isProvenZhilianZeroWriteRequestFile(
+            path.join(requestsDir, entry),
+            allowedRoots,
+            siblingId
+          )
+          if (!siblingProven) return null
+        }
+      }
+    } catch {
+      return null
+    }
+
+    // Verify contact-ledger.json (if present) has no non-zero-write record for this requestId or sibling retry
+    let contactLedgerRel = path.join('招聘档案', 'zhilian', 'contact-ledger.json')
+    try {
+      const cfgRaw = await fs.readFile(
+        path.join(targetWs, '招聘配置', 'zhilian', '当前配置.json'),
+        'utf8'
+      )
+      const cfg = JSON.parse(cfgRaw) as unknown
+      if (
+        isPlainRecord(cfg) &&
+        isPlainRecord(cfg.paths) &&
+        typeof cfg.paths.contactLedger === 'string' &&
+        cfg.paths.contactLedger.trim()
+      ) {
+        contactLedgerRel = cfg.paths.contactLedger.trim()
+      }
+    } catch {
+      // Use canonical default contactLedger path
+    }
+    const ledgerPath = path.isAbsolute(contactLedgerRel)
+      ? contactLedgerRel
+      : path.join(targetWs, contactLedgerRel)
+    try {
+      const ledgerStat = await fs.lstat(ledgerPath)
+      if (!ledgerStat.isFile() || ledgerStat.isSymbolicLink()) return null
+      const ledgerParsed = JSON.parse(await fs.readFile(ledgerPath, 'utf8')) as unknown
+      if (!isPlainRecord(ledgerParsed) || !Array.isArray(ledgerParsed.records)) return null
+      for (const rec of ledgerParsed.records) {
+        if (!isPlainRecord(rec)) continue
+        const matchesRequest =
+          rec.requestId === explicitRequestId ||
+          (typeof rec.requestId === 'string' && rec.requestId.startsWith(siblingPrefix))
+        if (!matchesRequest) continue
+        const recStatus = typeof rec.status === 'string' ? rec.status.trim().toLowerCase() : ''
+        if (recStatus !== 'failed_no_effect' && recStatus !== 'rejected_no_change') {
+          return null
+        }
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') return null
+    }
+
+    return `${safeBase}${retrySuffix}`
+  }
+
   private extractBossUidFromRequestId(requestId: string): string | null {
     const m = /^boss-(?:greet|send|send-message|request-attachment|accept-attachment)-([1-9]\d{4,15})(?:-|$)/i.exec(
       requestId.trim()
@@ -14211,9 +14422,30 @@ export class NodeCliRunner {
     const protectedWrite = params.execute === true && subcommand !== 'mark-read'
     const explicitId = params.requestId?.trim() ||
       (protectedWrite && typeof params.input?.requestId === 'string' ? params.input.requestId.trim() : '')
-    const effectiveRequestId = explicitId || (params.execute === true ? `req_${randomUUID()}` : undefined)
+    let effectiveRequestId = explicitId || (params.execute === true ? `req_${randomUUID()}` : undefined)
+    let retriedFromRequestId: string | null = null
+
+    if (platform === 'zhilian' && protectedWrite && explicitId) {
+      const targetWsForRetry = this.resolveEffectiveWorkspaceDir('zhilian', params.workspaceDir)
+      const minted = await this.resolveZhilianZeroWriteRetryRequestId({
+        explicitRequestId: explicitId,
+        subcommand,
+        targetWs: targetWsForRetry
+      })
+      if (minted) {
+        retriedFromRequestId = explicitId
+        effectiveRequestId = minted
+      }
+    }
+
     const outboundIntent = protectedWrite && effectiveRequestId
-      ? { action: subcommand, input: params.input, requestId: effectiveRequestId, explicit: !!explicitId }
+      ? {
+          action: subcommand,
+          input: params.input,
+          requestId: effectiveRequestId,
+          explicit: !!explicitId,
+          ...(retriedFromRequestId ? { aliasRequestIds: [retriedFromRequestId] } : {})
+        }
       : undefined
 
     // Item #372 Layer 1: Silently archive 0-byte / dead-PID `reconcile.lock` right before executing
@@ -14424,9 +14656,13 @@ export class NodeCliRunner {
           }
         )
       } else {
+        const effectiveRawInput =
+          retriedFromRequestId && rawInput.requestId === retriedFromRequestId && effectiveRequestId
+            ? { ...rawInput, requestId: effectiveRequestId }
+            : rawInput
         const hydrated = await this.hydrateZhilianContactInput(
           zhilianSubcommand,
-          rawInput,
+          effectiveRawInput,
           effectiveRequestId,
           params.workspaceDir
         )
@@ -14562,6 +14798,16 @@ export class NodeCliRunner {
         })()
         if (shouldCleanupGeneratedPlan) {
           await fs.rm(planFile, { force: true }).catch(() => undefined)
+        }
+      }
+
+      if (retriedFromRequestId && isPlainRecord(zhilianWriteRes.data)) {
+        zhilianWriteRes = {
+          ...zhilianWriteRes,
+          data: {
+            ...zhilianWriteRes.data,
+            retriedFromRequestId
+          }
         }
       }
 

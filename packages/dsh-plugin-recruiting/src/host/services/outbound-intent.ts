@@ -9,6 +9,7 @@ export interface OutboundIntent {
   input?: Record<string, unknown>
   requestId: string
   explicit: boolean
+  aliasRequestIds?: string[]
 }
 
 export type OutboundIntentResolution =
@@ -34,6 +35,8 @@ export interface OutboundIntentClaim {
 }
 
 const MAX_SAVED_RECEIPT_BYTES = 10 * 1024 * 1024
+const MAX_NESTED_SCAN_DEPTH = 20
+const VALID_OUTBOUND_REQUEST_ID_RE = /^[a-zA-Z0-9._-]{1,160}$/
 
 const FAIL_CLOSED_OUTCOMES = new Set([
   'unknown',
@@ -95,6 +98,14 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
 }
 
+export function isValidOutboundRequestId(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    VALID_OUTBOUND_REQUEST_ID_RE.test(value) &&
+    !value.includes('..')
+  )
+}
+
 function digest(value: unknown): string {
   return createHash('sha256').update(JSON.stringify(value)).digest('hex')
 }
@@ -137,46 +148,108 @@ function businessKey(intent: OutboundIntent): string {
   return digest([peer, job, text, reference, plan && path.resolve(plan), !peer && !plan ? intent.requestId : ''])
 }
 
-function hasFailClosedSignal(obj: Record<string, unknown> | null): boolean {
-  if (!obj) return false
-  if (obj.effectConfirmed === true) return true
-  if (obj.platformAccepted === true) return true
-  if (obj.hasSubmission === true) return true
-  if (obj.messageSent === true) return true
-  if (obj.confirmed === true) return true
-  if (obj.replayed === true) return true
-  if (obj.notSent === false) return true
-  if (obj.existingSearchCardCheckoutExecuted === true) return true
-  if (obj.do1Acknowledged === true) return true
-  if (obj.dispatched === true) return true
-  if (obj.writeResponse !== undefined && obj.writeResponse !== null) return true
-  if (typeof obj.outcome === 'string' && FAIL_CLOSED_OUTCOMES.has(obj.outcome.trim().toLowerCase())) {
-    return true
+/**
+ * Bounded recursive fail-closed scanner over receipt/data payloads: rejects ANY top-level or
+ * nested non-empty (or non-array) `steps`, ANY purchase/checkout execution flag, ANY partial
+ * flag, or ANY write/submission/confirmation evidence.
+ */
+function hasNestedFailClosedEvidence(
+  value: unknown,
+  depth = 0,
+  seen: WeakSet<object> = new WeakSet(),
+  inBeforeHistory = false
+): boolean {
+  if (value === null || value === undefined || typeof value !== 'object') return false
+  if (depth > MAX_NESTED_SCAN_DEPTH) return true
+  if (seen.has(value)) return false
+  seen.add(value)
+
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      if (hasNestedFailClosedEvidence(item, depth + 1, seen, inBeforeHistory)) return true
+    }
+    return false
   }
-  if (typeof obj.status === 'string' && FAIL_CLOSED_STATUSES.has(obj.status.trim().toLowerCase())) {
-    return true
+
+  const node = value as Record<string, unknown>
+  if (node.effectConfirmed === true) return true
+  if (node.platformAccepted === true) return true
+  if (node.hasSubmission === true) return true
+  if (node.messageSent === true) return true
+  if (node.confirmed === true) return true
+  if (node.replayed === true) return true
+  if (node.notSent === false) return true
+  if (node.do1Acknowledged === true) return true
+  if (node.dispatched === true) return true
+  if (!inBeforeHistory && node.partial === true) return true
+  for (const checkoutKey of [
+    'cashPurchaseExecuted',
+    'checkoutFallbackExecuted',
+    'existingSearchCardCheckoutExecuted',
+    'paymentExecuted'
+  ] as const) {
+    if (
+      Object.hasOwn(node, checkoutKey) &&
+      node[checkoutKey] !== undefined &&
+      node[checkoutKey] !== false
+    ) {
+      return true
+    }
+  }
+  if (node.writeResponse !== undefined && node.writeResponse !== null) return true
+  if (node.steps !== undefined && node.steps !== null) {
+    if (!Array.isArray(node.steps) || node.steps.length > 0) return true
+  }
+
+  for (const [key, child] of Object.entries(node)) {
+    const childInBeforeHistory = inBeforeHistory || (depth === 0 && key === 'beforeHistory')
+    if (
+      child &&
+      typeof child === 'object' &&
+      hasNestedFailClosedEvidence(child, depth + 1, seen, childInBeforeHistory)
+    ) {
+      return true
+    }
+  }
+  return false
+}
+
+function hasReceiptContainerFailClosedSignal(obj: Record<string, unknown> | null): boolean {
+  if (!obj) return false
+  if (hasNestedFailClosedEvidence(obj)) return true
+  const containers: Array<Record<string, unknown>> = [obj]
+  for (const key of ['result', 'details', 'receipt', 'data', 'execution', 'attempt'] as const) {
+    const nested = obj[key]
+    if (isPlainRecord(nested)) containers.push(nested)
+  }
+  for (const c of containers) {
+    if (Object.hasOwn(c, 'effectConfirmed') && c.effectConfirmed !== undefined && c.effectConfirmed !== false) {
+      return true
+    }
+    if (typeof c.outcome === 'string' && FAIL_CLOSED_OUTCOMES.has(c.outcome.trim().toLowerCase())) {
+      return true
+    }
+    if (typeof c.status === 'string' && FAIL_CLOSED_STATUSES.has(c.status.trim().toLowerCase())) {
+      return true
+    }
   }
   return false
 }
 
 /**
  * Verifies a Zhilian CLI receipt object proves 100% pre-send zero-effect:
- * `outcome` is `"blocked-before-send"` or `"failed-no-effect"`, `effectConfirmed === false`,
- * `steps` is an empty array, and no write response / checkout / acceptance occurred.
+ * strictly bound to `expectedRequestId`, `outcome` is `"blocked-before-send"` or
+ * `"failed-no-effect"`, `effectConfirmed === false`, `steps` is an empty array (and no
+ * nested `steps`), and no write response / checkout / purchase / partial / acceptance occurred.
  */
 export function isProvenZhilianZeroWriteReceipt(
   obj: Record<string, unknown> | null,
-  expectedRequestId?: string,
+  expectedRequestId: string,
   options?: { allowMarkReadFailed?: boolean }
 ): boolean {
-  if (!obj || hasFailClosedSignal(obj)) return false
-  if (
-    expectedRequestId &&
-    typeof obj.requestId === 'string' &&
-    obj.requestId.trim() !== expectedRequestId
-  ) {
-    return false
-  }
+  if (!obj || !isValidOutboundRequestId(expectedRequestId)) return false
+  if (hasReceiptContainerFailClosedSignal(obj)) return false
+  if (typeof obj.requestId !== 'string' || obj.requestId !== expectedRequestId) return false
   const outcome = typeof obj.outcome === 'string' ? obj.outcome.trim().toLowerCase() : ''
   if (
     options?.allowMarkReadFailed === true &&
@@ -200,6 +273,7 @@ export async function readVerifiedSavedReceipt(
   allowedRoots: readonly string[],
   expectedRequestId: string
 ): Promise<Record<string, unknown> | null> {
+  if (!isValidOutboundRequestId(expectedRequestId)) return null
   if (typeof savedPath !== 'string' || !savedPath.trim()) return null
   const cleanPath = savedPath.trim()
   const roots = allowedRoots.filter((r) => typeof r === 'string' && r.trim().length > 0)
@@ -227,7 +301,7 @@ export async function readVerifiedSavedReceipt(
     if (!insideAllowedRoot) return null
     const parsed = JSON.parse(await fs.readFile(realFile, 'utf8')) as unknown
     if (!isPlainRecord(parsed)) return null
-    if (typeof parsed.requestId !== 'string' || parsed.requestId.trim() !== expectedRequestId) {
+    if (typeof parsed.requestId !== 'string' || parsed.requestId !== expectedRequestId) {
       return null
     }
     return parsed
@@ -247,12 +321,84 @@ export async function isVerifiedZhilianZeroWriteReceiptFile(
   return isProvenZhilianZeroWriteReceipt(parsed, expectedRequestId, options)
 }
 
+/**
+ * Verifies an existing Zhilian `zhilian-operations/.../requests/<requestId>.json` file is
+ * strictly a non-symlink regular file proving terminal zero-write (`failed_no_effect` with
+ * `notSent === true` and strict `requestId` binding, or `rejected_no_change` with zero writes),
+ * including verifying any referenced `result` / `resultFile` receipt JSON.
+ */
+export async function isProvenZhilianZeroWriteRequestFile(
+  requestFilePath: string,
+  allowedRoots: readonly string[],
+  expectedRequestId: string
+): Promise<boolean> {
+  if (!isValidOutboundRequestId(expectedRequestId)) return false
+  try {
+    const stat = await fs.lstat(requestFilePath)
+    if (!stat.isFile() || stat.isSymbolicLink() || stat.size <= 0 || stat.size > MAX_SAVED_RECEIPT_BYTES) {
+      return false
+    }
+    const parsed = JSON.parse(await fs.readFile(requestFilePath, 'utf8')) as unknown
+    if (!isPlainRecord(parsed)) return false
+    if (hasNestedFailClosedEvidence(parsed)) return false
+    if (Object.hasOwn(parsed, 'effectConfirmed') && parsed.effectConfirmed !== undefined && parsed.effectConfirmed !== false) {
+      return false
+    }
+    const status = typeof parsed.status === 'string' ? parsed.status.trim().toLowerCase() : ''
+    if (status === 'failed_no_effect') {
+      if (parsed.notSent !== true) return false
+      if (typeof parsed.requestId !== 'string' || parsed.requestId !== expectedRequestId) {
+        return false
+      }
+    } else if (status === 'rejected_no_change') {
+      if (parsed.notSent === false) return false
+      if (typeof parsed.requestId !== 'string' || parsed.requestId !== expectedRequestId) {
+        return false
+      }
+    } else {
+      return false
+    }
+
+    for (const refKey of ['result', 'resultFile'] as const) {
+      if (Object.hasOwn(parsed, refKey) && parsed[refKey] !== undefined && parsed[refKey] !== null) {
+        const refReceipt = await readVerifiedSavedReceipt(
+          parsed[refKey],
+          allowedRoots,
+          expectedRequestId
+        )
+        if (!refReceipt) return false
+        if (!isProvenZhilianZeroWriteReceipt(refReceipt, expectedRequestId)) return false
+      }
+    }
+    return true
+  } catch {
+    return false
+  }
+}
+
+export async function hasOutboundIntentIdRecord(
+  root: string,
+  slot: string,
+  action: string,
+  requestId: string
+): Promise<boolean> {
+  const dir = path.join(root, '.workbench', 'outbound-intents', digest([slot, action]))
+  const byId = path.join(dir, 'id-' + digest(requestId))
+  try {
+    await fs.lstat(byId)
+    return true
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code !== 'ENOENT'
+  }
+}
+
 function isProvenBossZeroWriteReceipt(
   obj: Record<string, unknown> | null,
   expectedRequestId: string
 ): boolean {
-  if (!obj || hasFailClosedSignal(obj)) return false
-  if (typeof obj.requestId !== 'string' || obj.requestId.trim() !== expectedRequestId) return false
+  if (!obj || !isValidOutboundRequestId(expectedRequestId)) return false
+  if (hasReceiptContainerFailClosedSignal(obj)) return false
+  if (typeof obj.requestId !== 'string' || obj.requestId !== expectedRequestId) return false
   if (isProvenZhilianZeroWriteReceipt(obj, expectedRequestId)) return true
   const outcome = typeof obj.outcome === 'string' ? obj.outcome.trim().toLowerCase() : ''
   // BOSS operations.mjs / journal.mjs definitive pre-send failure
@@ -281,11 +427,11 @@ function isProvenLiepinOr51jobZeroWriteReceipt(
   obj: Record<string, unknown> | null,
   expectedRequestId: string
 ): boolean {
-  if (!obj || hasFailClosedSignal(obj)) return false
-  const inner = isPlainRecord(obj.result) ? obj.result : null
-  if (hasFailClosedSignal(inner)) return false
-  if (typeof obj.requestId !== 'string' || obj.requestId.trim() !== expectedRequestId) return false
+  if (!obj || !isValidOutboundRequestId(expectedRequestId)) return false
+  if (hasReceiptContainerFailClosedSignal(obj)) return false
+  if (typeof obj.requestId !== 'string' || obj.requestId !== expectedRequestId) return false
   if (isProvenZhilianZeroWriteReceipt(obj, expectedRequestId)) return true
+  const inner = isPlainRecord(obj.result) ? obj.result : null
   const status = typeof obj.status === 'string' ? obj.status.trim().toLowerCase() : ''
   const outcome = typeof obj.outcome === 'string' ? obj.outcome.trim().toLowerCase() : ''
   const isBlockedOrFailed =
@@ -301,8 +447,8 @@ function isConfirmedWriteReceipt(
   dataObj: Record<string, unknown> | null,
   expectedRequestId: string
 ): boolean {
-  if (!dataObj) return false
-  if (typeof dataObj.requestId !== 'string' || dataObj.requestId.trim() !== expectedRequestId) {
+  if (!dataObj || !isValidOutboundRequestId(expectedRequestId)) return false
+  if (typeof dataObj.requestId !== 'string' || dataObj.requestId !== expectedRequestId) {
     return false
   }
   const status = typeof dataObj.status === 'string' ? dataObj.status.trim().toLowerCase() : ''
@@ -334,13 +480,15 @@ function isConfirmedWriteReceipt(
  * Classifies a completed outbound CLI execution across all 4 platforms (`boss`, `zhilian`,
  * `liepin`, `51job`) into a strict fail-closed tombstone state (`confirmed` or
  * `dispatched_unverified`) OR `released_zero_write` ONLY when the CLI receipt proves 100%
- * pre-send zero-effect.
+ * pre-send zero-effect with positive strict `requestId` binding across BOTH the envelope
+ * and any referenced `data.saved` receipt file.
  */
 export async function classifyOutboundIntentObservation(
   input: ObserveOutboundIntentInput,
   expectedRequestId: string,
   allowedRoots: readonly string[]
 ): Promise<OutboundIntentResolution> {
+  if (!isValidOutboundRequestId(expectedRequestId)) return 'dispatched_unverified'
   const dataObj = isPlainRecord(input.data) ? input.data : null
   if (input.ok) {
     return input.exitCode === 0 && isConfirmedWriteReceipt(dataObj, expectedRequestId)
@@ -354,10 +502,31 @@ export async function classifyOutboundIntentObservation(
     return 'dispatched_unverified'
   }
   const payload = isPlainRecord(input.payload) ? input.payload : null
-  if (!payload) return 'dispatched_unverified'
+  if (!payload || payload.ok !== false || payload.partial === true) {
+    return 'dispatched_unverified'
+  }
   const envelopeStatus =
     typeof payload.status === 'string' ? payload.status.trim().toLowerCase() : ''
-  if (envelopeStatus && envelopeStatus !== 'blocked' && envelopeStatus !== 'failed') {
+  if (envelopeStatus !== 'blocked' && envelopeStatus !== 'failed') {
+    return 'dispatched_unverified'
+  }
+  if (
+    Object.hasOwn(payload, 'requestId') &&
+    payload.requestId !== undefined &&
+    payload.requestId !== expectedRequestId
+  ) {
+    return 'dispatched_unverified'
+  }
+  if (
+    Object.hasOwn(payload, 'steps') &&
+    payload.steps !== undefined &&
+    payload.steps !== null &&
+    (!Array.isArray(payload.steps) || payload.steps.length > 0)
+  ) {
+    return 'dispatched_unverified'
+  }
+  const payloadMeta = isPlainRecord(payload.meta) ? payload.meta : null
+  if (payloadMeta?.partial === true || hasNestedFailClosedEvidence(payloadMeta)) {
     return 'dispatched_unverified'
   }
   const retryPolicy =
@@ -371,62 +540,90 @@ export async function classifyOutboundIntentObservation(
   }
 
   const errorObj = isPlainRecord(payload.error) ? payload.error : null
+  if (hasNestedFailClosedEvidence(errorObj)) return 'dispatched_unverified'
   if (
-    typeof errorObj?.requestId === 'string' &&
-    errorObj.requestId.trim() &&
-    errorObj.requestId.trim() !== expectedRequestId
+    errorObj &&
+    Object.hasOwn(errorObj, 'requestId') &&
+    errorObj.requestId !== undefined &&
+    errorObj.requestId !== expectedRequestId
   ) {
     return 'dispatched_unverified'
   }
 
-  const innerResult = dataObj && isPlainRecord(dataObj.result) ? dataObj.result : null
-  if (hasFailClosedSignal(dataObj) || hasFailClosedSignal(innerResult)) {
+  if (!dataObj) return 'dispatched_unverified'
+  if (hasReceiptContainerFailClosedSignal(dataObj)) return 'dispatched_unverified'
+  if (typeof dataObj.requestId !== 'string' || dataObj.requestId !== expectedRequestId) {
     return 'dispatched_unverified'
   }
+  const innerResult = isPlainRecord(dataObj.result) ? dataObj.result : null
   if (
-    dataObj &&
-    typeof dataObj.requestId === 'string' &&
-    dataObj.requestId.trim() &&
-    dataObj.requestId.trim() !== expectedRequestId
+    innerResult &&
+    Object.hasOwn(innerResult, 'requestId') &&
+    innerResult.requestId !== undefined &&
+    innerResult.requestId !== expectedRequestId
   ) {
     return 'dispatched_unverified'
   }
 
-  // Platform-specific authoritative zero-write receipt proofs
+  // Whenever `data.saved` is present, it MUST resolve safely to a verified regular file inside
+  // `allowedRoots`, parse cleanly, strictly match `expectedRequestId`, and carry zero fail-closed evidence.
+  let savedReceipt: Record<string, unknown> | null = null
+  if (Object.hasOwn(dataObj, 'saved') && dataObj.saved !== undefined && dataObj.saved !== null) {
+    if (typeof dataObj.saved !== 'string' || !dataObj.saved.trim()) {
+      return 'dispatched_unverified'
+    }
+    savedReceipt = await readVerifiedSavedReceipt(dataObj.saved, allowedRoots, expectedRequestId)
+    if (!savedReceipt || hasReceiptContainerFailClosedSignal(savedReceipt)) {
+      return 'dispatched_unverified'
+    }
+  }
+
+  // Platform-specific authoritative zero-write receipt proofs (strictly NO `meta.network === false` shortcut)
   if (input.platform === 'zhilian') {
+    if (savedReceipt) {
+      if (!isProvenZhilianZeroWriteReceipt(savedReceipt, expectedRequestId)) {
+        return 'dispatched_unverified'
+      }
+      // If inline `dataObj` also reports an outcome, it must agree with zero-write proof too.
+      if (
+        Object.hasOwn(dataObj, 'outcome') &&
+        dataObj.outcome !== undefined &&
+        !isProvenZhilianZeroWriteReceipt(dataObj, expectedRequestId)
+      ) {
+        return 'dispatched_unverified'
+      }
+      // Require positive requestId binding on inline dataObj too when present (or via verified savedReceipt)
+      if (
+        Object.hasOwn(dataObj, 'requestId') &&
+        dataObj.requestId !== expectedRequestId
+      ) {
+        return 'dispatched_unverified'
+      }
+      return 'released_zero_write'
+    }
     if (isProvenZhilianZeroWriteReceipt(dataObj, expectedRequestId)) {
       return 'released_zero_write'
     }
-    if (typeof dataObj?.saved === 'string' && dataObj.saved.trim()) {
-      const savedReceipt = await readVerifiedSavedReceipt(
-        dataObj.saved,
-        allowedRoots,
-        expectedRequestId
-      )
-      if (hasFailClosedSignal(savedReceipt)) return 'dispatched_unverified'
-      if (isProvenZhilianZeroWriteReceipt(savedReceipt, expectedRequestId)) {
-        return 'released_zero_write'
-      }
-    }
-  } else if (input.platform === 'boss') {
-    if (isProvenBossZeroWriteReceipt(dataObj, expectedRequestId)) {
-      return 'released_zero_write'
-    }
-  } else if (input.platform === 'liepin' || input.platform === '51job') {
-    if (isProvenLiepinOr51jobZeroWriteReceipt(dataObj, expectedRequestId)) {
-      return 'released_zero_write'
-    }
+    return 'dispatched_unverified'
   }
 
-  // Cross-platform explicit zero-network pre-dispatch CLI envelope proof
-  // (e.g. 51job `!engineStarted || error.notSent`, BOSS/Liepin/Zhilian offline pre-dispatch reject)
-  const payloadMeta = isPlainRecord(payload.meta) ? payload.meta : null
-  if (
-    payloadMeta?.network === false &&
-    (envelopeStatus === 'blocked' || envelopeStatus === 'failed') &&
-    normalizedErrCode.length > 0 &&
-    !FAIL_CLOSED_ERROR_CODES.has(normalizedErrCode)
-  ) {
+  if (input.platform === 'boss') {
+    if (!isProvenBossZeroWriteReceipt(dataObj, expectedRequestId)) {
+      return 'dispatched_unverified'
+    }
+    if (savedReceipt && !isProvenBossZeroWriteReceipt(savedReceipt, expectedRequestId)) {
+      return 'dispatched_unverified'
+    }
+    return 'released_zero_write'
+  }
+
+  if (input.platform === 'liepin' || input.platform === '51job') {
+    if (!isProvenLiepinOr51jobZeroWriteReceipt(dataObj, expectedRequestId)) {
+      return 'dispatched_unverified'
+    }
+    if (savedReceipt && !isProvenLiepinOr51jobZeroWriteReceipt(savedReceipt, expectedRequestId)) {
+      return 'dispatched_unverified'
+    }
     return 'released_zero_write'
   }
 
@@ -457,7 +654,19 @@ export async function claimOutboundIntent(
     }
   }
   await exclusive(file)
-  const byId = path.join(dir, 'id-' + digest(intent.requestId))
+  const idTargets: string[] = []
+  if (intent.explicit) {
+    const seenIds = new Set<string>([intent.requestId])
+    idTargets.push(path.join(dir, 'id-' + digest(intent.requestId)))
+    if (Array.isArray(intent.aliasRequestIds)) {
+      for (const aliasId of intent.aliasRequestIds) {
+        if (isValidOutboundRequestId(aliasId) && !seenIds.has(aliasId)) {
+          seenIds.add(aliasId)
+          idTargets.push(path.join(dir, 'id-' + digest(aliasId)))
+        }
+      }
+    }
+  }
   const unlinkIgnoreMissing = async (target: string) => {
     try {
       await fs.unlink(target)
@@ -465,17 +674,26 @@ export async function claimOutboundIntent(
       if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err
     }
   }
+  const createdIdTargets: string[] = []
   const abandon = async () => {
-    if (intent.explicit) await unlinkIgnoreMissing(byId)
+    for (const target of createdIdTargets) {
+      await unlinkIgnoreMissing(target)
+    }
     await unlinkIgnoreMissing(file)
   }
   if (intent.explicit) {
-    try {
-      await exclusive(byId)
-    } catch (error) {
-      // This invocation owns the just-created business file, but never the existing ID.
-      await unlinkIgnoreMissing(file)
-      throw error
+    for (const target of idTargets) {
+      try {
+        await exclusive(target)
+        createdIdTargets.push(target)
+      } catch (error) {
+        // This invocation owns only the files it just created, never any pre-existing ID file.
+        for (const created of createdIdTargets) {
+          await unlinkIgnoreMissing(created)
+        }
+        await unlinkIgnoreMissing(file)
+        throw error
+      }
     }
   }
   const writeStatus = async (status: 'confirmed' | 'dispatched_unverified') => {
@@ -486,8 +704,8 @@ export async function claimOutboundIntent(
       await fs.rename(tmp, target)
     }
     await replaceAtomic(file)
-    if (intent.explicit) {
-      await replaceAtomic(byId)
+    for (const target of createdIdTargets) {
+      await replaceAtomic(target)
     }
   }
   return {
