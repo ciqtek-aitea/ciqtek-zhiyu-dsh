@@ -1,4 +1,10 @@
-import { claimOutboundIntent, type OutboundIntent } from './outbound-intent.js'
+import {
+  claimOutboundIntent,
+  isVerifiedZhilianZeroWriteReceiptFile,
+  type OutboundIntent,
+  type OutboundIntentClaim,
+  type OutboundIntentResolution
+} from './outbound-intent.js'
 import { assertTurnMayDispatch } from './turn-isolation.js'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { spawn } from 'node:child_process'
@@ -14202,8 +14208,7 @@ export class NodeCliRunner {
       }
     }
 
-    const protectedWrite = (platform === 'zhilian' || platform === 'boss') &&
-      params.execute === true && subcommand !== 'mark-read'
+    const protectedWrite = params.execute === true && subcommand !== 'mark-read'
     const explicitId = params.requestId?.trim() ||
       (protectedWrite && typeof params.input?.requestId === 'string' ? params.input.requestId.trim() : '')
     const effectiveRequestId = explicitId || (params.execute === true ? `req_${randomUUID()}` : undefined)
@@ -14331,11 +14336,85 @@ export class NodeCliRunner {
         : {}
 
       // Execute path: use provided `--plan` or run mandatory Step 1 offline preview `--out PLAN.json` first
+      const targetWs = this.resolveEffectiveWorkspaceDir('zhilian', params.workspaceDir)
+      const actionSlug = cmdTokens.join('-')
+      const resolveZhilianRetryOutArgs = async (attemptNonce: string): Promise<string[]> => {
+        if (!effectiveRequestId) return []
+        let artifactsRel = path.join('招聘档案', 'zhilian', 'runs')
+        try {
+          const cfgRaw = await fs.readFile(
+            path.join(targetWs, '招聘配置', 'zhilian', '当前配置.json'),
+            'utf8'
+          )
+          const cfgParsed = JSON.parse(cfgRaw) as unknown
+          if (
+            isPlainRecord(cfgParsed) &&
+            isPlainRecord(cfgParsed.paths) &&
+            typeof cfgParsed.paths.artifacts === 'string' &&
+            cfgParsed.paths.artifacts.trim()
+          ) {
+            artifactsRel = cfgParsed.paths.artifacts.trim()
+          }
+        } catch {
+          // Use canonical default artifacts path when config is absent
+        }
+        const cliActionsDir = path.join(targetWs, artifactsRel, 'cli-actions')
+        const defaultActionOut = path.join(cliActionsDir, `${actionSlug}-${effectiveRequestId}.json`)
+        let defaultExists = false
+        try {
+          await fs.lstat(defaultActionOut)
+          defaultExists = true
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code !== 'ENOENT') return []
+        }
+        if (!defaultExists) return []
+        const allowedRoots = [targetWs, this.hrWorkspace]
+        const allowMarkReadFailed = zhilianSubcommand === 'mark-read'
+        const defaultProvenZeroWrite = await isVerifiedZhilianZeroWriteReceiptFile(
+          defaultActionOut,
+          allowedRoots,
+          effectiveRequestId,
+          { allowMarkReadFailed }
+        )
+        if (!defaultProvenZeroWrite) return []
+        // Defense in depth: if any prior retry receipt for this same requestId exists and is NOT
+        // proven zero-write, fail closed and refuse to allocate a new `--out` path.
+        const retryPrefix = `${actionSlug}-${effectiveRequestId}-retry-`
+        try {
+          const entries = await fs.readdir(cliActionsDir)
+          for (const entry of entries) {
+            if (!entry.startsWith(retryPrefix) || !entry.endsWith('.json')) continue
+            const siblingProvenZeroWrite = await isVerifiedZhilianZeroWriteReceiptFile(
+              path.join(cliActionsDir, entry),
+              allowedRoots,
+              effectiveRequestId,
+              { allowMarkReadFailed }
+            )
+            if (!siblingProvenZeroWrite) return []
+          }
+        } catch {
+          return []
+        }
+        return [
+          '--out',
+          path.join(cliActionsDir, `${actionSlug}-${effectiveRequestId}-retry-${attemptNonce}.json`)
+        ]
+      }
+
       let zhilianWriteRes: CliExecutionResult<Record<string, unknown>>
       if (existingPlan) {
+        const retryOutArgs = await resolveZhilianRetryOutArgs(randomUUID().slice(0, 8))
         zhilianWriteRes = await this.runChannelCommand<Record<string, unknown>>(
           'zhilian',
-          [...cmdTokens, '--plan', existingPlan, '--execute', '--request-id', effectiveRequestId!],
+          [
+            ...cmdTokens,
+            '--plan',
+            existingPlan,
+            '--execute',
+            '--request-id',
+            effectiveRequestId!,
+            ...retryOutArgs
+          ],
           {
             outboundIntent,
             workspaceDir: params.workspaceDir,
@@ -14354,12 +14433,15 @@ export class NodeCliRunner {
         if (!hydrated.ok) {
           return buildZhilianHydrationBlockedResult(hydrated)
         }
-        const targetWs = this.resolveEffectiveWorkspaceDir('zhilian', params.workspaceDir)
+        const attemptNonce = randomUUID().slice(0, 8)
         const planDir = path.join(targetWs, '招聘档案', 'zhilian', 'runs', '_dsh-plans')
         if (this.executor === defaultCommandExecutor) {
           await fs.mkdir(planDir, { recursive: true, mode: 0o700 }).catch(() => undefined)
         }
-        const planFile = path.join(planDir, `${zhilianSubcommand}-${effectiveRequestId}.plan.json`)
+        const planFile = path.join(
+          planDir,
+          `${zhilianSubcommand}-${effectiveRequestId}-${attemptNonce}.plan.json`
+        )
 
         const planRes = await withTempJsonInputFile(
           `dsh-zhilian-${zhilianSubcommand}`,
@@ -14377,7 +14459,9 @@ export class NodeCliRunner {
             )
         )
         if (!planRes.ok) {
-          await fs.rm(planFile, { force: true }).catch(() => undefined)
+          if (planRes.errorCode !== 'OUTPUT_EXISTS') {
+            await fs.rm(planFile, { force: true }).catch(() => undefined)
+          }
           const isPlanCandidateSkip =
             CANDIDATE_PRIOR_ACTION_SKIP_CODES.has((planRes.errorCode ?? '').trim().toUpperCase()) ||
             (planRes.errorMeta?.skipCandidate === true &&
@@ -14408,17 +14492,77 @@ export class NodeCliRunner {
           return planRes
         }
 
+        const retryOutArgs = await resolveZhilianRetryOutArgs(attemptNonce)
+        let outboundResolution: OutboundIntentResolution | 'blocked_before_dispatch' | null = null
         zhilianWriteRes = await this.runChannelCommand<Record<string, unknown>>(
           'zhilian',
-          [...cmdTokens, '--plan', planFile, '--execute', '--request-id', effectiveRequestId!],
+          [
+            ...cmdTokens,
+            '--plan',
+            planFile,
+            '--execute',
+            '--request-id',
+            effectiveRequestId!,
+            ...retryOutArgs
+          ],
           {
             outboundIntent,
+            onOutboundIntentResolved: (resolution) => {
+              outboundResolution = resolution
+            },
             workspaceDir: params.workspaceDir,
             allowControlledChatWrite: true,
             ...(params.timeoutMs !== undefined ? { timeoutMs: params.timeoutMs } : {}),
             ...zhilianAutoMarkReadOpts
           }
         )
+
+        const shouldCleanupGeneratedPlan = await (async (): Promise<boolean> => {
+          if (outboundIntent) {
+            return (
+              outboundResolution === 'blocked_before_dispatch' ||
+              outboundResolution === 'released_zero_write' ||
+              outboundResolution === 'confirmed'
+            )
+          }
+          if (zhilianWriteRes.ok) return true
+          if (
+            zhilianWriteRes.exitCode === 4 ||
+            zhilianWriteRes.signal.category === 'unknown_write_state'
+          ) {
+            return false
+          }
+          if (
+            zhilianWriteRes.errorCode === 'CLI_TIMEOUT' ||
+            zhilianWriteRes.errorCode === 'CLI_ABORTED' ||
+            zhilianWriteRes.errorCode === 'CLI_EXECUTION_ERROR'
+          ) {
+            return false
+          }
+          const dataObj = isPlainRecord(zhilianWriteRes.data) ? zhilianWriteRes.data : null
+          const outcome =
+            typeof dataObj?.outcome === 'string' ? dataObj.outcome.trim().toLowerCase() : ''
+          if (
+            zhilianWriteRes.errorCode === 'MARK_READ_FAILED' ||
+            outcome === 'mark-read-failed' ||
+            outcome === 'blocked-before-send' ||
+            outcome === 'failed-no-effect'
+          ) {
+            return true
+          }
+          if (typeof dataObj?.saved === 'string' && effectiveRequestId) {
+            return isVerifiedZhilianZeroWriteReceiptFile(
+              dataObj.saved,
+              [targetWs, this.hrWorkspace],
+              effectiveRequestId,
+              { allowMarkReadFailed: true }
+            )
+          }
+          return false
+        })()
+        if (shouldCleanupGeneratedPlan) {
+          await fs.rm(planFile, { force: true }).catch(() => undefined)
+        }
       }
 
       const isZhilianUpstreamCandidateSkip =
@@ -15389,6 +15533,9 @@ export class NodeCliRunner {
       isAutoMarkRead?: boolean
       internalRecoveryProbe?: boolean
       outboundIntent?: OutboundIntent
+      onOutboundIntentResolved?: (
+        resolution: OutboundIntentResolution | 'blocked_before_dispatch'
+      ) => void
       /** A05: Invoked ONLY inside the per-slot mutex immediately before launching `this.executor`. */
       onDispatched?: () => void
     } = {}
@@ -15433,6 +15580,7 @@ export class NodeCliRunner {
     const isSecondarySlot = Boolean(activeSlot && activeSlot.accountId !== DEFAULT_ACCOUNT_SLOT_ID)
 
     if (this.isPlatformDisabledFn?.(platform) === true) {
+      options.onOutboundIntentResolved?.('blocked_before_dispatch')
       const disabledMsg = formatPlatformDisabledMessage(
         platform,
         this.getDisabledPlatformsFn?.() ?? [platform]
@@ -15494,6 +15642,7 @@ export class NodeCliRunner {
       const queuedSignal = options.signal ?? this.callerSignalContext.getStore()
       // A05: Immediately exit after acquiring per-slot mutex if caller aborted while queued!
       if (queuedSignal?.aborted) {
+        options.onOutboundIntentResolved?.('blocked_before_dispatch')
         return buildAbortedBeforeDispatchResult(Date.now())
       }
       if (this.minReadIntervalMs > 0 && THROTTLED_READ_SUBCOMMANDS.has(first)) {
@@ -15547,6 +15696,7 @@ export class NodeCliRunner {
             isAutoMarkRead: options.isAutoMarkRead,
             isInternalRecoveryProbe: options.internalRecoveryProbe
           })
+          options.onOutboundIntentResolved?.('blocked_before_dispatch')
           return notFoundResult
         }
         await fs.mkdir(targetWorkspace, { recursive: true, mode: 0o700 }).catch(() => undefined)
@@ -15671,12 +15821,15 @@ export class NodeCliRunner {
         if (this.activeAbortControllers.get(slotKey) === abortController) {
           this.activeAbortControllers.delete(slotKey)
         }
+        options.onOutboundIntentResolved?.('blocked_before_dispatch')
         return buildAbortedBeforeDispatchResult(startedAt)
       }
 
       this.activeCliCounts.set(platform, (this.activeCliCounts.get(platform) ?? 0) + 1)
+      let claim: OutboundIntentClaim | undefined
+      let claimDispatched = false
       try {
-        const claim = options.outboundIntent
+        claim = options.outboundIntent
           ? await claimOutboundIntent(this.hrWorkspace, slotKey, options.outboundIntent)
           : undefined
         if (claim) {
@@ -15686,6 +15839,7 @@ export class NodeCliRunner {
             assertTurnMayDispatch()
             if (effectiveSignal.aborted) {
               await claim.abandon()
+              options.onOutboundIntentResolved?.('blocked_before_dispatch')
               return buildAbortedBeforeDispatchResult(startedAt)
             }
           } catch (error) {
@@ -15693,6 +15847,7 @@ export class NodeCliRunner {
             throw error
           }
         }
+        claimDispatched = true
         this.lastCliActivityAt.set(platform, Date.now())
         options.onDispatched?.()
         const res = await this.executor({
@@ -15838,7 +15993,23 @@ export class NodeCliRunner {
           subcommand: cliSubcommand,
           ...(!ok && errorMeta ? { errorMeta } : {})
         }
-        await claim?.observe(execResult.ok, execResult.data).catch(() => undefined)
+        const resolution = claim
+          ? await claim
+              .observe({
+                platform,
+                ok: execResult.ok,
+                exitCode: execResult.exitCode,
+                signalCategory: execResult.signal.category,
+                errorCode: execResult.errorCode,
+                payload,
+                data: execResult.data,
+                workspaceDir: targetWorkspace
+              })
+              .catch(() => 'dispatched_unverified' as const)
+          : undefined
+        if (resolution) {
+          options.onOutboundIntentResolved?.(resolution)
+        }
         if (!execResult.ok) {
           this.notifyExecutionObserver(platform, execResult, {
             isAutoMarkRead: options.isAutoMarkRead,
@@ -15847,6 +16018,12 @@ export class NodeCliRunner {
         }
         return execResult
       } catch (err) {
+        if (claim && claimDispatched) {
+          await claim.markUnverified().catch(() => undefined)
+          options.onOutboundIntentResolved?.('dispatched_unverified')
+        } else if (options.outboundIntent) {
+          options.onOutboundIntentResolved?.('blocked_before_dispatch')
+        }
         const errorObj = err as Error & { code?: string }
         const isEnoent = errorObj.code === 'ENOENT'
         const normalizedCode = isEnoent ? 'NODE_NOT_FOUND' : errorObj.code || 'CLI_EXECUTION_ERROR'
