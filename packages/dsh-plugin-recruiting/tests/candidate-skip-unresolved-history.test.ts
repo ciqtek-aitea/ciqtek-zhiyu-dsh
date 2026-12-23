@@ -1155,7 +1155,7 @@ describe('Candidate-scoped skip for historical unresolved writes (never lock who
       watcher.dispose()
       vi.useRealTimers()
 
-      // 5. Bundled vendor manifest reflects immutable upstream commit 611fc2d22006 (or successor a41ecfdc3556)
+      // 5. Bundled vendor manifest reflects immutable upstream commit 611fc2d22006 (or successor 68d7a129f1e5)
       const manifestPath = path.resolve(
         process.cwd(),
         'vendor',
@@ -1163,7 +1163,7 @@ describe('Candidate-scoped skip for historical unresolved writes (never lock who
         'cli-bundle-manifest.json'
       )
       const manifest = JSON.parse(await fs.readFile(manifestPath, 'utf8')) as { commitSha?: string }
-      expect(['611fc2d22006', 'a41ecfdc3556']).toContain(manifest.commitSha)
+      expect(['611fc2d22006', 'a41ecfdc3556', '68d7a129f1e5']).toContain(manifest.commitSha)
     } finally {
       plugin.dispose()
     }
