@@ -10,7 +10,10 @@ import {
   type CliCommandRequest
 } from '../src/host/services/node-cli-runner.js'
 import { RETRY_DUPLICATE_OUTBOUND_BLOCKED_CODE } from '../src/host/services/cold-start-turn-guard.js'
-import { classifyOutboundIntentObservation } from '../src/host/services/outbound-intent.js'
+import {
+  claimOutboundIntent,
+  classifyOutboundIntentObservation
+} from '../src/host/services/outbound-intent.js'
 import type { PlatformId } from '../src/shared/types.js'
 
 const tempDirs: string[] = []
@@ -1777,6 +1780,97 @@ describe('Item #640 Round 2 P1-C: strict fail-closed on all 8 safety-audit count
           effectConfirmed: false,
           steps: []
         }
+      },
+      // Round 3 P1-C: contradictory outer envelope outcome/status (e.g. `{ ok: false, outcome: 'unknown', ... }`)
+      {
+        label: 'contradictory-outer-outcome-unknown-with-blocked-status',
+        platform: 'zhilian',
+        exitCode: 3,
+        errorCode: 'HISTORY_BOUNDARIES_UNVERIFIED',
+        payload: {
+          ok: false,
+          status: 'blocked',
+          outcome: 'unknown',
+          error: { code: 'HISTORY_BOUNDARIES_UNVERIFIED', requestId: expectedId }
+        },
+        data: {
+          requestId: expectedId,
+          outcome: 'blocked-before-send',
+          effectConfirmed: false,
+          steps: []
+        }
+      },
+      {
+        label: 'contradictory-outer-outcome-unknown-without-status',
+        platform: 'zhilian',
+        exitCode: 3,
+        errorCode: 'HISTORY_BOUNDARIES_UNVERIFIED',
+        payload: {
+          ok: false,
+          outcome: 'unknown',
+          error: { code: 'HISTORY_BOUNDARIES_UNVERIFIED', requestId: expectedId }
+        },
+        data: {
+          requestId: expectedId,
+          outcome: 'blocked-before-send',
+          effectConfirmed: false,
+          steps: []
+        }
+      },
+      {
+        label: 'contradictory-outer-outcome-submitted-or-unknown',
+        platform: 'zhilian',
+        exitCode: 3,
+        errorCode: 'HISTORY_BOUNDARIES_UNVERIFIED',
+        payload: {
+          ok: false,
+          status: 'blocked',
+          outcome: 'submitted_or_unknown',
+          error: { code: 'HISTORY_BOUNDARIES_UNVERIFIED', requestId: expectedId }
+        },
+        data: {
+          requestId: expectedId,
+          outcome: 'blocked-before-send',
+          effectConfirmed: false,
+          steps: []
+        }
+      },
+      {
+        label: 'contradictory-outer-outcome-sent',
+        platform: 'boss',
+        exitCode: 1,
+        errorCode: 'PREFLIGHT_FAILED_NOT_SENT',
+        payload: {
+          ok: false,
+          status: 'failed',
+          outcome: 'sent',
+          error: { code: 'PREFLIGHT_FAILED_NOT_SENT', requestId: expectedId }
+        },
+        data: {
+          requestId: expectedId,
+          outcome: 'failure',
+          definitiveNoEffect: true,
+          notSent: true,
+          platformAccepted: false
+        }
+      },
+      {
+        label: 'contradictory-outer-outcome-unrecognized',
+        platform: 'zhilian',
+        exitCode: 3,
+        errorCode: 'HISTORY_BOUNDARIES_UNVERIFIED',
+        payload: {
+          ok: false,
+          status: 'blocked',
+          outcome: 'ambiguous_side_effect',
+          error: { code: 'HISTORY_BOUNDARIES_UNVERIFIED', requestId: expectedId }
+        },
+        data: {
+          requestId: expectedId,
+          outcome: 'blocked-before-send',
+          effectConfirmed: false,
+          steps: []
+        }
       }
     ]
 
@@ -1879,6 +1973,48 @@ describe('Item #640 Round 2 P1-C: strict fail-closed on all 8 safety-audit count
     expect(r2.ok).toBe(false)
     expect(r2.errorCode).toBe(RETRY_DUPLICATE_OUTBOUND_BLOCKED_CODE)
     expect(calls).toBe(1)
+
+    // Round 3 P1-C claim.observe() direct preservation test for `{ ok: false, outcome: 'unknown', ... }`
+    const claimDir = await makeTempDir('item640-r3-p1c-claim-')
+    const claim = await claimOutboundIntent(claimDir, 'zhilian:default', {
+      action: 'send',
+      input: { uid: '640101', message: '您好' },
+      requestId: expectedId,
+      explicit: true
+    })
+    const obs = await claim.observe({
+      platform: 'zhilian',
+      ok: false,
+      exitCode: 3,
+      signalCategory: 'business_error',
+      errorCode: 'HISTORY_BOUNDARIES_UNVERIFIED',
+      payload: {
+        ok: false,
+        status: 'blocked',
+        outcome: 'unknown',
+        error: { code: 'HISTORY_BOUNDARIES_UNVERIFIED', requestId: expectedId }
+      },
+      data: {
+        requestId: expectedId,
+        outcome: 'blocked-before-send',
+        effectConfirmed: false,
+        steps: []
+      },
+      workspaceDir: claimDir
+    })
+    expect(obs).toBe('dispatched_unverified')
+    const preservedRows = await readOutboundIntentRows(claimDir)
+    expect(preservedRows).toHaveLength(1)
+    expect(preservedRows[0]?.status).toBe('dispatched_unverified')
+    expect(preservedRows[0]?.requestId).toBe(expectedId)
+    await expect(
+      claimOutboundIntent(claimDir, 'zhilian:default', {
+        action: 'send',
+        input: { uid: '640101', message: '您好' },
+        requestId: expectedId,
+        explicit: true
+      })
+    ).rejects.toMatchObject({ code: RETRY_DUPLICATE_OUTBOUND_BLOCKED_CODE })
   })
 })
 
@@ -2150,6 +2286,93 @@ describe('Item #640 Round 2 P1-D: Zhilian requests/<requestId>.json failed_no_ef
           })
           await writeJson(path.join(requestsDir, `${reqId}.search-card-order.json`), {
             stage: 'order'
+          })
+        }
+      },
+      // Round 3 P1-D: contradictory request file fields MUST strictly refuse minting
+      {
+        name: 'contradictory failed_no_effect with outcome: submitted_or_unknown',
+        seed: async (requestsDir, reqId) => {
+          await writeJson(path.join(requestsDir, `${reqId}.json`), {
+            status: 'failed_no_effect',
+            notSent: true,
+            requestId: reqId,
+            outcome: 'submitted_or_unknown'
+          })
+        }
+      },
+      {
+        name: 'contradictory failed_no_effect with outcome: unknown',
+        seed: async (requestsDir, reqId) => {
+          await writeJson(path.join(requestsDir, `${reqId}.json`), {
+            status: 'failed_no_effect',
+            notSent: true,
+            requestId: reqId,
+            outcome: 'unknown'
+          })
+        }
+      },
+      {
+        name: 'contradictory failed_no_effect with outcome: confirmed',
+        seed: async (requestsDir, reqId) => {
+          await writeJson(path.join(requestsDir, `${reqId}.json`), {
+            status: 'failed_no_effect',
+            notSent: true,
+            requestId: reqId,
+            outcome: 'confirmed'
+          })
+        }
+      },
+      {
+        name: 'contradictory failed_no_effect with effectConfirmed: true',
+        seed: async (requestsDir, reqId) => {
+          await writeJson(path.join(requestsDir, `${reqId}.json`), {
+            status: 'failed_no_effect',
+            notSent: true,
+            requestId: reqId,
+            effectConfirmed: true
+          })
+        }
+      },
+      {
+        name: 'contradictory failed_no_effect with non-empty steps',
+        seed: async (requestsDir, reqId) => {
+          await writeJson(path.join(requestsDir, `${reqId}.json`), {
+            status: 'failed_no_effect',
+            notSent: true,
+            requestId: reqId,
+            steps: [{ stage: 'dispatch' }]
+          })
+        }
+      },
+      {
+        name: 'contradictory failed_no_effect with reconciledOutcome: confirmed_sent',
+        seed: async (requestsDir, reqId) => {
+          await writeJson(path.join(requestsDir, `${reqId}.json`), {
+            status: 'failed_no_effect',
+            notSent: true,
+            requestId: reqId,
+            reconciledOutcome: 'confirmed_sent'
+          })
+        }
+      },
+      {
+        name: 'contradictory contact-ledger record with outcome: submitted_or_unknown',
+        seed: async (requestsDir, reqId, dir) => {
+          await writeJson(path.join(requestsDir, `${reqId}.json`), {
+            status: 'failed_no_effect',
+            notSent: true,
+            requestId: reqId
+          })
+          await writeJson(path.join(dir, '招聘档案', 'zhilian', 'contact-ledger.json'), {
+            platform: 'zhilian',
+            records: [
+              {
+                requestId: reqId,
+                status: 'failed_no_effect',
+                outcome: 'submitted_or_unknown'
+              }
+            ]
           })
         }
       }

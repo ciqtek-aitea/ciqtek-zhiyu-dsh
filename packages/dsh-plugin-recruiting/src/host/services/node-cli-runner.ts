@@ -1,6 +1,7 @@
 import {
   claimOutboundIntent,
   hasOutboundIntentIdRecord,
+  hasZhilianZeroWriteContradiction,
   isProvenZhilianZeroWriteRequestFile,
   isVerifiedZhilianZeroWriteReceiptFile,
   type OutboundIntent,
@@ -9553,6 +9554,7 @@ export class NodeCliRunner {
           rec.requestId === explicitRequestId ||
           (typeof rec.requestId === 'string' && rec.requestId.startsWith(siblingPrefix))
         if (!matchesRequest) continue
+        if (hasZhilianZeroWriteContradiction(rec)) return null
         const recStatus = typeof rec.status === 'string' ? rec.status.trim().toLowerCase() : ''
         if (recStatus !== 'failed_no_effect' && recStatus !== 'rejected_no_change') {
           return null

@@ -45,9 +45,17 @@ const FAIL_CLOSED_OUTCOMES = new Set([
   'submitted_or_unknown',
   'submitted',
   'dispatching',
+  'dispatched',
   'pending',
   'confirmed',
   'success',
+  'succeeded',
+  'sent',
+  'executed',
+  'completed',
+  'ok',
+  'replayed',
+  'rejected',
   'accepted',
   'request-accepted-awaiting-candidate',
   'platform-rejected',
@@ -60,13 +68,50 @@ const FAIL_CLOSED_STATUSES = new Set([
   'submitted_or_unknown',
   'submitted',
   'dispatching',
+  'dispatched',
   'pending',
   'confirmed',
   'success',
+  'succeeded',
+  'sent',
+  'executed',
+  'completed',
+  'ok',
+  'replayed',
+  'rejected',
   'accepted',
   'partial',
-  'uploaded',
-  'succeeded'
+  'uploaded'
+])
+
+const ALLOWED_ZERO_WRITE_OUTCOMES = new Set([
+  'blocked-before-send',
+  'failed-no-effect',
+  'failed_no_effect',
+  'rejected_no_change',
+  'rejected-no-change',
+  'blocked',
+  'failed',
+  'failure'
+])
+
+const ALLOWED_ZHILIAN_ZERO_WRITE_OUTCOMES = new Set([
+  'blocked-before-send',
+  'failed-no-effect',
+  'failed_no_effect',
+  'rejected_no_change',
+  'rejected-no-change'
+])
+
+const ALLOWED_ZERO_WRITE_STATUSES = new Set([
+  'blocked',
+  'failed',
+  'failure',
+  'blocked-before-send',
+  'failed-no-effect',
+  'failed_no_effect',
+  'rejected_no_change',
+  'rejected-no-change'
 ])
 
 const FAIL_CLOSED_ERROR_CODES = new Set([
@@ -176,6 +221,8 @@ function hasNestedFailClosedEvidence(
   if (node.platformAccepted === true) return true
   if (node.hasSubmission === true) return true
   if (node.messageSent === true) return true
+  if (node.sent === true) return true
+  if (node.executed === true) return true
   if (node.confirmed === true) return true
   if (node.replayed === true) return true
   if (node.notSent === false) return true
@@ -202,7 +249,7 @@ function hasNestedFailClosedEvidence(
   }
 
   for (const [key, child] of Object.entries(node)) {
-    const childInBeforeHistory = inBeforeHistory || (depth === 0 && key === 'beforeHistory')
+    const childInBeforeHistory = inBeforeHistory || (depth <= 1 && key === 'beforeHistory')
     if (
       child &&
       typeof child === 'object' &&
@@ -214,11 +261,23 @@ function hasNestedFailClosedEvidence(
   return false
 }
 
-function hasReceiptContainerFailClosedSignal(obj: Record<string, unknown> | null): boolean {
+function hasReceiptContainerFailClosedSignal(
+  obj: Record<string, unknown> | null,
+  options?: { allowMarkReadFailed?: boolean; strictZhilianOutcomes?: boolean }
+): boolean {
   if (!obj) return false
   if (hasNestedFailClosedEvidence(obj)) return true
   const containers: Array<Record<string, unknown>> = [obj]
-  for (const key of ['result', 'details', 'receipt', 'data', 'execution', 'attempt'] as const) {
+  for (const key of [
+    'result',
+    'details',
+    'receipt',
+    'data',
+    'execution',
+    'attempt',
+    'meta',
+    'error'
+  ] as const) {
     const nested = obj[key]
     if (isPlainRecord(nested)) containers.push(nested)
   }
@@ -226,14 +285,46 @@ function hasReceiptContainerFailClosedSignal(obj: Record<string, unknown> | null
     if (Object.hasOwn(c, 'effectConfirmed') && c.effectConfirmed !== undefined && c.effectConfirmed !== false) {
       return true
     }
-    if (typeof c.outcome === 'string' && FAIL_CLOSED_OUTCOMES.has(c.outcome.trim().toLowerCase())) {
-      return true
+    if (Object.hasOwn(c, 'outcome') && c.outcome !== undefined && c.outcome !== null) {
+      if (typeof c.outcome !== 'string') return true
+      const normalizedOutcome = c.outcome.trim().toLowerCase()
+      if (FAIL_CLOSED_OUTCOMES.has(normalizedOutcome)) return true
+      if (options?.allowMarkReadFailed === true && normalizedOutcome === 'mark-read-failed') {
+        // Permitted only for idempotent mark-read retry out-path check
+      } else if (options?.strictZhilianOutcomes === true) {
+        if (!ALLOWED_ZHILIAN_ZERO_WRITE_OUTCOMES.has(normalizedOutcome)) return true
+      } else if (!ALLOWED_ZERO_WRITE_OUTCOMES.has(normalizedOutcome)) {
+        return true
+      }
     }
-    if (typeof c.status === 'string' && FAIL_CLOSED_STATUSES.has(c.status.trim().toLowerCase())) {
-      return true
+    if (Object.hasOwn(c, 'status') && c.status !== undefined && c.status !== null) {
+      if (typeof c.status !== 'string') return true
+      const normalizedStatus = c.status.trim().toLowerCase()
+      if (FAIL_CLOSED_STATUSES.has(normalizedStatus)) return true
+      if (options?.allowMarkReadFailed === true && normalizedStatus === 'mark_read_failed') {
+        // Permitted only for idempotent mark-read retry out-path check
+      } else if (!ALLOWED_ZERO_WRITE_STATUSES.has(normalizedStatus)) {
+        return true
+      }
+    }
+    if (
+      Object.hasOwn(c, 'reconciledOutcome') &&
+      c.reconciledOutcome !== undefined &&
+      c.reconciledOutcome !== null
+    ) {
+      if (
+        typeof c.reconciledOutcome !== 'string' ||
+        c.reconciledOutcome.trim().toLowerCase() !== 'confirmed_not_sent'
+      ) {
+        return true
+      }
     }
   }
   return false
+}
+
+export function hasZhilianZeroWriteContradiction(obj: Record<string, unknown> | null): boolean {
+  return hasReceiptContainerFailClosedSignal(obj, { strictZhilianOutcomes: true })
 }
 
 /**
@@ -248,7 +339,14 @@ export function isProvenZhilianZeroWriteReceipt(
   options?: { allowMarkReadFailed?: boolean }
 ): boolean {
   if (!obj || !isValidOutboundRequestId(expectedRequestId)) return false
-  if (hasReceiptContainerFailClosedSignal(obj)) return false
+  if (
+    hasReceiptContainerFailClosedSignal(obj, {
+      allowMarkReadFailed: options?.allowMarkReadFailed === true,
+      strictZhilianOutcomes: true
+    })
+  ) {
+    return false
+  }
   if (typeof obj.requestId !== 'string' || obj.requestId !== expectedRequestId) return false
   const outcome = typeof obj.outcome === 'string' ? obj.outcome.trim().toLowerCase() : ''
   if (
@@ -340,8 +438,7 @@ export async function isProvenZhilianZeroWriteRequestFile(
     }
     const parsed = JSON.parse(await fs.readFile(requestFilePath, 'utf8')) as unknown
     if (!isPlainRecord(parsed)) return false
-    if (hasNestedFailClosedEvidence(parsed)) return false
-    if (Object.hasOwn(parsed, 'effectConfirmed') && parsed.effectConfirmed !== undefined && parsed.effectConfirmed !== false) {
+    if (hasReceiptContainerFailClosedSignal(parsed, { strictZhilianOutcomes: true })) {
       return false
     }
     const status = typeof parsed.status === 'string' ? parsed.status.trim().toLowerCase() : ''
@@ -503,6 +600,9 @@ export async function classifyOutboundIntentObservation(
   }
   const payload = isPlainRecord(input.payload) ? input.payload : null
   if (!payload || payload.ok !== false || payload.partial === true) {
+    return 'dispatched_unverified'
+  }
+  if (hasReceiptContainerFailClosedSignal(payload)) {
     return 'dispatched_unverified'
   }
   const envelopeStatus =
