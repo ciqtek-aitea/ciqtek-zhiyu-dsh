@@ -156,13 +156,15 @@ const AUTOMATED_TURN_SKIP_KEYS = new Set([
 const DSH_SCHEDULE_CHANGE_NOTICE_RE =
   /^\[SCHEDULE CHANGE\]\r?\nA scheduled task involving this session was changed outside this session\./
 
-const NON_TRIGGER_SESSION_EVENT_TYPES = new Set([
+export const NON_TRIGGER_SESSION_EVENT_TYPES = new Set([
   'agent/inbox/spliced',
   'assistant/message',
   'tool/call',
   'tool/result',
   'system/message',
+  'developer/message',
   'request/header',
+  'request/context',
   'step/start',
   'step/end',
   'session/title',
@@ -173,7 +175,7 @@ const NON_TRIGGER_SESSION_EVENT_TYPES = new Set([
   'turn/error'
 ])
 
-const INTERNAL_HARNESS_MESSAGE_SOURCE_KINDS = new Set([
+export const INTERNAL_HARNESS_MESSAGE_SOURCE_KINDS = new Set([
   'agent-instructions',
   'runtime-context',
   'skill-catalog',
@@ -249,12 +251,12 @@ export function isDshScheduleChangeNotice(value: unknown): boolean {
   return DSH_SCHEDULE_CHANGE_NOTICE_RE.test(text)
 }
 
-function isInternalHarnessContextMessage(obj: Record<string, unknown>): boolean {
+export function isInternalHarnessContextMessage(obj: Record<string, unknown>): boolean {
   const sourceKind = extractMessageSourceKind(obj)
   return sourceKind !== null && INTERNAL_HARNESS_MESSAGE_SOURCE_KINDS.has(sourceKind)
 }
 
-function isSessionEventArray(arr: unknown): arr is Record<string, unknown>[] {
+export function isSessionEventArray(arr: unknown): arr is Record<string, unknown>[] {
   if (!Array.isArray(arr) || arr.length === 0) return false
   // Check up to the first 5 and last 5 elements for DSH session event shape (`{ type: string }`)
   const sampleCount = Math.min(arr.length, 5)
@@ -285,7 +287,7 @@ function isSessionEventArray(arr: unknown): arr is Record<string, unknown>[] {
   return false
 }
 
-function extractOwnSessionEventLog(obj: Record<string, unknown>): Record<string, unknown>[] | null {
+export function extractOwnSessionEventLog(obj: Record<string, unknown>): Record<string, unknown>[] | null {
   if (isSessionEventArray(obj.log)) return obj.log
   if (isSessionEventArray(obj.events)) return obj.events
   if (obj.data && typeof obj.data === 'object' && !Array.isArray(obj.data)) {
@@ -295,7 +297,7 @@ function extractOwnSessionEventLog(obj: Record<string, unknown>): Record<string,
   return null
 }
 
-function extractNestedSessionEventLog(obj: Record<string, unknown>): Record<string, unknown>[] | null {
+export function extractNestedSessionEventLog(obj: Record<string, unknown>): Record<string, unknown>[] | null {
   const own = extractOwnSessionEventLog(obj)
   if (own) return own
   const session = obj.session
@@ -373,15 +375,18 @@ function extractPlainTextFromContent(content: unknown, depth = 0): string {
 const BOTS_THREADS_HEADER_LINE_RE =
   /^\[Threads\] Since your last message here, the user replied to messages of this chat in threads[^\n]*$/
 const BOTS_THREADS_CONTINUATION_LINE_RE = /^(?:- On [^\n]*| {2}[^\n]*)$/
+const BOTS_THREAD_HEADER_LINE_RE = /^\[Thread\] From here on this is a thread:[^\n]*$/
+const BOTS_THREAD_CONTINUATION_LINE_RE =
+  /^What the main conversation said after that message is not visible here\.$/
 const BOTS_PANEL_HEADER_LINE_RE = /^\[Panel\](?: \(thread [^\n]+\))?$/
 const BOTS_PANEL_META_LINE_RE = /^(?:In reply to |Open tasks: |Open needs: |Cards named: )[^\n]*$/
 const BOTS_STANDALONE_NEEDS_LINE_RE = /^(?:Open needs|Cards named): [^\n]*$/
 
 /**
  * Strips ONLY leading `@kadaliao/dsh-bots` framework-injected system context headers
- * (`[Threads] ...`, `[Panel]` + standard metadata lines `In reply to` / `Open tasks:` /
- * `Open needs:` / `Cards named:`, and standalone leading `Open needs:` / `Cards named:` lines)
- * while strictly preserving all human body content verbatim.
+ * (`[Threads] ...`, `[Thread] From here on...`, `[Panel]` + standard metadata lines
+ * `In reply to` / `Open tasks:` / `Open needs:` / `Cards named:`, and standalone leading
+ * `Open needs:` / `Cards named:` lines) while strictly preserving all human body content verbatim.
  */
 export function stripBotsSystemContextPrefix(text: string): string {
   const normalized = text.replace(/\r\n?/g, '\n').trim()
@@ -403,6 +408,16 @@ export function stripBotsSystemContextPrefix(text: string): string {
     if (BOTS_THREADS_HEADER_LINE_RE.test(line)) {
       idx += 1
       while (idx < lines.length && BOTS_THREADS_CONTINUATION_LINE_RE.test(lines[idx]!)) {
+        idx += 1
+      }
+      skipBlankLines()
+      strippedAny = true
+      continue
+    }
+
+    if (BOTS_THREAD_HEADER_LINE_RE.test(line)) {
+      idx += 1
+      while (idx < lines.length && BOTS_THREAD_CONTINUATION_LINE_RE.test(lines[idx]!)) {
         idx += 1
       }
       skipBlankLines()

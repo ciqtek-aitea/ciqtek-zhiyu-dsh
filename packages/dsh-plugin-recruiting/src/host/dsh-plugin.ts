@@ -56,9 +56,14 @@ import {
   evaluateSyncHardGuard,
   extractCurrentHumanTurnTextFromExec,
   extractDirectUserMessageTextFromEvent,
+  extractNestedSessionEventLog,
   extractPlatformGreetExecuteTarget,
   fullResumeRequiredErrorCode,
-  hasAuthoritativeHumanCurrentTurnInExec
+  hasAuthoritativeHumanCurrentTurnInExec,
+  isDshScheduleChangeNotice,
+  isInternalHarnessContextMessage,
+  isSessionEventArray,
+  stripBotsSystemContextPrefix
 } from './guard-policy.js'
 import { isWriteChannelTool, resolveChannelAccount } from './services/account-resolver.js'
 import { buildAccountScopePersonaBlock } from './services/account-bot-service.js'
@@ -1073,13 +1078,35 @@ export function mergeDingTalkSessionScene(
   return 'jd_clarify'
 }
 
-function scanDingTalkTagsInString(
-  str: string,
-  state: { hasMarker: boolean; scenes: DingTalkGuardScene[] }
-): void {
-  if (str.includes(DINGTALK_HM_SESSION_MARKER)) {
-    state.hasMarker = true
-  }
+const DINGTALK_ENVELOPE_ANCHOR_RE = /^\[DINGTALK_HM_SESSION\](?:$|\r?\n|[ \t])/
+const DINGTALK_SESSION_TITLE_ANCHOR_RE =
+  /^(?:\[DINGTALK_HM_SESSION\](?:$|\s)|[^·\r\n]{1,64}·\s*\[DINGTALK_HM_SESSION\]\s*(?:\[DINGTALK_SCENE:[^\]]*\]\s*)?来源：钉钉)/
+const INTERNAL_NON_DINGTALK_MESSAGE_ID_RE =
+  /^(?:bots:(?:assign|remind|report):|schedule:|cron:|watchdog:)/i
+const ALLOWED_DINGTALK_MESSAGE_SOURCE_KINDS = new Set(['user', 'user-question-reply'])
+const DINGTALK_IGNORED_EVENT_TYPES = new Set([
+  'system/message',
+  'assistant/message',
+  'tool/call',
+  'tool/result',
+  'developer/message',
+  'request/header',
+  'request/context',
+  'step/start',
+  'step/end',
+  'session/title',
+  'session/end-seed',
+  'permission/preset',
+  'sandbox/mode',
+  'approval/policy',
+  'model/selection',
+  'deliverables/presented',
+  'turn/end',
+  'turn/abort',
+  'turn/error'
+])
+
+function scanDingTalkSceneTagsInString(str: string, scenes: DingTalkGuardScene[]): void {
   let pos = 0
   while (pos < str.length) {
     const idx = str.indexOf(DINGTALK_SCENE_TAG_PREFIX, pos)
@@ -1087,76 +1114,452 @@ function scanDingTalkTagsInString(
     const afterPrefix = idx + DINGTALK_SCENE_TAG_PREFIX.length
     const closeIdx = str.indexOf(']', afterPrefix)
     if (closeIdx < 0) {
-      state.scenes.push('malformed')
+      scenes.push('malformed')
       break
     }
     const rawScene = str.slice(afterPrefix, closeIdx)
     if (isDingTalkScene(rawScene)) {
-      state.scenes.push(rawScene)
+      scenes.push(rawScene)
     } else {
-      state.scenes.push('malformed')
+      scenes.push('malformed')
     }
     pos = closeIdx + 1
   }
 }
 
-/**
- * Safe bounded-depth extractor for `[DINGTALK_HM_SESSION]` and `[DINGTALK_SCENE:<scene>]`
- * inside DSH `session/event` payloads or tool execution context objects.
- *
- * Security invariants:
- * - Legacy envelopes carrying `[DINGTALK_HM_SESSION]` with NO `[DINGTALK_SCENE:...]` default to `'jd_clarify'`.
- * - Any malformed/unknown `[DINGTALK_SCENE:...]` tag fails closed to `'malformed'` (non-`jd_clarify`).
- * - If multiple `[DINGTALK_SCENE:...]` tags appear, ANY non-`jd_clarify` / `'malformed'` tag wins (fail closed).
- */
-export function extractDingTalkHmSessionInfo(
-  value: unknown,
-  depth = 0,
-  seen: WeakSet<object> = new WeakSet()
-): ExtractedDingTalkHmSessionInfo {
-  const state: { hasMarker: boolean; scenes: DingTalkGuardScene[] } = {
-    hasMarker: false,
-    scenes: []
-  }
-  const visit = (node: unknown, currentDepth: number): void => {
-    if (currentDepth > 6 || node == null) return
-    if (typeof node === 'string') {
-      scanDingTalkTagsInString(node, state)
-      return
-    }
-    if (typeof node !== 'object') return
-    if (seen.has(node)) return
-    seen.add(node)
-    if (Array.isArray(node)) {
-      for (const item of node) {
-        visit(item, currentDepth + 1)
-      }
-      return
-    }
-    const obj = node as Record<string, unknown>
-    for (const key of Object.keys(obj)) {
-      if (key === 'signal' || key === 'logger' || key === 'ctx') continue
-      visit(obj[key], currentDepth + 1)
-    }
-  }
-
-  visit(value, depth)
-  if (!state.hasMarker) {
-    return { isDingTalkHmSession: false, scene: null }
-  }
-  if (state.scenes.length === 0) {
-    return { isDingTalkHmSession: true, scene: DEFAULT_DINGTALK_SCENE }
-  }
+function resolveDingTalkSceneList(scenes: readonly DingTalkGuardScene[]): DingTalkGuardScene {
+  if (scenes.length === 0) return DEFAULT_DINGTALK_SCENE
   let resolved: DingTalkGuardScene | null = null
-  for (const tag of state.scenes) {
+  for (const tag of scenes) {
     resolved = mergeDingTalkSessionScene(resolved, tag)
   }
-  return { isDingTalkHmSession: true, scene: resolved ?? 'malformed' }
+  return resolved ?? 'malformed'
 }
 
 /**
- * Safe bounded-depth detector for the `[DINGTALK_HM_SESSION]` external Hiring Manager envelope
- * inside DSH `session/event` payloads or tool execution context objects.
+ * Parses a single inbound text block for an anchored external DingTalk HM envelope.
+ * Strips ONLY leading `@kadaliao/dsh-bots` framework headers (`[Panel]`/`[Threads]`/`[Thread]`)
+ * and requires `[DINGTALK_HM_SESSION]` to anchor at the very start of the remaining message body.
+ * System prompts, `AGENTS.md`/`SKILL.md` manuals, tool errors, assistant reasoning, and HR prose
+ * merely mentioning `[DINGTALK_HM_SESSION]` or `[DINGTALK_SCENE:<scene>]` NEVER match.
+ */
+function parseAnchoredDingTalkHmEnvelopeString(raw: string): ExtractedDingTalkHmSessionInfo {
+  const cleaned = raw.replace(/^\uFEFF/, '')
+  const stripped = stripBotsSystemContextPrefix(cleaned)
+  if (!stripped || !DINGTALK_ENVELOPE_ANCHOR_RE.test(stripped)) {
+    return { isDingTalkHmSession: false, scene: null }
+  }
+  const scenes: DingTalkGuardScene[] = []
+  scanDingTalkSceneTagsInString(stripped, scenes)
+  return { isDingTalkHmSession: true, scene: resolveDingTalkSceneList(scenes) }
+}
+
+function parseAnchoredDingTalkSessionTitle(raw: string): ExtractedDingTalkHmSessionInfo {
+  const trimmed = raw.replace(/^\uFEFF/, '').trim()
+  if (!trimmed || !DINGTALK_SESSION_TITLE_ANCHOR_RE.test(trimmed)) {
+    return { isDingTalkHmSession: false, scene: null }
+  }
+  const scenes: DingTalkGuardScene[] = []
+  scanDingTalkSceneTagsInString(trimmed, scenes)
+  return { isDingTalkHmSession: true, scene: resolveDingTalkSceneList(scenes) }
+}
+
+function mergeExtractedDingTalkInfo(
+  prev: ExtractedDingTalkHmSessionInfo,
+  next: ExtractedDingTalkHmSessionInfo
+): ExtractedDingTalkHmSessionInfo {
+  if (!prev.isDingTalkHmSession) return next
+  if (!next.isDingTalkHmSession) return prev
+  return {
+    isDingTalkHmSession: true,
+    scene: mergeDingTalkSessionScene(prev.scene, next.scene)
+  }
+}
+
+function extractDingTalkHmFromContentValue(content: unknown): ExtractedDingTalkHmSessionInfo {
+  if (typeof content === 'string') {
+    return parseAnchoredDingTalkHmEnvelopeString(content)
+  }
+  if (!Array.isArray(content)) {
+    return { isDingTalkHmSession: false, scene: null }
+  }
+  const textParts: string[] = []
+  let combined: ExtractedDingTalkHmSessionInfo = { isDingTalkHmSession: false, scene: null }
+  for (const item of content) {
+    if (typeof item === 'string') {
+      textParts.push(item)
+      combined = mergeExtractedDingTalkInfo(combined, parseAnchoredDingTalkHmEnvelopeString(item))
+      continue
+    }
+    if (item && typeof item === 'object' && !Array.isArray(item)) {
+      const rec = item as Record<string, unknown>
+      const typ = typeof rec.type === 'string' ? rec.type.trim().toLowerCase() : ''
+      if (typ && typ !== 'text' && typ !== 'input_text') continue
+      const text = typeof rec.text === 'string' ? rec.text : ''
+      if (!text) continue
+      textParts.push(text)
+      combined = mergeExtractedDingTalkInfo(combined, parseAnchoredDingTalkHmEnvelopeString(text))
+    }
+  }
+  if (combined.isDingTalkHmSession) {
+    return combined
+  }
+  if (textParts.length >= 2) {
+    return parseAnchoredDingTalkHmEnvelopeString(textParts.join('\n'))
+  }
+  return { isDingTalkHmSession: false, scene: null }
+}
+
+function readDingTalkMessageMeta(obj: Record<string, unknown>): {
+  role: string | null
+  sourceKind: string | null
+  id: string | null
+} {
+  const data =
+    obj.data && typeof obj.data === 'object' && !Array.isArray(obj.data)
+      ? (obj.data as Record<string, unknown>)
+      : null
+  const msg =
+    data?.message && typeof data.message === 'object' && !Array.isArray(data.message)
+      ? (data.message as Record<string, unknown>)
+      : obj.message && typeof obj.message === 'object' && !Array.isArray(obj.message)
+        ? (obj.message as Record<string, unknown>)
+        : null
+  const readLower = (v: unknown): string | null =>
+    typeof v === 'string' && v.trim() ? v.trim().toLowerCase() : null
+  const readRaw = (v: unknown): string | null =>
+    typeof v === 'string' && v.trim() ? v.trim() : null
+  const readSrcKind = (v: unknown): string | null => {
+    if (typeof v === 'string' && v.trim()) return v.trim().toLowerCase()
+    if (v && typeof v === 'object' && !Array.isArray(v)) {
+      return readLower((v as Record<string, unknown>).kind)
+    }
+    return null
+  }
+  const role = readLower(msg?.role) ?? readLower(data?.role) ?? readLower(obj.role)
+  const sourceKind =
+    readSrcKind(msg?.source) ?? readSrcKind(data?.source) ?? readSrcKind(obj.source)
+  const id = readRaw(msg?.id) ?? readRaw(data?.id) ?? readRaw(obj.id)
+  return { role, sourceKind, id }
+}
+
+function extractDingTalkHmFromUserLikeObject(
+  obj: Record<string, unknown>
+): ExtractedDingTalkHmSessionInfo {
+  if (isDshScheduleChangeNotice(obj) || isInternalHarnessContextMessage(obj)) {
+    return { isDingTalkHmSession: false, scene: null }
+  }
+  const { role, sourceKind, id } = readDingTalkMessageMeta(obj)
+  if (role && role !== 'user') {
+    return { isDingTalkHmSession: false, scene: null }
+  }
+  if (sourceKind && !ALLOWED_DINGTALK_MESSAGE_SOURCE_KINDS.has(sourceKind)) {
+    return { isDingTalkHmSession: false, scene: null }
+  }
+  if (id && INTERNAL_NON_DINGTALK_MESSAGE_ID_RE.test(id)) {
+    return { isDingTalkHmSession: false, scene: null }
+  }
+  const data =
+    obj.data && typeof obj.data === 'object' && !Array.isArray(obj.data)
+      ? (obj.data as Record<string, unknown>)
+      : null
+  const msg =
+    data?.message && typeof data.message === 'object' && !Array.isArray(data.message)
+      ? (data.message as Record<string, unknown>)
+      : obj.message && typeof obj.message === 'object' && !Array.isArray(obj.message)
+        ? (obj.message as Record<string, unknown>)
+        : null
+  const candidates: unknown[] = [
+    msg?.content,
+    msg?.text,
+    data?.content,
+    data?.text,
+    data?.prompt,
+    data?.contextText,
+    obj.content,
+    obj.text,
+    obj.prompt,
+    obj.contextText
+  ]
+  let combined: ExtractedDingTalkHmSessionInfo = { isDingTalkHmSession: false, scene: null }
+  for (const candidate of candidates) {
+    if (candidate == null) continue
+    combined = mergeExtractedDingTalkInfo(combined, extractDingTalkHmFromContentValue(candidate))
+  }
+  return combined
+}
+
+/**
+ * Extracts anchored external DingTalk HM session info from a SINGLE DSH session event.
+ * Strictly ignores `system/message`, `assistant/message`, `tool/call`, `tool/result`,
+ * `developer/message`, `session/*`, internal harness `user/message` (`agent-instructions`,
+ * `runtime-context`, `skill-catalog`, `memory`, `time-context`), `[SCHEDULE CHANGE]`,
+ * `schedule`, and `agent-message` (`bots:assign:*` specialist tickets).
+ */
+export function extractDingTalkHmFromSessionEvent(
+  ev: unknown,
+  options?: { readonly includeInboxSpliced?: boolean }
+): ExtractedDingTalkHmSessionInfo {
+  if (!ev || typeof ev !== 'object' || Array.isArray(ev)) {
+    return { isDingTalkHmSession: false, scene: null }
+  }
+  const obj = ev as Record<string, unknown>
+  const evType = typeof obj.type === 'string' ? obj.type.trim() : ''
+  if (evType && DINGTALK_IGNORED_EVENT_TYPES.has(evType)) {
+    return { isDingTalkHmSession: false, scene: null }
+  }
+  if (evType === 'agent/inbox/spliced') {
+    if (options?.includeInboxSpliced !== true) {
+      return { isDingTalkHmSession: false, scene: null }
+    }
+    const data =
+      obj.data && typeof obj.data === 'object' && !Array.isArray(obj.data)
+        ? (obj.data as Record<string, unknown>)
+        : null
+    const inserted = Array.isArray(data?.inserted) ? data.inserted : []
+    let combined: ExtractedDingTalkHmSessionInfo = { isDingTalkHmSession: false, scene: null }
+    for (const item of inserted) {
+      if (item && typeof item === 'object' && !Array.isArray(item)) {
+        combined = mergeExtractedDingTalkInfo(
+          combined,
+          extractDingTalkHmFromUserLikeObject(item as Record<string, unknown>)
+        )
+      }
+    }
+    return combined
+  }
+  if (evType === 'turn/start' || evType === 'user/message' || !evType) {
+    return extractDingTalkHmFromUserLikeObject(obj)
+  }
+  return { isDingTalkHmSession: false, scene: null }
+}
+
+interface SessionLogDingTalkTurnInspection {
+  readonly hasOpenTurn: boolean
+  readonly isDingTalkHmSession: boolean
+  readonly scene: DingTalkGuardScene | null
+  readonly hasExplicitNonDingTalkTrigger: boolean
+  readonly latestClosedTurnWasNonDingTalk: boolean
+}
+
+function inspectTurnEventsForDingTalkHm(
+  turnEvents: readonly Record<string, unknown>[]
+): {
+  isDingTalkHmSession: boolean
+  scene: DingTalkGuardScene | null
+  hasExplicitNonDingTalkTrigger: boolean
+} {
+  let combined: ExtractedDingTalkHmSessionInfo = { isDingTalkHmSession: false, scene: null }
+  let hasExplicitNonDingTalkTrigger = false
+  for (const ev of turnEvents) {
+    const evType = typeof ev?.type === 'string' ? ev.type.trim() : ''
+    if (evType !== 'turn/start' && evType !== 'user/message') continue
+    if (isDshScheduleChangeNotice(ev) || isInternalHarnessContextMessage(ev)) continue
+    const info = extractDingTalkHmFromSessionEvent(ev)
+    if (info.isDingTalkHmSession) {
+      combined = mergeExtractedDingTalkInfo(combined, info)
+    } else if (evType === 'user/message') {
+      hasExplicitNonDingTalkTrigger = true
+    }
+  }
+  return {
+    isDingTalkHmSession: combined.isDingTalkHmSession,
+    scene: combined.scene,
+    hasExplicitNonDingTalkTrigger
+  }
+}
+
+/**
+ * Inspects ONLY the current open turn of a DSH `Session.log` / `SessionData.events` array
+ * (everything after the most recent `turn/start` event). Historical closed turns, `system/message`,
+ * `agent-instructions` (`AGENTS.md`), `tool/result`, `assistant/message`, and `[SCHEDULE CHANGE]`
+ * notices can NEVER contaminate the active turn or survive across turns.
+ */
+function inspectCurrentTurnDingTalkHmFromSessionLog(
+  events: readonly Record<string, unknown>[]
+): SessionLogDingTalkTurnInspection {
+  let sawTurnBoundary = false
+  let lastTurnStartIdx = -1
+  let closedAtIdx = -1
+  for (let i = events.length - 1; i >= 0; i--) {
+    const ev = events[i]
+    const evType = typeof ev?.type === 'string' ? ev.type.trim() : ''
+    if (evType === 'turn/end' || evType === 'turn/abort' || evType === 'turn/error') {
+      closedAtIdx = i
+      break
+    }
+    if (evType === 'turn/start') {
+      sawTurnBoundary = true
+      lastTurnStartIdx = i
+      break
+    }
+  }
+
+  if (closedAtIdx >= 0) {
+    let prevStartIdx = -1
+    for (let i = closedAtIdx - 1; i >= 0; i--) {
+      if (events[i]?.type === 'turn/start') {
+        prevStartIdx = i
+        break
+      }
+    }
+    const lastClosedSummary =
+      prevStartIdx >= 0
+        ? inspectTurnEventsForDingTalkHm(events.slice(prevStartIdx, closedAtIdx))
+        : { isDingTalkHmSession: false, scene: null, hasExplicitNonDingTalkTrigger: false }
+    return {
+      hasOpenTurn: false,
+      isDingTalkHmSession: false,
+      scene: null,
+      hasExplicitNonDingTalkTrigger: false,
+      latestClosedTurnWasNonDingTalk:
+        !lastClosedSummary.isDingTalkHmSession && lastClosedSummary.hasExplicitNonDingTalkTrigger
+    }
+  }
+
+  let currentTurnEvents: readonly Record<string, unknown>[]
+  if (sawTurnBoundary && lastTurnStartIdx >= 0) {
+    currentTurnEvents = events.slice(lastTurnStartIdx)
+  } else {
+    let lastTriggerMsg: Record<string, unknown> | null = null
+    for (let i = events.length - 1; i >= 0; i--) {
+      const ev = events[i]
+      const evType = typeof ev?.type === 'string' ? ev.type.trim() : ''
+      if (evType !== 'user/message') continue
+      if (isDshScheduleChangeNotice(ev) || isInternalHarnessContextMessage(ev)) continue
+      lastTriggerMsg = ev
+      break
+    }
+    currentTurnEvents = lastTriggerMsg ? [lastTriggerMsg] : []
+  }
+
+  const summary = inspectTurnEventsForDingTalkHm(currentTurnEvents)
+  return {
+    hasOpenTurn: sawTurnBoundary || currentTurnEvents.length > 0,
+    isDingTalkHmSession: summary.isDingTalkHmSession,
+    scene: summary.scene,
+    hasExplicitNonDingTalkTrigger: summary.hasExplicitNonDingTalkTrigger,
+    latestClosedTurnWasNonDingTalk: false
+  }
+}
+
+function extractAnchoredDingTalkSessionTitleInfo(
+  obj: Record<string, unknown>
+): ExtractedDingTalkHmSessionInfo {
+  const candidates: unknown[] = []
+  const pushSessionTitles = (candidate: unknown) => {
+    if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) return
+    const rec = candidate as Record<string, unknown>
+    if (typeof rec.title === 'string') candidates.push(rec.title)
+    if (rec.header && typeof rec.header === 'object' && !Array.isArray(rec.header)) {
+      const h = rec.header as Record<string, unknown>
+      if (typeof h.title === 'string') candidates.push(h.title)
+    }
+  }
+  pushSessionTitles(obj)
+  pushSessionTitles(obj.session)
+  if (obj.agent && typeof obj.agent === 'object' && !Array.isArray(obj.agent)) {
+    const agentObj = obj.agent as Record<string, unknown>
+    pushSessionTitles(agentObj)
+    pushSessionTitles(agentObj.session)
+  }
+  let combined: ExtractedDingTalkHmSessionInfo = { isDingTalkHmSession: false, scene: null }
+  for (const title of candidates) {
+    if (typeof title === 'string') {
+      combined = mergeExtractedDingTalkInfo(combined, parseAnchoredDingTalkSessionTitle(title))
+    }
+  }
+  return combined
+}
+
+/**
+ * Strict, non-contaminating extractor for `[DINGTALK_HM_SESSION]` and `[DINGTALK_SCENE:<scene>]`
+ * from anchored external DingTalk envelopes, DSH `session/event` payloads, `agent` objects, or
+ * tool execution contexts (`exec`).
+ *
+ * Security & anti-false-positive invariants (Item #703):
+ * - NEVER scans `system/message`, `AGENTS.md` (`source.kind="agent-instructions"`), `SKILL.md` /
+ *   `tool/result`, `assistant/message`, `tool/call`, `exec.arguments`, `schedule`, `agent-message`
+ *   (`bots:assign:*` specialist tickets), or historical closed turns in `session.log`.
+ * - Requires `[DINGTALK_HM_SESSION]` to be anchored at the start of an inbound user text block
+ *   (after stripping ONLY leading `@kadaliao/dsh-bots` `[Panel]`/`[Threads]`/`[Thread]` headers).
+ * - Legacy anchored envelopes with NO `[DINGTALK_SCENE:...]` default to `'jd_clarify'`.
+ * - Any malformed/unknown `[DINGTALK_SCENE:...]` tag inside an anchored envelope fails closed to `'malformed'`.
+ * - If multiple `[DINGTALK_SCENE:...]` tags appear inside an anchored envelope, ANY non-`jd_clarify` / `'malformed'` tag wins (fail closed).
+ */
+export function extractDingTalkHmSessionInfo(
+  value: unknown,
+  _depth = 0,
+  _seen: WeakSet<object> = new WeakSet()
+): ExtractedDingTalkHmSessionInfo {
+  if (value == null) {
+    return { isDingTalkHmSession: false, scene: null }
+  }
+  if (typeof value === 'string') {
+    return parseAnchoredDingTalkHmEnvelopeString(value)
+  }
+  if (typeof value !== 'object') {
+    return { isDingTalkHmSession: false, scene: null }
+  }
+  if (Array.isArray(value)) {
+    if (isSessionEventArray(value)) {
+      const inspected = inspectCurrentTurnDingTalkHmFromSessionLog(value)
+      return inspected.isDingTalkHmSession
+        ? { isDingTalkHmSession: true, scene: inspected.scene }
+        : { isDingTalkHmSession: false, scene: null }
+    }
+    return extractDingTalkHmFromContentValue(value)
+  }
+
+  const obj = value as Record<string, unknown>
+
+  // 1. Single DSH session event (has `type` with `/` or known event type)
+  if (typeof obj.type === 'string' && obj.type.includes('/')) {
+    return extractDingTalkHmFromSessionEvent(obj)
+  }
+
+  // 2. Direct explicit user/synthetic prompt fields on the object (`prompt`/`text`/`content`/`message`),
+  //    strictly NEVER touching `arguments`/`args`/`input`/`systemPrompt`/`instructions`/`error`/`result`.
+  const directInfo = extractDingTalkHmFromUserLikeObject(obj)
+  const isToolExecutionLike = typeof obj.callId === 'string' || typeof obj.name === 'string'
+
+  // 3. Nested DSH session event log (`session.log` / `agent.session.log` / `events`):
+  //    scope strictly to the CURRENT OPEN TURN so historical turns, system prompts, AGENTS.md,
+  //    tool results, and assistant reasoning can never taint the active turn.
+  const nestedLog = extractNestedSessionEventLog(obj)
+  if (nestedLog) {
+    const logInspection = inspectCurrentTurnDingTalkHmFromSessionLog(nestedLog)
+    const merged = mergeExtractedDingTalkInfo(
+      directInfo,
+      logInspection.isDingTalkHmSession
+        ? { isDingTalkHmSession: true, scene: logInspection.scene }
+        : { isDingTalkHmSession: false, scene: null }
+    )
+    if (merged.isDingTalkHmSession) {
+      return merged
+    }
+    if (logInspection.hasOpenTurn || isToolExecutionLike || logInspection.latestClosedTurnWasNonDingTalk) {
+      return { isDingTalkHmSession: false, scene: null }
+    }
+    return extractAnchoredDingTalkSessionTitleInfo(obj)
+  }
+
+  if (directInfo.isDingTalkHmSession) {
+    return directInfo
+  }
+
+  // 4. Idle agent / synthetic session without an event log (e.g. `agent/created` on a DingTalk thread):
+  //    accept ONLY anchored DingTalk session titles, never HR prose mentioning `[DINGTALK_HM_SESSION]`.
+  if (!isToolExecutionLike) {
+    return extractAnchoredDingTalkSessionTitleInfo(obj)
+  }
+
+  return { isDingTalkHmSession: false, scene: null }
+}
+
+/**
+ * Safe detector for the `[DINGTALK_HM_SESSION]` external Hiring Manager envelope
+ * inside DSH `session/event` payloads, `agent` objects, or tool execution context objects.
  */
 export function hasDingTalkHmSessionMarker(
   value: unknown,
@@ -5065,6 +5468,8 @@ export function buildRecruitingDshToolSpecs(
     resolveContextEpoch?: (sessionId: string) => string
     /** Optional resolver returning the current open human turn's verbatim user message text for strict recovery intent validation. */
     resolveCurrentUserTurnText?: (sessionId: string | null, exec: unknown) => string | null
+    /** Optional resolver returning whether the active execution belongs to an external DingTalk HM session. */
+    resolveIsDingTalkHmSession?: (sessionId: string | null, exec: unknown) => boolean
   }
 ): DshDefineToolOptions[] {
   const MAX_JOB_PROMPT_DIGEST_CACHE_ENTRIES = 200
@@ -10784,7 +11189,9 @@ export function buildRecruitingDshToolSpecs(
           {
             sessionId,
             callerBotHandle,
-            isDingTalkHmSession: hasDingTalkHmSessionMarker(exec),
+            isDingTalkHmSession:
+              specOptions?.resolveIsDingTalkHmSession?.(sessionId, exec) ??
+              hasDingTalkHmSessionMarker(exec),
             isAutomatedTurn: automatedSource !== null,
             automatedTurnSource: automatedSource
           }
@@ -10852,7 +11259,9 @@ export function buildRecruitingDshToolSpecs(
           {
             sessionId,
             callerBotHandle,
-            isDingTalkHmSession: hasDingTalkHmSessionMarker(exec),
+            isDingTalkHmSession:
+              specOptions?.resolveIsDingTalkHmSession?.(sessionId, exec) ??
+              hasDingTalkHmSessionMarker(exec),
             isAutomatedTurn: automatedSource !== null,
             automatedTurnSource: automatedSource,
             currentUserTurnText
@@ -10965,7 +11374,9 @@ export function buildRecruitingDshToolSpecs(
           {
             sessionId,
             callerBotHandle,
-            isDingTalkHmSession: hasDingTalkHmSessionMarker(exec),
+            isDingTalkHmSession:
+              specOptions?.resolveIsDingTalkHmSession?.(sessionId, exec) ??
+              hasDingTalkHmSessionMarker(exec),
             isAutomatedTurn: automatedSource !== null,
             automatedTurnSource: automatedSource
           }
@@ -11058,7 +11469,9 @@ export function buildRecruitingDshToolSpecs(
           {
             sessionId,
             callerBotHandle,
-            isDingTalkHmSession: hasDingTalkHmSessionMarker(exec),
+            isDingTalkHmSession:
+              specOptions?.resolveIsDingTalkHmSession?.(sessionId, exec) ??
+              hasDingTalkHmSessionMarker(exec),
             isAutomatedTurn: automatedSource !== null,
             automatedTurnSource: automatedSource
           }
@@ -11117,7 +11530,9 @@ export function buildRecruitingDshToolSpecs(
           {
             sessionId,
             callerBotHandle,
-            isDingTalkHmSession: hasDingTalkHmSessionMarker(exec),
+            isDingTalkHmSession:
+              specOptions?.resolveIsDingTalkHmSession?.(sessionId, exec) ??
+              hasDingTalkHmSessionMarker(exec),
             isAutomatedTurn: automatedSource !== null,
             automatedTurnSource: automatedSource
           }
@@ -11279,7 +11694,9 @@ export function buildRecruitingDshToolSpecs(
           {
             sessionId,
             callerBotHandle,
-            isDingTalkHmSession: hasDingTalkHmSessionMarker(exec),
+            isDingTalkHmSession:
+              specOptions?.resolveIsDingTalkHmSession?.(sessionId, exec) ??
+              hasDingTalkHmSessionMarker(exec),
             isAutomatedTurn: automatedSource !== null,
             automatedTurnSource: automatedSource
           }
@@ -11365,7 +11782,9 @@ export function buildRecruitingDshToolSpecs(
           {
             sessionId,
             callerBotHandle,
-            isDingTalkHmSession: hasDingTalkHmSessionMarker(exec),
+            isDingTalkHmSession:
+              specOptions?.resolveIsDingTalkHmSession?.(sessionId, exec) ??
+              hasDingTalkHmSessionMarker(exec),
             isAutomatedTurn: automatedSource !== null,
             automatedTurnSource: automatedSource
           }
@@ -11588,7 +12007,10 @@ export function createRecruitingDshTools(
     resolveContextEpoch: options?.resolveContextEpoch,
     resolveCurrentUserTurnText: (sessionId, exec) =>
       options?.resolveSessionGuardFlags?.(sessionId, exec)?.currentUserTurnText ??
-      extractCurrentHumanTurnTextFromExec(exec)
+      extractCurrentHumanTurnTextFromExec(exec),
+    resolveIsDingTalkHmSession: (sessionId, exec) =>
+      options?.resolveSessionGuardFlags?.(sessionId, exec)?.isDingTalkHmSession === true ||
+      hasDingTalkHmSessionMarker(exec)
   })
   return specs.map((spec) => {
     assertExplicitAdditionalProperties(spec.output.schema, `${spec.name}.output.schema`)
@@ -11934,6 +12356,8 @@ export async function apply(
   let activeAgents: DshAgentsServiceLike | null = null
   let activeSessionController: DshSessionControllerLike | null = null
   const activeDingTalkHmSessions = new Map<string, DingTalkGuardScene>()
+  const pendingDingTalkInboxBySession = new Map<string, DingTalkGuardScene>()
+  const speculativeDingTalkFromInbox = new Set<string>()
   const activeAutomatedTurnsBySession = new Map<string, string>()
   const activeUserTurnTextBySession = new Map<string, string>()
   const scopedPromptRefreshers = new Map<string, () => void>()
@@ -11969,7 +12393,7 @@ export async function apply(
     getAgents: config.getAgents ?? (() => activeAgents),
     getSessionController: config.getSessionController ?? (() => activeSessionController),
     blockerWatcherOptions: {
-      isDingTalkHmSession: (sid) => activeDingTalkHmSessions.has(sid),
+      isDingTalkHmSession: (sid) => activeDingTalkHmSessions.has(normalizeTrackerSessionKey(sid)),
       logger: ctx.logger,
       ...(config.blockerWatcherOptions ?? {})
     },
@@ -12195,9 +12619,27 @@ export async function apply(
     exec: unknown,
     sessionId: string | null
   ): ExtractedDingTalkHmSessionInfo => {
-    const key = sessionId ?? '__default__'
-    const storedScene = activeDingTalkHmSessions.get(key)
+    const key = normalizeTrackerSessionKey(sessionId)
+    let storedScene = activeDingTalkHmSessions.get(key)
     const execInfo = extractDingTalkHmSessionInfo(exec)
+    if (
+      storedScene !== undefined &&
+      speculativeDingTalkFromInbox.has(key) &&
+      !execInfo.isDingTalkHmSession &&
+      exec &&
+      typeof exec === 'object' &&
+      !Array.isArray(exec)
+    ) {
+      const nestedLog = extractNestedSessionEventLog(exec as Record<string, unknown>)
+      if (nestedLog) {
+        const logInspection = inspectCurrentTurnDingTalkHmFromSessionLog(nestedLog)
+        if (logInspection.hasExplicitNonDingTalkTrigger && !logInspection.isDingTalkHmSession) {
+          speculativeDingTalkFromInbox.delete(key)
+          activeDingTalkHmSessions.delete(key)
+          storedScene = undefined
+        }
+      }
+    }
     if (!storedScene && !execInfo.isDingTalkHmSession) {
       return { isDingTalkHmSession: false, scene: null }
     }
@@ -13981,6 +14423,17 @@ export async function apply(
             )
             activeDingTalkHmSessions.delete(pendingKey)
           }
+          if (speculativeDingTalkFromInbox.delete(pendingKey)) {
+            speculativeDingTalkFromInbox.add(sessionId)
+          }
+          const pendingInboxScene = pendingDingTalkInboxBySession.get(pendingKey)
+          if (pendingInboxScene) {
+            pendingDingTalkInboxBySession.set(
+              sessionId,
+              mergeDingTalkSessionScene(pendingDingTalkInboxBySession.get(sessionId), pendingInboxScene)
+            )
+            pendingDingTalkInboxBySession.delete(pendingKey)
+          }
           const pendingUserText = activeUserTurnTextBySession.get(pendingKey)
           if (pendingUserText) activeUserTurnTextBySession.set(sessionId, pendingUserText)
           activeUserTurnTextBySession.delete(pendingKey)
@@ -14015,18 +14468,78 @@ export async function apply(
           hmKey = tracked.sessionKey
           if (!sessionId) emptySessions.set(deliveryId, hmKey)
         }
-        const rawEventHm = rawSessionEvent
-          ? extractDingTalkHmSessionInfo(rawSessionEvent)
-          : { isDingTalkHmSession: false, scene: null as DingTalkGuardScene | null }
-        const detectedHm = rawEventHm.isDingTalkHmSession
-          ? rawEventHm
-          : extractDingTalkHmSessionInfo(listenerArgs)
-        if (detectedHm.isDingTalkHmSession && detectedHm.scene) {
-          const prevScene = activeDingTalkHmSessions.get(hmKey)
-          const nextScene = mergeDingTalkSessionScene(prevScene, detectedHm.scene)
-          activeDingTalkHmSessions.set(hmKey, nextScene)
-          if (!prevScene && sessionId) {
-            scopedPromptRefreshers.get(sessionId)?.()
+        // Item #703: Inspect ONLY the current event (`rawSessionEvent`), NEVER `listenerArgs[0]`
+        // (`session`, whose `session.log` retains system prompts, AGENTS.md, tool errors, assistant
+        // reasoning, and earlier closed turns). Strictly ignore non-user events (`system/message`,
+        // `assistant/message`, `tool/result`, `agent-instructions`, `schedule`, `agent-message`).
+        if (eventType === 'agent/inbox/spliced' && rawSessionEvent) {
+          const inboxHm = extractDingTalkHmFromSessionEvent(rawSessionEvent, {
+            includeInboxSpliced: true
+          })
+          if (inboxHm.isDingTalkHmSession && inboxHm.scene) {
+            const prevPending = pendingDingTalkInboxBySession.get(hmKey)
+            pendingDingTalkInboxBySession.set(
+              hmKey,
+              mergeDingTalkSessionScene(prevPending, inboxHm.scene)
+            )
+          } else if (!activeSessionTurns.has(hmKey) && rawEventData) {
+            const inserted = Array.isArray(rawEventData.inserted) ? rawEventData.inserted : []
+            const removedCount =
+              typeof rawEventData.removedCount === 'number' ? rawEventData.removedCount : 0
+            if (inserted.length > 0 || removedCount > 0) {
+              pendingDingTalkInboxBySession.delete(hmKey)
+            }
+          }
+        } else if (eventType === 'turn/start') {
+          const directStartHm = rawSessionEvent
+            ? extractDingTalkHmFromSessionEvent(rawSessionEvent)
+            : { isDingTalkHmSession: false, scene: null as DingTalkGuardScene | null }
+          const pendingInboxScene = pendingDingTalkInboxBySession.get(hmKey) ?? null
+          pendingDingTalkInboxBySession.delete(hmKey)
+          if (directStartHm.isDingTalkHmSession && directStartHm.scene) {
+            const prevScene = activeDingTalkHmSessions.get(hmKey)
+            const nextScene = mergeDingTalkSessionScene(prevScene, directStartHm.scene)
+            activeDingTalkHmSessions.set(hmKey, nextScene)
+            speculativeDingTalkFromInbox.delete(hmKey)
+            if (!prevScene && sessionId) {
+              scopedPromptRefreshers.get(sessionId)?.()
+            }
+          } else if (pendingInboxScene) {
+            const prevScene = activeDingTalkHmSessions.get(hmKey)
+            const nextScene = mergeDingTalkSessionScene(prevScene, pendingInboxScene)
+            activeDingTalkHmSessions.set(hmKey, nextScene)
+            speculativeDingTalkFromInbox.add(hmKey)
+            if (!prevScene && sessionId) {
+              scopedPromptRefreshers.get(sessionId)?.()
+            }
+          } else {
+            speculativeDingTalkFromInbox.delete(hmKey)
+            const hadHm = activeDingTalkHmSessions.delete(hmKey)
+            if (hadHm && sessionId) {
+              scopedPromptRefreshers.get(sessionId)?.()
+            }
+          }
+        } else if ((eventType === 'user/message' || !eventType) && rawSessionEvent) {
+          if (
+            !isDshScheduleChangeNotice(rawSessionEvent) &&
+            !isInternalHarnessContextMessage(rawSessionEvent)
+          ) {
+            const msgHm = extractDingTalkHmFromSessionEvent(rawSessionEvent)
+            if (msgHm.isDingTalkHmSession && msgHm.scene) {
+              const prevScene = activeDingTalkHmSessions.get(hmKey)
+              const nextScene = mergeDingTalkSessionScene(prevScene, msgHm.scene)
+              activeDingTalkHmSessions.set(hmKey, nextScene)
+              speculativeDingTalkFromInbox.delete(hmKey)
+              pendingDingTalkInboxBySession.delete(hmKey)
+              if (!prevScene && sessionId) {
+                scopedPromptRefreshers.get(sessionId)?.()
+              }
+            } else if (speculativeDingTalkFromInbox.delete(hmKey)) {
+              const hadHm = activeDingTalkHmSessions.delete(hmKey)
+              if (hadHm && sessionId) {
+                scopedPromptRefreshers.get(sessionId)?.()
+              }
+            }
           }
         }
         // Inspect ONLY the current event (`rawSessionEvent`), NEVER `listenerArgs[0]` (`session`)
@@ -14157,6 +14670,7 @@ export async function apply(
           )
           if (sessionId) {
             const hadHm = activeDingTalkHmSessions.delete(turnKey)
+            speculativeDingTalkFromInbox.delete(turnKey)
             activeAutomatedTurnsBySession.delete(turnKey)
             activeUserTurnTextBySession.delete(turnKey)
             if (hadHm) {
@@ -14195,6 +14709,7 @@ export async function apply(
           } else {
             if (targetDeliveryId) emptySessions.delete(targetDeliveryId)
             activeDingTalkHmSessions.delete(turnKey)
+            speculativeDingTalkFromInbox.delete(turnKey)
             activeAutomatedTurnsBySession.delete(turnKey)
             activeUserTurnTextBySession.delete(turnKey)
             activeSessionTurns.delete(turnKey)
@@ -14238,6 +14753,8 @@ export async function apply(
     host.coldStartTurnWatchdog.markTurnSettled(sessionId || turnKey, 'disposed', targetDeliveryId)
     if (sessionId) {
       activeDingTalkHmSessions.delete(turnKey)
+      pendingDingTalkInboxBySession.delete(turnKey)
+      speculativeDingTalkFromInbox.delete(turnKey)
       activeAutomatedTurnsBySession.delete(turnKey)
       activeUserTurnTextBySession.delete(turnKey)
       activeSessionTurns.delete(turnKey)
@@ -14324,6 +14841,14 @@ export async function apply(
           targetDeliveryId
         )
         activeSessionTurns.delete(turnKey)
+        const hadHmOnStatus = activeDingTalkHmSessions.delete(turnKey)
+        speculativeDingTalkFromInbox.delete(turnKey)
+        if (statusKind === 'disposed') {
+          pendingDingTalkInboxBySession.delete(turnKey)
+        }
+        if (hadHmOnStatus) {
+          scopedPromptRefreshers.get(sessionId)?.()
+        }
         if (targetDeliveryId) {
           activeTurnTopicByDelivery.delete(`${turnKey}::${targetDeliveryId}`)
         }
@@ -14718,7 +15243,8 @@ export async function apply(
       } => {
         const isDispatcher = domainResolver.isDispatcherSession(sessionId)
         const isDingTalkHmSession =
-          activeDingTalkHmSessions.has(sessionId) || hasDingTalkHmSessionMarker(agent)
+          activeDingTalkHmSessions.has(normalizeTrackerSessionKey(sessionId)) ||
+          hasDingTalkHmSessionMarker(agent)
         const resolvedBot = domainResolver.resolveBotForSession(sessionId)
         const binding = host.accountBotService.getBindingByBotSync(resolvedBot)
         const botHandle =
@@ -14950,7 +15476,8 @@ export async function apply(
           const bindingForTools = host.accountBotService.getBindingByBotSync(resolvedBotForTools)
           const isDispForTools = domainResolver.isDispatcherSession(sessionId)
           const isHmForTools =
-            activeDingTalkHmSessions.has(sessionId) || hasDingTalkHmSessionMarker(agent)
+            activeDingTalkHmSessions.has(normalizeTrackerSessionKey(sessionId)) ||
+            hasDingTalkHmSessionMarker(agent)
           const roleProfile = resolveRoleToolProfile({
             botHandle: resolvedBotForTools?.handle ?? null,
             boundPlatform: bindingForTools?.platform ?? null,
@@ -15107,6 +15634,8 @@ export async function apply(
       activeShellIngestors.clear()
       activeSessionTurns.clear()
       activeDingTalkHmSessions.clear()
+      pendingDingTalkInboxBySession.clear()
+      speculativeDingTalkFromInbox.clear()
       activeAutomatedTurnsBySession.clear()
       activeUserTurnTextBySession.clear()
       activeTurnSessionId = null
