@@ -31,9 +31,37 @@ const oneid = process.env.ONEID_CLIENT_SECRET
     }
   : null;
 
+const dingtalkHub =
+  process.env.DINGTALK_CLIENT_ID && process.env.DINGTALK_CLIENT_SECRET
+    ? {
+        clientId: process.env.DINGTALK_CLIENT_ID,
+        clientSecret: process.env.DINGTALK_CLIENT_SECRET,
+        robotCode: process.env.DINGTALK_ROBOT_CODE || process.env.DINGTALK_CLIENT_ID,
+        dbPath:
+          process.env.DINGTALK_HUB_DB_PATH ||
+          (dbPath !== ':memory:' ? join(dirname(dbPath), 'dingtalk-bridge.sqlite') : ':memory:'),
+        allowedHosts: process.env.DINGTALK_HUB_ALLOWED_HOSTS || '',
+        defaultHostId: process.env.DINGTALK_HUB_DEFAULT_HOST_ID || '',
+        allowedStaffIds: process.env.DINGTALK_ALLOWED_STAFF_IDS || '',
+        allowedConversationIds: process.env.DINGTALK_ALLOWED_CONVERSATION_IDS || '',
+        aiCardTemplateId: process.env.DINGTALK_AI_CARD_TEMPLATE_ID || '',
+        aiCardKey: process.env.DINGTALK_AI_CARD_KEY || 'msgContent',
+        zpHandle: process.env.DSH_ZP_HANDLE || 'zp',
+        oneidDirectoryConfig:
+          process.env.ONEID_DIRECTORY_CLIENT_ID && process.env.ONEID_DIRECTORY_CLIENT_SECRET
+            ? {
+                issuer: process.env.ONEID_ISSUER || 'https://oneid.ciqtek.com',
+                clientId: process.env.ONEID_DIRECTORY_CLIENT_ID,
+                clientSecret: process.env.ONEID_DIRECTORY_CLIENT_SECRET,
+              }
+            : null,
+      }
+    : null;
+
 const gw = createGateway({
   dbPath,
   oneid,
+  dingtalkHub,
   zhiyuMobileSsoSecret: zhiyuMobileSsoSecret || null,
   zhiyuMobileSsoUrl: zhiyuMobileSsoUrl || null,
   appReleasesDir,
@@ -48,7 +76,15 @@ const gw = createGateway({
   maxStreamsPerHost,
 });
 await gw.listen(port, host);
-console.log(`[gateway] listening on http://${host}:${port} (db=${dbPath}, oneid=${Boolean(oneid)}, releasesDir=${appReleasesDir || 'none'}, incidentsWebhook=${Boolean(incidentWebhookUrl)})`);
+console.log(
+  `[gateway] listening on http://${host}:${port} (db=${dbPath}, oneid=${Boolean(oneid)}, dingtalkHub=${Boolean(dingtalkHub)}, releasesDir=${appReleasesDir || 'none'}, incidentsWebhook=${Boolean(incidentWebhookUrl)})`,
+);
+if (gw.dingtalkHub) {
+  void gw.dingtalkHub.startStream().catch((err) => {
+    console.error(`[dingtalk-hub] initial Stream connection error: ${err?.message || err}`);
+    gw.dingtalkHub.scheduleReconnect();
+  });
+}
 
 const shutdown = async () => {
   console.log('[gateway] shutting down...');

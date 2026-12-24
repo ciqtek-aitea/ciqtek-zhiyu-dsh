@@ -50,6 +50,7 @@ function sanitizeCustomTitle(raw?: string): string {
 export interface DingTalkHmServiceOptions {
   configStore: ConfigStore
   envFilePath?: string
+  relayEnvFilePath?: string
   dbPath?: string
   envOverride?: NodeJS.ProcessEnv
   fetchImpl?: typeof globalThis.fetch
@@ -57,8 +58,20 @@ export interface DingTalkHmServiceOptions {
   cooldownMs?: number
 }
 
+export interface DingTalkRecipientCandidate {
+  name: string
+  employeeNo: string
+  department: string
+  title: string
+  staffId: string
+}
+
 export interface DingTalkHmStatus {
   configured: boolean
+  hubMode?: 'cloud' | 'local'
+  streamConnected?: boolean
+  oneidDirectoryConfigured?: boolean
+  hostId?: string | null
   envFilePath: string
   dbPath: string
   apiBase: string
@@ -66,11 +79,13 @@ export interface DingTalkHmStatus {
   allowedStaffCount: number
   allowedConversationCount: number
   openAskCount: number
+  pendingDeliveryCount?: number
 }
 
 export interface DingTalkAskHmInput {
   targetType: 'dm' | 'group'
   staffIds?: string[]
+  recipientQuery?: string
   openConversationId?: string
   jobTitle: string
   scene?: DingTalkScene
@@ -79,13 +94,20 @@ export interface DingTalkAskHmInput {
   customTitle?: string
   contextSummary?: string
   topicRootId?: string
+  hrLabel?: string
   execute?: boolean
   force?: boolean
 }
 
 export interface DingTalkAskHmResult {
   ok: boolean
-  mode: 'preview' | 'sent' | 'cooldown_blocked' | 'allowlist_blocked'
+  mode:
+    | 'preview'
+    | 'sent'
+    | 'cooldown_blocked'
+    | 'allowlist_blocked'
+    | 'recipient_disambiguation_required'
+    | 'recipient_not_found'
   scene: DingTalkScene
   askId: string
   channelKey: string
@@ -95,9 +117,27 @@ export interface DingTalkAskHmResult {
   title: string
   markdown: string
   processQueryKeys?: string[]
+  candidates?: DingTalkRecipientCandidate[]
+  resolvedRecipient?: DingTalkRecipientCandidate
   blockedReason?: string
   cooldownRemainingSec?: number
   checkedAt: string
+}
+
+interface RelayHubConfig {
+  publicBaseUrl: string
+  hostId: string
+  hostSecret: string
+}
+
+function normalizeHubPublicBaseUrl(rawUrl: string, hostId: string): string {
+  let base = rawUrl.trim().replace(/\/+$/, '')
+  const cleanHostId = hostId.trim()
+  if (!base || !cleanHostId) return base
+  const escapedHostId = cleanHostId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const suffixRe = new RegExp(`(?:/h/${escapedHostId})+$`, 'i')
+  base = base.replace(suffixRe, '').replace(/\/+$/, '')
+  return base
 }
 
 function parseDotEnv(raw: string): Record<string, string> {
@@ -210,6 +250,7 @@ export function formatHmClarificationMarkdown(params: {
 export class DingTalkHmService {
   private readonly configStore: ConfigStore
   private readonly envFilePath: string
+  private readonly relayEnvFilePath: string
   private readonly dbPath: string
   private readonly envOverride?: NodeJS.ProcessEnv
   private readonly fetchImpl?: typeof globalThis.fetch
@@ -222,6 +263,9 @@ export class DingTalkHmService {
     this.configStore = options.configStore
     this.envFilePath =
       options.envFilePath ?? path.join(this.configStore.getWorkbenchDir(), 'dingtalk-bridge.env')
+    this.relayEnvFilePath =
+      options.relayEnvFilePath ??
+      path.join(this.configStore.getWorkbenchDir(), 'dshbots-relay.env')
     this.dbPath =
       options.dbPath ?? path.join(this.configStore.getWorkbenchDir(), 'dingtalk-bridge.sqlite')
     this.envOverride = options.envOverride
@@ -245,13 +289,36 @@ export class DingTalkHmService {
       'DINGTALK_CLIENT_SECRET',
       'DINGTALK_ROBOT_CODE',
       'DINGTALK_ALLOWED_STAFF_IDS',
-      'DINGTALK_ALLOWED_CONVERSATION_IDS'
+      'DINGTALK_ALLOWED_CONVERSATION_IDS',
+      'DINGTALK_FORCE_LOCAL'
     ]) {
       if (!merged[key] && fileEnv[key]) {
         merged[key] = fileEnv[key]
       }
     }
     return merged
+  }
+
+  private async resolveRelayHubConfig(env: NodeJS.ProcessEnv): Promise<RelayHubConfig | null> {
+    if ((env.DINGTALK_FORCE_LOCAL ?? '').trim() === '1') {
+      return null
+    }
+    let relayFileEnv: Record<string, string> = {}
+    try {
+      const raw = await fs.readFile(this.relayEnvFilePath, 'utf8')
+      relayFileEnv = parseDotEnv(raw)
+    } catch {
+      relayFileEnv = {}
+    }
+    const hostId = (relayFileEnv.TUNNEL_HOST_ID ?? '').trim().toLowerCase()
+    const rawBase = (relayFileEnv.TUNNEL_PUBLIC_BASE_URL ?? '').trim()
+    const hostSecret = (relayFileEnv.TUNNEL_HOST_SECRET ?? '').trim()
+    if (!hostId || !rawBase || !hostSecret) {
+      return null
+    }
+    const publicBaseUrl = normalizeHubPublicBaseUrl(rawBase, hostId)
+    if (!publicBaseUrl) return null
+    return { publicBaseUrl, hostId, hostSecret }
   }
 
   private withDb<T>(fn: (db: DatabaseSync) => T): T {
@@ -292,9 +359,14 @@ export class DingTalkHmService {
     }
   }
 
-  private redact(text: string, env: NodeJS.ProcessEnv): string {
+  private redact(text: string, env: NodeJS.ProcessEnv, extraSecrets: string[] = []): string {
     let out = redactSecrets(text)
-    for (const secret of [env.DINGTALK_CLIENT_ID, env.DINGTALK_CLIENT_SECRET, this.cachedToken]) {
+    for (const secret of [
+      env.DINGTALK_CLIENT_ID,
+      env.DINGTALK_CLIENT_SECRET,
+      this.cachedToken,
+      ...extraSecrets
+    ]) {
       const clean = (secret ?? '').trim()
       if (clean.length >= 6) {
         out = out.split(clean).join('[REDACTED]')
@@ -305,6 +377,59 @@ export class DingTalkHmService {
 
   async getStatus(): Promise<DingTalkHmStatus> {
     const env = await this.resolveEnv()
+    const relay = await this.resolveRelayHubConfig(env)
+    if (relay) {
+      const fetchFn = this.fetchImpl ?? globalThis.fetch
+      try {
+        const res = await fetchFn(`${relay.publicBaseUrl}/dingtalk/status`, {
+          method: 'GET',
+          headers: {
+            accept: 'application/json',
+            authorization: `Bearer ${relay.hostId}:${relay.hostSecret}`
+          }
+        })
+        const txt = await res.text()
+        let data: Record<string, unknown> = {}
+        try {
+          data = JSON.parse(txt) as Record<string, unknown>
+        } catch {
+          data = {}
+        }
+        const ok = res.ok && data.ok === true
+        return {
+          configured: ok && data.configured === true,
+          hubMode: 'cloud',
+          streamConnected: ok && data.streamConnected === true,
+          oneidDirectoryConfigured: ok && data.oneidDirectoryConfigured === true,
+          hostId: relay.hostId,
+          envFilePath: this.relayEnvFilePath,
+          dbPath: this.dbPath,
+          apiBase: relay.publicBaseUrl,
+          robotCodeConfigured: ok && data.configured === true,
+          allowedStaffCount: 0,
+          allowedConversationCount: 0,
+          openAskCount: Number(data.openAskCount ?? 0),
+          pendingDeliveryCount: Number(data.pendingDeliveryCount ?? 0)
+        }
+      } catch {
+        return {
+          configured: false,
+          hubMode: 'cloud',
+          streamConnected: false,
+          oneidDirectoryConfigured: false,
+          hostId: relay.hostId,
+          envFilePath: this.relayEnvFilePath,
+          dbPath: this.dbPath,
+          apiBase: relay.publicBaseUrl,
+          robotCodeConfigured: false,
+          allowedStaffCount: 0,
+          allowedConversationCount: 0,
+          openAskCount: 0,
+          pendingDeliveryCount: 0
+        }
+      }
+    }
+
     const allowedStaff = parseCsvSet(env.DINGTALK_ALLOWED_STAFF_IDS)
     const allowedConvs = parseCsvSet(env.DINGTALK_ALLOWED_CONVERSATION_IDS)
     let openAskCount = 0
@@ -323,6 +448,7 @@ export class DingTalkHmService {
     const robotCode = (env.DINGTALK_ROBOT_CODE ?? clientId).trim()
     return {
       configured: Boolean(clientId && clientSecret),
+      hubMode: 'local',
       envFilePath: this.envFilePath,
       dbPath: this.dbPath,
       apiBase: this.apiBase,
@@ -388,6 +514,7 @@ export class DingTalkHmService {
     const message = (input.message ?? '').trim()
     const contextSummary = (input.contextSummary ?? '').trim()
     const customTitle = sanitizeCustomTitle(input.customTitle)
+    const recipientQuery = (input.recipientQuery ?? '').trim()
     if (questions.length === 0 && !message && !contextSummary) {
       throw new Error(
         'DINGTALK_ASK_CONTENT_REQUIRED: 至少提供 questions、message 或 contextSummary 中的一项内容'
@@ -398,11 +525,104 @@ export class DingTalkHmService {
       input.targetType === 'dm'
         ? (input.staffIds ?? []).map((s) => s.trim()).filter(Boolean)
         : [String(input.openConversationId ?? '').trim()].filter(Boolean)
-    if (targetIds.length === 0) {
+    if (input.targetType === 'dm' && targetIds.length === 0 && !recipientQuery) {
+      throw new Error('DINGTALK_ASK_STAFF_REQUIRED: 单聊发送必须提供 staffIds 或 recipientQuery')
+    }
+    if (input.targetType === 'group' && targetIds.length === 0) {
+      throw new Error('DINGTALK_ASK_CONVERSATION_REQUIRED: 群聊发送必须提供 openConversationId')
+    }
+
+    const env = await this.resolveEnv()
+    const relay = await this.resolveRelayHubConfig(env)
+
+    // Cloud DingTalk Hub mode (default on all HR Macs with dshbots-relay.env unless DINGTALK_FORCE_LOCAL=1)
+    if (relay) {
+      const fetchFn = this.fetchImpl ?? globalThis.fetch
+      const res = await fetchFn(`${relay.publicBaseUrl}/dingtalk/send`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          accept: 'application/json',
+          authorization: `Bearer ${relay.hostId}:${relay.hostSecret}`
+        },
+        body: JSON.stringify({
+          targetType: input.targetType,
+          ...(targetIds.length > 0 && input.targetType === 'dm' ? { staffIds: targetIds } : {}),
+          ...(recipientQuery ? { recipientQuery } : {}),
+          ...(input.targetType === 'group' ? { openConversationId: targetIds[0] } : {}),
+          jobTitle,
+          scene,
+          ...(questions.length > 0 ? { questions } : {}),
+          ...(message ? { message } : {}),
+          ...(customTitle ? { customTitle } : {}),
+          ...(contextSummary ? { contextSummary } : {}),
+          ...(input.topicRootId ? { topicRootId: input.topicRootId.trim() } : {}),
+          ...(input.hrLabel ? { hrLabel: input.hrLabel.trim() } : {}),
+          execute: input.execute === true,
+          force: input.force === true
+        })
+      })
+      const txt = await res.text()
+      let data: Record<string, unknown> = {}
+      try {
+        data = JSON.parse(txt) as Record<string, unknown>
+      } catch {
+        data = {}
+      }
+      if (res.status === 404 && data.mode === 'recipient_not_found') {
+        return {
+          ok: false,
+          mode: 'recipient_not_found',
+          scene,
+          askId: String(data.askId ?? `ask-${randomUUID().slice(0, 8)}`),
+          channelKey: '',
+          targetType: input.targetType,
+          targetIds: [],
+          jobTitle,
+          title: '',
+          markdown: '',
+          blockedReason: String(
+            data.blockedReason ?? data.message ?? `未在通讯录中找到「${recipientQuery}」`
+          ),
+          checkedAt: String(data.checkedAt ?? checkedAt)
+        }
+      }
+      if (!res.ok) {
+        const code = String(data.code ?? `DINGTALK_CLOUD_SEND_FAILED_${res.status}`)
+        const reason = String(data.message ?? data.reason ?? txt.slice(0, 200))
+        throw new Error(this.redact(`${code}: ${reason}`, env, [relay.hostSecret]))
+      }
+      return {
+        ok: Boolean(data.ok),
+        mode: (data.mode as DingTalkAskHmResult['mode']) ?? (input.execute === true ? 'sent' : 'preview'),
+        scene: isDingTalkScene(data.scene) ? data.scene : scene,
+        askId: String(data.askId ?? `ask-${randomUUID().slice(0, 8)}`),
+        channelKey: String(data.channelKey ?? ''),
+        targetType: input.targetType,
+        targetIds: Array.isArray(data.targetIds) ? data.targetIds.map(String) : targetIds,
+        jobTitle: String(data.jobTitle ?? jobTitle),
+        title: String(data.title ?? ''),
+        markdown: String(data.markdown ?? ''),
+        ...(Array.isArray(data.processQueryKeys)
+          ? { processQueryKeys: data.processQueryKeys.map(String) }
+          : {}),
+        ...(Array.isArray(data.candidates)
+          ? { candidates: data.candidates as DingTalkRecipientCandidate[] }
+          : {}),
+        ...(data.resolvedRecipient && typeof data.resolvedRecipient === 'object'
+          ? { resolvedRecipient: data.resolvedRecipient as DingTalkRecipientCandidate }
+          : {}),
+        ...(typeof data.blockedReason === 'string' ? { blockedReason: data.blockedReason } : {}),
+        ...(typeof data.cooldownRemainingSec === 'number'
+          ? { cooldownRemainingSec: data.cooldownRemainingSec }
+          : {}),
+        checkedAt: String(data.checkedAt ?? checkedAt)
+      }
+    }
+
+    if (input.targetType === 'dm' && targetIds.length === 0) {
       throw new Error(
-        input.targetType === 'dm'
-          ? 'DINGTALK_ASK_STAFF_REQUIRED: 单聊发送必须提供至少一个 staffId'
-          : 'DINGTALK_ASK_CONVERSATION_REQUIRED: 群聊发送必须提供 openConversationId'
+        'DINGTALK_RECIPIENT_LOOKUP_REQUIRES_CLOUD_HUB: 当前为本地直连模式，按姓名/工号查人（recipientQuery）需启用云端中枢（dshbots-relay.env）；请直接提供 staffIds。'
       )
     }
 
@@ -419,8 +639,6 @@ export class DingTalkHmService {
       contextSummary: contextSummary || undefined,
       askId
     })
-
-    const env = await this.resolveEnv()
 
     // 1. Optional allowlist check
     const allowedStaff = parseCsvSet(env.DINGTALK_ALLOWED_STAFF_IDS)

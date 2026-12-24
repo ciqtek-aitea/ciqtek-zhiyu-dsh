@@ -742,4 +742,260 @@ describe('DingTalkHmService & Calibration Studio Sync (D03 / D04)', () => {
       standaloneHost.dispose()
     }
   })
+
+  it('Phase 2: auto-routes DingTalkHmService through Cloud Hub when dshbots-relay.env exists, supports recipientQuery & disambiguation, respects DINGTALK_FORCE_LOCAL=1, and preserves 59/59 parity', async () => {
+    const dir = await makeTempDir()
+    const wbDir = path.join(dir, 'workbench')
+    const relayEnvPath = path.join(wbDir, '.workbench', 'dshbots-relay.env')
+    await fs.mkdir(path.dirname(relayEnvPath), { recursive: true })
+    await fs.writeFile(
+      relayEnvPath,
+      [
+        'TUNNEL_PUBLIC_BASE_URL=https://zhiyu.ciqtek.com/dshbots-gw/h/hr-zhupeng-mac',
+        'TUNNEL_HOST_ID=hr-zhupeng-mac',
+        'TUNNEL_HOST_SECRET=super_secret_host_token_xyz123'
+      ].join('\n'),
+      { mode: 0o600 }
+    )
+
+    const calls: Array<{ url: string; method: string; auth: string; body: Record<string, unknown> }> = []
+    let simulateForbidden = false
+    const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const method = init?.method ?? 'GET'
+      const headers = (init?.headers ?? {}) as Record<string, string>
+      const auth = headers.authorization ?? headers.Authorization ?? ''
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {}
+      calls.push({ url, method, auth, body })
+
+      if (simulateForbidden) {
+        return new Response(
+          JSON.stringify({
+            ok: false,
+            code: 'DINGTALK_HUB_HOST_FORBIDDEN',
+            message: 'Host rejected with super_secret_host_token_xyz123'
+          }),
+          { status: 403 }
+        )
+      }
+      if (url.endsWith('/dingtalk/status')) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            enabled: true,
+            hubMode: 'cloud',
+            configured: true,
+            streamConnected: true,
+            oneidDirectoryConfigured: true,
+            hostId: 'hr-zhupeng-mac',
+            openAskCount: 3,
+            pendingDeliveryCount: 1
+          }),
+          { status: 200 }
+        )
+      }
+      if (url.endsWith('/dingtalk/send')) {
+        if (body.recipientQuery === '张伟') {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              mode: 'recipient_disambiguation_required',
+              scene: body.scene ?? 'jd_clarify',
+              askId: 'ask-dis-01',
+              channelKey: '',
+              targetType: 'dm',
+              targetIds: [],
+              jobTitle: body.jobTitle,
+              title: '',
+              markdown: '',
+              candidates: [
+                {
+                  name: '张伟',
+                  employeeNo: 'E101',
+                  department: '研发部',
+                  title: '工程师',
+                  staffId: 'staff-zw-1'
+                },
+                {
+                  name: '张伟',
+                  employeeNo: 'E202',
+                  department: '交付部',
+                  title: '经理',
+                  staffId: 'staff-zw-2'
+                }
+              ],
+              checkedAt: new Date().toISOString()
+            }),
+            { status: 200 }
+          )
+        }
+        if (body.recipientQuery === '查无此人') {
+          return new Response(
+            JSON.stringify({
+              ok: false,
+              mode: 'recipient_not_found',
+              code: 'DINGTALK_RECIPIENT_NOT_FOUND',
+              askId: 'ask-nf-01',
+              blockedReason: '未找到员工'
+            }),
+            { status: 404 }
+          )
+        }
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            mode: body.execute === true ? 'sent' : 'preview',
+            scene: body.scene ?? 'jd_clarify',
+            askId: 'ask-cloud-01',
+            channelKey: 'dm:staff-lmc-644',
+            targetType: 'dm',
+            targetIds: ['staff-lmc-644'],
+            jobTitle: body.jobTitle,
+            title: `面试时间协调：${String(body.jobTitle)}`,
+            markdown: `### 面试时间协调｜${String(body.jobTitle)}`,
+            resolvedRecipient: {
+              name: '李名琛',
+              employeeNo: 'E2001',
+              department: 'IT部',
+              title: '主管',
+              staffId: 'staff-lmc-644'
+            },
+            processQueryKeys: body.execute === true ? ['pqk-cloud-1'] : undefined,
+            checkedAt: new Date().toISOString()
+          }),
+          { status: 200 }
+        )
+      }
+      throw new Error(`unexpected fetch: ${url}`)
+    })
+
+    const configStore = new ConfigStore({ hrWorkspace: wbDir })
+    const service = new DingTalkHmService({
+      configStore,
+      relayEnvFilePath: relayEnvPath,
+      envOverride: {},
+      fetchImpl: fetchMock as unknown as typeof globalThis.fetch
+    })
+
+    // 1. getStatus routes to normalized https://zhiyu.ciqtek.com/dshbots-gw/dingtalk/status
+    const status = await service.getStatus()
+    expect(status.hubMode).toBe('cloud')
+    expect(status.configured).toBe(true)
+    expect(status.streamConnected).toBe(true)
+    expect(status.oneidDirectoryConfigured).toBe(true)
+    expect(status.openAskCount).toBe(3)
+    expect(calls[0]!.url).toBe('https://zhiyu.ciqtek.com/dshbots-gw/dingtalk/status')
+    expect(calls[0]!.auth).toBe('Bearer hr-zhupeng-mac:super_secret_host_token_xyz123')
+
+    // 2. recipientQuery unique match via Cloud Hub
+    const sent = await service.askHiringManager({
+      targetType: 'dm',
+      recipientQuery: '李名琛',
+      jobTitle: 'IT实习生',
+      scene: 'interview_schedule',
+      message: '周四下午方便面试吗？',
+      execute: true
+    })
+    expect(sent.ok).toBe(true)
+    expect(sent.mode).toBe('sent')
+    expect(sent.targetIds).toEqual(['staff-lmc-644'])
+    expect(sent.resolvedRecipient?.name).toBe('李名琛')
+
+    // 3. Duplicate name returns recipient_disambiguation_required
+    const disambig = await service.askHiringManager({
+      targetType: 'dm',
+      recipientQuery: '张伟',
+      jobTitle: '硬件工程师',
+      scene: 'screening_reminder',
+      message: '有新简历待筛',
+      execute: true
+    })
+    expect(disambig.ok).toBe(true)
+    expect(disambig.mode).toBe('recipient_disambiguation_required')
+    expect(disambig.candidates).toHaveLength(2)
+
+    // 4. Not found returns structured recipient_not_found
+    const nf = await service.askHiringManager({
+      targetType: 'dm',
+      recipientQuery: '查无此人',
+      jobTitle: 'IT实习生',
+      scene: 'general_notice',
+      message: '通知',
+      execute: true
+    })
+    expect(nf.ok).toBe(false)
+    expect(nf.mode).toBe('recipient_not_found')
+
+    // 5. 403 DINGTALK_HUB_HOST_FORBIDDEN redacts hostSecret in thrown error
+    simulateForbidden = true
+    await expect(
+      service.askHiringManager({
+        targetType: 'dm',
+        recipientQuery: '李名琛',
+        jobTitle: 'IT实习生',
+        scene: 'general_notice',
+        message: '测试',
+        execute: true
+      })
+    ).rejects.toThrow(/DINGTALK_HUB_HOST_FORBIDDEN/)
+    try {
+      await service.askHiringManager({
+        targetType: 'dm',
+        recipientQuery: '李名琛',
+        jobTitle: 'IT实习生',
+        scene: 'general_notice',
+        message: '测试',
+        execute: true
+      })
+    } catch (err) {
+      expect(String(err)).not.toContain('super_secret_host_token_xyz123')
+    }
+    simulateForbidden = false
+
+    // 6. DINGTALK_FORCE_LOCAL=1 bypasses relay and rejects recipientQuery fail-closed
+    const localForced = new DingTalkHmService({
+      configStore,
+      relayEnvFilePath: relayEnvPath,
+      envOverride: { DINGTALK_FORCE_LOCAL: '1' },
+      fetchImpl: fetchMock as unknown as typeof globalThis.fetch
+    })
+    expect((await localForced.getStatus()).hubMode).toBe('local')
+    await expect(
+      localForced.askHiringManager({
+        targetType: 'dm',
+        recipientQuery: '李名琛',
+        jobTitle: 'IT实习生',
+        scene: 'interview_schedule',
+        message: '本地测试'
+      })
+    ).rejects.toThrow(/DINGTALK_RECIPIENT_LOOKUP_REQUIRES_CLOUD_HUB/)
+
+    // 7. Native tool recruit_dingtalk_ask_hm passes recipientQuery cleanly with 59/59 parity
+    const host = createRecruitingHostPlugin({
+      hrWorkspace: wbDir,
+      secretStoreOptions: { mode: 'memory' },
+      fetchImpl: fetchMock as unknown as typeof globalThis.fetch
+    })
+    try {
+      const specs = buildRecruitingDshToolSpecs(host, createFallbackDshToolsModule().ToolArgsError)
+      expect(specs).toHaveLength(59)
+      const askTool = specs.find((s) => s.name === 'recruit_dingtalk_ask_hm')!
+      const out = (await askTool.execute(
+        {
+          targetType: 'dm',
+          recipientQuery: '李名琛',
+          jobTitle: 'IT实习生',
+          scene: 'interview_schedule',
+          message: '请告知本周可约面时间',
+          execute: false
+        },
+        {} as never
+      )) as { ok: boolean; mode: string; result: { resolvedRecipient?: { staffId: string } } }
+      expect(out.ok).toBe(true)
+      expect(out.mode).toBe('preview')
+      expect(out.result.resolvedRecipient?.staffId).toBe('staff-lmc-644')
+    } finally {
+      host.dispose()
+    }
+  })
 })

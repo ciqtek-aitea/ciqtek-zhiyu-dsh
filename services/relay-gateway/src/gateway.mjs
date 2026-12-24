@@ -3,6 +3,7 @@ import { createServer } from 'node:http';
 import { dirname, join } from 'node:path';
 import { WebSocketServer } from 'ws';
 import { createAppUpdateHandler } from './app-update.mjs';
+import { createDingTalkHub } from './dingtalk-hub.mjs';
 import { createDownloadPortalHandler } from './download-portal.mjs';
 import { createIncidentManager } from './incidents.mjs';
 import { createOneIdBff } from './oneid.mjs';
@@ -64,6 +65,7 @@ export function createGateway({
   dbPath = ':memory:',
   store: externalStore = null,
   oneid: oneidConfig = null,
+  dingtalkHub: dingtalkHubConfig = null,
   zhiyuMobileSsoSecret = null,
   zhiyuMobileSsoUrl = null,
   appReleasesDir = null,
@@ -142,8 +144,62 @@ export function createGateway({
     ...(typeof appUpdateNow === 'function' ? { now: appUpdateNow } : {}),
   });
 
-  /** @type {Map<string, { ws: import('ws').WebSocket, alive: boolean, inflight: Map<string, { res: import('node:http').ServerResponse, started: boolean, bytesWritten: number }> }>} */
+  /** @type {Map<string, { ws: import('ws').WebSocket, alive: boolean, inflight: Map<string, { res: import('node:http').ServerResponse, started: boolean, bytesWritten: number }>, internalInflight: Map<string, { resolve: Function, reject: Function, timer: ReturnType<typeof setTimeout> }> }>} */
   const sessions = new Map();
+
+  function isHostOnline(id) {
+    const s = sessions.get(String(id || '').toLowerCase());
+    return Boolean(s && s.ws.readyState === s.ws.OPEN);
+  }
+
+  function dispatchInternalDshRequest(rawHostId, { method = 'GET', path: reqPath, body, timeoutMs = 15_000 }) {
+    const hostId = String(rawHostId || '').trim().toLowerCase();
+    const hostRecord = store.get(hostId);
+    if (!hostRecord || hostRecord.disabled) {
+      const err = new Error(`host_revoked: ${hostId}`);
+      err.code = 'HOST_OFFLINE';
+      return Promise.reject(err);
+    }
+    const session = sessions.get(hostId);
+    if (!session || session.ws.readyState !== session.ws.OPEN) {
+      const err = new Error(`host_offline: ${hostId}`);
+      err.code = 'HOST_OFFLINE';
+      return Promise.reject(err);
+    }
+    const reqId = randomUUID();
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        if (!session.internalInflight.delete(reqId)) return;
+        const err = new Error(`internal_dsh_timeout (${method} ${reqPath})`);
+        err.code = 'INTERNAL_DSH_TIMEOUT';
+        reject(err);
+      }, timeoutMs);
+      timer.unref?.();
+      session.internalInflight.set(reqId, { resolve, reject, timer });
+      sendFrame(session.ws, {
+        t: 'internal_dsh_req',
+        id: reqId,
+        method,
+        path: reqPath,
+        ...(body !== undefined ? { body: String(body) } : {}),
+      });
+    });
+  }
+
+  const dingtalkHub = dingtalkHubConfig
+    ? createDingTalkHub({
+        hostStore: store,
+        isHostOnline,
+        dispatchInternalDshRequest,
+        dbPath:
+          dingtalkHubConfig.dbPath ||
+          (dbPath && dbPath !== ':memory:'
+            ? join(dirname(dbPath), 'dingtalk-bridge.sqlite')
+            : ':memory:'),
+        logger,
+        ...dingtalkHubConfig,
+      })
+    : null;
 
   const incidentManager = createIncidentManager({
     store,
@@ -159,10 +215,7 @@ export function createGateway({
     ...(incidentWebhookRetryDelayMs !== undefined ? { webhookRetryDelayMs: incidentWebhookRetryDelayMs } : {}),
     ...(typeof incidentFetch === 'function' ? { fetchImpl: incidentFetch } : {}),
     ...(typeof incidentNow === 'function' ? { now: incidentNow } : {}),
-    isHostOnline: (id) => {
-      const s = sessions.get(id);
-      return Boolean(s && s.ws.readyState === s.ws.OPEN);
-    },
+    isHostOnline,
     logger,
   });
 
@@ -181,6 +234,15 @@ export function createGateway({
         } else {
           entry.res.end();
         }
+      }
+    }
+    if (session.internalInflight) {
+      for (const [reqId, pending] of session.internalInflight) {
+        session.internalInflight.delete(reqId);
+        clearTimeout(pending.timer);
+        const err = new Error(reason);
+        err.code = 'HOST_OFFLINE';
+        pending.reject(err);
       }
     }
   }
@@ -210,10 +272,15 @@ export function createGateway({
       } catch {}
     }
 
-    const session = { ws, alive: true, inflight: new Map() };
+    const session = { ws, alive: true, inflight: new Map(), internalInflight: new Map() };
     sessions.set(hostId, session);
     store.touch(hostId);
     incidentManager.onHostConnected(hostId);
+    if (dingtalkHub) {
+      void dingtalkHub.onHostConnected(hostId).catch((err) => {
+        logger?.warn?.(`[dingtalk-hub] pending flush failed for host=${hostId}: ${err?.message || err}`);
+      });
+    }
     logger?.info?.(`[gateway] host connected: ${hostId} (online=${sessions.size})`);
 
     ws.on('pong', () => {
@@ -229,6 +296,21 @@ export function createGateway({
         return;
       }
       if (!msg || typeof msg.id !== 'string') return;
+
+      if (msg.t === 'internal_dsh_res') {
+        const pending = session.internalInflight.get(msg.id);
+        if (!pending) return;
+        session.internalInflight.delete(msg.id);
+        clearTimeout(pending.timer);
+        pending.resolve({
+          status: Number.isInteger(msg.status) ? msg.status : 502,
+          headers: msg.headers && typeof msg.headers === 'object' ? msg.headers : {},
+          body: typeof msg.body === 'string' ? msg.body : '',
+          error: typeof msg.error === 'string' ? msg.error : undefined,
+        });
+        return;
+      }
+
       const entry = session.inflight.get(msg.id);
       if (!entry) return;
       const { res } = entry;
@@ -381,6 +463,27 @@ export function createGateway({
       return;
     }
 
+    if (pathname.startsWith('/dingtalk/')) {
+      if (!dingtalkHub) {
+        return sendJson(res, 503, {
+          ok: false,
+          code: 'DINGTALK_HUB_NOT_CONFIGURED',
+          reason: 'dingtalk_hub_not_configured',
+        });
+      }
+      Promise.resolve(dingtalkHub.handle(req, res, pathname, url))
+        .then((handled) => {
+          if (handled === false && !res.headersSent) {
+            sendJson(res, 404, { ok: false, reason: 'not_found' });
+          }
+        })
+        .catch((err) => {
+          logger?.error?.(`[dingtalk-hub] unhandled error: ${err?.message || err}`);
+          if (!res.headersSent) sendJson(res, 500, { ok: false, reason: 'internal_error' });
+        });
+      return;
+    }
+
     // Route: /h/<hostId>/__dsh_bots/...
     const match = /^\/h\/([^/]+)(\/__dsh_bots(?:\/.*)?)$/.exec(pathname);
     if (!match) {
@@ -517,6 +620,8 @@ export function createGateway({
     store,
     sessions,
     oneidBff,
+    dingtalkHub,
+    dispatchInternalDshRequest,
     appUpdateHandler,
     downloadPortalHandler,
     incidentManager,
@@ -532,6 +637,7 @@ export function createGateway({
       return server.address();
     },
     async close() {
+      dingtalkHub?.stop();
       incidentManager.close();
       if (heartbeatTimer) clearInterval(heartbeatTimer);
       for (const hostId of [...sessions.keys()]) disconnectHost(hostId, 1001, 'shutdown');

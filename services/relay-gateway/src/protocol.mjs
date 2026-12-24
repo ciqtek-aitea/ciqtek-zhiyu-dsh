@@ -13,9 +13,35 @@ const SPOOFABLE_HEADER_PREFIXES = [
   'x-ciqtek-oneid-',
   'x-recruiting-internal-',
   'x-recruiting-device-',
+  'x-relay-internal-',
 ];
 
 export const RECRUITING_MOBILE_PATH_RE = /^\/__dsh_bots\/recruiting(?:\/|\?|$)/;
+
+export const INTERNAL_DSH_ALLOWED_ROUTES = [
+  { method: 'GET', pathRe: /^\/__dsh_bots\/state(?:\?.*)?$/ },
+  { method: 'POST', pathRe: /^\/__dsh_bots\/send$/ },
+  { method: 'GET', pathRe: /^\/__dsh_bots\/messages(?:\?.*)?$/ },
+];
+
+export function isAllowedInternalDshRoute(method, rawPath) {
+  const m = String(method ?? '').toUpperCase();
+  const p = String(rawPath ?? '');
+  if (!p || !p.startsWith('/') || p.includes('..') || /[\r\n\0\\]/.test(p)) {
+    return false;
+  }
+  let parsed;
+  try {
+    parsed = new URL(p, 'http://dsh.local');
+  } catch {
+    return false;
+  }
+  if (/(?:%2e|%2f|%5c)/i.test(parsed.pathname)) {
+    return false;
+  }
+  const normalized = `${parsed.pathname}${parsed.search}`;
+  return INTERNAL_DSH_ALLOWED_ROUTES.some((r) => r.method === m && r.pathRe.test(normalized));
+}
 
 export function isRecruitingMobilePath(pathname) {
   return RECRUITING_MOBILE_PATH_RE.test(String(pathname ?? ''));

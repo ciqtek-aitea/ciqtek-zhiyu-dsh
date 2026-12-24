@@ -7,9 +7,15 @@ import { request as httpsRequest } from 'node:https';
 import { homedir, hostname, networkInterfaces } from 'node:os';
 import { dirname, join } from 'node:path';
 import { WebSocket } from 'ws';
-import { isRecruitingMobilePath, sanitizeResponseHeaders } from './protocol.mjs';
+import {
+  isAllowedInternalDshRoute,
+  isRecruitingMobilePath,
+  sanitizeResponseHeaders,
+} from './protocol.mjs';
 
 const DEFAULT_MAX_RESPONSE_BYTES = 32 * 1024 * 1024;
+const DEFAULT_MAX_INTERNAL_RESPONSE_BYTES = 2 * 1024 * 1024;
+const DEFAULT_INTERNAL_TIMEOUT_MS = 15_000;
 const DEFAULT_BACKPRESSURE_HIGH_WATER = 4 * 1024 * 1024;
 const DEFAULT_BACKPRESSURE_LOW_WATER = 1 * 1024 * 1024;
 const DEFAULT_BACKPRESSURE_POLL_MS = 25;
@@ -135,6 +141,7 @@ export function createTunnelAgent({
   hostSecret,
   upstreamOrigin = resolveUpstreamOrigin(),
   localBridgeMode = false,
+  internalDshToken = '',
   mobileDevicesFile = process.env.DSHBOTS_MOBILE_DEVICES_FILE || defaultWorkbenchPath('dshbots-mobile-devices.json'),
   pairFile = process.env.DSHBOTS_MOBILE_PAIR_FILE || defaultWorkbenchPath('dshbots-mobile-pair.json'),
   recruitingBridgeFile = process.env.RECRUITING_MOBILE_BRIDGE_FILE || defaultWorkbenchPath('recruiting-mobile.json'),
@@ -172,6 +179,8 @@ export function createTunnelAgent({
    */
   /** @type {Map<string, ActiveStreamState>} */
   const active = new Map();
+  /** @type {Map<string, import('node:http').ClientRequest>} */
+  const activeInternal = new Map();
   /** @type {Map<string, { chunks: Buffer[], totalBytes: number }>} */
   const claimBodies = new Map();
   /** @type {Map<string, number>} */
@@ -219,6 +228,12 @@ export function createTunnelAgent({
     for (const [id, state] of [...active.entries()]) {
       state.aborted = true;
       cleanupState(id, state, true);
+    }
+    for (const [id, req] of [...activeInternal.entries()]) {
+      activeInternal.delete(id);
+      try {
+        req.destroy();
+      } catch {}
     }
     claimBodies.clear();
   }
@@ -568,6 +583,163 @@ export function createTunnelAgent({
     flushBufferedRequestBody(state);
   }
 
+  function handleInternalDshRequest(msg) {
+    const id = msg.id;
+    const method = String(msg.method || 'GET').toUpperCase();
+    const reqPath = String(msg.path || '');
+    if (!isAllowedInternalDshRoute(method, reqPath)) {
+      sendFrame({
+        t: 'internal_dsh_res',
+        id,
+        status: 403,
+        headers: { 'content-type': 'application/json; charset=utf-8' },
+        body: JSON.stringify({ ok: false, code: 'INTERNAL_ROUTE_FORBIDDEN', reason: 'route_not_allowed' }),
+      });
+      return;
+    }
+
+    let targetReqFn = httpRequest;
+    let targetProtocol = 'http:';
+    let targetHostname = '127.0.0.1';
+    let targetPort = 80;
+    let targetHostHeader = '';
+    let authToken = '';
+
+    if (localBridgeMode) {
+      const meta = liveMobileMetaResolver();
+      if (!meta || !meta.port || !meta.token) {
+        sendFrame({
+          t: 'internal_dsh_res',
+          id,
+          status: 503,
+          error: 'dsh_bots_not_running',
+          headers: { 'content-type': 'application/json; charset=utf-8' },
+          body: JSON.stringify({ ok: false, reason: 'dsh_bots_not_running' }),
+        });
+        return;
+      }
+      targetPort = Number(meta.port);
+      targetHostHeader = `127.0.0.1:${targetPort}`;
+      authToken = String(meta.token);
+    } else {
+      targetReqFn = reqFn;
+      targetProtocol = upstreamUrl.protocol;
+      targetHostname = upstreamUrl.hostname;
+      targetPort = upstreamUrl.port || (upstreamUrl.protocol === 'https:' ? 443 : 80);
+      targetHostHeader = upstreamHostHeader;
+      const liveMeta = liveMobileMetaResolver();
+      authToken = String(internalDshToken || liveMeta?.token || '').trim();
+    }
+
+    const bodyBuf =
+      typeof msg.body === 'string' && msg.body.length > 0 && method !== 'GET'
+        ? Buffer.from(msg.body, 'utf8')
+        : null;
+    if (bodyBuf && bodyBuf.length > 256 * 1024) {
+      sendFrame({
+        t: 'internal_dsh_res',
+        id,
+        status: 413,
+        headers: { 'content-type': 'application/json; charset=utf-8' },
+        body: JSON.stringify({ ok: false, reason: 'payload_too_large' }),
+      });
+      return;
+    }
+
+    const headers = {
+      accept: 'application/json',
+      host: targetHostHeader,
+      ...(authToken ? { authorization: `Bearer ${authToken}` } : {}),
+      ...(bodyBuf
+        ? {
+            'content-type': 'application/json; charset=utf-8',
+            'content-length': String(bodyBuf.length),
+          }
+        : {}),
+    };
+
+    let finished = false;
+    const finish = (frame) => {
+      if (finished) return;
+      finished = true;
+      activeInternal.delete(id);
+      sendFrame({ t: 'internal_dsh_res', id, ...frame });
+    };
+
+    const upReq = targetReqFn(
+      {
+        protocol: targetProtocol,
+        hostname: targetHostname,
+        port: targetPort,
+        method,
+        path: reqPath,
+        headers,
+        timeout: DEFAULT_INTERNAL_TIMEOUT_MS,
+      },
+      (upRes) => {
+        const chunks = [];
+        let total = 0;
+        upRes.on('data', (chunk) => {
+          if (finished) return;
+          total += chunk.length;
+          if (total > DEFAULT_MAX_INTERNAL_RESPONSE_BYTES) {
+            try {
+              upRes.destroy();
+            } catch {}
+            finish({
+              status: 502,
+              error: 'response_too_large',
+              headers: { 'content-type': 'application/json; charset=utf-8' },
+              body: JSON.stringify({ ok: false, reason: 'response_too_large' }),
+            });
+            return;
+          }
+          chunks.push(chunk);
+        });
+        upRes.on('end', () => {
+          finish({
+            status: upRes.statusCode || 502,
+            headers: { 'content-type': String(upRes.headers['content-type'] || 'application/json') },
+            body: Buffer.concat(chunks).toString('utf8'),
+          });
+        });
+        upRes.on('error', (err) => {
+          finish({
+            status: 502,
+            error: err?.message || 'upstream_stream_error',
+            headers: { 'content-type': 'application/json; charset=utf-8' },
+            body: JSON.stringify({ ok: false, reason: err?.message || 'upstream_stream_error' }),
+          });
+        });
+      },
+    );
+
+    activeInternal.set(id, upReq);
+    upReq.on('timeout', () => {
+      try {
+        upReq.destroy();
+      } catch {}
+      finish({
+        status: 504,
+        error: 'upstream_timeout',
+        headers: { 'content-type': 'application/json; charset=utf-8' },
+        body: JSON.stringify({ ok: false, reason: 'upstream_timeout' }),
+      });
+    });
+    upReq.on('error', (err) => {
+      finish({
+        status: 502,
+        error: err?.message || 'upstream_unreachable',
+        headers: { 'content-type': 'application/json; charset=utf-8' },
+        body: JSON.stringify({ ok: false, reason: err?.message || 'upstream_unreachable' }),
+      });
+    });
+    if (bodyBuf) {
+      upReq.write(bodyBuf);
+    }
+    upReq.end();
+  }
+
   function handleMessage(raw) {
     let msg;
     try {
@@ -576,6 +748,11 @@ export function createTunnelAgent({
       return;
     }
     if (!msg || typeof msg.id !== 'string') return;
+
+    if (msg.t === 'internal_dsh_req') {
+      handleInternalDshRequest(msg);
+      return;
+    }
 
     if (msg.t === 'req_start') {
       const reqPath = String(msg.path || '/');

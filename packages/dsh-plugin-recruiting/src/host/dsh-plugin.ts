@@ -10097,7 +10097,13 @@ export function buildRecruitingDshToolSpecs(
         staffIds: {
           type: 'array',
           items: { type: 'string' },
-          description: '单聊接收人钉钉 staffId 数组（targetType=dm 时必填）。'
+          description:
+            '单聊接收人钉钉 staffId 数组（targetType=dm 时与 recipientQuery 二选一；已知精确 staffId 时优先传入）。'
+        },
+        recipientQuery: {
+          type: 'string',
+          description:
+            '单聊接收人姓名、工号或邮箱（云端中枢模式下免 dws 自动经 OneID 通讯录解析 staffId；唯一命中自动发送/预览，重名返回 recipient_disambiguation_required 候选列表供确认）。'
         },
         openConversationId: {
           type: 'string',
@@ -10201,9 +10207,12 @@ export function buildRecruitingDshToolSpecs(
         }
         const parsedStaffIds = parseStringArrayArg(args.staffIds)
         const staffIds = parsedStaffIds.length > 0 ? parsedStaffIds : undefined
+        const recipientQuery =
+          typeof args.recipientQuery === 'string' ? args.recipientQuery.trim() : ''
         const res = await host.dingtalkHmService.askHiringManager({
           targetType,
           staffIds,
+          recipientQuery: recipientQuery || undefined,
           openConversationId:
             typeof args.openConversationId === 'string' ? args.openConversationId : undefined,
           jobTitle,

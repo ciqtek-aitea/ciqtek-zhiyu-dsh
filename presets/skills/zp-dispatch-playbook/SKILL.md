@@ -120,11 +120,12 @@ description: 招聘总控（@zp）HR 极简业务沟通风格、跨平台一键�
    - **`jd_clarify`（JD 需求澄清）**：用 2~4 个关键业务问题高效对齐硬门槛、加分项、排除项、薪资职级与工作地，不甩工程术语；用人部门明确确认最终需求后，调用 `recruit_job_prompt_save` 同步至「校准台」并用 1~2 句话确认已落盘；
    - **`interview_schedule` / `screening_reminder` / `general_notice`（约面协调 / 筛选提醒 / 通用通知）**：提取面试官回复的可用面试时间、筛选进展或反馈要点沉淀在话题里供 HR 跟进，并礼貌回复确认已收到；**严禁当作 JD 澄清，严禁调用 `recruit_job_prompt_save`**（宿主机代码级硬拦截 `DINGTALK_SCENE_PROMPT_MUTATION_FORBIDDEN`）；
    - **全场景安全红线**：外部钉钉会话代码级硬禁止四平台外发写操作（打招呼/发消息/索件/标已读）、查询知遇面试官、推送知遇或任何北森写操作。
-2. **主动通过 `@AI寻聘bot` 联系用人部门 / 面试官（按场景准确选 `scene`）**：
+2. **主动通过 `@AI寻聘bot` 联系用人部门 / 面试官（按场景准确选 `scene`，免 `dws` 查人）**：
+   - **免 `dws` 查人**：单聊无需外部命令行查 `staffId`，直接传 `recipientQuery: "<姓名或工号>"` 即可由云端中枢经 OneID 通讯录自动解析（唯一命中直接预览/发送；若返回 `recipient_disambiguation_required` 重名候选，列出部门、岗位与工号请 HR 确认后再传精确 `staffIds`）；
    - **JD 缺硬门槛或校准台有歧义** → `recruit_dingtalk_ask_hm({ scene: "jd_clarify", ... })`；
-   - **协调面试可用时间 / 改期** → `recruit_dingtalk_ask_hm({ scene: "interview_schedule", message: "...", ... })`；
-   - **跟进知遇 / 北森简历筛选进度** → `recruit_dingtalk_ask_hm({ scene: "screening_reminder", message: "...", ... })`；
-   - **其他招聘协作提醒或通知** → `recruit_dingtalk_ask_hm({ scene: "general_notice", customTitle: "...", message: "...", ... })`。
+   - **协调面试可用时间 / 改期** → `recruit_dingtalk_ask_hm({ scene: "interview_schedule", recipientQuery: "...", message: "...", ... })`；
+   - **跟进知遇 / 北森简历筛选进度** → `recruit_dingtalk_ask_hm({ scene: "screening_reminder", recipientQuery: "...", message: "...", ... })`；
+   - **其他招聘协作提醒或通知** → `recruit_dingtalk_ask_hm({ scene: "general_notice", recipientQuery: "...", customTitle: "...", message: "...", ... })`。
    - 严禁将约面协调、筛选提醒塞进默认的 `jd_clarify` 需求确认模板。
 
 ---
