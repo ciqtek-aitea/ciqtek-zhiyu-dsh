@@ -144,12 +144,19 @@ export function createGateway({
     ...(typeof appUpdateNow === 'function' ? { now: appUpdateNow } : {}),
   });
 
-  /** @type {Map<string, { ws: import('ws').WebSocket, alive: boolean, inflight: Map<string, { res: import('node:http').ServerResponse, started: boolean, bytesWritten: number }>, internalInflight: Map<string, { resolve: Function, reject: Function, timer: ReturnType<typeof setTimeout> }> }>} */
+  /** @type {Map<string, { ws: import('ws').WebSocket, alive: boolean, capabilities: Set<string>, inflight: Map<string, { res: import('node:http').ServerResponse, started: boolean, bytesWritten: number }>, internalInflight: Map<string, { resolve: Function, reject: Function, timer: ReturnType<typeof setTimeout> }> }>} */
   const sessions = new Map();
 
   function isHostOnline(id) {
     const s = sessions.get(String(id || '').toLowerCase());
     return Boolean(s && s.ws.readyState === s.ws.OPEN);
+  }
+
+  function hostSupportsInternalDsh(id) {
+    const s = sessions.get(String(id || '').toLowerCase());
+    return Boolean(
+      s && s.ws.readyState === s.ws.OPEN && s.capabilities.has('internal_dsh_req'),
+    );
   }
 
   function dispatchInternalDshRequest(rawHostId, { method = 'GET', path: reqPath, body, timeoutMs = 15_000 }) {
@@ -164,6 +171,11 @@ export function createGateway({
     if (!session || session.ws.readyState !== session.ws.OPEN) {
       const err = new Error(`host_offline: ${hostId}`);
       err.code = 'HOST_OFFLINE';
+      return Promise.reject(err);
+    }
+    if (!session.capabilities.has('internal_dsh_req')) {
+      const err = new Error(`agent_capability_unsupported: ${hostId} missing internal_dsh_req`);
+      err.code = 'AGENT_CAPABILITY_UNSUPPORTED';
       return Promise.reject(err);
     }
     const reqId = randomUUID();
@@ -190,6 +202,7 @@ export function createGateway({
     ? createDingTalkHub({
         hostStore: store,
         isHostOnline,
+        hostSupportsInternalDsh,
         dispatchInternalDshRequest,
         dbPath:
           dingtalkHubConfig.dbPath ||
@@ -261,7 +274,7 @@ export function createGateway({
 
   const wss = new WebSocketServer({ noServer: true, maxPayload: 32 * 1024 * 1024 });
 
-  wss.on('connection', (ws, _req, hostInfo) => {
+  wss.on('connection', (ws, req, hostInfo) => {
     const { hostId } = hostInfo;
     const prev = sessions.get(hostId);
     if (prev) {
@@ -272,16 +285,23 @@ export function createGateway({
       } catch {}
     }
 
-    const session = { ws, alive: true, inflight: new Map(), internalInflight: new Map() };
+    const rawCaps = String(req?.headers?.['x-agent-capabilities'] ?? '');
+    const capabilities = new Set(
+      rawCaps
+        .split(',')
+        .map((c) => c.trim())
+        .filter(Boolean),
+    );
+    const session = { ws, alive: true, capabilities, inflight: new Map(), internalInflight: new Map() };
     sessions.set(hostId, session);
     store.touch(hostId);
     incidentManager.onHostConnected(hostId);
-    if (dingtalkHub) {
+    if (dingtalkHub && session.capabilities.has('internal_dsh_req')) {
       void dingtalkHub.onHostConnected(hostId).catch((err) => {
         logger?.warn?.(`[dingtalk-hub] pending flush failed for host=${hostId}: ${err?.message || err}`);
       });
     }
-    logger?.info?.(`[gateway] host connected: ${hostId} (online=${sessions.size})`);
+    logger?.info?.(`[gateway] host connected: ${hostId} (online=${sessions.size}, caps=${[...capabilities].join(',') || 'legacy'})`);
 
     ws.on('pong', () => {
       session.alive = true;
@@ -295,7 +315,25 @@ export function createGateway({
       } catch {
         return;
       }
-      if (!msg || typeof msg.id !== 'string') return;
+      if (!msg || typeof msg !== 'object') return;
+
+      if (msg.t === 'agent_hello') {
+        const hadInternal = session.capabilities.has('internal_dsh_req');
+        if (Array.isArray(msg.capabilities)) {
+          for (const cap of msg.capabilities) {
+            const clean = String(cap ?? '').trim();
+            if (clean) session.capabilities.add(clean);
+          }
+        }
+        if (!hadInternal && session.capabilities.has('internal_dsh_req') && dingtalkHub) {
+          void dingtalkHub.onHostConnected(hostId).catch((err) => {
+            logger?.warn?.(`[dingtalk-hub] pending flush after hello failed for host=${hostId}: ${err?.message || err}`);
+          });
+        }
+        return;
+      }
+
+      if (typeof msg.id !== 'string') return;
 
       if (msg.t === 'internal_dsh_res') {
         const pending = session.internalInflight.get(msg.id);
@@ -308,6 +346,17 @@ export function createGateway({
           body: typeof msg.body === 'string' ? msg.body : '',
           error: typeof msg.error === 'string' ? msg.error : undefined,
         });
+        return;
+      }
+
+      if (msg.t === 'res_error' && session.internalInflight.has(msg.id)) {
+        const pending = session.internalInflight.get(msg.id);
+        session.internalInflight.delete(msg.id);
+        clearTimeout(pending.timer);
+        const err = new Error(String(msg.reason || 'unsupported_frame_type'));
+        err.code =
+          Number(msg.status) === 501 ? 'AGENT_CAPABILITY_UNSUPPORTED' : 'TUNNEL_DSH_ERROR';
+        pending.reject(err);
         return;
       }
 
@@ -621,6 +670,7 @@ export function createGateway({
     sessions,
     oneidBff,
     dingtalkHub,
+    hostSupportsInternalDsh,
     dispatchInternalDshRequest,
     appUpdateHandler,
     downloadPortalHandler,

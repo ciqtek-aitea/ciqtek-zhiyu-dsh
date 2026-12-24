@@ -5,6 +5,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   ALL_RECRUITING_TOOL_NAMES,
+  DINGTALK_EXTERNAL_READONLY_TOOLS,
   DINGTALK_HM_FORBIDDEN_CHANNEL_WRITE_TOOLS,
   DINGTALK_HM_SESSION_MARKER,
   apply as applyRecruitingPlugin,
@@ -997,5 +998,289 @@ describe('DingTalkHmService & Calibration Studio Sync (D03 / D04)', () => {
     } finally {
       host.dispose()
     }
+  })
+
+  it('REG-P1-02, REG-P1-09 & REG-P1-11: enforces strict scene allowlist across all 59+ tools, handles recipient_dingtalk_unbound, and enforces atomic local per-recipient cooldown & dedup', async () => {
+    // 1. REG-P1-09: Exhaustive strict allowlist check over ALL 59 recruiting tools + non-recruiting tools!
+    const allScenes = [
+      'jd_clarify',
+      'interview_schedule',
+      'screening_reminder',
+      'general_notice',
+      'malformed'
+    ] as const
+    const readOnlyAllowedEverywhere = new Set<string>([
+      ...DINGTALK_EXTERNAL_READONLY_TOOLS,
+      'recruit_beisen_call',
+      'recruit_beisen_interview_summary'
+    ])
+
+    for (const toolName of ALL_RECRUITING_TOOL_NAMES) {
+      // Internal HR session is NEVER blocked by DingTalk guard
+      expect(evaluateDingTalkHmToolGuard(toolName, false).allowed, `internal:${toolName}`).toBe(true)
+
+      for (const scene of allScenes) {
+        if (toolName === 'recruit_job_prompt_save') {
+          expect(
+            evaluateDingTalkHmToolGuard(toolName, true, undefined, undefined, scene).allowed,
+            `${toolName}@${scene}`
+          ).toBe(scene === 'jd_clarify')
+        } else if (toolName === 'recruit_beisen_call') {
+          // Read-only action allowed; write or missing action denied
+          expect(
+            evaluateDingTalkHmToolGuard(
+              toolName,
+              true,
+              { action: 'GetJobList', executeWrite: false },
+              () => false,
+              scene
+            ).allowed,
+            `beisen_read@${scene}`
+          ).toBe(true)
+          expect(
+            evaluateDingTalkHmToolGuard(
+              toolName,
+              true,
+              { action: 'ArrangeSingleInterview', executeWrite: false },
+              () => true,
+              scene
+            ),
+            `beisen_write@${scene}`
+          ).toMatchObject({ allowed: false, code: 'DINGTALK_HM_BEISEN_FORBIDDEN' })
+          expect(
+            evaluateDingTalkHmToolGuard(toolName, true, {}, undefined, scene),
+            `beisen_empty@${scene}`
+          ).toMatchObject({ allowed: false, code: 'DINGTALK_HM_BEISEN_FORBIDDEN' })
+        } else if (toolName === 'recruit_beisen_interview_summary') {
+          expect(
+            evaluateDingTalkHmToolGuard(toolName, true, { action: 'read' }, undefined, scene).allowed
+          ).toBe(true)
+          expect(
+            evaluateDingTalkHmToolGuard(toolName, true, { action: 'schedule_watch' }, undefined, scene)
+          ).toMatchObject({ allowed: false, code: 'DINGTALK_HM_BEISEN_FORBIDDEN' })
+        } else if (readOnlyAllowedEverywhere.has(toolName)) {
+          expect(
+            evaluateDingTalkHmToolGuard(toolName, true, undefined, undefined, scene).allowed,
+            `readonly:${toolName}@${scene}`
+          ).toBe(true)
+        } else {
+          // EVERY OTHER recruiting tool (including recruit_dingtalk_ask_hm, recruit_round_save_review,
+          // recruit_workbench_import_resumes, recruit_channel_inbox/search/resume, etc.) MUST fail closed!
+          expect(
+            evaluateDingTalkHmToolGuard(toolName, true, undefined, undefined, scene).allowed,
+            `forbidden:${toolName}@${scene}`
+          ).toBe(false)
+        }
+      }
+    }
+
+    // Explicitly verify previously-unblocked high-risk tools now hard-deny with DINGTALK_EXTERNAL_TOOL_FORBIDDEN
+    for (const highRiskTool of [
+      'recruit_dingtalk_ask_hm',
+      'recruit_round_save_review',
+      'recruit_workbench_import_resumes',
+      'recruit_account_bot_provision',
+      'recruit_channel_download',
+      'recruit_cli_update',
+      'recruit_channel_inbox',
+      'bash',
+      'write_file',
+      'bot_send_message',
+      'bot_schedule'
+    ]) {
+      expect(
+        evaluateDingTalkHmToolGuard(highRiskTool, true, undefined, undefined, 'interview_schedule'),
+        highRiskTool
+      ).toMatchObject({
+        allowed: false,
+        code: 'DINGTALK_EXTERNAL_TOOL_FORBIDDEN'
+      })
+    }
+
+    // 2. REG-P1-02: Cloud Hub 422 recipient_dingtalk_unbound returned cleanly without throwing
+    const dir = await makeTempDir()
+    const wbDir = path.join(dir, 'workbench')
+    const relayEnvPath = path.join(wbDir, '.workbench', 'dshbots-relay.env')
+    await fs.mkdir(path.dirname(relayEnvPath), { recursive: true })
+    await fs.writeFile(
+      relayEnvPath,
+      [
+        'TUNNEL_PUBLIC_BASE_URL=https://zhiyu.ciqtek.com/dshbots-gw/h/hr-zhupeng-mac',
+        'TUNNEL_HOST_ID=hr-zhupeng-mac',
+        'TUNNEL_HOST_SECRET=secret_token_p102_test'
+      ].join('\n'),
+      { mode: 0o600 }
+    )
+    const configStore = new ConfigStore({ hrWorkspace: wbDir })
+    const cloudSvc = new DingTalkHmService({
+      configStore,
+      relayEnvFilePath: relayEnvPath,
+      envOverride: {},
+      fetchImpl: (async () =>
+        new Response(
+          JSON.stringify({
+            ok: false,
+            mode: 'recipient_dingtalk_unbound',
+            code: 'DINGTALK_RECIPIENT_UNBOUND',
+            askId: 'ask-ub-1',
+            unboundRecipients: [
+              { name: '王立', employeeNo: 'E901', department: '硬件部', title: '工程师', status: 'active' }
+            ],
+            blockedReason: '精确匹配「王立（硬件部）」未绑定钉钉账号'
+          }),
+          { status: 422 }
+        )) as unknown as typeof globalThis.fetch
+    })
+    const ub = await cloudSvc.askHiringManager({
+      targetType: 'dm',
+      recipientQuery: '王立',
+      jobTitle: '硬件工程师',
+      scene: 'interview_schedule',
+      message: '请确认面试时间',
+      execute: true
+    })
+    expect(ub.ok).toBe(false)
+    expect(ub.mode).toBe('recipient_dingtalk_unbound')
+    expect(ub.unboundRecipients?.[0]?.name).toBe('王立')
+
+    // 3. REG-P1-11 (local direct mode): multi-recipient cooldown bypass, concurrent race, duplicate IDs, 4xx vs 5xx release
+    const envPath = path.join(dir, 'dingtalk-bridge.env')
+    await fs.writeFile(
+      envPath,
+      ['DINGTALK_CLIENT_ID=dt_local_id', 'DINGTALK_CLIENT_SECRET=dt_local_secret_999'].join('\n'),
+      { mode: 0o600 }
+    )
+    let localSendMode: 'fast' | 'slow' | '400' | '500' = 'fast'
+    const sentPayloads: Array<{ userIds: string[] }> = []
+    const localSvc = new DingTalkHmService({
+      configStore,
+      envFilePath: envPath,
+      relayEnvFilePath: path.join(dir, 'missing-relay.env'),
+      dbPath: path.join(dir, 'local-p111.sqlite'),
+      envOverride: {},
+      cooldownMs: 600_000,
+      fetchImpl: (async (input: string | URL | Request, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+        if (url.endsWith('/v1.0/oauth2/accessToken')) {
+          return new Response(JSON.stringify({ accessToken: 'tok-local', expireIn: 7200 }), { status: 200 })
+        }
+        if (localSendMode === 'slow') {
+          await new Promise((r) => setTimeout(r, 40))
+        }
+        if (localSendMode === '400') {
+          return new Response(JSON.stringify({ message: 'invalid userId' }), { status: 400 })
+        }
+        if (localSendMode === '500') {
+          return new Response(JSON.stringify({ message: 'internal error' }), { status: 500 })
+        }
+        const body = JSON.parse(String(init?.body ?? '{}')) as { userIds: string[] }
+        sentPayloads.push({ userIds: body.userIds })
+        return new Response(JSON.stringify({ processQueryKey: `pqk-${sentPayloads.length}` }), { status: 200 })
+      }) as unknown as typeof globalThis.fetch
+    })
+
+    // 3a. u2 sent -> [u1, u2] blocked on u2 cooldown
+    const locU2 = await localSvc.askHiringManager({
+      targetType: 'dm',
+      staffIds: ['u2'],
+      jobTitle: '光学工程师',
+      scene: 'interview_schedule',
+      message: '约面',
+      execute: true
+    })
+    expect(locU2.mode).toBe('sent')
+
+    const locPair = await localSvc.askHiringManager({
+      targetType: 'dm',
+      staffIds: ['u1', 'u2'],
+      jobTitle: '光学工程师',
+      scene: 'interview_schedule',
+      message: '约面',
+      execute: true
+    })
+    expect(locPair.mode).toBe('cooldown_blocked')
+    expect(sentPayloads).toHaveLength(1)
+
+    // 3b. Concurrent same-key calls -> 1 sent, 1 cooldown_blocked
+    localSendMode = 'slow'
+    const [rA, rB] = await Promise.all([
+      localSvc.askHiringManager({
+        targetType: 'dm',
+        staffIds: ['u-conc'],
+        jobTitle: '结构工程师',
+        scene: 'screening_reminder',
+        message: '并发',
+        execute: true
+      }),
+      localSvc.askHiringManager({
+        targetType: 'dm',
+        staffIds: ['u-conc'],
+        jobTitle: '结构工程师',
+        scene: 'screening_reminder',
+        message: '并发',
+        execute: true
+      })
+    ])
+    expect([rA.mode, rB.mode].sort()).toEqual(['cooldown_blocked', 'sent'])
+    expect(sentPayloads).toHaveLength(2)
+
+    // 3c. Duplicate IDs ['u-dup', 'u-dup'] -> deduplicated cleanly with zero SQLite PK error
+    localSendMode = 'fast'
+    const locDup = await localSvc.askHiringManager({
+      targetType: 'dm',
+      staffIds: ['u-dup', 'u-dup'],
+      jobTitle: '工艺工程师',
+      scene: 'general_notice',
+      message: '通知',
+      execute: true
+    })
+    expect(locDup.mode).toBe('sent')
+    expect(locDup.targetIds).toEqual(['u-dup'])
+    expect(sentPayloads[2]?.userIds).toEqual(['u-dup'])
+
+    // 3d. Definite 400 releases slot; uncertain 500 retains slot
+    localSendMode = '400'
+    await expect(
+      localSvc.askHiringManager({
+        targetType: 'dm',
+        staffIds: ['u-err-400'],
+        jobTitle: '测试岗',
+        scene: 'general_notice',
+        message: 'x',
+        execute: true
+      })
+    ).rejects.toThrow(/DINGTALK_SEND_FAILED/)
+    localSendMode = 'fast'
+    const retryAfter400 = await localSvc.askHiringManager({
+      targetType: 'dm',
+      staffIds: ['u-err-400'],
+      jobTitle: '测试岗',
+      scene: 'general_notice',
+      message: 'x',
+      execute: true
+    })
+    expect(retryAfter400.mode).toBe('sent')
+
+    localSendMode = '500'
+    await expect(
+      localSvc.askHiringManager({
+        targetType: 'dm',
+        staffIds: ['u-err-500'],
+        jobTitle: '测试岗',
+        scene: 'general_notice',
+        message: 'x',
+        execute: true
+      })
+    ).rejects.toThrow(/DINGTALK_SEND_FAILED/)
+    localSendMode = 'fast'
+    const retryAfter500 = await localSvc.askHiringManager({
+      targetType: 'dm',
+      staffIds: ['u-err-500'],
+      jobTitle: '测试岗',
+      scene: 'general_notice',
+      message: 'x',
+      execute: true
+    })
+    expect(retryAfter500.mode).toBe('cooldown_blocked')
   })
 })

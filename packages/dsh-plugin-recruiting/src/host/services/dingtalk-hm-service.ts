@@ -99,6 +99,14 @@ export interface DingTalkAskHmInput {
   force?: boolean
 }
 
+export interface DingTalkUnboundRecipient {
+  name: string
+  employeeNo: string
+  department: string
+  title: string
+  status?: string
+}
+
 export interface DingTalkAskHmResult {
   ok: boolean
   mode:
@@ -108,6 +116,7 @@ export interface DingTalkAskHmResult {
     | 'allowlist_blocked'
     | 'recipient_disambiguation_required'
     | 'recipient_not_found'
+    | 'recipient_dingtalk_unbound'
   scene: DingTalkScene
   askId: string
   channelKey: string
@@ -118,7 +127,10 @@ export interface DingTalkAskHmResult {
   markdown: string
   processQueryKeys?: string[]
   candidates?: DingTalkRecipientCandidate[]
+  unboundRecipients?: DingTalkUnboundRecipient[]
   resolvedRecipient?: DingTalkRecipientCandidate
+  truncated?: boolean
+  disambiguationReason?: string
   blockedReason?: string
   cooldownRemainingSec?: number
   checkedAt: string
@@ -165,6 +177,18 @@ function parseCsvSet(raw?: string): Set<string> {
       .map((s) => s.trim())
       .filter(Boolean)
   )
+}
+
+function dedupeStringsPreserveOrder(items: readonly string[]): string[] {
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const raw of items) {
+    const clean = String(raw ?? '').trim()
+    if (!clean || seen.has(clean)) continue
+    seen.add(clean)
+    out.push(clean)
+  }
+  return out
 }
 
 export function formatDingTalkSceneMarkdown(params: {
@@ -326,6 +350,7 @@ export class DingTalkHmService {
     const db = new DatabaseSync(this.dbPath)
     try {
       db.exec('PRAGMA journal_mode = WAL;')
+      db.exec('PRAGMA busy_timeout = 5000;')
       db.exec(`
         CREATE TABLE IF NOT EXISTS dingtalk_outbound_asks (
           ask_id TEXT PRIMARY KEY,
@@ -523,8 +548,8 @@ export class DingTalkHmService {
 
     const targetIds =
       input.targetType === 'dm'
-        ? (input.staffIds ?? []).map((s) => s.trim()).filter(Boolean)
-        : [String(input.openConversationId ?? '').trim()].filter(Boolean)
+        ? dedupeStringsPreserveOrder(input.staffIds ?? [])
+        : dedupeStringsPreserveOrder([String(input.openConversationId ?? '')])
     if (input.targetType === 'dm' && targetIds.length === 0 && !recipientQuery) {
       throw new Error('DINGTALK_ASK_STAFF_REQUIRED: 单聊发送必须提供 staffIds 或 recipientQuery')
     }
@@ -581,8 +606,32 @@ export class DingTalkHmService {
           jobTitle,
           title: '',
           markdown: '',
+          ...(typeof data.truncated === 'boolean' ? { truncated: data.truncated } : {}),
           blockedReason: String(
             data.blockedReason ?? data.message ?? `未在通讯录中找到「${recipientQuery}」`
+          ),
+          checkedAt: String(data.checkedAt ?? checkedAt)
+        }
+      }
+      if (res.status === 422 && data.mode === 'recipient_dingtalk_unbound') {
+        return {
+          ok: false,
+          mode: 'recipient_dingtalk_unbound',
+          scene,
+          askId: String(data.askId ?? `ask-${randomUUID().slice(0, 8)}`),
+          channelKey: '',
+          targetType: input.targetType,
+          targetIds: [],
+          jobTitle,
+          title: '',
+          markdown: '',
+          ...(Array.isArray(data.unboundRecipients)
+            ? { unboundRecipients: data.unboundRecipients as DingTalkUnboundRecipient[] }
+            : {}),
+          blockedReason: String(
+            data.blockedReason ??
+              data.message ??
+              `精确匹配「${recipientQuery}」未绑定钉钉账号或已停用`
           ),
           checkedAt: String(data.checkedAt ?? checkedAt)
         }
@@ -609,8 +658,15 @@ export class DingTalkHmService {
         ...(Array.isArray(data.candidates)
           ? { candidates: data.candidates as DingTalkRecipientCandidate[] }
           : {}),
+        ...(Array.isArray(data.unboundRecipients)
+          ? { unboundRecipients: data.unboundRecipients as DingTalkUnboundRecipient[] }
+          : {}),
         ...(data.resolvedRecipient && typeof data.resolvedRecipient === 'object'
           ? { resolvedRecipient: data.resolvedRecipient as DingTalkRecipientCandidate }
+          : {}),
+        ...(typeof data.truncated === 'boolean' ? { truncated: data.truncated } : {}),
+        ...(typeof data.disambiguationReason === 'string'
+          ? { disambiguationReason: data.disambiguationReason }
           : {}),
         ...(typeof data.blockedReason === 'string' ? { blockedReason: data.blockedReason } : {}),
         ...(typeof data.cooldownRemainingSec === 'number'
@@ -696,43 +752,131 @@ export class DingTalkHmService {
       }
     }
 
-    // 3. Anti-spam cooldown check (10m per channelKey + scene + jobTitle unless force=true)
+    // 3. Atomic per-recipient anti-spam cooldown reservation (BEGIN IMMEDIATE, P1-11)
     const nowMs = Date.now()
-    if (input.force !== true && this.cooldownMs > 0) {
-      const recent = this.withDb((db) => {
-        const row = db
-          .prepare(
+    const topicRootId = (input.topicRootId ?? '').trim()
+    const trackedItems =
+      questions.length > 0 ? questions : [message || contextSummary].filter(Boolean)
+    const reservationEntries = targetIds.map((tid) => ({
+      tid,
+      ck: input.targetType === 'group' ? `group:${tid}` : `dm:${tid}`,
+      rowAskId: targetIds.length === 1 ? askId : `${askId}-${tid}`
+    }))
+
+    const reservation = this.withDb((db) => {
+      db.exec('BEGIN IMMEDIATE')
+      try {
+        if (input.force !== true && this.cooldownMs > 0) {
+          const checkStmt = db.prepare(
             `SELECT ask_id, sent_at FROM dingtalk_outbound_asks
-             WHERE channel_key = ? AND scene = ? AND job_title = ? AND sent_at >= ?
+             WHERE channel_key = ? AND scene = ? AND job_title = ?
+               AND status IN ('sending', 'open', 'replied')
+               AND sent_at >= ?
              ORDER BY sent_at DESC LIMIT 1`
           )
-          .get(channelKey, scene, jobTitle, nowMs - this.cooldownMs) as
-          | { ask_id?: string; sent_at?: number }
-          | undefined
-        return row
-      })
-      if (recent?.sent_at) {
-        const remSec = Math.max(1, Math.ceil((recent.sent_at + this.cooldownMs - nowMs) / 1000))
-        return {
-          ok: false,
-          mode: 'cooldown_blocked',
-          scene,
-          askId,
-          channelKey,
-          targetType: input.targetType,
-          targetIds,
-          jobTitle,
-          title,
-          markdown,
-          cooldownRemainingSec: remSec,
-          blockedReason: `距离上次向同一对象发送岗位「${jobTitle}」（${getSceneDisplayLabel(scene)}）不足冷却窗口（剩余约 ${remSec} 秒，上次编号 ${recent.ask_id}）；如确需立即补发请传 force: true。`,
-          checkedAt
+          for (const entry of reservationEntries) {
+            const recent = checkStmt.get(
+              entry.ck,
+              scene,
+              jobTitle,
+              nowMs - this.cooldownMs
+            ) as { ask_id?: string; sent_at?: number } | undefined
+            if (recent?.sent_at) {
+              db.exec('ROLLBACK')
+              return {
+                ok: false as const,
+                blockedRecipient: entry.tid,
+                blockedChannelKey: entry.ck,
+                recentAskId: String(recent.ask_id ?? ''),
+                remainingMs: Math.max(0, recent.sent_at + this.cooldownMs - nowMs)
+              }
+            }
+          }
         }
+        const insertStmt = db.prepare(
+          `INSERT INTO dingtalk_outbound_asks
+            (ask_id, channel_key, target_type, target_id, job_title, scene, questions_json, topic_root_id, sent_at, status)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'sending')`
+        )
+        const questionsJson = JSON.stringify(trackedItems)
+        for (const entry of reservationEntries) {
+          insertStmt.run(
+            entry.rowAskId,
+            entry.ck,
+            input.targetType,
+            entry.tid,
+            jobTitle,
+            scene,
+            questionsJson,
+            topicRootId,
+            nowMs
+          )
+        }
+        db.exec('COMMIT')
+        return {
+          ok: true as const,
+          reservedAskIds: reservationEntries.map((e) => e.rowAskId)
+        }
+      } catch (err) {
+        try {
+          db.exec('ROLLBACK')
+        } catch {
+          // ignore rollback failure
+        }
+        throw err
+      }
+    })
+
+    if (!reservation.ok) {
+      const remSec = Math.max(1, Math.ceil(reservation.remainingMs / 1000))
+      return {
+        ok: false,
+        mode: 'cooldown_blocked',
+        scene,
+        askId,
+        channelKey: reservation.blockedChannelKey,
+        targetType: input.targetType,
+        targetIds,
+        jobTitle,
+        title,
+        markdown,
+        cooldownRemainingSec: remSec,
+        blockedReason: `距离上次向 ${reservation.blockedRecipient} 发送岗位「${jobTitle}」（${getSceneDisplayLabel(scene)}）不足冷却窗口（剩余约 ${remSec} 秒，上次编号 ${reservation.recentAskId}）；如确需立即补发请传 force: true。`,
+        checkedAt
       }
     }
 
+    const releaseReservedSlots = () => {
+      this.withDb((db) => {
+        db.exec('BEGIN IMMEDIATE')
+        try {
+          const stmt = db.prepare(
+            `DELETE FROM dingtalk_outbound_asks WHERE ask_id = ? AND status = 'sending'`
+          )
+          for (const id of reservation.reservedAskIds) {
+            stmt.run(id)
+          }
+          db.exec('COMMIT')
+        } catch (err) {
+          try {
+            db.exec('ROLLBACK')
+          } catch {
+            // ignore
+          }
+          throw err
+        }
+      })
+    }
+
     // 4. Live DingTalk OpenAPI send
-    const token = await this.getAccessToken(env)
+    let token: string
+    try {
+      token = await this.getAccessToken(env)
+    } catch (err) {
+      // Token failure happened strictly before calling send API -> safe to release slot
+      releaseReservedSlots()
+      throw err
+    }
     const robotCode = (env.DINGTALK_ROBOT_CODE ?? env.DINGTALK_CLIENT_ID ?? '').trim()
     const fetchFn = this.fetchImpl ?? globalThis.fetch
 
@@ -755,6 +899,7 @@ export class DingTalkHmService {
             msgParam: JSON.stringify({ title, text: markdown })
           }
 
+    // Network/timeout outcome is uncertain -> let error propagate while retaining `'sending'` cooldown reservation
     const res = await fetchFn(endpoint, {
       method: 'POST',
       headers: {
@@ -771,6 +916,12 @@ export class DingTalkHmService {
       data = {}
     }
     if (!res.ok) {
+      // Release reservation ONLY when explicit 4xx (except 408/429) proves message was NOT sent
+      const definitelyNotSent =
+        res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429
+      if (definitelyNotSent) {
+        releaseReservedSlots()
+      }
       throw new Error(
         this.redact(
           `DINGTALK_SEND_FAILED (${res.status}): ${String(data.message ?? txt.slice(0, 200))}`,
@@ -779,29 +930,24 @@ export class DingTalkHmService {
       )
     }
 
-    // 5. Persist outbound ask so replies re-attach to this job, scene & @zp topic
-    const topicRootId = (input.topicRootId ?? '').trim()
-    const trackedItems =
-      questions.length > 0 ? questions : [message || contextSummary].filter(Boolean)
+    // 5. Promote reserved outbound asks to `'open'` so replies re-attach to this job, scene & @zp topic
     this.withDb((db) => {
-      const stmt = db.prepare(
-        `INSERT INTO dingtalk_outbound_asks
-          (ask_id, channel_key, target_type, target_id, job_title, scene, questions_json, topic_root_id, sent_at, status)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'open')`
-      )
-      for (const tid of targetIds) {
-        const ck = input.targetType === 'group' ? `group:${tid}` : `dm:${tid}`
-        stmt.run(
-          targetIds.length === 1 ? askId : `${askId}-${tid}`,
-          ck,
-          input.targetType,
-          tid,
-          jobTitle,
-          scene,
-          JSON.stringify(trackedItems),
-          topicRootId,
-          nowMs
+      db.exec('BEGIN IMMEDIATE')
+      try {
+        const stmt = db.prepare(
+          `UPDATE dingtalk_outbound_asks SET status = 'open' WHERE ask_id = ? AND status = 'sending'`
         )
+        for (const id of reservation.reservedAskIds) {
+          stmt.run(id)
+        }
+        db.exec('COMMIT')
+      } catch (err) {
+        try {
+          db.exec('ROLLBACK')
+        } catch {
+          // ignore
+        }
+        throw err
       }
     })
 

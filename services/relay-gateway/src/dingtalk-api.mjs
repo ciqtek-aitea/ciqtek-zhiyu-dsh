@@ -77,7 +77,11 @@ export class DingTalkOpenApiClient {
       return this.cachedToken
     }
     if (!this.clientId || !this.clientSecret) {
-      throw new Error('DINGTALK_CREDENTIALS_MISSING: 缺少 DINGTALK_CLIENT_ID 或 DINGTALK_CLIENT_SECRET')
+      const err = new Error(
+        'DINGTALK_CREDENTIALS_MISSING: 缺少 DINGTALK_CLIENT_ID 或 DINGTALK_CLIENT_SECRET'
+      )
+      err.definitelyNotSent = true
+      throw err
     }
     const res = await this.fetchImpl(`${this.apiBase}/v1.0/oauth2/accessToken`, {
       method: 'POST',
@@ -95,12 +99,15 @@ export class DingTalkOpenApiClient {
       data = {}
     }
     if (!res.ok || !data.accessToken) {
-      throw new Error(
+      const err = new Error(
         redactDingTalkSecrets(
           `DINGTALK_TOKEN_FAILED (${res.status}): ${data.message || bodyText.slice(0, 200)}`,
           this.getSecretsForRedaction()
         )
       )
+      err.status = res.status
+      err.definitelyNotSent = true
+      throw err
     }
     this.cachedToken = String(data.accessToken)
     const expireSec = Number(data.expireIn) || 7200
@@ -297,9 +304,11 @@ export class DingTalkOpenApiClient {
    * Proactively send a 1:1 DM markdown message to one or more corp staffIds.
    */
   async sendDirectMarkdown({ userIds, title, markdown }) {
-    const cleanIds = (userIds || []).map((id) => String(id).trim()).filter(Boolean)
+    const cleanIds = [...new Set((userIds || []).map((id) => String(id).trim()).filter(Boolean))]
     if (cleanIds.length === 0) {
-      throw new Error('DINGTALK_TARGET_REQUIRED: 单聊发送必须提供至少一个 staffId')
+      const err = new Error('DINGTALK_TARGET_REQUIRED: 单聊发送必须提供至少一个 staffId')
+      err.definitelyNotSent = true
+      throw err
     }
     const token = await this.getAccessToken()
     const chunks = splitMarkdownChunks(markdown)
@@ -327,12 +336,15 @@ export class DingTalkOpenApiClient {
         data = {}
       }
       if (!res.ok) {
-        throw new Error(
+        const err = new Error(
           redactDingTalkSecrets(
             `DINGTALK_DM_SEND_FAILED (${res.status}): ${data.message || txt.slice(0, 200)}`,
             this.getSecretsForRedaction()
           )
         )
+        err.status = res.status
+        err.definitelyNotSent = i === 0 && res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429
+        throw err
       }
       if (data.processQueryKey) processQueryKeys.push(String(data.processQueryKey))
     }
@@ -345,7 +357,9 @@ export class DingTalkOpenApiClient {
   async sendGroupMarkdown({ openConversationId, title, markdown }) {
     const convId = String(openConversationId || '').trim()
     if (!convId) {
-      throw new Error('DINGTALK_CONVERSATION_REQUIRED: 群聊发送必须提供 openConversationId')
+      const err = new Error('DINGTALK_CONVERSATION_REQUIRED: 群聊发送必须提供 openConversationId')
+      err.definitelyNotSent = true
+      throw err
     }
     const token = await this.getAccessToken()
     const chunks = splitMarkdownChunks(markdown)
@@ -373,12 +387,15 @@ export class DingTalkOpenApiClient {
         data = {}
       }
       if (!res.ok) {
-        throw new Error(
+        const err = new Error(
           redactDingTalkSecrets(
             `DINGTALK_GROUP_SEND_FAILED (${res.status}): ${data.message || txt.slice(0, 200)}`,
             this.getSecretsForRedaction()
           )
         )
+        err.status = res.status
+        err.definitelyNotSent = i === 0 && res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429
+        throw err
       }
       if (data.processQueryKey) processQueryKeys.push(String(data.processQueryKey))
     }

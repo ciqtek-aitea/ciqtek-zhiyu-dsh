@@ -890,6 +890,13 @@ export function createTunnelAgent({
         state.aborted = true;
         cleanupState(msg.id, state, true);
       }
+    } else if (typeof msg.id === 'string' && msg.id) {
+      sendFrame({
+        t: 'res_error',
+        id: msg.id,
+        status: 501,
+        reason: `unsupported_frame_type:${String(msg.t || 'unknown')}`,
+      });
     }
   }
 
@@ -914,7 +921,8 @@ export function createTunnelAgent({
     const socket = new WebSocket(gatewayWsUrl, {
       headers: {
         Authorization: `Bearer ${hostId}:${hostSecret}`,
-        'X-Agent-Version': '1',
+        'X-Agent-Version': '2',
+        'X-Agent-Capabilities': 'internal_dsh_req',
       },
       handshakeTimeout: 10_000,
     });
@@ -928,6 +936,11 @@ export function createTunnelAgent({
     socket.on('open', () => {
       attempt = 0;
       alive = true;
+      sendFrame({
+        t: 'agent_hello',
+        version: 2,
+        capabilities: ['internal_dsh_req'],
+      });
       const modeLabel = localBridgeMode ? 'local-bridge mode' : `upstream=${upstreamOrigin}`;
       logger?.info?.(`[agent] connected host=${hostId} -> ${gatewayWsUrl} (${modeLabel})`);
       if (heartbeatIntervalMs > 0) {

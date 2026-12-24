@@ -3,9 +3,13 @@ import { DINGTALK_BOT_CALLBACK_TOPIC, redactDingTalkSecrets } from './dingtalk-a
 import {
   buildHmSecurityEnvelope,
   extractDingTalkCallbackMessage,
+  getDingTalkSceneLabel,
   sanitizeExternalUserText
 } from '../../relay-gateway/src/dingtalk-envelope.mjs'
 import { DEFAULT_DINGTALK_SCENE, normalizeStoredDingTalkScene } from './store.mjs'
+
+const BRIDGE_DISAMBIGUATION_CHOICE_RE = /^(?:回复|选择|选|#)?\s*(\d{1,2})(?:[.。、:\s]+(.*))?$/s
+const BRIDGE_BARE_CHOICE_RE = /^(?:回复|选择|选|#)?\s*\d{1,2}[.。、\s]*$/
 
 export { buildHmSecurityEnvelope, extractDingTalkCallbackMessage, sanitizeExternalUserText }
 
@@ -263,6 +267,158 @@ export class DingTalkHmBridge {
       }
     }
 
+    // 4. Re-attach confirmed @zp topic or new open asks (multi-scene & topic-isolated, P1-04 & P1-05)
+    const existingSession = this.store.getSession(msg.channelKey)
+    const senderKey = String(msg.hmStaffId || 'unknown').trim() || 'unknown'
+    const trimmedText = msg.text.trim()
+    let openAsk = null
+    let effectiveScene = existingSession?.scene || DEFAULT_DINGTALK_SCENE
+    let effectiveUserText = msg.text
+    let effectiveMsg = msg
+    let confirmedAskRowId = Number(existingSession?.confirmedAskRowId || 0)
+
+    const disambigState = this.store.getDisambiguationState(msg.channelKey, senderKey)
+    if (disambigState.state === 'active' && disambigState.record) {
+      const pending = disambigState.record
+      const m = BRIDGE_DISAMBIGUATION_CHOICE_RE.exec(trimmedText)
+      const idx = m ? Number(m[1]) : NaN
+      if (Number.isInteger(idx) && idx >= 1 && idx <= pending.options.length) {
+        const chosen = pending.options[idx - 1]
+        this.store.clearDisambiguation(msg.channelKey, senderKey)
+        openAsk = chosen
+        effectiveScene = normalizeStoredDingTalkScene(chosen.scene, DEFAULT_DINGTALK_SCENE)
+        const buffered = pending.messages.map((x) => String(x?.text || '').trim()).filter(Boolean)
+        const trailing = String(m[2] || '').trim()
+        if (trailing) buffered.push(`（补充说明：${trailing}）`)
+        effectiveUserText = buffered.join('\n').trim() || msg.text
+        effectiveMsg = {
+          ...msg,
+          hmStaffId: pending.senderStaffId || msg.hmStaffId,
+          hmName: pending.senderName || msg.hmName
+        }
+        confirmedAskRowId = Math.max(
+          confirmedAskRowId,
+          Number(chosen.watermarkRowId || 0),
+          this.store.getMaxAskRowIdForChannel(msg.channelKey)
+        )
+      } else {
+        const updatedMessages = [
+          ...pending.messages,
+          { text: msg.text, msgId: msg.msgId, receivedAt: Date.now() }
+        ]
+        this.store.saveDisambiguation(
+          msg.channelKey,
+          senderKey,
+          pending.senderName || msg.hmName,
+          updatedMessages,
+          pending.options
+        )
+        if (emotionAttached && typeof this.dingtalkApi.recallEmotion === 'function') {
+          await this.dingtalkApi
+            .recallEmotion({
+              openMsgId: msg.msgId,
+              openConversationId: msg.conversationId,
+              emotionName: thinkingEmotion
+            })
+            .catch(() => undefined)
+        }
+        const promptLines = [
+          '已为您暂存补充内容，请回复对应序号（如 `1`）将上述内容一并同步：',
+          ...pending.options.map((o) => `${o.index}. ${o.jobTitle}｜${getDingTalkSceneLabel(o.scene)}`)
+        ]
+        await this.sendReply(msg, 'AI寻聘bot', promptLines.join('\n'))
+        return { ok: true, status: 'disambiguation_buffered', messageCount: updatedMessages.length }
+      }
+    } else if (disambigState.state === 'expired' && BRIDGE_BARE_CHOICE_RE.test(trimmedText)) {
+      if (emotionAttached && typeof this.dingtalkApi.recallEmotion === 'function') {
+        await this.dingtalkApi
+          .recallEmotion({
+            openMsgId: msg.msgId,
+            openConversationId: msg.conversationId,
+            emotionName: thinkingEmotion
+          })
+          .catch(() => undefined)
+      }
+      await this.sendReply(msg, 'AI寻聘bot', '上次选择已超时，请重新说明您的回复内容。')
+      return { ok: true, status: 'disambiguation_expired' }
+    } else {
+      const newOpenAsks = this.store.listOpenAsksByChannel(msg.channelKey, confirmedAskRowId)
+      const latestByScope = new Map()
+      for (const ask of newOpenAsks) {
+        const scopeKey = `${ask.scene}::${ask.jobTitle}`
+        if (!latestByScope.has(scopeKey)) {
+          latestByScope.set(scopeKey, ask)
+        }
+      }
+      if (latestByScope.size === 1) {
+        openAsk = [...latestByScope.values()][0]
+        effectiveScene = normalizeStoredDingTalkScene(openAsk.scene, DEFAULT_DINGTALK_SCENE)
+        confirmedAskRowId = Math.max(
+          confirmedAskRowId,
+          this.store.getMaxAskRowIdForChannel(msg.channelKey)
+        )
+      } else if (latestByScope.size >= 2) {
+        const watermarkRowId = this.store.getMaxAskRowIdForChannel(msg.channelKey)
+        const options = [...latestByScope.values()].map((ask, i) => ({
+          index: i + 1,
+          askId: ask.askId,
+          jobTitle: ask.jobTitle,
+          scene: ask.scene,
+          topicRootId: ask.topicRootId,
+          questions: ask.questions,
+          watermarkRowId
+        }))
+        this.store.saveDisambiguation(
+          msg.channelKey,
+          senderKey,
+          msg.hmName,
+          [{ text: msg.text, msgId: msg.msgId, receivedAt: Date.now() }],
+          options
+        )
+        if (emotionAttached && typeof this.dingtalkApi.recallEmotion === 'function') {
+          await this.dingtalkApi
+            .recallEmotion({
+              openMsgId: msg.msgId,
+              openConversationId: msg.conversationId,
+              emotionName: thinkingEmotion
+            })
+            .catch(() => undefined)
+        }
+        const promptLines = [
+          '您当前有多个待回复事项，请直接回复对应序号（如 `1`）：',
+          ...options.map((o) => `${o.index}. ${o.jobTitle}｜${getDingTalkSceneLabel(o.scene)}`)
+        ]
+        await this.sendReply(msg, 'AI寻聘bot', promptLines.join('\n'))
+        return { ok: true, status: 'disambiguation_prompted', optionCount: options.length }
+      }
+    }
+
+    const jobTitle = openAsk
+      ? openAsk.jobTitle
+      : existingSession?.scene === effectiveScene
+        ? existingSession.jobTitle || ''
+        : ''
+    const scopedTopic = this.store.getScopedTopic(msg.channelKey, effectiveScene, jobTitle)
+    const legacySameScopeTopic =
+      existingSession &&
+      existingSession.scene === effectiveScene &&
+      String(existingSession.jobTitle || '') === String(jobTitle || '')
+        ? existingSession.topicRootId || ''
+        : ''
+    const effectiveTopicRoot = openAsk?.topicRootId || scopedTopic?.topicRootId || legacySameScopeTopic || ''
+
+    const envelopeText = buildHmSecurityEnvelope({
+      conversationType: effectiveMsg.conversationType,
+      conversationId: effectiveMsg.conversationId,
+      conversationTitle: effectiveMsg.conversationTitle,
+      hmName: effectiveMsg.hmName,
+      hmStaffId: effectiveMsg.hmStaffId,
+      userText: effectiveUserText,
+      openAsk,
+      scene: effectiveScene
+    })
+
+    // 5. Launch live Streaming AI Card (only after routing confirms forwarding to @zp) & stream intermediate progress
     if (this.aiCardTemplateId && typeof this.dingtalkApi.createAndDeliverAiCard === 'function') {
       try {
         const cardRes = await this.dingtalkApi.createAndDeliverAiCard({
@@ -281,35 +437,6 @@ export class DingTalkHmBridge {
       }
     }
 
-    // 4. Re-attach existing @zp topic or open proactive ask context (scene-aware precedence)
-    const existingSession = this.store.getSession(msg.channelKey)
-    const openAsk = this.store.findLatestOpenAsk(msg.channelKey)
-    const effectiveScene = normalizeStoredDingTalkScene(
-      openAsk?.scene || existingSession?.scene,
-      DEFAULT_DINGTALK_SCENE
-    )
-    const sceneChanged = Boolean(
-      openAsk &&
-        existingSession &&
-        existingSession.scene &&
-        openAsk.scene !== existingSession.scene
-    )
-    const effectiveTopicRoot = openAsk
-      ? openAsk.topicRootId || (sceneChanged ? '' : existingSession?.topicRootId || '')
-      : existingSession?.topicRootId || ''
-
-    const envelopeText = buildHmSecurityEnvelope({
-      conversationType: msg.conversationType,
-      conversationId: msg.conversationId,
-      conversationTitle: msg.conversationTitle,
-      hmName: msg.hmName,
-      hmStaffId: msg.hmStaffId,
-      userText: msg.text,
-      openAsk,
-      scene: effectiveScene
-    })
-
-    // 5. Forward to @zp & stream intermediate progress into live AI Card (1 -> 2 INPUTING -> streaming)
     let lastCardStreamAt = 0
     let cardEnteredInputing = false
     let botRes
@@ -366,17 +493,26 @@ export class DingTalkHmBridge {
       throw err
     }
 
-    // 6. Persist session mapping (including sticky scene) + mark open ask replied
+    // 6. Persist session mapping (including sticky scene & isolated topic) + mark open ask replied
+    this.store.upsertScopedTopic({
+      channelKey: msg.channelKey,
+      scene: effectiveScene,
+      jobTitle,
+      topicRootId: botRes.topicRootId,
+      zpBotId: botRes.botId
+    })
     this.store.upsertSession({
       channelKey: msg.channelKey,
-      conversationType: msg.conversationType,
-      conversationId: msg.conversationId,
-      hmStaffId: msg.hmStaffId,
-      hmName: msg.hmName,
+      conversationType: effectiveMsg.conversationType,
+      conversationId: effectiveMsg.conversationId,
+      hmStaffId: effectiveMsg.hmStaffId,
+      hmName: effectiveMsg.hmName,
       zpBotId: botRes.botId,
       topicRootId: botRes.topicRootId,
-      jobTitle: openAsk?.jobTitle || existingSession?.jobTitle || '',
-      scene: effectiveScene
+      jobTitle,
+      scene: effectiveScene,
+      activeAskId: openAsk?.askId || existingSession?.activeAskId || '',
+      confirmedAskRowId
     })
     if (openAsk) {
       this.store.markAskReplied(openAsk.askId)

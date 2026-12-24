@@ -40,8 +40,32 @@ export class DingTalkBridgeStore {
         topic_root_id TEXT NOT NULL DEFAULT '',
         job_title TEXT NOT NULL DEFAULT '',
         scene TEXT NOT NULL DEFAULT 'jd_clarify',
+        active_ask_id TEXT NOT NULL DEFAULT '',
+        confirmed_ask_rowid INTEGER NOT NULL DEFAULT 0,
         status TEXT NOT NULL DEFAULT 'active',
         updated_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS dingtalk_topics (
+        channel_key TEXT NOT NULL,
+        scene TEXT NOT NULL,
+        job_title TEXT NOT NULL DEFAULT '',
+        topic_root_id TEXT NOT NULL,
+        zp_bot_id TEXT NOT NULL DEFAULT '',
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (channel_key, scene, job_title)
+      );
+
+      CREATE TABLE IF NOT EXISTS dingtalk_disambiguation_pending (
+        channel_key TEXT NOT NULL,
+        sender_staff_id TEXT NOT NULL,
+        sender_name TEXT NOT NULL DEFAULT '',
+        messages_json TEXT NOT NULL,
+        options_json TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending',
+        PRIMARY KEY (channel_key, sender_staff_id)
       );
 
       CREATE TABLE IF NOT EXISTS dingtalk_dedup (
@@ -64,19 +88,19 @@ export class DingTalkBridgeStore {
       );
       CREATE INDEX IF NOT EXISTS idx_asks_channel ON dingtalk_outbound_asks(channel_key, status, sent_at DESC);
     `)
-    this._ensureSceneColumn('dingtalk_sessions')
-    this._ensureSceneColumn('dingtalk_outbound_asks')
+    this._ensureColumn('dingtalk_sessions', 'scene', "TEXT NOT NULL DEFAULT 'jd_clarify'")
+    this._ensureColumn('dingtalk_sessions', 'active_ask_id', "TEXT NOT NULL DEFAULT ''")
+    this._ensureColumn('dingtalk_sessions', 'confirmed_ask_rowid', 'INTEGER NOT NULL DEFAULT 0')
+    this._ensureColumn('dingtalk_outbound_asks', 'scene', "TEXT NOT NULL DEFAULT 'jd_clarify'")
     this.db.exec(
       'CREATE INDEX IF NOT EXISTS idx_asks_channel_scene ON dingtalk_outbound_asks(channel_key, scene, job_title, sent_at DESC);'
     )
   }
 
-  _ensureSceneColumn(tableName) {
+  _ensureColumn(tableName, colName, definition) {
     const cols = this.db.prepare(`PRAGMA table_info(${tableName})`).all()
-    if (!cols.some((c) => c.name === 'scene')) {
-      this.db.exec(
-        `ALTER TABLE ${tableName} ADD COLUMN scene TEXT NOT NULL DEFAULT 'jd_clarify';`
-      )
+    if (!cols.some((c) => c.name === colName)) {
+      this.db.exec(`ALTER TABLE ${tableName} ADD COLUMN ${colName} ${definition};`)
     }
   }
 
@@ -119,9 +143,47 @@ export class DingTalkBridgeStore {
       topicRootId: String(row.topic_root_id || ''),
       jobTitle: String(row.job_title || ''),
       scene: normalizeStoredDingTalkScene(row.scene),
+      activeAskId: String(row.active_ask_id || ''),
+      confirmedAskRowId: Number(row.confirmed_ask_rowid || 0),
       status: String(row.status || 'active'),
       updatedAt: Number(row.updated_at || 0)
     }
+  }
+
+  getScopedTopic(channelKey, scene, jobTitle = '') {
+    const row = this.db
+      .prepare(
+        `SELECT topic_root_id, zp_bot_id, updated_at FROM dingtalk_topics
+         WHERE channel_key = ? AND scene = ? AND job_title = ?`
+      )
+      .get(channelKey, normalizeStoredDingTalkScene(scene), String(jobTitle || ''))
+    if (!row) return null
+    return {
+      topicRootId: String(row.topic_root_id || ''),
+      zpBotId: String(row.zp_bot_id || ''),
+      updatedAt: Number(row.updated_at || 0)
+    }
+  }
+
+  upsertScopedTopic({ channelKey, scene, jobTitle = '', topicRootId, zpBotId = '' }, nowMs = Date.now()) {
+    if (!topicRootId) return
+    this.db
+      .prepare(
+        `INSERT INTO dingtalk_topics (channel_key, scene, job_title, topic_root_id, zp_bot_id, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(channel_key, scene, job_title) DO UPDATE SET
+           topic_root_id = excluded.topic_root_id,
+           zp_bot_id = CASE WHEN excluded.zp_bot_id != '' THEN excluded.zp_bot_id ELSE dingtalk_topics.zp_bot_id END,
+           updated_at = excluded.updated_at`
+      )
+      .run(
+        channelKey,
+        normalizeStoredDingTalkScene(scene),
+        String(jobTitle || ''),
+        String(topicRootId),
+        String(zpBotId || ''),
+        nowMs
+      )
   }
 
   /**
@@ -135,6 +197,8 @@ export class DingTalkBridgeStore {
    *   topicRootId?: string,
    *   jobTitle?: string,
    *   scene?: string,
+   *   activeAskId?: string,
+   *   confirmedAskRowId?: number,
    *   status?: string
    * }} session
    */
@@ -144,20 +208,35 @@ export class DingTalkBridgeStore {
       session.scene ?? prev?.scene,
       DEFAULT_DINGTALK_SCENE
     )
+    const resolvedConfirmedRowId = Math.max(
+      Number(prev?.confirmedAskRowId || 0),
+      Number(session.confirmedAskRowId || 0)
+    )
+    const resolvedActiveAskId =
+      session.activeAskId !== undefined ? String(session.activeAskId || '') : prev?.activeAskId || ''
+    const resolvedJobTitle =
+      session.jobTitle !== undefined ? String(session.jobTitle || '') : prev?.jobTitle || ''
+    const resolvedTopicRootId =
+      session.topicRootId !== undefined
+        ? String(session.topicRootId || '')
+        : prev?.topicRootId || ''
+
     this.db
       .prepare(
         `INSERT INTO dingtalk_sessions
-          (channel_key, conversation_type, conversation_id, hm_staff_id, hm_name, zp_bot_id, topic_root_id, job_title, scene, status, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          (channel_key, conversation_type, conversation_id, hm_staff_id, hm_name, zp_bot_id, topic_root_id, job_title, scene, active_ask_id, confirmed_ask_rowid, status, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(channel_key) DO UPDATE SET
           conversation_type = excluded.conversation_type,
           conversation_id = excluded.conversation_id,
           hm_staff_id = CASE WHEN excluded.hm_staff_id != '' THEN excluded.hm_staff_id ELSE dingtalk_sessions.hm_staff_id END,
           hm_name = CASE WHEN excluded.hm_name != '' THEN excluded.hm_name ELSE dingtalk_sessions.hm_name END,
           zp_bot_id = CASE WHEN excluded.zp_bot_id != '' THEN excluded.zp_bot_id ELSE dingtalk_sessions.zp_bot_id END,
-          topic_root_id = CASE WHEN excluded.topic_root_id != '' THEN excluded.topic_root_id ELSE dingtalk_sessions.topic_root_id END,
-          job_title = CASE WHEN excluded.job_title != '' THEN excluded.job_title ELSE dingtalk_sessions.job_title END,
-          scene = CASE WHEN excluded.scene != '' THEN excluded.scene ELSE dingtalk_sessions.scene END,
+          topic_root_id = excluded.topic_root_id,
+          job_title = excluded.job_title,
+          scene = excluded.scene,
+          active_ask_id = excluded.active_ask_id,
+          confirmed_ask_rowid = excluded.confirmed_ask_rowid,
           status = excluded.status,
           updated_at = excluded.updated_at`
       )
@@ -168,9 +247,11 @@ export class DingTalkBridgeStore {
         session.hmStaffId ?? prev?.hmStaffId ?? '',
         session.hmName ?? prev?.hmName ?? '',
         session.zpBotId ?? prev?.zpBotId ?? '',
-        session.topicRootId ?? prev?.topicRootId ?? '',
-        session.jobTitle ?? prev?.jobTitle ?? '',
+        resolvedTopicRootId,
+        resolvedJobTitle,
         resolvedScene,
+        resolvedActiveAskId,
+        resolvedConfirmedRowId,
         session.status ?? prev?.status ?? 'active',
         nowMs
       )
@@ -236,34 +317,133 @@ export class DingTalkBridgeStore {
   }
 
   /**
+   * Find open outbound asks for a channel strictly newer than `minRowIdExclusive`.
+   */
+  listOpenAsksByChannel(channelKey, minRowIdExclusive = 0) {
+    const rows = this.db
+      .prepare(
+        `SELECT rowid, * FROM dingtalk_outbound_asks
+         WHERE channel_key = ? AND status = 'open' AND rowid > ?
+         ORDER BY rowid DESC`
+      )
+      .all(channelKey, Number(minRowIdExclusive) || 0)
+    return rows.map((row) => {
+      let questions = []
+      try {
+        questions = JSON.parse(String(row.questions_json || '[]'))
+      } catch {
+        questions = []
+      }
+      return {
+        rowId: Number(row.rowid || 0),
+        askId: String(row.ask_id),
+        channelKey: String(row.channel_key),
+        targetType: String(row.target_type),
+        targetId: String(row.target_id),
+        jobTitle: String(row.job_title),
+        scene: normalizeStoredDingTalkScene(row.scene),
+        questions,
+        topicRootId: String(row.topic_root_id || ''),
+        sentAt: Number(row.sent_at)
+      }
+    })
+  }
+
+  getMaxAskRowIdForChannel(channelKey) {
+    const row = this.db
+      .prepare(
+        `SELECT COALESCE(MAX(rowid), 0) AS max_id FROM dingtalk_outbound_asks WHERE channel_key = ?`
+      )
+      .get(channelKey)
+    return Number(row?.max_id ?? 0)
+  }
+
+  saveDisambiguation(
+    channelKey,
+    senderStaffId,
+    senderName,
+    messages,
+    options,
+    ttlMs = 30 * 60_000,
+    nowMs = Date.now()
+  ) {
+    const senderKey = String(senderStaffId || 'unknown').trim() || 'unknown'
+    this.db
+      .prepare(
+        `INSERT INTO dingtalk_disambiguation_pending
+          (channel_key, sender_staff_id, sender_name, messages_json, options_json, created_at, expires_at, status)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'pending')
+         ON CONFLICT(channel_key, sender_staff_id) DO UPDATE SET
+           sender_name = CASE WHEN excluded.sender_name != '' THEN excluded.sender_name ELSE dingtalk_disambiguation_pending.sender_name END,
+           messages_json = excluded.messages_json,
+           options_json = excluded.options_json,
+           created_at = excluded.created_at,
+           expires_at = excluded.expires_at,
+           status = 'pending'`
+      )
+      .run(
+        channelKey,
+        senderKey,
+        String(senderName || ''),
+        JSON.stringify(messages),
+        JSON.stringify(options),
+        nowMs,
+        nowMs + ttlMs
+      )
+  }
+
+  getDisambiguationState(channelKey, senderStaffId, nowMs = Date.now()) {
+    const senderKey = String(senderStaffId || 'unknown').trim() || 'unknown'
+    const row = this.db
+      .prepare(
+        `SELECT * FROM dingtalk_disambiguation_pending WHERE channel_key = ? AND sender_staff_id = ?`
+      )
+      .get(channelKey, senderKey)
+    if (!row) return { state: 'none', record: null }
+    if (String(row.status) === 'expired' || Number(row.expires_at) < nowMs) {
+      if (String(row.status) !== 'expired') {
+        this.db
+          .prepare(
+            `UPDATE dingtalk_disambiguation_pending SET status = 'expired'
+             WHERE channel_key = ? AND sender_staff_id = ?`
+          )
+          .run(channelKey, senderKey)
+      }
+      return { state: 'expired', record: null }
+    }
+    try {
+      return {
+        state: 'active',
+        record: {
+          channelKey: String(row.channel_key),
+          senderStaffId: String(row.sender_staff_id),
+          senderName: String(row.sender_name || ''),
+          messages: JSON.parse(String(row.messages_json || '[]')),
+          options: JSON.parse(String(row.options_json || '[]')),
+          createdAt: Number(row.created_at),
+          expiresAt: Number(row.expires_at)
+        }
+      }
+    } catch {
+      this.clearDisambiguation(channelKey, senderKey)
+      return { state: 'none', record: null }
+    }
+  }
+
+  clearDisambiguation(channelKey, senderStaffId) {
+    const senderKey = String(senderStaffId || 'unknown').trim() || 'unknown'
+    this.db
+      .prepare(
+        'DELETE FROM dingtalk_disambiguation_pending WHERE channel_key = ? AND sender_staff_id = ?'
+      )
+      .run(channelKey, senderKey)
+  }
+
+  /**
    * Find latest open outbound ask for a channel so a reply automatically carries its context & scene.
    */
   findLatestOpenAsk(channelKey) {
-    const row = this.db
-      .prepare(
-        `SELECT * FROM dingtalk_outbound_asks
-         WHERE channel_key = ? AND status = 'open'
-         ORDER BY sent_at DESC LIMIT 1`
-      )
-      .get(channelKey)
-    if (!row) return null
-    let questions = []
-    try {
-      questions = JSON.parse(String(row.questions_json || '[]'))
-    } catch {
-      questions = []
-    }
-    return {
-      askId: String(row.ask_id),
-      channelKey: String(row.channel_key),
-      targetType: String(row.target_type),
-      targetId: String(row.target_id),
-      jobTitle: String(row.job_title),
-      scene: normalizeStoredDingTalkScene(row.scene),
-      questions,
-      topicRootId: String(row.topic_root_id || ''),
-      sentAt: Number(row.sent_at)
-    }
+    return this.listOpenAsksByChannel(channelKey, 0)[0] ?? null
   }
 
   markAskReplied(askId, nowMs = Date.now()) {

@@ -1,6 +1,9 @@
+import { selectAttributableBotReplies } from '../../relay-gateway/src/dingtalk-envelope.mjs'
+
 /**
  * Zero-upstream-patch HTTP client for @kadaliao/dsh-bots (`/__dsh_bots/`).
- * Routes each DingTalk HM/group conversation into an isolated thread under `@zp` via `replyTo`.
+ * Routes each DingTalk HM/group conversation into an isolated thread under `@zp` via `replyTo`,
+ * serializes Turn-1 main-timeline turns, and applies strict fail-closed reply attribution.
  */
 export class DshBotsBridgeClient {
   /**
@@ -21,6 +24,28 @@ export class DshBotsBridgeClient {
     this.replyTimeoutMs = Number(options.replyTimeoutMs) || 180_000
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch
     this.cachedBotId = null
+    /** @type {Map<string, Promise<void>>} */
+    this.mainTimelineLocks = new Map()
+  }
+
+  async withMainTimelineLock(botId, fn) {
+    const lockKey = String(botId || this.targetHandle)
+    const prev = this.mainTimelineLocks.get(lockKey) ?? Promise.resolve()
+    let release
+    const gate = new Promise((resolve) => {
+      release = resolve
+    })
+    const chained = prev.catch(() => undefined).then(() => gate)
+    this.mainTimelineLocks.set(lockKey, chained)
+    await prev.catch(() => undefined)
+    try {
+      return await fn()
+    } finally {
+      release()
+      if (this.mainTimelineLocks.get(lockKey) === chained) {
+        this.mainTimelineLocks.delete(lockKey)
+      }
+    }
   }
 
   buildHeaders(extra = {}) {
@@ -118,97 +143,111 @@ export class DshBotsBridgeClient {
    */
   async sendAndWaitForReply({ text, topicRootId = '', botId = '', timeoutMs, onProgress }) {
     const resolvedBotId = botId || (await this.resolveTargetBotId())
-    const sentAtMs = Date.now()
     const usingExistingTopic = Boolean(topicRootId)
-    const sendRes = await this.apiPost('send', {
-      to: resolvedBotId,
-      text,
-      ...(usingExistingTopic ? { replyTo: topicRootId } : {})
-    })
-    const sentMsgId = String(sendRes.message?.id || '')
-    const effectiveRootId = topicRootId || sentMsgId
 
-    const deadline = Date.now() + (timeoutMs ?? this.replyTimeoutMs)
-    let latestBotMessage = null
-    let lastStreamedText = ''
-    let idleStableChecks = 0
-
-    while (Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, this.pollIntervalMs))
-      // Only query `?topic=...` when we actually sent with `replyTo`; first turn lives on main timeline!
-      const qs = usingExistingTopic
-        ? `messages?bot=${encodeURIComponent(resolvedBotId)}&topic=${encodeURIComponent(effectiveRootId)}&limit=100`
-        : `messages?bot=${encodeURIComponent(resolvedBotId)}&limit=50`
-      let view = await this.apiGet(qs)
-      let items = Array.isArray(view.items) ? view.items : []
-      let sentIdx = sentMsgId ? items.findIndex((m) => String(m.id) === sentMsgId) : -1
-
-      // Fallback to main timeline if an existing topic didn't contain sentMsgId
-      if (usingExistingTopic && sentMsgId && sentIdx < 0) {
-        const mainView = await this.apiGet(`messages?bot=${encodeURIComponent(resolvedBotId)}&limit=50`)
-        const mainItems = Array.isArray(mainView.items) ? mainView.items : []
-        const mainIdx = mainItems.findIndex((m) => String(m.id) === sentMsgId)
-        if (mainIdx >= 0) {
-          view = mainView
-          items = mainItems
-          sentIdx = mainIdx
-        }
+    const executeTurn = async () => {
+      const sendRes = await this.apiPost('send', {
+        to: resolvedBotId,
+        text,
+        ...(usingExistingTopic ? { replyTo: topicRootId } : {})
+      })
+      const sentMsgId = String(sendRes.message?.id || '')
+      if (!sentMsgId) {
+        const err = new Error('DSH_BOT_SEND_MISSING_ID: /__dsh_bots/send 未返回消息 ID')
+        err.code = 'DSH_BOT_SEND_MISSING_ID'
+        throw err
       }
+      const sentThread = String(sendRes.message?.thread || '')
+      const effectiveRootId = topicRootId || sentMsgId
 
-      const candidates =
-        sentIdx >= 0
-          ? items.slice(sentIdx + 1)
-          : items.filter((m) => Number(m.at || 0) >= sentAtMs - 1000)
+      const deadline = Date.now() + (timeoutMs ?? this.replyTimeoutMs)
+      let latestBotMessage = null
+      let lastStreamedText = ''
+      let idleStableChecks = 0
 
-      const botReplies = candidates.filter(
-        (m) =>
-          m.from !== 'user' &&
-          m.kind !== 'system' &&
-          m.kind !== 'topic' &&
-          String(m.text || '').trim().length > 0
-      )
-      if (botReplies.length > 0) {
-        latestBotMessage = botReplies[botReplies.length - 1]
-        const currentText = String(latestBotMessage.text || '').trim()
-        if (typeof onProgress === 'function' && currentText && currentText !== lastStreamedText) {
-          lastStreamedText = currentText
-          await Promise.resolve(onProgress({ text: currentText })).catch(() => undefined)
-        }
-      }
+      while (Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, this.pollIntervalMs))
+        const qs = usingExistingTopic
+          ? `messages?bot=${encodeURIComponent(resolvedBotId)}&topic=${encodeURIComponent(effectiveRootId)}&limit=100`
+          : `messages?bot=${encodeURIComponent(resolvedBotId)}&limit=50`
+        let view = await this.apiGet(qs)
+        let items = Array.isArray(view.items) ? view.items : []
+        let fellBackToMainTimeline = false
 
-      const threadInfo = usingExistingTopic && effectiveRootId ? view.threads?.[effectiveRootId] : null
-      const stillAnswering = threadInfo
-        ? Boolean(threadInfo.answering || threadInfo.running)
-        : await this.isBotRunning(resolvedBotId)
-
-      if (latestBotMessage && !stillAnswering) {
-        idleStableChecks += 1
-        if (idleStableChecks >= 1) {
-          return {
-            ok: true,
-            botId: resolvedBotId,
-            topicRootId: effectiveRootId,
-            sentMessageId: sentMsgId,
-            replyMessageId: String(latestBotMessage.id || ''),
-            replyText: String(latestBotMessage.text || '').trim()
+        if (usingExistingTopic && !items.some((m) => String(m?.id || '') === sentMsgId)) {
+          const mainView = await this.apiGet(`messages?bot=${encodeURIComponent(resolvedBotId)}&limit=50`)
+          const mainItems = Array.isArray(mainView.items) ? mainView.items : []
+          if (mainItems.some((m) => String(m?.id || '') === sentMsgId)) {
+            view = mainView
+            items = mainItems
+            fellBackToMainTimeline = true
           }
         }
-      } else {
-        idleStableChecks = 0
+
+        const attribution = selectAttributableBotReplies({
+          items,
+          resolvedBotId,
+          sentMsgId,
+          sentThread,
+          effectiveRootId,
+          usingExistingTopic,
+          fellBackToMainTimeline
+        })
+
+        if (attribution.replies.length > 0) {
+          latestBotMessage = attribution.replies[attribution.replies.length - 1]
+          const currentText = String(latestBotMessage.text || '').trim()
+          if (typeof onProgress === 'function' && currentText && currentText !== lastStreamedText) {
+            lastStreamedText = currentText
+            await Promise.resolve(onProgress({ text: currentText })).catch(() => undefined)
+          }
+        }
+
+        const threadInfo = usingExistingTopic && effectiveRootId ? view.threads?.[effectiveRootId] : null
+        const stillAnswering = threadInfo
+          ? Boolean(threadInfo.answering || threadInfo.running)
+          : await this.isBotRunning(resolvedBotId)
+
+        if (latestBotMessage && !stillAnswering) {
+          idleStableChecks += 1
+          if (idleStableChecks >= 1) {
+            return {
+              ok: true,
+              botId: resolvedBotId,
+              topicRootId: effectiveRootId,
+              sentMessageId: sentMsgId,
+              replyMessageId: String(latestBotMessage.id || ''),
+              replyText: String(latestBotMessage.text || '').trim()
+            }
+          }
+        } else if (!latestBotMessage && attribution.interruptedByNextUser && !stillAnswering) {
+          const err = new Error(
+            `DSH_BOT_REPLY_UNATTRIBUTABLE: 无法安全归属 @${this.targetHandle} 回复（主时间线已被其他消息打断），已拦截以防串投`
+          )
+          err.code = 'DSH_BOT_REPLY_UNATTRIBUTABLE'
+          throw err
+        } else {
+          idleStableChecks = 0
+        }
       }
+
+      if (latestBotMessage) {
+        return {
+          ok: true,
+          timedOut: true,
+          botId: resolvedBotId,
+          topicRootId: effectiveRootId,
+          sentMessageId: sentMsgId,
+          replyMessageId: String(latestBotMessage.id || ''),
+          replyText: String(latestBotMessage.text || '').trim()
+        }
+      }
+      throw new Error(`DSH_BOT_REPLY_TIMEOUT: 等待 @${this.targetHandle} 回复超时`)
     }
 
-    if (latestBotMessage) {
-      return {
-        ok: true,
-        timedOut: true,
-        botId: resolvedBotId,
-        topicRootId: effectiveRootId,
-        sentMessageId: sentMsgId,
-        replyMessageId: String(latestBotMessage.id || ''),
-        replyText: String(latestBotMessage.text || '').trim()
-      }
+    if (!usingExistingTopic) {
+      return await this.withMainTimelineLock(resolvedBotId, executeTurn)
     }
-    throw new Error(`DSH_BOT_REPLY_TIMEOUT: 等待 @${this.targetHandle} 回复超时`)
+    return await executeTurn()
   }
 }

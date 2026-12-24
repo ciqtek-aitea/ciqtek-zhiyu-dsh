@@ -42,6 +42,7 @@ const dingtalkHub =
           (dbPath !== ':memory:' ? join(dirname(dbPath), 'dingtalk-bridge.sqlite') : ':memory:'),
         allowedHosts: process.env.DINGTALK_HUB_ALLOWED_HOSTS || '',
         defaultHostId: process.env.DINGTALK_HUB_DEFAULT_HOST_ID || '',
+        legacyHostId: process.env.DINGTALK_HUB_LEGACY_HOST_ID || '',
         allowedStaffIds: process.env.DINGTALK_ALLOWED_STAFF_IDS || '',
         allowedConversationIds: process.env.DINGTALK_ALLOWED_CONVERSATION_IDS || '',
         aiCardTemplateId: process.env.DINGTALK_AI_CARD_TEMPLATE_ID || '',

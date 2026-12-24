@@ -25,13 +25,15 @@ export class OneIdDirectoryClient {
     this.clientSecret = String(options.clientSecret || '').trim();
     this.cacheTtlMs = Number(options.cacheTtlMs ?? 5 * 60_000);
     this.maxCacheEntries = Math.max(10, Number(options.maxCacheEntries ?? 200));
+    this.maxPages = Math.max(1, Number(options.maxPages ?? 5));
+    this.pageSize = Math.min(100, Math.max(1, Number(options.pageSize ?? 50)));
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch;
     this.now = options.now ?? (() => Date.now());
 
     this.cachedToken = null;
     this.tokenExpiresAt = 0;
     this.tokenEndpoint = '';
-    /** @type {Map<string, { expiresAt: number, matches: Array<Record<string, string>> }>} */
+    /** @type {Map<string, { expiresAt: number, result: Record<string, unknown> }>} */
     this.queryCache = new Map();
   }
 
@@ -120,13 +122,18 @@ export class OneIdDirectoryClient {
     return this.cachedToken;
   }
 
-  normalizeUserItem(item) {
+  normalizeRawUserItem(item) {
     if (!item || typeof item !== 'object') return null;
     const status = String(item.status ?? 'active').trim().toLowerCase();
-    if (status && status !== 'active' && status !== 'enabled') return null;
-    const staffId = String(item.externalUserId ?? item.external_user_id ?? item.dingtalkUserId ?? '').trim();
+    const isActive = !status || status === 'active' || status === 'enabled';
+    const staffId = String(
+      item.externalUserId ?? item.external_user_id ?? item.dingtalkUserId ?? '',
+    ).trim();
     const name = String(item.name ?? item.displayName ?? '').trim();
+    const displayName = String(item.displayName ?? item.display_name ?? '').trim();
     const employeeNo = String(item.employeeNo ?? item.employee_no ?? item.jobNumber ?? '').trim();
+    const email = String(item.email ?? '').trim();
+    const mobile = String(item.mobile ?? item.phone ?? '').trim();
     const department =
       Array.isArray(item.departmentNames) && item.departmentNames.length > 0
         ? item.departmentNames.map((d) => String(d ?? '').trim()).filter(Boolean).join(' / ')
@@ -138,38 +145,96 @@ export class OneIdDirectoryClient {
           : String(item.department ?? item.departmentName ?? '').trim();
     const title = String(item.positionName ?? item.position_name ?? item.title ?? '').trim();
     const userId = String(item.userId ?? item.user_id ?? item.id ?? '').trim();
-    if (!name && !staffId) return null;
+    if (!name && !displayName && !staffId && !employeeNo && !email) return null;
     return {
       userId,
-      name,
+      name: name || displayName,
+      displayName,
       employeeNo,
+      email,
+      mobile,
       department,
       title,
       staffId,
+      status: status || 'active',
+      isActive,
+      isBound: Boolean(staffId),
     };
   }
 
+  normalizeUserItem(item) {
+    const raw = this.normalizeRawUserItem(item);
+    if (!raw || !raw.isActive) return null;
+    return {
+      userId: raw.userId,
+      name: raw.name,
+      employeeNo: raw.employeeNo,
+      department: raw.department,
+      title: raw.title,
+      staffId: raw.staffId,
+    };
+  }
+
+  _toPublicCandidate(u) {
+    return {
+      userId: u.userId,
+      name: u.name,
+      employeeNo: u.employeeNo,
+      department: u.department,
+      title: u.title,
+      staffId: u.staffId,
+    };
+  }
+
+  _isExactIdentityMatch(u, lowerQ) {
+    if (!lowerQ) return false;
+    return (
+      (u.name && u.name.toLowerCase() === lowerQ) ||
+      (u.displayName && u.displayName.toLowerCase() === lowerQ) ||
+      (u.employeeNo && u.employeeNo.toLowerCase() === lowerQ) ||
+      (u.email && u.email.toLowerCase() === lowerQ) ||
+      (u.mobile && u.mobile.toLowerCase() === lowerQ) ||
+      (u.staffId && u.staffId.toLowerCase() === lowerQ)
+    );
+  }
+
   /**
-   * Search active employees in CIQTEK OneID Directory and return sendable candidates with non-empty DingTalk `staffId`.
-   * Prefers exact matches on name/employeeNo when present to avoid noisy substring collisions.
-   *
-   * @param {string} rawQuery
-   * @returns {Promise<Array<{ userId: string, name: string, employeeNo: string, department: string, title: string, staffId: string }>>}
+   * Fail-closed OneID Directory lookup with full pagination detection and pre-filter exact identity
+   * checking:
+   * - Evaluates exact matches (name/displayName/employeeNo/email/mobile/staffId) BEFORE filtering
+   *   out unbound or inactive users, so an exact unbound match (e.g. "王立" without DingTalk)
+   *   NEVER falls back to a fuzzy bound match (e.g. "王立平").
+   * - Never marks fuzzy/substring-only matches or truncated pagination as auto-sendable.
    */
-  async searchUsers(rawQuery) {
+  async searchUsersDetailed(rawQuery) {
     const query = String(rawQuery ?? '').trim();
-    if (!query) return [];
+    if (!query) {
+      return {
+        status: 'not_found',
+        reason: 'empty_query',
+        autoSendAllowed: false,
+        matches: [],
+        exactUnbound: [],
+        truncated: false,
+        total: 0,
+      };
+    }
 
     const cacheKey = query.toLowerCase();
     const ts = this.now();
     const cached = this.queryCache.get(cacheKey);
     if (cached && ts < cached.expiresAt) {
-      return cached.matches.map((m) => ({ ...m }));
+      const r = cached.result;
+      return {
+        ...r,
+        matches: r.matches.map((m) => ({ ...m })),
+        exactUnbound: r.exactUnbound.map((m) => ({ ...m })),
+      };
     }
 
-    const fetchPage = async (forceRefresh) => {
+    const fetchPage = async (page, forceRefresh) => {
       const token = await this.getAccessToken(forceRefresh);
-      const url = `${this.issuer}/api/directory/users?q=${encodeURIComponent(query)}&page=1&page_size=50&status=active`;
+      const url = `${this.issuer}/api/directory/users?q=${encodeURIComponent(query)}&page=${page}&page_size=${this.pageSize}&status=active`;
       return await this.fetchImpl(url, {
         method: 'GET',
         headers: {
@@ -179,56 +244,178 @@ export class OneIdDirectoryClient {
       });
     };
 
-    let res = await fetchPage(false);
-    if (res.status === 401) {
-      res = await fetchPage(true);
-    }
-    const txt = await res.text();
-    let data = {};
-    try {
-      data = JSON.parse(txt);
-    } catch {
-      data = {};
-    }
-    if (!res.ok) {
-      const err = new Error(
-        this.redact(
-          `ONEID_DIRECTORY_QUERY_FAILED (${res.status}): ${data.message || data.error || txt.slice(0, 160)}`,
-        ),
+    const collected = [];
+    const seenKeys = new Set();
+    let total = null;
+    let truncated = false;
+    let page = 1;
+
+    while (page <= this.maxPages) {
+      let res = await fetchPage(page, false);
+      if (res.status === 401) {
+        res = await fetchPage(page, true);
+      }
+      const txt = await res.text();
+      let data = {};
+      try {
+        data = JSON.parse(txt);
+      } catch {
+        data = {};
+      }
+      if (!res.ok) {
+        if (page > 1) {
+          truncated = true;
+          break;
+        }
+        const err = new Error(
+          this.redact(
+            `ONEID_DIRECTORY_QUERY_FAILED (${res.status}): ${data.message || data.error || txt.slice(0, 160)}`,
+          ),
+        );
+        err.code = 'ONEID_DIRECTORY_QUERY_FAILED';
+        throw err;
+      }
+
+      const rawItems = Array.isArray(data.items)
+        ? data.items
+        : Array.isArray(data.users)
+          ? data.users
+          : Array.isArray(data.data)
+            ? data.data
+            : [];
+
+      let addedThisPage = 0;
+      for (const item of rawItems) {
+        const norm = this.normalizeRawUserItem(item);
+        if (!norm) continue;
+        const dedupKey = norm.userId || norm.staffId || norm.employeeNo || `${norm.name}:${norm.department}`;
+        if (seenKeys.has(dedupKey)) continue;
+        seenKeys.add(dedupKey);
+        collected.push(norm);
+        addedThisPage += 1;
+      }
+
+      const pageTotal = Number(
+        data.total ?? data.totalCount ?? data.pagination?.total ?? NaN,
       );
-      err.code = 'ONEID_DIRECTORY_QUERY_FAILED';
-      throw err;
-    }
+      if (Number.isFinite(pageTotal) && pageTotal >= 0) {
+        total = pageTotal;
+      }
 
-    const rawItems = Array.isArray(data.items)
-      ? data.items
-      : Array.isArray(data.users)
-        ? data.users
-        : Array.isArray(data.data)
-          ? data.data
-          : [];
+      const explicitHasMore =
+        data.hasNext === true ||
+        data.has_next === true ||
+        data.hasMore === true ||
+        data.has_more === true ||
+        Boolean(data.nextPage || data.next_page || data.nextCursor || data.next_cursor) ||
+        (Number.isFinite(Number(data.totalPages ?? data.total_pages)) &&
+          page < Number(data.totalPages ?? data.total_pages));
+      const countIndicatesMore = total !== null && collected.length < total;
+      const fullPageWithoutTotal = total === null && rawItems.length >= this.pageSize;
+      const morePagesExpected = explicitHasMore || countIndicatesMore || fullPageWithoutTotal;
 
-    const normalized = rawItems
-      .map((item) => this.normalizeUserItem(item))
-      .filter((u) => Boolean(u && u.staffId));
-
-    // Deduplicate by staffId
-    const deduped = [];
-    const seenStaff = new Set();
-    for (const u of normalized) {
-      if (seenStaff.has(u.staffId)) continue;
-      seenStaff.add(u.staffId);
-      deduped.push(u);
+      if (!morePagesExpected) {
+        break;
+      }
+      if (page >= this.maxPages || (page > 1 && addedThisPage === 0)) {
+        truncated = true;
+        break;
+      }
+      if (rawItems.length === 0) {
+        truncated = explicitHasMore || countIndicatesMore;
+        break;
+      }
+      page += 1;
     }
 
     const lowerQ = query.toLowerCase();
-    const exact = deduped.filter(
-      (u) =>
-        u.name.toLowerCase() === lowerQ ||
-        (u.employeeNo && u.employeeNo.toLowerCase() === lowerQ) ||
-        u.staffId.toLowerCase() === lowerQ,
-    );
-    const matches = exact.length > 0 ? exact : deduped;
+    const exactAll = collected.filter((u) => this._isExactIdentityMatch(u, lowerQ));
+    const exactBoundActive = [];
+    const seenExactStaff = new Set();
+    const exactUnbound = [];
+    for (const u of exactAll) {
+      if (u.isActive && u.isBound) {
+        if (!seenExactStaff.has(u.staffId)) {
+          seenExactStaff.add(u.staffId);
+          exactBoundActive.push(this._toPublicCandidate(u));
+        }
+      } else {
+        exactUnbound.push({
+          ...this._toPublicCandidate(u),
+          status: u.status,
+          bound: u.isBound,
+        });
+      }
+    }
+
+    const fuzzyBoundActive = [];
+    const seenFuzzyStaff = new Set(seenExactStaff);
+    for (const u of collected) {
+      if (exactAll.includes(u)) continue;
+      if (!u.isActive || !u.isBound) continue;
+      if (seenFuzzyStaff.has(u.staffId)) continue;
+      seenFuzzyStaff.add(u.staffId);
+      fuzzyBoundActive.push(this._toPublicCandidate(u));
+    }
+
+    let result;
+    if (exactAll.length > 0) {
+      if (exactBoundActive.length === 0) {
+        result = {
+          status: 'exact_unbound',
+          reason: 'exact_match_dingtalk_unbound',
+          autoSendAllowed: false,
+          matches: [],
+          exactUnbound,
+          truncated,
+          total: total ?? collected.length,
+        };
+      } else if (exactBoundActive.length === 1 && exactUnbound.length === 0 && !truncated) {
+        result = {
+          status: 'unique_exact',
+          reason: 'unique_exact_match',
+          autoSendAllowed: true,
+          matches: exactBoundActive,
+          exactUnbound: [],
+          truncated: false,
+          total: total ?? collected.length,
+        };
+      } else {
+        result = {
+          status: 'disambiguation_required',
+          reason: truncated
+            ? 'pagination_truncated'
+            : exactUnbound.length > 0
+              ? 'exact_match_mixed_unbound'
+              : 'multiple_exact_matches',
+          autoSendAllowed: false,
+          matches: exactBoundActive,
+          exactUnbound,
+          truncated,
+          total: total ?? collected.length,
+        };
+      }
+    } else if (fuzzyBoundActive.length > 0) {
+      result = {
+        status: 'disambiguation_required',
+        reason: truncated ? 'fuzzy_and_truncated' : 'fuzzy_match_only',
+        autoSendAllowed: false,
+        matches: fuzzyBoundActive,
+        exactUnbound: [],
+        truncated,
+        total: total ?? collected.length,
+      };
+    } else {
+      result = {
+        status: 'not_found',
+        reason: truncated ? 'not_found_truncated' : 'not_found',
+        autoSendAllowed: false,
+        matches: [],
+        exactUnbound: [],
+        truncated,
+        total: total ?? collected.length,
+      };
+    }
 
     if (this.cacheTtlMs > 0) {
       if (this.queryCache.size >= this.maxCacheEntries) {
@@ -237,10 +424,25 @@ export class OneIdDirectoryClient {
       }
       this.queryCache.set(cacheKey, {
         expiresAt: ts + this.cacheTtlMs,
-        matches: matches.map((m) => ({ ...m })),
+        result: {
+          ...result,
+          matches: result.matches.map((m) => ({ ...m })),
+          exactUnbound: result.exactUnbound.map((m) => ({ ...m })),
+        },
       });
     }
 
-    return matches;
+    return result;
+  }
+
+  /**
+   * Search active employees in CIQTEK OneID Directory and return sendable candidates with non-empty DingTalk `staffId`.
+   *
+   * @param {string} rawQuery
+   * @returns {Promise<Array<{ userId: string, name: string, employeeNo: string, department: string, title: string, staffId: string }>>}
+   */
+  async searchUsers(rawQuery) {
+    const detailed = await this.searchUsersDetailed(rawQuery);
+    return detailed.matches;
   }
 }

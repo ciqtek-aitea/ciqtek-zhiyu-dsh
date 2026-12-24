@@ -5,6 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
+import { fileURLToPath } from 'node:url'
 import {
   buildHmSecurityEnvelope,
   DingTalkHmBridge,
@@ -532,5 +533,251 @@ test('Phase 1: Migrates legacy SQLite DBs, fixes topic precedence on scene switc
     store.close()
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('REG-P0-01 & REG-P1-04 (local bridge): Serializes concurrent Turn-1 replies, blocks noise/interruption, and prevents single-HR multi-scene reversion to old jd_clarify', async () => {
+  // 1. DshBotsBridgeClient concurrent Turn-1 serialization + noise filtering + fail-closed interruption
+  const timeline = []
+  let seq = 0
+  let botRunning = false
+  const fetchConcurrent = async (url, init) => {
+    const u = String(url)
+    if (u.endsWith('/state')) {
+      return new Response(
+        JSON.stringify({ bots: [{ id: 'bot-zp', handle: 'zp', status: botRunning ? 'running' : 'idle' }] }),
+        { status: 200 }
+      )
+    }
+    if (u.endsWith('/send')) {
+      const body = JSON.parse(init.body || '{}')
+      seq += 1
+      const uid = `loc-u-${seq}`
+      const tag = body.text.includes('DM1') ? '1' : '2'
+      timeline.push({ id: uid, from: 'user', kind: 'user', thread: 'panel:s1', text: body.text })
+      botRunning = true
+      setTimeout(() => {
+        timeline.push(
+          { id: `loc-noise-${seq}`, from: 'bot-zp', to: 'user', kind: 'reply', topic: 'other-t', thread: 'panel:s1:other-t', text: '其他话题杂音' },
+          { id: `loc-b-${seq}`, from: 'bot-zp', to: 'user', kind: 'reply', thread: 'panel:s1', text: `回复-${tag}` }
+        )
+        botRunning = false
+      }, 20)
+      return new Response(
+        JSON.stringify({ ok: true, message: { id: uid, thread: 'panel:s1' } }),
+        { status: 200 }
+      )
+    }
+    if (u.includes('/messages?')) {
+      return new Response(JSON.stringify({ items: [...timeline], threads: {} }), { status: 200 })
+    }
+    throw new Error(`unexpected ${u}`)
+  }
+
+  const client = new DshBotsBridgeClient({
+    baseUrl: 'http://127.0.0.1:49999/__dsh_bots',
+    pollIntervalMs: 8,
+    fetchImpl: fetchConcurrent
+  })
+  const [r1, r2] = await Promise.all([
+    client.sendAndWaitForReply({ text: 'DM1 问' }),
+    client.sendAndWaitForReply({ text: 'DM2 问' })
+  ])
+  assert.equal(r1.replyText, '回复-1')
+  assert.equal(r2.replyText, '回复-2')
+
+  // Interrupted main timeline -> fails closed with DSH_BOT_REPLY_UNATTRIBUTABLE
+  const clientInterrupt = new DshBotsBridgeClient({
+    baseUrl: 'http://127.0.0.1:49999/__dsh_bots',
+    pollIntervalMs: 5,
+    fetchImpl: async (url) => {
+      const u = String(url)
+      if (u.endsWith('/state')) {
+        return new Response(JSON.stringify({ bots: [{ id: 'bot-zp', handle: 'zp', status: 'idle' }] }), { status: 200 })
+      }
+      if (u.endsWith('/send')) {
+        return new Response(JSON.stringify({ ok: true, message: { id: 'u-a', thread: 'panel:s1' } }), { status: 200 })
+      }
+      return new Response(
+        JSON.stringify({
+          items: [
+            { id: 'u-a', from: 'user', kind: 'user', thread: 'panel:s1', text: 'A' },
+            { id: 'u-b', from: 'user', kind: 'user', thread: 'panel:s1', text: 'B' },
+            { id: 'b-b', from: 'bot-zp', to: 'user', kind: 'reply', thread: 'panel:s1', text: 'B的答复' }
+          ],
+          threads: {}
+        }),
+        { status: 200 }
+      )
+    }
+  })
+  await assert.rejects(
+    () => clientInterrupt.sendAndWaitForReply({ text: 'A' }),
+    /DSH_BOT_REPLY_UNATTRIBUTABLE/
+  )
+
+  // 2. Single-HR multi-scene concurrent open asks in local bridge -> prompts disambiguation, Turn 2 stays locked on interview_schedule & isolated topic
+  const store = new DingTalkBridgeStore({ dbPath: ':memory:' })
+  const sentToDsh = []
+  const dms = []
+  let topicSeq = 0
+  const bridge = new DingTalkHmBridge({
+    dingtalkApi: {
+      getSecretsForRedaction: () => [],
+      async sendDirectMarkdown(p) {
+        dms.push(p)
+      }
+    },
+    dshBotsClient: {
+      async sendAndWaitForReply({ text, topicRootId }) {
+        topicSeq += 1
+        sentToDsh.push({ text, topicRootId })
+        return {
+          ok: true,
+          botId: 'bot-zp',
+          topicRootId: topicRootId || `isolated-topic-${topicSeq}`,
+          sentMessageId: `u-${topicSeq}`,
+          replyMessageId: `b-${topicSeq}`,
+          replyText: '已收到'
+        }
+      }
+    },
+    store,
+    logger: { info() {}, warn() {}, error() {} }
+  })
+
+  store.recordOutboundAsk({
+    askId: 'ask-loc-jd',
+    channelKey: 'dm:staff-ms',
+    targetType: 'dm',
+    targetId: 'staff-ms',
+    jobTitle: '嵌入式开发',
+    scene: 'jd_clarify',
+    questions: ['确认JD'],
+    topicRootId: 'topic-old-jd'
+  })
+  store.recordOutboundAsk({
+    askId: 'ask-loc-iv',
+    channelKey: 'dm:staff-ms',
+    targetType: 'dm',
+    targetId: 'staff-ms',
+    jobTitle: '嵌入式开发',
+    scene: 'interview_schedule',
+    questions: ['确认面试时间']
+  })
+
+  const dis = await bridge.processIncomingMessage(
+    extractDingTalkCallbackMessage({
+      msgId: 'ms-1',
+      conversationType: '1',
+      conversationId: 'c-ms',
+      senderStaffId: 'staff-ms',
+      senderNick: '王工',
+      msgtype: 'text',
+      text: { content: '明天上午10点' }
+    })
+  )
+  assert.equal(dis.status, 'disambiguation_prompted')
+  assert.equal(sentToDsh.length, 0)
+
+  const pick = await bridge.processIncomingMessage(
+    extractDingTalkCallbackMessage({
+      msgId: 'ms-2',
+      conversationType: '1',
+      conversationId: 'c-ms',
+      senderStaffId: 'staff-ms',
+      senderNick: '王工',
+      msgtype: 'text',
+      text: { content: '1' }
+    })
+  )
+  assert.equal(pick.ok, true)
+  assert.equal(sentToDsh.length, 1)
+  assert.equal(sentToDsh[0].topicRootId, '')
+  assert.ok(sentToDsh[0].text.includes('[DINGTALK_SCENE:interview_schedule]'))
+
+  // Turn 2 while ask-loc-jd is STILL open -> MUST stay locked on interview_schedule & isolated topic!
+  await bridge.processIncomingMessage(
+    extractDingTalkCallbackMessage({
+      msgId: 'ms-3',
+      conversationType: '1',
+      conversationId: 'c-ms',
+      senderStaffId: 'staff-ms',
+      senderNick: '王工',
+      msgtype: 'text',
+      text: { content: '改下午2点' }
+    })
+  )
+  assert.equal(sentToDsh.length, 2)
+  assert.equal(sentToDsh[1].topicRootId, 'isolated-topic-1')
+  assert.ok(sentToDsh[1].text.includes('[DINGTALK_SCENE:interview_schedule]'))
+  assert.ok(!sentToDsh[1].text.includes('[DINGTALK_SCENE:jd_clarify]'))
+  store.close()
+})
+
+test('REG-P1-12: services/dingtalk-bridge/Dockerfile stages all relative relay-gateway imports and keeps services/relay-gateway standalone', () => {
+  const testDir = path.dirname(fileURLToPath(import.meta.url))
+  const repoRoot = path.resolve(testDir, '..', '..', '..')
+  const dockerfilePath = path.join(repoRoot, 'services', 'dingtalk-bridge', 'Dockerfile')
+  const dockerfile = fs.readFileSync(dockerfilePath, 'utf8')
+
+  // 1. Verify every COPY source in Dockerfile exists relative to repo root & includes shared relay-gateway files
+  const copyLines = dockerfile
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l.startsWith('COPY '))
+  assert.ok(copyLines.length >= 4)
+  assert.ok(dockerfile.includes('services/relay-gateway/src/dingtalk-api.mjs'))
+  assert.ok(dockerfile.includes('services/relay-gateway/src/dingtalk-envelope.mjs'))
+
+  // Stage exact container layout in temp dir and verify every relative import in services/dingtalk-bridge/src/*.mjs resolves!
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dt-docker-layout-'))
+  try {
+    const stagedBridgeDir = path.join(tmpRoot, 'app', 'services', 'dingtalk-bridge')
+    const stagedRelaySrc = path.join(tmpRoot, 'app', 'services', 'relay-gateway', 'src')
+    fs.mkdirSync(stagedRelaySrc, { recursive: true })
+    fs.mkdirSync(path.join(stagedBridgeDir, 'src'), { recursive: true })
+
+    for (const sharedFile of ['dingtalk-api.mjs', 'dingtalk-envelope.mjs']) {
+      fs.copyFileSync(
+        path.join(repoRoot, 'services', 'relay-gateway', 'src', sharedFile),
+        path.join(stagedRelaySrc, sharedFile)
+      )
+    }
+    const bridgeSrcDir = path.join(repoRoot, 'services', 'dingtalk-bridge', 'src')
+    for (const f of fs.readdirSync(bridgeSrcDir)) {
+      if (f.endsWith('.mjs')) {
+        fs.copyFileSync(path.join(bridgeSrcDir, f), path.join(stagedBridgeDir, 'src', f))
+      }
+    }
+
+    const importRe = /(?:from|export\s+\*\s+from)\s+['"](\.[^'"]+)['"]/g
+    for (const f of fs.readdirSync(path.join(stagedBridgeDir, 'src'))) {
+      if (!f.endsWith('.mjs')) continue
+      const fullPath = path.join(stagedBridgeDir, 'src', f)
+      const src = fs.readFileSync(fullPath, 'utf8')
+      for (const m of src.matchAll(importRe)) {
+        const resolved = path.resolve(path.dirname(fullPath), m[1])
+        assert.ok(fs.existsSync(resolved), `Missing staged import ${m[1]} from ${f} -> ${resolved}`)
+      }
+    }
+
+    // 2. Verify services/relay-gateway/src/*.mjs remains 100% standalone (ZERO imports escaping services/relay-gateway)
+    const relaySrcDir = path.join(repoRoot, 'services', 'relay-gateway', 'src')
+    const relayRoot = path.join(repoRoot, 'services', 'relay-gateway')
+    for (const f of fs.readdirSync(relaySrcDir)) {
+      if (!f.endsWith('.mjs')) continue
+      const fullPath = path.join(relaySrcDir, f)
+      const src = fs.readFileSync(fullPath, 'utf8')
+      for (const m of src.matchAll(importRe)) {
+        const resolved = path.resolve(path.dirname(fullPath), m[1])
+        assert.ok(
+          resolved.startsWith(relayRoot + path.sep),
+          `relay-gateway file ${f} must not import outside services/relay-gateway: ${m[1]}`
+        )
+      }
+    }
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true })
   }
 })

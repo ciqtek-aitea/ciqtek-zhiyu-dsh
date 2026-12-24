@@ -245,3 +245,115 @@ export function extractDingTalkCallbackMessage(payload) {
     text,
   };
 }
+
+const SUBTHREAD_KEY_RE = /^panel:[^:]+:(.+)$/;
+
+/**
+ * Strict fail-closed reply attribution for `@kadaliao/dsh-bots` `/__dsh_bots/messages`.
+ * Shared single source of truth for Cloud DingTalk Hub and local `dingtalk-bridge`.
+ */
+export function selectAttributableBotReplies({
+  items,
+  resolvedBotId,
+  sentMsgId,
+  sentThread = '',
+  effectiveRootId = '',
+  usingExistingTopic = false,
+  fellBackToMainTimeline = false,
+}) {
+  const list = Array.isArray(items) ? items : [];
+  if (!sentMsgId) {
+    return { sentFound: false, interruptedByNextUser: false, replies: [] };
+  }
+  const sentIdx = list.findIndex((m) => String(m?.id || '') === sentMsgId);
+  if (sentIdx < 0) {
+    return { sentFound: false, interruptedByNextUser: false, replies: [] };
+  }
+
+  const isBasicBotReply = (m) => {
+    if (!m || typeof m !== 'object') return false;
+    if (String(m.from || '') !== String(resolvedBotId)) return false;
+    if (m.kind !== undefined && m.kind !== 'reply') return false;
+    if (m.to !== undefined && m.to !== 'user') return false;
+    if (m.via !== undefined && m.via !== 'panel') return false;
+    if (m.notSent === true) return false;
+    if (String(m.text || '').trim().length === 0) return false;
+    return true;
+  };
+
+  // 1. Explicit `replyTo === sentMsgId` match (highest confidence if supported by host DSH Bots)
+  const explicitLinked = [];
+  for (let i = sentIdx + 1; i < list.length; i += 1) {
+    const m = list[i];
+    if (!isBasicBotReply(m)) continue;
+    if (m.replyTo && String(m.replyTo) === sentMsgId) {
+      if (usingExistingTopic && m.topic && String(m.topic) !== effectiveRootId) continue;
+      explicitLinked.push(m);
+    }
+  }
+  if (explicitLinked.length > 0) {
+    return { sentFound: true, interruptedByNextUser: false, replies: explicitLinked };
+  }
+
+  // 2. Exclusive turn window `[sentIdx + 1, nextUserIdx)` with strict thread/topic/noise filtering
+  const replies = [];
+  let interruptedByNextUser = false;
+  for (let i = sentIdx + 1; i < list.length; i += 1) {
+    const m = list[i];
+    if (!m || typeof m !== 'object') continue;
+    if (m.kind === 'topic') {
+      interruptedByNextUser = true;
+      break;
+    }
+    if (m.from === 'user' || m.kind === 'user') {
+      if (usingExistingTopic) {
+        if (!m.topic || String(m.topic) === effectiveRootId) {
+          interruptedByNextUser = true;
+          break;
+        }
+      } else {
+        const sameMainTimeline =
+          !m.topic && (!sentThread || !m.thread || String(m.thread) === sentThread);
+        if (sameMainTimeline) {
+          interruptedByNextUser = true;
+          break;
+        }
+      }
+      continue;
+    }
+
+    if (!isBasicBotReply(m)) continue;
+    if (
+      m.replyTo &&
+      String(m.replyTo) !== sentMsgId &&
+      (!usingExistingTopic || String(m.replyTo) !== effectiveRootId)
+    ) {
+      continue;
+    }
+
+    if (usingExistingTopic) {
+      if (fellBackToMainTimeline) {
+        if (String(m.topic || '') !== effectiveRootId && String(m.replyTo || '') !== sentMsgId) {
+          continue;
+        }
+      } else if (m.topic && String(m.topic) !== effectiveRootId) {
+        continue;
+      }
+      if (sentThread && m.thread && String(m.thread) !== sentThread) {
+        continue;
+      }
+    } else {
+      if (m.ticket) continue;
+      if (m.topic && String(m.topic) !== sentMsgId) continue;
+      if (typeof m.thread === 'string' && m.thread) {
+        const subMatch = SUBTHREAD_KEY_RE.exec(m.thread);
+        if (subMatch && subMatch[1] !== sentMsgId) continue;
+        if (sentThread && m.thread !== sentThread) continue;
+      }
+    }
+
+    replies.push(m);
+  }
+
+  return { sentFound: true, interruptedByNextUser, replies };
+}

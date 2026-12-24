@@ -1013,6 +1013,21 @@ export const DINGTALK_HM_FORBIDDEN_CHIEF_OF_STAFF_TOOLS = new Set<string>([
   ZHIYU_QUERY_TOOL_NAME
 ])
 
+/**
+ * Strict read-only allowlist for external DingTalk sessions (`[DINGTALK_HM_SESSION]`).
+ * Only these side-effect-free lookup tools (plus read-only validated `recruit_beisen_call` /
+ * `recruit_beisen_interview_summary`, and `recruit_job_prompt_save` strictly in `jd_clarify`)
+ * may execute in an external DingTalk session; ALL other tools fail closed.
+ */
+export const DINGTALK_EXTERNAL_READONLY_TOOLS = new Set<string>([
+  'recruit_job_prompt_get',
+  'recruit_channel_jobs',
+  'recruit_beisen_list_actions',
+  'recruit_beisen_describe'
+])
+
+const BEISEN_READONLY_ACTION_PREFIX_RE = /^(?:Get|Query|List|Search|Find|Fetch|Check|Count|Describe)/i
+
 export interface ExtractedDingTalkHmSessionInfo {
   readonly isDingTalkHmSession: boolean
   readonly scene: DingTalkGuardScene | null
@@ -1130,9 +1145,12 @@ export function hasDingTalkHmSessionMarker(
 }
 
 /**
- * Code-level hard guard forbidding Zhiyu push/reviewer tools, 4-platform outbound writes,
- * Beisen personal/write tools, and non-`jd_clarify` JD prompt mutations inside external DingTalk
- * sessions (`[DINGTALK_HM_SESSION]`).
+ * Code-level strict scene-based allowlist guard for external DingTalk sessions (`[DINGTALK_HM_SESSION]`).
+ * - Allows ONLY strictly side-effect-free read-only tools (`DINGTALK_EXTERNAL_READONLY_TOOLS` +
+ *   validated read-only `recruit_beisen_call` / `recruit_beisen_interview_summary`).
+ * - Allows `recruit_job_prompt_save` ONLY when `scene === 'jd_clarify'`.
+ * - Fails closed on EVERY other tool (including `recruit_dingtalk_ask_hm`, review/workbench writes,
+ *   4-platform outbound/inbox tools, Zhiyu push, Beisen personal/write tools, and non-recruiting writes).
  */
 export function evaluateDingTalkHmToolGuard(
   toolName: string,
@@ -1147,7 +1165,10 @@ export function evaluateDingTalkHmToolGuard(
   const cleanName = toolName.trim()
   const effectiveScene: DingTalkGuardScene = scene ?? DEFAULT_DINGTALK_SCENE
 
-  if (cleanName === 'recruit_job_prompt_save' && effectiveScene !== 'jd_clarify') {
+  if (cleanName === 'recruit_job_prompt_save') {
+    if (effectiveScene === 'jd_clarify') {
+      return { allowed: true }
+    }
     return {
       allowed: false,
       code: 'DINGTALK_SCENE_PROMPT_MUTATION_FORBIDDEN',
@@ -1205,19 +1226,25 @@ export function evaluateDingTalkHmToolGuard(
   if (cleanName === 'recruit_beisen_call') {
     const actionName = typeof args?.action === 'string' ? args.action.trim() : ''
     const isWrite =
-      args?.executeWrite === true || (actionName ? isBeisenWriteAction?.(actionName) === true : false)
+      !actionName ||
+      args?.executeWrite === true ||
+      (isBeisenWriteAction
+        ? isBeisenWriteAction(actionName) === true
+        : !BEISEN_READONLY_ACTION_PREFIX_RE.test(actionName))
     if (isWrite) {
       return {
         allowed: false,
         code: 'DINGTALK_HM_BEISEN_FORBIDDEN',
         reason:
-          '安全隔离红线：外部钉钉用人部门会话（[DINGTALK_HM_SESSION]）禁止执行北森写操作；请由 HR 在知遇桌面端内部对话中触发。'
+          '安全隔离红线：外部钉钉用人部门会话（[DINGTALK_HM_SESSION]）禁止执行北森写操作或未声明的北森动作；请由 HR 在知遇桌面端内部对话中触发。'
       }
     }
+    return { allowed: true }
   }
   if (cleanName === 'recruit_beisen_interview_summary') {
-    const subAction = typeof args?.action === 'string' ? args.action.trim() : ''
-    if (subAction === 'schedule_watch' || subAction === 'cancel_watch') {
+    const subAction =
+      typeof args?.action === 'string' && args.action.trim() ? args.action.trim() : 'read'
+    if (subAction !== 'read' && subAction !== 'list_watches') {
       return {
         allowed: false,
         code: 'DINGTALK_HM_BEISEN_FORBIDDEN',
@@ -1225,8 +1252,16 @@ export function evaluateDingTalkHmToolGuard(
           '安全隔离红线：外部钉钉用人部门会话（[DINGTALK_HM_SESSION]）禁止变更北森面试巡检任务；请由 HR 在知遇桌面端内部对话中触发。'
       }
     }
+    return { allowed: true }
   }
-  return { allowed: true }
+  if (DINGTALK_EXTERNAL_READONLY_TOOLS.has(cleanName)) {
+    return { allowed: true }
+  }
+  return {
+    allowed: false,
+    code: 'DINGTALK_EXTERNAL_TOOL_FORBIDDEN',
+    reason: `安全隔离红线：外部钉钉会话（[DINGTALK_HM_SESSION]，scene=${effectiveScene}）实行严格工具白名单策略，禁止调用「${cleanName}」；仅允许安全只读查询工具${effectiveScene === 'jd_clarify' ? '及用人部门确认后的 recruit_job_prompt_save' : ''}。`
+  }
 }
 
 /** Strict DSH ValueSchemaSpec for CLI tool outputs (explicit `additionalProperties: false`). */
