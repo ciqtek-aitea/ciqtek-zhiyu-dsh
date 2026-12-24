@@ -26,6 +26,7 @@ import { MobileRelaySettingsCard } from '../components/MobileRelaySettingsCard.j
 import { RecruitingReviewTab } from '../components/RecruitingReviewTab.js'
 import { RecruitingUserGuideView } from '../components/RecruitingUserGuideView.js'
 import { ZhiyuPlatformTab } from '../components/ZhiyuPlatformTab.js'
+import { setConfiguredZhiyuOrigin } from './browser-tab-url-memory.js'
 import {
   readUserGuideSeen,
   shouldShowUserGuideUnreadDot,
@@ -1225,6 +1226,9 @@ export interface OverlayViewState {
   activeView: EmbeddedRecruitingView
   zhiyuBatchId: string | null
   zhiyuBatchNonce?: number
+  zhiyuOrigin?: string
+  enableCommission?: boolean
+  enableBeisen?: boolean
   beisenTargetSubView?: 'web' | 'phone' | null
   beisenSubViewNonce?: number
   disabledPlatforms?: readonly PlatformId[]
@@ -1393,6 +1397,7 @@ export function EmbeddedRecruitingSuiteOverlay({
       createElement(ZhiyuPlatformTab, {
         apiClient,
         browserBridge,
+        origin: state.zhiyuOrigin,
         isActive: active === 'zhiyu',
         targetBatchId: state.zhiyuBatchId,
         targetBatchNonce: state.zhiyuBatchNonce,
@@ -1413,32 +1418,37 @@ export function EmbeddedRecruitingSuiteOverlay({
           })
         )
     ),
-    renderKeepAliveLayer(
-      'beisen',
-      createElement(BeisenBrowserTab, {
-        apiClient,
-        browserBridge,
-        isActive: active === 'beisen',
-        targetSubView: state.beisenTargetSubView ?? null,
-        targetSubViewNonce: state.beisenSubViewNonce ?? 0,
-        onBeisenStatusChanged
-      })
-    ),
-    renderKeepAliveLayer(
-      'commission',
-      createElement(CommissionPlatformTab, {
-        apiClient,
-        browserBridge,
-        isActive: active === 'commission',
-        onStatusChanged: onCommissionStatusChanged
-      })
-    ),
+    state.enableBeisen !== false
+      ? renderKeepAliveLayer(
+          'beisen',
+          createElement(BeisenBrowserTab, {
+            apiClient,
+            browserBridge,
+            isActive: active === 'beisen',
+            targetSubView: state.beisenTargetSubView ?? null,
+            targetSubViewNonce: state.beisenSubViewNonce ?? 0,
+            onBeisenStatusChanged
+          })
+        )
+      : null,
+    state.enableCommission !== false
+      ? renderKeepAliveLayer(
+          'commission',
+          createElement(CommissionPlatformTab, {
+            apiClient,
+            browserBridge,
+            isActive: active === 'commission',
+            onStatusChanged: onCommissionStatusChanged
+          })
+        )
+      : null,
     renderKeepAliveLayer(
       'guide',
       createElement(RecruitingUserGuideView, {
         apiClient,
         isActive: active === 'guide',
         disabledPlatforms: state.disabledPlatforms,
+        enableBeisen: state.enableBeisen,
         onNavigate: onNavigateFromGuide ?? (() => undefined),
         onClose: onCloseGuide ?? (() => undefined),
         onReadinessLoaded: onGuideReadinessLoaded
@@ -1574,6 +1584,9 @@ export function installBotsPanelCalibrationBridge(
   let totalCandidateCount = 0
   let zhiyuAuthenticated: boolean | null = null
   let disabledPlatformsList: PlatformId[] = []
+  let tenantZhiyuOrigin: string | undefined = undefined
+  let enableCommissionFeature = true
+  let enableBeisenFeature = true
   const channelTones = new Map<PlatformId, PlatformDotTone>()
   const channelSlotCache = createChannelSlotCacheState()
   const channelSlotStatuses = channelSlotCache.statusesByPlatform
@@ -1618,6 +1631,25 @@ export function installBotsPanelCalibrationBridge(
     if (isKnownPlatformId(overlayState.activeView) && disabledSet.has(overlayState.activeView)) {
       setActiveView('none')
     }
+    const applyFeatureTile = (view: 'commission' | 'beisen', enabled: boolean) => {
+      const btn = tileButtons.get(view)
+      if (btn) {
+        btn.style.display = enabled ? '' : 'none'
+        btn.hidden = !enabled
+        if (enabled) {
+          btn.removeAttribute('data-feature-disabled')
+          btn.removeAttribute('aria-hidden')
+        } else {
+          btn.setAttribute('data-feature-disabled', 'true')
+          btn.setAttribute('aria-hidden', 'true')
+        }
+      }
+      if (!enabled && overlayState.activeView === view) {
+        setActiveView('none')
+      }
+    }
+    applyFeatureTile('commission', enableCommissionFeature)
+    applyFeatureTile('beisen', enableBeisenFeature)
   }
 
   const updateMoreToggleUi = () => {
@@ -1760,6 +1792,46 @@ export function installBotsPanelCalibrationBridge(
         }
         if (Array.isArray(prefs?.disabledPlatforms)) {
           applyDisabledPlatformsVisibility(prefs.disabledPlatforms)
+          renderBadgeAndDots()
+        }
+        let tenantOverlayDirty = false
+        if (typeof prefs?.zhiyuOrigin === 'string' && prefs.zhiyuOrigin.trim()) {
+          const cleanOrigin = prefs.zhiyuOrigin.trim().replace(/\/+$/, '')
+          setConfiguredZhiyuOrigin(cleanOrigin)
+          if (tenantZhiyuOrigin !== cleanOrigin) {
+            tenantZhiyuOrigin = cleanOrigin
+            tenantOverlayDirty = true
+          }
+        }
+        if (typeof prefs?.enableCommission === 'boolean' && prefs.enableCommission !== enableCommissionFeature) {
+          enableCommissionFeature = prefs.enableCommission
+          tenantOverlayDirty = true
+        }
+        if (typeof prefs?.enableBeisen === 'boolean' && prefs.enableBeisen !== enableBeisenFeature) {
+          enableBeisenFeature = prefs.enableBeisen
+          tenantOverlayDirty = true
+        }
+        if (tenantOverlayDirty) {
+          overlayState = {
+            ...overlayState,
+            zhiyuOrigin: tenantZhiyuOrigin,
+            enableCommission: enableCommissionFeature,
+            enableBeisen: enableBeisenFeature
+          }
+          emitOverlayState()
+          applyDisabledPlatformsVisibility()
+          if (!enableCommissionFeature) {
+            commissionTemplateButton?.remove()
+            commissionTemplateButton = null
+            commissionHeaderButton?.remove()
+            commissionHeaderButton = null
+            unmountCommissionConnectionsPanel()
+          }
+          if (!enableBeisenFeature) {
+            beisenHeaderButton?.remove()
+            beisenHeaderButton = null
+            unmountBeisenConnectionsPanel()
+          }
           renderBadgeAndDots()
         }
       })
@@ -2253,7 +2325,7 @@ export function installBotsPanelCalibrationBridge(
   }
 
   const refreshCommissionStatus = (force = false): Promise<void> => {
-    if (!options.apiClient.getCommissionStatus || commissionStatusFetching) {
+    if (!enableCommissionFeature || !options.apiClient.getCommissionStatus || commissionStatusFetching) {
       return Promise.resolve()
     }
     const nowMs = Date.now()
@@ -2307,6 +2379,15 @@ export function installBotsPanelCalibrationBridge(
    * inside its native「连接」tab (`[data-dsh-bots-connections]`).
    */
   const syncCommissionBotUi = (contentPane: HTMLElement | null) => {
+    if (!enableCommissionFeature) {
+      commissionHeaderButton?.remove()
+      commissionHeaderButton = null
+      commissionPlatformDot = null
+      commissionHorizonDot = null
+      commissionHeaderBadge = null
+      unmountCommissionConnectionsPanel()
+      return
+    }
     const detail = contentPane?.querySelector<HTMLElement>('[data-dsh-bots-detail]') ?? null
     const isCommission = isCommissionBotDetail(detail)
     if (!detail || !isCommission) {
@@ -2530,7 +2611,7 @@ export function installBotsPanelCalibrationBridge(
   }
 
   const refreshBeisenStatus = (force = false) => {
-    if (!options.apiClient.getBeisenStatus || beisenStatusFetching) return
+    if (!enableBeisenFeature || !options.apiClient.getBeisenStatus || beisenStatusFetching) return
     const nowMs = Date.now()
     if (!force && beisenStatusLoadedAt > 0 && nowMs - beisenStatusLoadedAt < 15_000) {
       return
@@ -2569,6 +2650,14 @@ export function installBotsPanelCalibrationBridge(
    * (`[data-dsh-bots-connections]`).
    */
   const syncBeisenBotUi = (contentPane: HTMLElement | null) => {
+    if (!enableBeisenFeature) {
+      beisenHeaderButton?.remove()
+      beisenHeaderButton = null
+      beisenOpenApiDot = null
+      beisenPersonalWebDot = null
+      unmountBeisenConnectionsPanel()
+      return
+    }
     const detail = contentPane?.querySelector<HTMLElement>('[data-dsh-bots-detail]') ?? null
     const isBeisen = isBeisenBotDetail(detail)
     if (!detail || !isBeisen) {
@@ -2682,7 +2771,11 @@ export function installBotsPanelCalibrationBridge(
    * modal next to the native persona chips (0 modification to `@kadaliao/dsh-bots`).
    */
   const syncNewBotCommissionTemplateChip = () => {
-    if (!options.apiClient.ensureCommissionBot) return
+    if (!enableCommissionFeature || !options.apiClient.ensureCommissionBot) {
+      commissionTemplateButton?.remove()
+      commissionTemplateButton = null
+      return
+    }
     const customChip = rootNode.querySelector<HTMLElement>('[data-dsh-bots-persona="custom"]')
     const chipGroup = customChip?.parentElement ?? null
     if (!chipGroup) {
@@ -3180,7 +3273,7 @@ export function installBotsPanelCalibrationBridge(
       )
     }
 
-    if (options.apiClient.getBeisenStatus) {
+    if (enableBeisenFeature && options.apiClient.getBeisenStatus) {
       tasks.push(
         options.apiClient
           .getBeisenStatus(false)
@@ -3192,7 +3285,7 @@ export function installBotsPanelCalibrationBridge(
       )
     }
 
-    if (options.apiClient.getCommissionStatus) {
+    if (enableCommissionFeature && options.apiClient.getCommissionStatus) {
       tasks.push(refreshCommissionStatus(false))
     }
 
@@ -3977,9 +4070,11 @@ export function installBotsPanelCalibrationBridge(
               setActiveView('zhiyu')
               return true
             case 'beisen':
+              if (!enableBeisenFeature) return false
               setActiveView('beisen', null, target.subView ?? null)
               return true
             case 'commission':
+              if (!enableCommissionFeature) return false
               setActiveView('commission')
               return true
             case 'bot':
@@ -4201,7 +4296,7 @@ export function installBotsPanelCalibrationBridge(
     }
     // Never re-trigger commission probes on window focus while keychain access is circuit-broken
     // (dismissing a macOS SecurityAgent modal itself returns focus to the Electron window).
-    if (commissionStatusCache?.keychainGuard?.blocked) return
+    if (!enableCommissionFeature || commissionStatusCache?.keychainGuard?.blocked) return
     const nowMs = Date.now()
     if (nowMs - lastFocusRefreshAt < 15_000) return
     lastFocusRefreshAt = nowMs

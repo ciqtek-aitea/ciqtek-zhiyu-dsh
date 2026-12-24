@@ -18,6 +18,7 @@ import {
   formatDedicatedBotDisplayName,
   generateDedicatedBotHandle
 } from '../../shared/pinyin-slug.js'
+import { neutralizeExternalTenantText } from '../../shared/tenant.js'
 import type {
   AccountBotBindingRecord,
   AccountBotBindingsFile,
@@ -1130,7 +1131,9 @@ export class AccountBotService {
     const inheritedModel =
       primaryBot?.model !== undefined && primaryBot.model !== null
         ? primaryBot.model
-        : { ...DEFAULT_DEDICATED_BOT_MODEL }
+        : this.configStore.isExternalTenantSync()
+          ? null
+          : { ...DEFAULT_DEDICATED_BOT_MODEL }
     const inheritedTeam =
       typeof primaryBot?.team === 'string' && primaryBot.team.trim().length > 0
         ? primaryBot.team.trim()
@@ -1295,8 +1298,14 @@ export class AccountBotService {
     const fallbackColor = PLATFORM_DEFAULT_AVATAR_COLOR[platform]
 
     // Try loading presets/bots-team.json + SKILL.md for canonical rules & skills
+    const isExternalTenant = this.configStore.isExternalTenantSync()
+    const enableCommission = this.configStore.getEnableCommissionSync()
+    const enableBeisen = this.configStore.getEnableBeisenSync()
+    const tenantBrandName = this.configStore.getTenantBrandNameSync()
+    const needsNeutralize = isExternalTenant || !enableCommission || !enableBeisen
+    const fallbackBrand = isExternalTenant ? tenantBrandName : '国仪量子'
     let presetBio = `${PLATFORM_DISPLAY_LABELS[platform]}专职寻聘专员`
-    let presetPersona = `你是国仪量子「${PLATFORM_DISPLAY_LABELS[platform]}寻聘专员」，只负责 ${platform} 平台寻聘任务，向 @zp 汇报。`
+    let presetPersona = `你是${fallbackBrand}「${PLATFORM_DISPLAY_LABELS[platform]}寻聘专员」，只负责 ${platform} 平台寻聘任务，向 @zp 汇报。`
     let presetColor = fallbackColor
     const presetSkills: NonNullable<DshBotStoreRecord['skills']> = []
 
@@ -1344,20 +1353,39 @@ export class AccountBotService {
       // Non-fatal fallback
     }
 
-    const effectiveSkills =
+    const sanitize = (raw: string): string =>
+      needsNeutralize
+        ? neutralizeExternalTenantText(raw, {
+            brandName: tenantBrandName,
+            enableCommission,
+            enableBeisen
+          })
+        : raw
+
+    const effectiveSkills = (
       Array.isArray(primaryBot?.skills) && primaryBot.skills.length > 0
         ? primaryBot.skills.map((s) => ({ ...s }))
         : presetSkills
-    const effectivePersona =
+    ).map((s) =>
+      needsNeutralize
+        ? {
+            ...s,
+            ...(typeof s.description === 'string' ? { description: sanitize(s.description) } : {}),
+            ...(typeof s.content === 'string' ? { content: sanitize(s.content) } : {})
+          }
+        : s
+    )
+    const effectivePersona = sanitize(
       typeof primaryBot?.persona === 'string' && primaryBot.persona.trim().length > 0
         ? primaryBot.persona
         : presetPersona
+    )
 
     return {
       name: primaryBot?.name || `${PLATFORM_DISPLAY_LABELS[platform]}寻聘专员`,
       handle: canonicalHandle,
       color: presetColor,
-      bio: primaryBot?.bio || presetBio,
+      bio: sanitize(primaryBot?.bio || presetBio),
       persona: effectivePersona,
       skills: effectiveSkills
     }
@@ -1516,7 +1544,12 @@ export class AccountBotService {
         connections: payload.connections ?? [],
         apps: payload.apps ?? [],
         tools: payload.tools ?? [],
-        model: payload.model !== undefined ? payload.model : { ...DEFAULT_DEDICATED_BOT_MODEL },
+        model:
+          payload.model !== undefined
+            ? payload.model
+            : this.configStore.isExternalTenantSync()
+              ? null
+              : { ...DEFAULT_DEDICATED_BOT_MODEL },
         sessionId: payload.sessionId ?? null,
         autoApprove: payload.autoApprove ?? true,
         createdAt: payload.createdAt ?? nowMs,

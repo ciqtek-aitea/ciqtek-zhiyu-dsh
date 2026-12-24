@@ -372,7 +372,7 @@ function extractPlainTextFromContent(content: unknown, depth = 0): string {
 
 const BOTS_THREADS_HEADER_LINE_RE =
   /^\[Threads\] Since your last message here, the user replied to messages of this chat in threads[^\n]*$/
-const BOTS_THREADS_CONTINUATION_LINE_RE = /^(?:- On [^\n]*|  [^\n]*)$/
+const BOTS_THREADS_CONTINUATION_LINE_RE = /^(?:- On [^\n]*| {2}[^\n]*)$/
 const BOTS_PANEL_HEADER_LINE_RE = /^\[Panel\](?: \(thread [^\n]+\))?$/
 const BOTS_PANEL_META_LINE_RE = /^(?:In reply to |Open tasks: |Open needs: |Cards named: )[^\n]*$/
 const BOTS_STANDALONE_NEEDS_LINE_RE = /^(?:Open needs|Cards named): [^\n]*$/

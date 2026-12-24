@@ -14,6 +14,7 @@ import {
   normalizeDisabledPlatforms,
   parseChannelSlotKey
 } from '../shared/channels.js'
+import { neutralizeExternalTenantText } from '../shared/tenant.js'
 import {
   GREETING_TOO_LONG_ERROR_CODE,
   validateChannelOutboundMessagePolicy
@@ -387,6 +388,14 @@ export interface RecruitingSystemPromptOptions {
   readonly includeScheduledRoundSop?: boolean
   /** Optional deterministic epoch ms for the CST (`UTC+8`) time anchor; defaults to `Date.now()`. */
   readonly nowMs?: number
+  /** True when configured `zhiyuOrigin` is an external tenant (non-`zhiyu.ciqtek.com`). */
+  readonly isExternalTenant?: boolean
+  /** Tenant brand name used when neutralizing external tenant system prompts. */
+  readonly tenantBrandName?: string
+  /** Whether sales commission domain is enabled on this tenant (default true for CIQTEK). */
+  readonly enableCommission?: boolean
+  /** Whether Beisen integration is enabled on this tenant (default true for CIQTEK). */
+  readonly enableBeisen?: boolean
 }
 
 export const RECRUITING_SCHEDULED_SOP_SECTION_NAME = 'recruiting:scheduled-sop-v3' as const
@@ -692,7 +701,19 @@ export function buildRecruitingSystemPrompt(
       })
     )
   }
-  return sections.join('\n')
+  const combined = sections.join('\n')
+  if (
+    options?.isExternalTenant === true ||
+    options?.enableCommission === false ||
+    options?.enableBeisen === false
+  ) {
+    return neutralizeExternalTenantText(combined, {
+      brandName: options?.tenantBrandName,
+      enableCommission: options?.enableCommission !== false,
+      enableBeisen: options?.enableBeisen !== false
+    })
+  }
+  return combined
 }
 
 export const RECRUITING_SYSTEM_PROMPT = buildRecruitingSystemPrompt(true)
@@ -11273,8 +11294,9 @@ export function buildRecruitingDshToolSpecs(
     },
     {
       name: ZHIYU_QUERY_TOOL_NAME,
-      description:
-        '【@zp 专属 · 严格只读】使用当前 HR 本人知遇 OneID 设备码凭据直查知遇业务筛选进展、面试官待筛积压（如“宋效明还有多少简历没筛？”）、候选人状态与管理统计（非管理员自动优雅降级为本人可见批次）。零写入，绝不使用全局分析令牌。',
+      description: host.configStore.isExternalTenantSync()
+        ? '【@zp 专属 · 严格只读】使用当前 HR 本人知遇设备码凭据直查知遇业务筛选进展、面试官待筛积压（如“某位面试官还有多少简历没筛？”）、候选人状态与管理统计（非管理员自动优雅降级为本人可见批次）。零写入，绝不使用全局分析令牌。'
+        : '【@zp 专属 · 严格只读】使用当前 HR 本人知遇 OneID 设备码凭据直查知遇业务筛选进展、面试官待筛积压（如“宋效明还有多少简历没筛？”）、候选人状态与管理统计（非管理员自动优雅降级为本人可见批次）。零写入，绝不使用全局分析令牌。',
       environment: 'independent',
       timeoutMs: 30_000,
       isConcurrencySafe: () => true,
@@ -12068,12 +12090,14 @@ export async function apply(
     if (shouldVerifyLive) {
       void host.coordinator.verifyHydratedSessionsLive().catch(() => undefined)
     }
-    await host.beisenService.webProtocol.hydrateFromDisk().catch(() => undefined)
-    if (shouldVerifyLive) {
-      void host.beisenService.webProtocol.verifyLive().catch(() => undefined)
+    if (host.configStore.getEnableBeisenSync()) {
+      await host.beisenService.webProtocol.hydrateFromDisk().catch(() => undefined)
+      if (shouldVerifyLive) {
+        void host.beisenService.webProtocol.verifyLive().catch(() => undefined)
+      }
+      host.beisenService.interviewReadback.startScheduler()
+      void host.beisenPhonePoller.recoverOnStartup().catch(() => undefined)
     }
-    host.beisenService.interviewReadback.startScheduler()
-    void host.beisenPhonePoller.recoverOnStartup().catch(() => undefined)
     ctx.effect(() => () => host.beisenService.dispose(), 'recruiting.beisen.scheduler')
     host.incidentReporter.start()
     host.blockerWatcher.start()
@@ -12085,7 +12109,7 @@ export async function apply(
     () =>
       host.configStore.onConfigChange((nextCfg) => {
         void host.botVisibilityReconciler
-          .reconcile(nextCfg.disabledPlatforms ?? [])
+          .reconcile(nextCfg.disabledPlatforms ?? [], host.configStore.getEnableBeisenSync())
           .catch(() => undefined)
       }),
     'recruiting.bot-visibility.config-sync'
@@ -14536,31 +14560,43 @@ export async function apply(
       if (agentScopedPromptActive) return
       let currentMode = host.configStore.getDispatcherSummaryOnlySync()
       let currentDisabledKey = host.configStore.getDisabledPlatformsSync().join(',')
+      let currentTenantKey = `${host.configStore.getZhiyuOriginSync()}|${host.configStore.getEnableCommissionSync()}|${host.configStore.getEnableBeisenSync()}|${host.configStore.getTenantBrandNameSync()}`
       let disposeSection = systemPrompt.section({
         name: 'recruiting:policy',
         order: 100,
         text: buildRecruitingSystemPrompt(currentMode, {
-          disabledPlatforms: host.configStore.getDisabledPlatformsSync()
+          disabledPlatforms: host.configStore.getDisabledPlatformsSync(),
+          isExternalTenant: host.configStore.isExternalTenantSync(),
+          enableCommission: host.configStore.getEnableCommissionSync(),
+          enableBeisen: host.configStore.getEnableBeisenSync(),
+          tenantBrandName: host.configStore.getTenantBrandNameSync()
         }),
         interpolate: false
       })
       const unsubConfig = host.configStore.onConfigChange((nextCfg) => {
         const nextDisabled = normalizeDisabledPlatforms(nextCfg.disabledPlatforms)
         const nextDisabledKey = nextDisabled.join(',')
+        const nextTenantKey = `${host.configStore.getZhiyuOriginSync()}|${host.configStore.getEnableCommissionSync()}|${host.configStore.getEnableBeisenSync()}|${host.configStore.getTenantBrandNameSync()}`
         if (
           nextCfg.dispatcherSummaryOnly === currentMode &&
-          nextDisabledKey === currentDisabledKey
+          nextDisabledKey === currentDisabledKey &&
+          nextTenantKey === currentTenantKey
         ) {
           return
         }
         currentMode = nextCfg.dispatcherSummaryOnly
         currentDisabledKey = nextDisabledKey
+        currentTenantKey = nextTenantKey
         disposeSection()
         disposeSection = systemPrompt.section({
           name: 'recruiting:policy',
           order: 100,
           text: buildRecruitingSystemPrompt(currentMode, {
-            disabledPlatforms: nextDisabled
+            disabledPlatforms: nextDisabled,
+            isExternalTenant: host.configStore.isExternalTenantSync(),
+            enableCommission: host.configStore.getEnableCommissionSync(),
+            enableBeisen: host.configStore.getEnableBeisenSync(),
+            tenantBrandName: host.configStore.getTenantBrandNameSync()
           }),
           interpolate: false
         })
@@ -14657,6 +14693,9 @@ export async function apply(
 
       let currentMode = host.configStore.getDispatcherSummaryOnlySync()
       let currentDisabledKey = host.configStore.getDisabledPlatformsSync().join(',')
+      const buildTenantKey = () =>
+        `${host.configStore.isExternalTenantSync() ? '1' : '0'}:${host.configStore.getEnableCommissionSync() ? '1' : '0'}:${host.configStore.getEnableBeisenSync() ? '1' : '0'}:${host.configStore.getTenantBrandNameSync()}`
+      let currentTenantKey = buildTenantKey()
       const resolveAgentPromptState = (): {
         policyText: string
         scheduledSopText: string | null
@@ -14738,7 +14777,11 @@ export async function apply(
           isDingTalkHmSession,
           disabledPlatforms,
           boundAccountScopePrompt,
-          includeScheduledRoundSop: false
+          includeScheduledRoundSop: false,
+          isExternalTenant: host.configStore.isExternalTenantSync(),
+          enableCommission: host.configStore.getEnableCommissionSync(),
+          enableBeisen: host.configStore.getEnableBeisenSync(),
+          tenantBrandName: host.configStore.getTenantBrandNameSync()
         })
         const scheduledSopText =
           !isDingTalkHmSession && !isLiepinSpecialist
@@ -14864,14 +14907,17 @@ export async function apply(
       }
       const unsubConfig = host.configStore.onConfigChange((nextCfg) => {
         const nextDisabledKey = normalizeDisabledPlatforms(nextCfg.disabledPlatforms).join(',')
+        const nextTenantKey = buildTenantKey()
         if (
           nextCfg.dispatcherSummaryOnly === currentMode &&
-          nextDisabledKey === currentDisabledKey
+          nextDisabledKey === currentDisabledKey &&
+          nextTenantKey === currentTenantKey
         ) {
           return
         }
         currentMode = nextCfg.dispatcherSummaryOnly
         currentDisabledKey = nextDisabledKey
+        currentTenantKey = nextTenantKey
         refreshSection()
       })
       const unsubJobPrompts = host.jobPromptStore.onChange(() => {

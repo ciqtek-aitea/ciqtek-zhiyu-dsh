@@ -3208,6 +3208,15 @@ export function createRecruitingHttpRouter(
           return jsonOk({ ...result, data: result })
         }
 
+        // 24. Beisen dual-engine & Mavens+ AI Phone routes (`/api/recruiting/beisen/*`)
+        if (cleanPath.startsWith('/api/recruiting/beisen/') && !configStore.getEnableBeisenSync()) {
+          return jsonError(
+            403,
+            'BEISEN_FEATURE_DISABLED',
+            '当前租户未启用北森集成与 AI 电话外呼功能'
+          )
+        }
+
         // 24. GET /api/recruiting/beisen/status (dual-engine OpenAPI + Personal Web)
         if (method === 'GET' && cleanPath === '/api/recruiting/beisen/status') {
           if (!deps.beisenService) {
@@ -3516,36 +3525,39 @@ export function createRecruitingHttpRouter(
             degradedSubsystems.push('zhiyu')
           }
 
+          const enableBeisen = configStore.getEnableBeisenSync()
           let beisenPersonalWebReady = false
           let beisenPersonalWebState: BeisenPersonalWebState = 'logged_out'
           let beisenOpenApiReady = false
-          try {
-            if (!deps.beisenService) {
+          if (enableBeisen) {
+            try {
+              if (!deps.beisenService) {
+                degradedSubsystems.push('beisen')
+              } else {
+                const beisenStatus =
+                  typeof deps.beisenService.runLocalOnlyStatus === 'function'
+                    ? await deps.beisenService.runLocalOnlyStatus(() =>
+                        deps.beisenService!.getStatus({ verifyWebLive: false })
+                      )
+                    : await deps.beisenService.getStatus({ verifyWebLive: false })
+                beisenOpenApiReady =
+                  beisenStatus?.transportMode === 'proxy'
+                    ? Boolean(
+                        beisenStatus.configured &&
+                          beisenStatus.openApiHealthDetail?.state === 'healthy'
+                      )
+                    : Boolean(
+                        beisenStatus?.configured &&
+                          beisenStatus.openApiHealth !== 'auth_failed' &&
+                          beisenStatus.openApiHealth !== 'ip_blocked' &&
+                          beisenStatus.openApiHealth !== 'error'
+                      )
+                beisenPersonalWebState = beisenStatus?.personalWeb?.state ?? 'logged_out'
+                beisenPersonalWebReady = beisenPersonalWebState === 'online'
+              }
+            } catch {
               degradedSubsystems.push('beisen')
-            } else {
-              const beisenStatus =
-                typeof deps.beisenService.runLocalOnlyStatus === 'function'
-                  ? await deps.beisenService.runLocalOnlyStatus(() =>
-                      deps.beisenService!.getStatus({ verifyWebLive: false })
-                    )
-                  : await deps.beisenService.getStatus({ verifyWebLive: false })
-              beisenOpenApiReady =
-                beisenStatus?.transportMode === 'proxy'
-                  ? Boolean(
-                      beisenStatus.configured &&
-                        beisenStatus.openApiHealthDetail?.state === 'healthy'
-                    )
-                  : Boolean(
-                      beisenStatus?.configured &&
-                        beisenStatus.openApiHealth !== 'auth_failed' &&
-                        beisenStatus.openApiHealth !== 'ip_blocked' &&
-                        beisenStatus.openApiHealth !== 'error'
-                    )
-              beisenPersonalWebState = beisenStatus?.personalWeb?.state ?? 'logged_out'
-              beisenPersonalWebReady = beisenPersonalWebState === 'online'
             }
-          } catch {
-            degradedSubsystems.push('beisen')
           }
 
           let mobilePairedCount = 0
@@ -3559,16 +3571,18 @@ export function createRecruitingHttpRouter(
           }
 
           let commissionVisible = false
-          try {
-            if (typeof deps.isCommissionVisible === 'function') {
-              commissionVisible = Boolean(deps.isCommissionVisible())
-            } else if (deps.commissionRuntimeManager) {
-              commissionVisible =
-                deps.commissionRuntimeManager.getDomainResolver().findCommissionBots().length > 0
+          if (configStore.getEnableCommissionSync()) {
+            try {
+              if (typeof deps.isCommissionVisible === 'function') {
+                commissionVisible = Boolean(deps.isCommissionVisible())
+              } else if (deps.commissionRuntimeManager) {
+                commissionVisible =
+                  deps.commissionRuntimeManager.getDomainResolver().findCommissionBots().length > 0
+              }
+            } catch {
+              degradedSubsystems.push('commission')
+              commissionVisible = false
             }
-          } catch {
-            degradedSubsystems.push('commission')
-            commissionVisible = false
           }
 
           const loggedInPlatformCount = platformItems.filter((item) => item.loggedIn).length
@@ -3599,6 +3613,7 @@ export function createRecruitingHttpRouter(
               relayConfigured: mobileRelayConfigured
             },
             commissionVisible,
+            enableBeisen,
             degradedSubsystems,
             checkedAt: new Date().toISOString()
           }
@@ -3612,7 +3627,11 @@ export function createRecruitingHttpRouter(
             blockerDesktopNotify: cfg.blockerDesktopNotify !== false,
             disabledPlatforms: configStore.getDisabledPlatformsSync(),
             enabledPlatforms: configStore.getEnabledPlatformsSync(),
-            autoOpenBotsOnStartup: cfg.autoOpenBotsOnStartup !== false
+            autoOpenBotsOnStartup: cfg.autoOpenBotsOnStartup !== false,
+            zhiyuOrigin: configStore.getZhiyuOriginSync(),
+            enableCommission: configStore.getEnableCommissionSync(),
+            enableBeisen: configStore.getEnableBeisenSync(),
+            tenantBrandName: configStore.getTenantBrandNameSync()
           }
           return jsonOk({ ok: true, data: prefs, ...prefs })
         }
@@ -3622,7 +3641,11 @@ export function createRecruitingHttpRouter(
             dispatcherSummaryOnly: z.boolean().optional(),
             blockerDesktopNotify: z.boolean().optional(),
             disabledPlatforms: z.array(platformIdSchema).optional(),
-            autoOpenBotsOnStartup: z.boolean().optional()
+            autoOpenBotsOnStartup: z.boolean().optional(),
+            zhiyuOrigin: z.string().url().optional(),
+            enableCommission: z.boolean().optional(),
+            enableBeisen: z.boolean().optional(),
+            tenantBrandName: z.string().trim().min(1).max(80).optional()
           })
           const parsed = bodySchema.parse(req.body ?? {})
           const updated = await configStore.updateConfig({
@@ -3637,11 +3660,24 @@ export function createRecruitingHttpRouter(
               : {}),
             ...(parsed.autoOpenBotsOnStartup !== undefined
               ? { autoOpenBotsOnStartup: parsed.autoOpenBotsOnStartup }
+              : {}),
+            ...(parsed.zhiyuOrigin !== undefined ? { zhiyuOrigin: parsed.zhiyuOrigin } : {}),
+            ...(parsed.enableCommission !== undefined
+              ? { enableCommission: parsed.enableCommission }
+              : {}),
+            ...(parsed.enableBeisen !== undefined ? { enableBeisen: parsed.enableBeisen } : {}),
+            ...(parsed.tenantBrandName !== undefined
+              ? { tenantBrandName: parsed.tenantBrandName }
               : {})
           })
-          if (parsed.disabledPlatforms !== undefined && deps.botVisibilityReconciler) {
+          if (
+            (parsed.disabledPlatforms !== undefined ||
+              parsed.enableBeisen !== undefined ||
+              parsed.zhiyuOrigin !== undefined) &&
+            deps.botVisibilityReconciler
+          ) {
             await deps.botVisibilityReconciler
-              .reconcile(updated.disabledPlatforms ?? [])
+              .reconcile(updated.disabledPlatforms ?? [], configStore.getEnableBeisenSync())
               .catch(() => undefined)
           }
           const prefs = {
@@ -3649,13 +3685,24 @@ export function createRecruitingHttpRouter(
             blockerDesktopNotify: updated.blockerDesktopNotify !== false,
             disabledPlatforms: configStore.getDisabledPlatformsSync(),
             enabledPlatforms: configStore.getEnabledPlatformsSync(),
-            autoOpenBotsOnStartup: updated.autoOpenBotsOnStartup !== false
+            autoOpenBotsOnStartup: updated.autoOpenBotsOnStartup !== false,
+            zhiyuOrigin: configStore.getZhiyuOriginSync(),
+            enableCommission: configStore.getEnableCommissionSync(),
+            enableBeisen: configStore.getEnableBeisenSync(),
+            tenantBrandName: configStore.getTenantBrandNameSync()
           }
           return jsonOk({ ok: true, data: prefs, ...prefs })
         }
 
         // 26. Sales Commission Specialist routes (`/api/recruiting/commission/*`, owner-only)
         if (cleanPath.startsWith('/api/recruiting/commission/')) {
+          if (!configStore.getEnableCommissionSync()) {
+            return jsonError(
+              403,
+              'COMMISSION_FEATURE_DISABLED',
+              '当前租户未启用销售提成功能'
+            )
+          }
           if (!deps.commissionRuntimeManager) {
             return jsonError(
               503,

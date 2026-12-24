@@ -36,6 +36,13 @@ import type {
   ZhiyuReviewer
 } from '../../shared/types.js'
 import {
+  DEFAULT_CIQTEK_ZHIYU_ORIGIN,
+  isExternalTenantOrigin,
+  resolveEnableBeisen,
+  resolveEnableCommission,
+  resolveTenantBrandName
+} from '../../shared/tenant.js'
+import {
   resolveActiveRecruitingSkillsPathSync,
   resolveBundledRecruitingSkillsPath
 } from './cli-runtime-manager.js'
@@ -65,7 +72,7 @@ const PLATFORM_STATE_DIR_NAMES: Record<PlatformId, string> = {
   '51job': '51job-operations'
 }
 
-const DEFAULT_ZHIYU_ORIGIN = process.env.ZHIYU_ORIGIN || 'https://zhiyu.ciqtek.com'
+const DEFAULT_ZHIYU_ORIGIN = process.env.ZHIYU_ORIGIN || DEFAULT_CIQTEK_ZHIYU_ORIGIN
 
 function sanitizeSegment(segment: string, label: string): string {
   if (!segment || !/^[A-Za-z0-9._-]+$/.test(segment) || segment.includes('..')) {
@@ -139,6 +146,9 @@ export class ConfigStore {
   private cachedBeisenOpenApiMode: BeisenOpenApiMode = 'proxy'
   private cachedBeisenOpenApiModeExplicit = false
   private cachedZhiyuOrigin: string = process.env.ZHIYU_ORIGIN || DEFAULT_ZHIYU_ORIGIN
+  private cachedTenantBrandName?: string
+  private cachedEnableCommissionExplicit?: boolean
+  private cachedEnableBeisenExplicit?: boolean
   private readonly roundFileCache = new Map<
     string,
     {
@@ -200,6 +210,15 @@ export class ConfigStore {
       if (typeof parsed.zhiyuOrigin === 'string' && parsed.zhiyuOrigin.trim()) {
         this.cachedZhiyuOrigin = parsed.zhiyuOrigin.trim()
       }
+      if (typeof parsed.tenantBrandName === 'string' && parsed.tenantBrandName.trim()) {
+        this.cachedTenantBrandName = parsed.tenantBrandName.trim()
+      }
+      if (typeof parsed.enableCommission === 'boolean') {
+        this.cachedEnableCommissionExplicit = parsed.enableCommission
+      }
+      if (typeof parsed.enableBeisen === 'boolean') {
+        this.cachedEnableBeisenExplicit = parsed.enableBeisen
+      }
     } catch {
       // Keep defaults (`true` / `[]` / `true` / `'proxy'`) when config file does not exist yet
     }
@@ -235,6 +254,22 @@ export class ConfigStore {
 
   getZhiyuOriginSync(): string {
     return this.cachedZhiyuOrigin
+  }
+
+  isExternalTenantSync(): boolean {
+    return isExternalTenantOrigin(this.cachedZhiyuOrigin)
+  }
+
+  getEnableCommissionSync(): boolean {
+    return resolveEnableCommission(this.cachedZhiyuOrigin, this.cachedEnableCommissionExplicit)
+  }
+
+  getEnableBeisenSync(): boolean {
+    return resolveEnableBeisen(this.cachedZhiyuOrigin, this.cachedEnableBeisenExplicit)
+  }
+
+  getTenantBrandNameSync(): string {
+    return resolveTenantBrandName(this.cachedZhiyuOrigin, this.cachedTenantBrandName)
   }
 
   onConfigChange(listener: ConfigChangeListener): () => void {
@@ -363,6 +398,13 @@ export class ConfigStore {
           parsed.beisenOpenApiMode === 'proxy' || parsed.beisenOpenApiMode === 'direct'
             ? parsed.beisenOpenApiMode
             : defaults.beisenOpenApiMode,
+        ...(typeof parsed.tenantBrandName === 'string' && parsed.tenantBrandName.trim()
+          ? { tenantBrandName: parsed.tenantBrandName.trim() }
+          : {}),
+        ...(typeof parsed.enableCommission === 'boolean'
+          ? { enableCommission: parsed.enableCommission }
+          : {}),
+        ...(typeof parsed.enableBeisen === 'boolean' ? { enableBeisen: parsed.enableBeisen } : {}),
         ...(parsed.channelAccounts !== undefined
           ? {
               channelAccounts: channelAccountsConfigMapSchema.safeParse(parsed.channelAccounts)
@@ -380,6 +422,9 @@ export class ConfigStore {
       this.cachedAutoOpenBotsOnStartup = validated.autoOpenBotsOnStartup
       this.cachedBeisenOpenApiMode = validated.beisenOpenApiMode
       this.cachedZhiyuOrigin = validated.zhiyuOrigin
+      this.cachedTenantBrandName = validated.tenantBrandName
+      this.cachedEnableCommissionExplicit = validated.enableCommission
+      this.cachedEnableBeisenExplicit = validated.enableBeisen
       if (parsed.beisenOpenApiMode === 'proxy' || parsed.beisenOpenApiMode === 'direct') {
         this.cachedBeisenOpenApiModeExplicit = true
       }
@@ -414,6 +459,9 @@ export class ConfigStore {
     this.cachedAutoOpenBotsOnStartup = validated.autoOpenBotsOnStartup
     this.cachedBeisenOpenApiMode = validated.beisenOpenApiMode
     this.cachedZhiyuOrigin = validated.zhiyuOrigin
+    this.cachedTenantBrandName = validated.tenantBrandName
+    this.cachedEnableCommissionExplicit = validated.enableCommission
+    this.cachedEnableBeisenExplicit = validated.enableBeisen
     if (
       options?.markExplicitBeisenMode !== false &&
       (config.beisenOpenApiMode === 'proxy' || config.beisenOpenApiMode === 'direct')

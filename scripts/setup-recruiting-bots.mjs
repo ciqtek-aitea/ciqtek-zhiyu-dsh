@@ -17,8 +17,138 @@ const profileArg = args.find((a) => a.startsWith('--profile='))?.split('=')[1]
   ?? (args.includes('--profile') ? args[args.indexOf('--profile') + 1] : 'desktop');
 const workspaceArg = args.find((a) => a.startsWith('--workspace='))?.split('=')[1]
   ?? (args.includes('--workspace') ? args[args.indexOf('--workspace') + 1] : null);
+const zhiyuOriginArg = args.find((a) => a.startsWith('--zhiyu-origin='))?.slice('--zhiyu-origin='.length)
+  ?? (args.includes('--zhiyu-origin') ? args[args.indexOf('--zhiyu-origin') + 1] : null);
+const tenantArg = (args.find((a) => a.startsWith('--tenant='))?.slice('--tenant='.length)
+  ?? (args.includes('--tenant') ? args[args.indexOf('--tenant') + 1] : null))?.trim().toLowerCase() ?? null;
+const tenantBrandArg = args.find((a) => a.startsWith('--tenant-brand='))?.slice('--tenant-brand='.length)
+  ?? (args.includes('--tenant-brand') ? args[args.indexOf('--tenant-brand') + 1] : null);
+const explicitEnableCommission = args.includes('--disable-commission')
+  ? false
+  : args.includes('--enable-commission')
+    ? true
+    : null;
+const explicitEnableBeisen = args.includes('--disable-beisen')
+  ? false
+  : args.includes('--enable-beisen')
+    ? true
+    : null;
 const autoApprove = args.find((a) => a.startsWith('--auto-approve='))?.split('=')[1] !== 'false';
 const dryRun = args.includes('--dry-run');
+
+const DEFAULT_CIQTEK_ZHIYU_ORIGIN = 'https://zhiyu.ciqtek.com';
+const DEFAULT_EXTERNAL_TENANT_BRAND_NAME = '知遇 AI 招聘';
+
+function normalizeZhiyuOriginUrl(raw) {
+  const trimmed = typeof raw === 'string' ? raw.trim().replace(/\/+$/, '') : '';
+  if (!trimmed) return DEFAULT_CIQTEK_ZHIYU_ORIGIN;
+  try {
+    return new URL(trimmed).origin;
+  } catch {
+    return trimmed;
+  }
+}
+
+function isCiqtekZhiyuOrigin(origin) {
+  const trimmed = typeof origin === 'string' ? origin.trim() : '';
+  if (!trimmed) return true;
+  try {
+    return new URL(trimmed).hostname.toLowerCase() === 'zhiyu.ciqtek.com';
+  } catch {
+    return trimmed.toLowerCase().includes('zhiyu.ciqtek.com');
+  }
+}
+
+function neutralizeExternalTenantText(rawText, options = {}) {
+  const brand =
+    typeof options.brandName === 'string' && options.brandName.trim()
+      ? options.brandName.trim()
+      : DEFAULT_EXTERNAL_TENANT_BRAND_NAME;
+  const enableCommission = options.enableCommission === true;
+  const enableBeisen = options.enableBeisen === true;
+
+  let text = String(rawText ?? '');
+  text = text
+    .replace(/国仪量子（CIQTEK）/g, brand)
+    .replace(/国仪量子\(CIQTEK\)/g, brand)
+    .replace(/国仪量子/g, brand)
+    .replace(/合肥市高新区量子科仪谷[^）)"'」\n]*/g, '公司面试地点')
+    .replace(/P001\s*量子科仪谷/g, '公司面试地点')
+    .replace(/量子科仪谷/g, '公司面试地点')
+    .replace(/宋效明/g, '用人部门面试官')
+    .replace(/国仪北森/g, '企业北森')
+    .replace(/国仪当前/g, '当前租户')
+    .replace(/国仪默认/g, '默认')
+    .replace(/国仪租户/g, '当前租户')
+    .replace(/国仪/g, brand)
+    .replace(/\bCIQTEK\b/g, brand)
+    .replace(/https?:\/\/commission\.ciqtek\.com[^\s)`"']*/gi, '')
+    .replace(/https?:\/\/horizon\.ciqtek\.com[^\s)`"']*/gi, '')
+    .replace(/https?:\/\/cas\.ciqtek\.com[^\s)`"']*/gi, '')
+    .replace(/https?:\/\/zhiyu\.ciqtek\.com/gi, '知遇平台')
+    .replace(/commission\.ciqtek\.com/gi, '')
+    .replace(/horizon\.ciqtek\.com/gi, '')
+    .replace(/cas\.ciqtek\.com/gi, '')
+    .replace(/zhiyu\.ciqtek\.com/gi, '知遇平台')
+    .replace(/cas\/glm-5\.3(?:-flash)?/gi, '')
+    .replace(/~\/\.local\/share\/zhiyu-commission[^\s)`"'，。；]*/gi, '')
+    .replace(/zhiyu-commission/gi, '');
+
+  if (!enableCommission) {
+    text = text
+      .replace(/[；;，,]?\s*销售提成专员\s*`?@xs`?\s*与招聘域完全隔离/g, '')
+      .replace(/[；;，,]?\s*销售提成专员\s*`?@xs`?\s*完全隔离/g, '')
+      .replace(/[；;，,]?\s*销售提成\s*Bot（`?@xs`?）[^。；\n]*/g, '')
+      .replace(/[、/／]\s*`?@xs`?(?:（[^）]*）)?/g, '')
+      .replace(/`?@xs`?\s*[、/／]/g, '')
+      .replace(/与\s*`?@xs`?\s*销售提成域/g, '')
+      .replace(/`?@xs`?\s*销售提成域/g, '')
+      .replace(/（?不含\s*`?@xs`?[^）]*）?/g, '')
+      .replace(/、?销售提成等非招聘定时任务/g, '等非招聘定时任务')
+      .replace(/销售提成专员/g, '')
+      .replace(/`?@xs`?/g, '');
+  }
+
+  if (!enableBeisen) {
+    text = text
+      .replace(/\n---\n+\s*## 六、后半程闭环：[\s\S]*?(?=\n---\n+\s*## 七、|\n## 七、|$)/g, '')
+      .replace(/^\s*## 六、后半程闭环：[\s\S]*?(?=\n---\n|\n## 七、|$)/gm, '')
+      .replace(/^\s*-\s*\*\*北森\s*Mavens\+[\s\S]*?(?=\n\s*-\s*\*\*|\n### |\n## |$)/gm, '')
+      .replace(/^\s*5\.\s*后半程北森推动[^\n]*\n?/gm, '')
+      .replace(/与后半程北森衔接手册/g, '手册')
+      .replace(/\s*\+\s*北森[^。\n]*?(?=团队|[。；\n]|$)/g, '')
+      .replace(/[；;，,]?\s*北森双引擎[^\n。；]*[。；]?/g, '')
+      .replace(/、?北森\s*AI\s*电话外呼\s*3\s*工具[^）]*）/g, '')
+      .replace(/与北森流程专员（`?@beisen`?）/g, '')
+      .replace(/、北森流程专员（`?@beisen`?）/g, '')
+      .replace(/→北森业务筛选、固定时段约面与评价回读闭环/g, '闭环')
+      .replace(/[、/／]\s*`?@beisen`?/g, '')
+      .replace(/`?@beisen`?\s*[、/／]/g, '')
+      .replace(/`?@beisen`?/g, '')
+      .replace(/北森流程专员/g, '')
+      .replace(/④\s*\*\*北森\s*AI\s*电话外呼\*\*[^⑤\n]*/g, '')
+      .replace(/⑤\s*\*\*手机端与华为安装排障\*\*/g, '④ **手机端与华为安装排障**')
+      .replace(/\/AI\s*电话/g, '')
+      .replace(/北森\s*AI\s*电话外呼[^；。\n]*[；。]?/g, '')
+      .replace(/、?北森\s*HITL-2?\s*确认/g, '')
+      .replace(/或任何北森写操作/g, '')
+      .replace(/或北森写操作/g, '')
+      .replace(/及一切北森个人\/写操作/g, '')
+      .replace(/绝不跳过北森\s*HITL\s*门禁对外发通知\/入职[；;]?/g, '')
+      .replace(/绝不静默把知遇筛选通过候选人自动导入北森（留待独立规划项）[；;]?/g, '')
+      .replace(/北森\s*Mavens\+\s*AI\s*电话/g, '')
+      .replace(/北森/g, '');
+  }
+
+  return text
+    .replace(/（\s*）/g, '')
+    .replace(/\(\s*\)/g, '')
+    .replace(/[；;]{2,}/g, '；')
+    .replace(/、{2,}/g, '、')
+    .replace(/\/{2,}/g, '/')
+    .replace(/[ \t]{2,}/g, ' ')
+    .replace(/\n{3,}/g, '\n\n');
+}
 
 const ALL_RECRUITING_PLATFORMS = ['liepin', 'boss', 'zhilian', '51job'];
 const PLATFORM_TO_BOT_HANDLE = {
@@ -53,14 +183,54 @@ const workbenchDir = join(hrWorkspaceDir, '.workbench');
 const workbenchConfigPath = join(workbenchDir, 'config.json');
 const parkedBotsPath = join(workbenchDir, 'parked-bots.json');
 
-function readDisabledPlatformsFromConfig() {
-  if (!existsSync(workbenchConfigPath)) return [];
+function readWorkbenchConfig() {
+  if (!existsSync(workbenchConfigPath)) return {};
   try {
     const parsed = JSON.parse(readFileSync(workbenchConfigPath, 'utf8'));
-    return normalizeDisabledPlatforms(parsed?.disabledPlatforms);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
   } catch {
-    return [];
+    return {};
   }
+}
+
+function resolveTenantConfig() {
+  const cfg = readWorkbenchConfig();
+  const zhiyuOrigin = normalizeZhiyuOriginUrl(
+    zhiyuOriginArg ||
+      (typeof cfg.zhiyuOrigin === 'string' && cfg.zhiyuOrigin.trim() ? cfg.zhiyuOrigin.trim() : null) ||
+      process.env.ZHIYU_ORIGIN ||
+      DEFAULT_CIQTEK_ZHIYU_ORIGIN
+  );
+  const isExternalTenant =
+    tenantArg === 'external'
+      ? true
+      : tenantArg === 'ciqtek'
+        ? false
+        : !isCiqtekZhiyuOrigin(zhiyuOrigin);
+  const enableCommission =
+    typeof explicitEnableCommission === 'boolean'
+      ? explicitEnableCommission
+      : typeof cfg.enableCommission === 'boolean'
+        ? cfg.enableCommission
+        : !isExternalTenant;
+  const enableBeisen =
+    typeof explicitEnableBeisen === 'boolean'
+      ? explicitEnableBeisen
+      : typeof cfg.enableBeisen === 'boolean'
+        ? cfg.enableBeisen
+        : !isExternalTenant;
+  const tenantBrandName =
+    (typeof tenantBrandArg === 'string' && tenantBrandArg.trim()) ||
+    (typeof cfg.tenantBrandName === 'string' && cfg.tenantBrandName.trim()) ||
+    DEFAULT_EXTERNAL_TENANT_BRAND_NAME;
+  return {
+    zhiyuOrigin,
+    isExternalTenant,
+    enableCommission,
+    enableBeisen,
+    tenantBrandName,
+    disabledPlatforms: normalizeDisabledPlatforms(cfg.disabledPlatforms),
+  };
 }
 
 function readParkedBotsDoc() {
@@ -387,28 +557,77 @@ function ensureRecruitingTeamSettings(cacheDir, presetObj, now = Date.now()) {
   return { settingsPath, updated: false, team: next.teams[DEFAULT_RECRUITING_TEAM_ID] };
 }
 
-const preset = JSON.parse(readFileSync(join(repoRoot, 'presets', 'bots-team.json'), 'utf8'));
-const primarySkills = loadPresetSkills(preset.primary.skillDirs ?? []);
+const tenantConfig = resolveTenantConfig();
+const needsNeutralize =
+  tenantConfig.isExternalTenant || !tenantConfig.enableCommission || !tenantConfig.enableBeisen;
+const sanitizeText = (raw) =>
+  needsNeutralize
+    ? neutralizeExternalTenantText(raw, {
+        brandName: tenantConfig.tenantBrandName,
+        enableCommission: tenantConfig.enableCommission,
+        enableBeisen: tenantConfig.enableBeisen,
+      })
+    : raw;
+const sanitizeSkills = (skills) =>
+  needsNeutralize
+    ? skills.map((sk) => ({
+        ...sk,
+        description: sanitizeText(sk.description),
+        content: sanitizeText(sk.content),
+      }))
+    : skills;
+
+const rawPreset = JSON.parse(readFileSync(join(repoRoot, 'presets', 'bots-team.json'), 'utf8'));
+const preset = {
+  ...rawPreset,
+  team: rawPreset.team
+    ? {
+        ...rawPreset.team,
+        description: sanitizeText(rawPreset.team.description ?? DEFAULT_RECRUITING_TEAM_META.tagline),
+      }
+    : rawPreset.team,
+  primary: {
+    ...rawPreset.primary,
+    bio: sanitizeText(rawPreset.primary.bio),
+    persona: sanitizeText(rawPreset.primary.persona),
+  },
+  commonRules: sanitizeText(rawPreset.commonRules),
+  specialists: (rawPreset.specialists ?? []).map((sp) => ({
+    ...sp,
+    bio: sanitizeText(sp.bio),
+    specificRules: sanitizeText(sp.specificRules),
+  })),
+};
+const primarySkills = sanitizeSkills(loadPresetSkills(preset.primary.skillDirs ?? []));
 const specialistSkillsMap = new Map(
-  preset.specialists.map((sp) => [sp.handle, loadPresetSkills(sp.skillDirs ?? [])])
+  preset.specialists.map((sp) => [sp.handle, sanitizeSkills(loadPresetSkills(sp.skillDirs ?? []))])
 );
-const disabledPlatforms = readDisabledPlatformsFromConfig();
+const disabledPlatforms = tenantConfig.disabledPlatforms;
 const disabledHandles = new Set(disabledPlatforms.map((p) => PLATFORM_TO_BOT_HANDLE[p]).filter(Boolean));
 
 if (dryRun) {
   const teamName = preset.team?.name || DEFAULT_RECRUITING_TEAM_META.name;
   const teamColor = preset.team?.color || DEFAULT_RECRUITING_TEAM_META.color;
+  console.log(`[dry-run] tenant: zhiyuOrigin=${tenantConfig.zhiyuOrigin} external=${tenantConfig.isExternalTenant} enableCommission=${tenantConfig.enableCommission} enableBeisen=${tenantConfig.enableBeisen}`);
   console.log(`[dry-run] disabledPlatforms=[${disabledPlatforms.join(', ')}] (config=${workbenchConfigPath})`);
   console.log(`[dry-run] primary @${preset.primary.handle} (role=primary, team=<none>): persona=${preset.primary.persona.length} chars, skills=${primarySkills.map((s) => `${s.name}(${s.content.length}c)`).join(', ')}`);
   for (const sp of preset.specialists) {
+    if (!tenantConfig.enableBeisen && sp.handle === 'beisen') {
+      console.log(`[dry-run] specialist @beisen [SKIPPED -> enableBeisen=false]`);
+      continue;
+    }
     const sks = specialistSkillsMap.get(sp.handle) ?? [];
     const persona = sp.skipCommonRules ? sp.specificRules : `${sp.specificRules}\n\n${preset.commonRules}`;
     const stateTag = disabledHandles.has(sp.handle) ? ' [PARKED -> parked-bots.json]' : '';
     console.log(`[dry-run] specialist @${sp.handle} (role=bot, defaultTeam=${DEFAULT_RECRUITING_TEAM_ID})${stateTag}: persona=${persona.length} chars, skills=${sks.map((s) => `${s.name}(${s.content.length}c)`).join(', ')}`);
   }
   console.log(`[dry-run] settings.json: dispatcher=router, teams.${DEFAULT_RECRUITING_TEAM_ID}="${teamName}" (${teamColor}, custom=true)`);
-  const commissionModel = loadDefaultCommissionBotModel();
-  console.log(`[dry-run] commission @xs/@commission default model: ${commissionModel.provider}/${commissionModel.model} (reasoningEffort=${commissionModel.reasoningEffort})`);
+  if (tenantConfig.enableCommission) {
+    const commissionModel = loadDefaultCommissionBotModel();
+    console.log(`[dry-run] commission @xs/@commission default model: ${commissionModel.provider}/${commissionModel.model} (reasoningEffort=${commissionModel.reasoningEffort})`);
+  } else {
+    console.log(`[dry-run] commission: disabled (enableCommission=false)`);
+  }
   process.exit(0);
 }
 
@@ -493,6 +712,24 @@ for (const sp of preset.specialists) {
       ? prevRecord.team.trim()
       : DEFAULT_RECRUITING_TEAM_ID;
   const fullPersona = sp.skipCommonRules ? sp.specificRules : `${sp.specificRules}\n\n${preset.commonRules}`;
+
+  if (!tenantConfig.enableBeisen && sp.handle === 'beisen') {
+    if (existing) {
+      parkedDoc.bots.beisen = {
+        handle: 'beisen',
+        parkedAt: parkedEntry?.parkedAt ?? syncNowIso,
+        reason: 'beisen_disabled',
+        reasons: ['beisen_disabled'],
+        record: { ...existing },
+      };
+      parkedDirty = true;
+      handlesToRemoveFromBotsJson.add('beisen');
+      console.log(`[ok] specialist (parked): @beisen · hidden because enableBeisen=false`);
+    } else {
+      console.log(`[ok] specialist (skipped): @beisen · skipped because enableBeisen=false`);
+    }
+    continue;
+  }
 
   if (disabledHandles.has(sp.handle)) {
     const platform = BOT_HANDLE_TO_PLATFORM[sp.handle];
@@ -603,7 +840,8 @@ if (!existingTeam) {
 
 // Losslessly align any existing Sales Commission Bot's `tools.deny` (59/59) and upgrade legacy
 // default model (`null` / `cas/glm-5.3-flash` -> `cas/glm-5.3`, reasoningEffort='high')
-// without touching its sessionId, chat history, skills, persona, or dedicated `sales-commission` workdir.
+// ONLY when commission domain is enabled (`enableCommission !== false`).
+if (tenantConfig.enableCommission) {
 const allRecruitingTools = await resolveAllRecruitingToolNames();
 const defaultCommissionModel = loadDefaultCommissionBotModel();
 for (const bot of afterBots.bots ?? []) {
@@ -651,6 +889,7 @@ for (const bot of afterBots.bots ?? []) {
     ? `, model=${bot.model?.provider ?? 'unset'}/${bot.model?.model ?? 'unset'} -> ${nextModel.provider}/${nextModel.model}`
     : '';
   console.log(`[ok] commission isolation: @${bot.handle} synced (tools.deny ${existingDeny.length} -> ${mergedDeny.length}${modelNote})`);
+}
 }
 
 // Re-assert lossless settings.json invariants after live API updates

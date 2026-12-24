@@ -18,6 +18,7 @@ export interface RecruitingUserGuideViewProps {
   apiClient: RecruitingApiClient
   isActive?: boolean
   disabledPlatforms?: readonly PlatformId[]
+  enableBeisen?: boolean
   initialReadiness?: RecruitingGuideReadinessResponse | null
   initialChapter?: GuideChapterId
   initialSearchQuery?: string
@@ -64,6 +65,7 @@ export function RecruitingUserGuideView({
   apiClient,
   isActive = true,
   disabledPlatforms,
+  enableBeisen,
   initialReadiness = null,
   initialChapter = 'start',
   initialSearchQuery = '',
@@ -77,7 +79,9 @@ export function RecruitingUserGuideView({
     [disabledPlatforms]
   )
   const [readiness, setReadiness] = useState<RecruitingGuideReadinessResponse>(
-    () => initialReadiness ?? createFallbackGuideReadiness(normalizedDisabledProp, false)
+    () =>
+      initialReadiness ??
+      createFallbackGuideReadiness(normalizedDisabledProp, false, enableBeisen !== false)
   )
   const [activeChapter, setActiveChapter] = useState<GuideChapterId>(initialChapter)
   const [searchQuery, setSearchQuery] = useState<string>(initialSearchQuery)
@@ -162,16 +166,22 @@ export function RecruitingUserGuideView({
   }, [dingtalkOpen])
 
   const effectiveReadiness = useMemo<RecruitingGuideReadinessResponse>(() => {
-    if (initialReadiness) return initialReadiness
-    if (
-      normalizedDisabledProp.length > 0 &&
+    const base =
+      initialReadiness ??
+      (normalizedDisabledProp.length > 0 &&
       readiness.disabledPlatforms.length === 0 &&
       readiness.degradedSubsystems.includes('channels')
-    ) {
-      return createFallbackGuideReadiness(normalizedDisabledProp, readiness.commissionVisible)
+        ? createFallbackGuideReadiness(
+            normalizedDisabledProp,
+            readiness.commissionVisible,
+            enableBeisen !== false && readiness.enableBeisen !== false
+          )
+        : readiness)
+    if (enableBeisen === false && base.enableBeisen !== false) {
+      return { ...base, enableBeisen: false }
     }
-    return readiness
-  }, [initialReadiness, normalizedDisabledProp, readiness])
+    return base
+  }, [initialReadiness, normalizedDisabledProp, readiness, enableBeisen])
 
   const viewModel = useMemo(
     () => buildGuideViewModel(effectiveReadiness),
@@ -188,9 +198,10 @@ export function RecruitingUserGuideView({
       buildDingTalkGuideMarkdown({
         mode: dingtalkMode,
         enabledPlatforms: viewModel.enabledPlatforms,
-        commissionVisible: viewModel.commissionVisible
+        commissionVisible: viewModel.commissionVisible,
+        enableBeisen: effectiveReadiness.enableBeisen !== false
       }),
-    [dingtalkMode, viewModel.enabledPlatforms, viewModel.commissionVisible]
+    [dingtalkMode, viewModel.enabledPlatforms, viewModel.commissionVisible, effectiveReadiness.enableBeisen]
   )
 
   const handleNavigate = useCallback(

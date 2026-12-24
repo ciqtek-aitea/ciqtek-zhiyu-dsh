@@ -2164,11 +2164,17 @@ describe('Golden Eval Suite (E-574-01 ~ E-574-10): DSH Host + Local Mock Zhiyu P
       expect(afterThemeStatus.openApiHealthDetail?.state).toBe('healthy')
       expect(afterThemeStatus.configured).toBe(true)
 
-      // Changing zhiyuOrigin MUST reset cached proxyHealthState to unknown
+      // Changing zhiyuOrigin MUST sync ZhiyuClient origin (invalidating prior tenant token) AND reset cached proxyHealthState to unknown
       await concHost.configStore.updateConfig({ zhiyuOrigin: 'https://zhiyu.gamstek.com' })
+      expect(concHost.zhiyuClient.getOrigin()).toBe('https://zhiyu.gamstek.com')
       const afterOriginStatus = await concHost.beisenService.getStatus({ localOnly: true })
-      expect(afterOriginStatus.openApiHealthDetail?.state).toBe('unknown')
+      expect(afterOriginStatus.openApiHealthDetail?.state).toBe('auth_required')
       expect(afterOriginStatus.configured).toBe(false)
+      // Once authenticated against the new origin, cached proxyHealthState MUST still be unknown (never stale CIQTEK healthy)
+      await seedZhiyuAuth(concHost.secretStore, { origin: 'https://zhiyu.gamstek.com' })
+      const afterOriginAuthedStatus = await concHost.beisenService.getStatus({ localOnly: true })
+      expect(afterOriginAuthedStatus.openApiHealthDetail?.state).toBe('unknown')
+      expect(afterOriginAuthedStatus.configured).toBe(false)
     } finally {
       unsubConc()
       concHost.dispose()

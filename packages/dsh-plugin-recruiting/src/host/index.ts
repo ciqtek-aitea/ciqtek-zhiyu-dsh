@@ -389,10 +389,15 @@ export function createRecruitingHostPlugin(
   })
 
   const zhiyuClient = new ZhiyuClient({
-    origin: options.zhiyuOrigin ?? defaults.zhiyuOrigin,
+    origin: options.zhiyuOrigin ?? configStore.getZhiyuOriginSync(),
     secretStore,
     configStore,
     fetchImpl: options.fetchImpl
+  })
+  const unsubscribeZhiyuOriginSync = configStore.onConfigChange((nextCfg) => {
+    if (typeof nextCfg.zhiyuOrigin === 'string' && nextCfg.zhiyuOrigin.trim()) {
+      zhiyuClient.setOrigin(nextCfg.zhiyuOrigin.trim())
+    }
   })
 
   const beisenService = new BeisenWorkflowService({
@@ -795,6 +800,7 @@ export function createRecruitingHostPlugin(
       roleToolDiagnosticsProvider = provider
     },
     dispose: () => {
+      unsubscribeZhiyuOriginSync()
       coldStartTurnWatchdog.dispose()
       accountBotService.dispose()
       beisenPhonePoller.dispose()
