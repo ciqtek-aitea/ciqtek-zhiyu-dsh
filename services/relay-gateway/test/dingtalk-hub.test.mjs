@@ -9596,17 +9596,27 @@ test('REG-P1-R10-02: Shared option-prefix parser excludes clock times ("2：30 �
     '2～3点',
     '2.5年',
     '1.5小时',
-    '选 2:30 可以',
-    '选 2-3点',
+    '2 点半可以面试',
+    '2 点可以',
+    '3 天后',
+    '2 个候选人',
+    '2 至 3 点可以面试',
+    '2 到 3 点可以面试',
+    '2 到 3 点',
   ]) {
     assert.equal(
       parseDisambiguationOptionPrefix(excluded, 5),
       null,
-      `Ambiguous time/range/decimal "${excluded}" MUST return null!`,
+      `Ambiguous time/range/decimal/unit "${excluded}" MUST return null!`,
     );
   }
   for (const [input, expectedIdx, expectedTrailing, expectedBare] of [
     ['2', 2, '', true],
+    ['选2：10年以上开发经验', 2, '10年以上开发经验', false],
+    ['选择 2：10年经验', 2, '10年经验', false],
+    ['选项2：可以', 2, '可以', false],
+    ['第2项，可以', 2, '可以', false],
+    ['第2个', 2, '', true],
     ['2：给A的岗位要求', 2, '给A的岗位要求', false],
     ['2，岗位要求是三年经验', 2, '岗位要求是三年经验', false],
     ['2 改下午', 2, '改下午', false],
@@ -9680,8 +9690,15 @@ test('REG-P1-R10-02: Shared option-prefix parser excludes clock times ("2：30 �
     );
     assert.equal(r0.status, 'disambiguation_prompted');
 
-    // During active menu: time / range / decimal messages MUST be buffered, NEVER auto-select option 2!
-    for (const [idx, msgText] of ['2：30 可以面试', '2-3点可以面试', '2.5年'].entries()) {
+    // During active menu: time / Chinese range / richText-spaced unit / decimal messages MUST be buffered, NEVER auto-select option 2!
+    for (const [idx, msgText] of [
+      '2：30 可以面试',
+      '2-3点可以面试',
+      '2.5年',
+      '2 点半可以面试',
+      '2 至 3 点可以面试',
+      '2 到 3 点可以面试',
+    ].entries()) {
       const bufRes = await gw.dingtalkHub.processIncomingMessage(
         extractDingTalkCallbackMessage({ msgId: `r1002-buf-${idx}`, conversationType: '1', conversationId: 'c1002', senderStaffId: 'staff-1002', senderNick: '面试官', msgtype: 'text', text: { content: msgText } }),
       );
@@ -9700,9 +9717,19 @@ test('REG-P1-R10-02: Shared option-prefix parser excludes clock times ("2：30 �
     assert.ok(sent[0].text.includes('2：30 可以面试'));
     assert.ok(sent[0].text.includes('2-3点可以面试'));
     assert.ok(sent[0].text.includes('2.5年'));
+    assert.ok(sent[0].text.includes('2 点半可以面试'));
+    assert.ok(sent[0].text.includes('2 至 3 点可以面试'));
+    assert.ok(sent[0].text.includes('2 到 3 点可以面试'));
 
-    // Immediately after menu consumption: time / range / decimal follow-ups MUST NOT be intercepted!
-    for (const [idx, followText] of ['2：30 可以面试', '2-3点可以面试', '2.5年'].entries()) {
+    // Immediately after menu consumption: time / range / spaced-unit / decimal follow-ups MUST NOT be intercepted!
+    for (const [idx, followText] of [
+      '2：30 可以面试',
+      '2-3点可以面试',
+      '2.5年',
+      '2 点半可以面试',
+      '2 至 3 点可以面试',
+      '2 到 3 点可以面试',
+    ].entries()) {
       const followRes = await gw.dingtalkHub.processIncomingMessage(
         extractDingTalkCallbackMessage({ msgId: `r1002-follow-${idx}`, conversationType: '1', conversationId: 'c1002', senderStaffId: 'staff-1002', senderNick: '面试官', msgtype: 'text', text: { content: followText } }),
       );
@@ -9710,24 +9737,24 @@ test('REG-P1-R10-02: Shared option-prefix parser excludes clock times ("2：30 �
       assert.equal(sent[sent.length - 1].hostId, 'hr-b');
       assert.ok(sent[sent.length - 1].text.includes(followText));
     }
-    assert.equal(sent.length, 4);
+    assert.equal(sent.length, 7);
 
     // Real numbered choice "2：给A的岗位要求" after consumption MUST STILL be intercepted!
     const blockedColon = await gw.dingtalkHub.processIncomingMessage(
       extractDingTalkCallbackMessage({ msgId: 'r1002-stale-colon', conversationType: '1', conversationId: 'c1002', senderStaffId: 'staff-1002', senderNick: '面试官', msgtype: 'text', text: { content: '2：给A的岗位要求' } }),
     );
     assert.equal(blockedColon.status, 'disambiguation_stale_reconfirm', 'Real choice "2：给A的岗位要求" MUST still be intercepted!');
-    assert.equal(sent.length, 4);
+    assert.equal(sent.length, 7);
 
-    // Confirm option 1 (A岗位) to consume the reconfirm menu, then verify full-width comma "1，岗位要求是三年经验"
-    // is ALSO intercepted after consumption, AND on a fresh 2-option consumed menu "2，岗位要求是三年经验" is intercepted!
+    // Confirm option 1 (A岗位) to consume the reconfirm menu, then verify full-width comma "2，岗位要求是三年经验"
+    // AND explicit prefix "选2：10年以上开发经验" (MUST NOT be misclassified as clock time 2:10!)
     const confirmA = await gw.dingtalkHub.processIncomingMessage(
       extractDingTalkCallbackMessage({ msgId: 'r1002-confirm-a', conversationType: '1', conversationId: 'c1002', senderStaffId: 'staff-1002', senderNick: '面试官', msgtype: 'text', text: { content: '1' } }),
     );
     assert.equal(confirmA.status, 'delivered');
-    assert.equal(sent.length, 5);
-    assert.equal(sent[4].hostId, 'hr-a');
-    assert.ok(sent[4].text.includes('给A的岗位要求'));
+    assert.equal(sent.length, 8);
+    assert.equal(sent[7].hostId, 'hr-a');
+    assert.ok(sent[7].text.includes('给A的岗位要求'));
 
     store.recordOutboundAsk({ askId: 'ask-1002-a2', hostId: 'hr-a', hrLabel: 'HR-A', channelKey: 'dm:staff-1002', targetType: 'dm', targetId: 'staff-1002', jobTitle: 'A岗位二轮', scene: 'jd_clarify', questions: ['QA2'] });
     store.recordOutboundAsk({ askId: 'ask-1002-b2', hostId: 'hr-b', hrLabel: 'HR-B', channelKey: 'dm:staff-1002', targetType: 'dm', targetId: 'staff-1002', jobTitle: 'B约面二轮', scene: 'interview_schedule', questions: ['QB2'] });
@@ -9738,12 +9765,34 @@ test('REG-P1-R10-02: Shared option-prefix parser excludes clock times ("2：30 �
       extractDingTalkCallbackMessage({ msgId: 'r1002-m2-1', conversationType: '1', conversationId: 'c1002', senderStaffId: 'staff-1002', senderNick: '面试官', msgtype: 'text', text: { content: '1' } }),
     );
     assert.equal(pick1b.status, 'delivered');
-    assert.equal(sent.length, 6);
+    assert.equal(sent.length, 9);
     const blockedComma = await gw.dingtalkHub.processIncomingMessage(
       extractDingTalkCallbackMessage({ msgId: 'r1002-stale-comma', conversationType: '1', conversationId: 'c1002', senderStaffId: 'staff-1002', senderNick: '面试官', msgtype: 'text', text: { content: '2，岗位要求是三年经验' } }),
     );
     assert.equal(blockedComma.status, 'disambiguation_stale_reconfirm', 'Real choice "2，岗位要求是三年经验" MUST still be intercepted!');
-    assert.equal(sent.length, 6);
+    assert.equal(sent.length, 9);
+
+    // Confirm reconfirm menu via explicit prefix "第1项，确认", then open a fresh 2-option menu and
+    // verify "选2：10年以上开发经验" immediately selects option 2 (hr-a) with trailing text "10年以上开发经验"!
+    const confirmDi1 = await gw.dingtalkHub.processIncomingMessage(
+      extractDingTalkCallbackMessage({ msgId: 'r1002-di1', conversationType: '1', conversationId: 'c1002', senderStaffId: 'staff-1002', senderNick: '面试官', msgtype: 'text', text: { content: '第1项，确认' } }),
+    );
+    assert.equal(confirmDi1.status, 'delivered');
+    assert.equal(sent.length, 10);
+    assert.equal(sent[9].hostId, 'hr-a');
+
+    store.recordOutboundAsk({ askId: 'ask-1002-a3', hostId: 'hr-a', hrLabel: 'HR-A', channelKey: 'dm:staff-1002', targetType: 'dm', targetId: 'staff-1002', jobTitle: 'A岗位三轮', scene: 'jd_clarify', questions: ['QA3'] });
+    store.recordOutboundAsk({ askId: 'ask-1002-b3', hostId: 'hr-b', hrLabel: 'HR-B', channelKey: 'dm:staff-1002', targetType: 'dm', targetId: 'staff-1002', jobTitle: 'B约面三轮', scene: 'interview_schedule', questions: ['QB3'] });
+    await gw.dingtalkHub.processIncomingMessage(
+      extractDingTalkCallbackMessage({ msgId: 'r1002-m3-0', conversationType: '1', conversationId: 'c1002', senderStaffId: 'staff-1002', senderNick: '面试官', msgtype: 'text', text: { content: '三轮初始' } }),
+    );
+    const pickExplicit2 = await gw.dingtalkHub.processIncomingMessage(
+      extractDingTalkCallbackMessage({ msgId: 'r1002-m3-xuan2', conversationType: '1', conversationId: 'c1002', senderStaffId: 'staff-1002', senderNick: '面试官', msgtype: 'text', text: { content: '选2：10年以上开发经验' } }),
+    );
+    assert.equal(pickExplicit2.status, 'delivered', '"选2：10年以上开发经验" MUST immediately select option 2 (NOT treated as clock time 2:10)!');
+    assert.equal(sent.length, 11);
+    assert.equal(sent[10].hostId, 'hr-a');
+    assert.ok(sent[10].text.includes('10年以上开发经验'));
   } finally {
     await gw.close();
   }

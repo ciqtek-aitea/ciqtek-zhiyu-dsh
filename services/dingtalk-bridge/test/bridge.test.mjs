@@ -3112,7 +3112,14 @@ test('REG-P1-R10-01 & REG-P1-R10-02 (local bridge): Group topic isolation per sp
     )
     assert.equal(r0.status, 'disambiguation_prompted')
 
-    for (const [idx, t] of ['2：30 可以面试', '2-3点可以面试', '2.5年'].entries()) {
+    for (const [idx, t] of [
+      '2：30 可以面试',
+      '2-3点可以面试',
+      '2.5年',
+      '2 点半可以面试',
+      '2 至 3 点可以面试',
+      '2 到 3 点可以面试'
+    ].entries()) {
       const rBuf = await bridge.processIncomingMessage(
         extractDingTalkCallbackMessage({ msgId: `br1002-buf-${idx}`, conversationType: '1', conversationId: 'c1002', senderStaffId: 'staff-1002', senderNick: '面试官', msgtype: 'text', text: { content: t } })
       )
@@ -3129,28 +3136,38 @@ test('REG-P1-R10-01 & REG-P1-R10-02 (local bridge): Group topic isolation per sp
     assert.ok(sent[sent.length - 1].text.includes('2：30 可以面试'))
     assert.ok(sent[sent.length - 1].text.includes('2-3点可以面试'))
     assert.ok(sent[sent.length - 1].text.includes('2.5年'))
+    assert.ok(sent[sent.length - 1].text.includes('2 点半可以面试'))
+    assert.ok(sent[sent.length - 1].text.includes('2 至 3 点可以面试'))
+    assert.ok(sent[sent.length - 1].text.includes('2 到 3 点可以面试'))
 
-    for (const [idx, follow] of ['2：30 可以面试', '2-3点可以面试', '2.5年'].entries()) {
+    for (const [idx, follow] of [
+      '2：30 可以面试',
+      '2-3点可以面试',
+      '2.5年',
+      '2 点半可以面试',
+      '2 至 3 点可以面试',
+      '2 到 3 点可以面试'
+    ].entries()) {
       const rFollow = await bridge.processIncomingMessage(
         extractDingTalkCallbackMessage({ msgId: `br1002-follow-${idx}`, conversationType: '1', conversationId: 'c1002', senderStaffId: 'staff-1002', senderNick: '面试官', msgtype: 'text', text: { content: follow } })
       )
       assert.equal(rFollow.ok, true, `Bridge follow-up "${follow}" MUST NOT be intercepted!`)
       assert.ok(sent[sent.length - 1].text.includes(follow))
     }
-    assert.equal(sent.length, beforeMenu + 4)
+    assert.equal(sent.length, beforeMenu + 7)
 
     const rBlockedColon = await bridge.processIncomingMessage(
       extractDingTalkCallbackMessage({ msgId: 'br1002-stale-colon', conversationType: '1', conversationId: 'c1002', senderStaffId: 'staff-1002', senderNick: '面试官', msgtype: 'text', text: { content: '2：给A的岗位要求' } })
     )
     assert.equal(rBlockedColon.status, 'disambiguation_stale_reconfirm', 'Bridge MUST still intercept "2：给A的岗位要求"!')
-    assert.equal(sent.length, beforeMenu + 4)
+    assert.equal(sent.length, beforeMenu + 7)
 
     // Confirm option 1, then open & consume a fresh 2-option menu and verify "2，岗位要求是三年经验" is ALSO intercepted!
     const rConfA = await bridge.processIncomingMessage(
       extractDingTalkCallbackMessage({ msgId: 'br1002-conf-a', conversationType: '1', conversationId: 'c1002', senderStaffId: 'staff-1002', senderNick: '面试官', msgtype: 'text', text: { content: '1' } })
     )
     assert.equal(rConfA.ok, true)
-    assert.equal(sent.length, beforeMenu + 5)
+    assert.equal(sent.length, beforeMenu + 8)
 
     store.recordOutboundAsk({ askId: 'br1002-a2', channelKey: 'dm:staff-1002', targetType: 'dm', targetId: 'staff-1002', jobTitle: 'A岗位二轮', scene: 'jd_clarify', questions: ['QA2'] })
     store.recordOutboundAsk({ askId: 'br1002-b2', channelKey: 'dm:staff-1002', targetType: 'dm', targetId: 'staff-1002', jobTitle: 'B约面二轮', scene: 'interview_schedule', questions: ['QB2'] })
@@ -3161,13 +3178,31 @@ test('REG-P1-R10-01 & REG-P1-R10-02 (local bridge): Group topic isolation per sp
       extractDingTalkCallbackMessage({ msgId: 'br1002-m2-1', conversationType: '1', conversationId: 'c1002', senderStaffId: 'staff-1002', senderNick: '面试官', msgtype: 'text', text: { content: '1' } })
     )
     assert.equal(rPick2.ok, true)
-    assert.equal(sent.length, beforeMenu + 6)
+    assert.equal(sent.length, beforeMenu + 9)
 
     const rBlockedComma = await bridge.processIncomingMessage(
       extractDingTalkCallbackMessage({ msgId: 'br1002-stale-comma', conversationType: '1', conversationId: 'c1002', senderStaffId: 'staff-1002', senderNick: '面试官', msgtype: 'text', text: { content: '2，岗位要求是三年经验' } })
     )
     assert.equal(rBlockedComma.status, 'disambiguation_stale_reconfirm', 'Bridge MUST still intercept "2，岗位要求是三年经验"!')
-    assert.equal(sent.length, beforeMenu + 6)
+    assert.equal(sent.length, beforeMenu + 9)
+
+    // Explicit choice prefix "选2：10年以上开发经验" MUST immediately match option 2 (NOT clock time 2:10!)
+    await bridge.processIncomingMessage(
+      extractDingTalkCallbackMessage({ msgId: 'br1002-conf-di1', conversationType: '1', conversationId: 'c1002', senderStaffId: 'staff-1002', senderNick: '面试官', msgtype: 'text', text: { content: '第1项，确认' } })
+    )
+    assert.equal(sent.length, beforeMenu + 10)
+    store.recordOutboundAsk({ askId: 'br1002-a3', channelKey: 'dm:staff-1002', targetType: 'dm', targetId: 'staff-1002', jobTitle: 'A岗位三轮', scene: 'jd_clarify', questions: ['QA3'] })
+    store.recordOutboundAsk({ askId: 'br1002-b3', channelKey: 'dm:staff-1002', targetType: 'dm', targetId: 'staff-1002', jobTitle: 'B约面三轮', scene: 'interview_schedule', questions: ['QB3'] })
+    await bridge.processIncomingMessage(
+      extractDingTalkCallbackMessage({ msgId: 'br1002-m3-0', conversationType: '1', conversationId: 'c1002', senderStaffId: 'staff-1002', senderNick: '面试官', msgtype: 'text', text: { content: '三轮初始' } })
+    )
+    const rXuan2 = await bridge.processIncomingMessage(
+      extractDingTalkCallbackMessage({ msgId: 'br1002-m3-xuan2', conversationType: '1', conversationId: 'c1002', senderStaffId: 'staff-1002', senderNick: '面试官', msgtype: 'text', text: { content: '选2：10年以上开发经验' } })
+    )
+    assert.equal(rXuan2.ok, true)
+    assert.equal(sent.length, beforeMenu + 11)
+    assert.ok(sent[sent.length - 1].text.includes('A岗位三轮'))
+    assert.ok(sent[sent.length - 1].text.includes('10年以上开发经验'))
 
     bridge.stop()
     store.close()

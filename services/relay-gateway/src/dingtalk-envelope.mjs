@@ -18,45 +18,62 @@ export const DEFAULT_DINGTALK_SCENE = 'jd_clarify';
 const VALID_DINGTALK_SCENES = new Set(DINGTALK_SCENES);
 const MAX_CUSTOM_TITLE_CHARS = 80;
 
-// P1-R9-02 & P1-R10-02: Single canonical disambiguation option-prefix parser shared across Cloud Hub &
-// standalone bridge (both receipt-time freezing and routing-time matching). Excludes clock times
-// ("2：30 可以面试", "14:00"), numeric ranges ("2-3点可以面试", "1—2周", "2/3号"), and decimals ("2.5年")
-// while matching real option choices ("2", "2：给A的岗位要求", "2，岗位要求是三年经验", "2 改下午",
-// "2、可以", "2. 选这个", "2) 好的", "2）好的").
+// P1-R9-02, P1-R10-02 & P1-R11-01: Single canonical disambiguation option-prefix parser shared across
+// Cloud Hub & standalone bridge (both receipt-time freezing and routing-time matching).
+// 1. Explicit choice prefixes ("选", "选择", "选项", "回复", "第", "#") take priority so choices like
+//    "选2：10年以上开发经验", "选择 2：10年经验", "第2项，可以" are never misclassified as clock times.
+// 2. Bare numeric prefixes first exclude clock times ("2：30 可以面试"), numeric ranges ("2 至 3 点",
+//    "2 到 3 点", "2-3点可以面试"), decimals ("2.5年"), and space-separated time/date/quantifier units
+//    ("2 点半可以面试", "2 点可以", "3 天后", "2 个候选人") before matching real numbered choices.
+const DISAMBIGUATION_EXPLICIT_OPTION_PREFIX_RE =
+  /^(?:(?:选择|选项|选|回复)\s*第?|第|#)\s*([1-9]\d*)(?:个|项)?(?:$|(?:[\s。、)）:：,，;；\-—]|\.(?!\d))[\s.。、)）:：,，;；\-—]*(.*))$/s;
+const DISAMBIGUATION_BARE_OPTION_PREFIX_RE =
+  /^([1-9]\d*)(?:$|(?:[\s。、)）:：,，;；\-—]|\.(?!\d))[\s.。、)）:：,，;；\-—]*(.*))$/s;
 const DISAMBIGUATION_TIME_PREFIX_RE = /^\d{1,2}\s*[:：]\s*[0-5]\d(?!\d)/;
-const DISAMBIGUATION_NUMERIC_RANGE_PREFIX_RE = /^\d+\s*[-—–~～/／]\s*\d+/;
+const DISAMBIGUATION_NUMERIC_RANGE_PREFIX_RE = /^\d+\s*(?:[-—–~～/／]|至|到)\s*\d+/;
 const DISAMBIGUATION_DECIMAL_PREFIX_RE = /^\d+\.\d+/;
-const DISAMBIGUATION_OPTION_PREFIX_RE =
-  /^(?:回复|选择|选|#)?\s*([1-9]\d*)(?:$|(?:[\s。、)）:：,，;；\-—]|\.(?!\d))[\s.。、)）:：,，;；\-—]*(.*))$/s;
+const DISAMBIGUATION_UNIT_AFTER_SPACE_RE =
+  /^\d+\s+(?:点(?:半|整|钟)?|小时|时|分钟|分|秒|天|日|号楼|号|周|星期|礼拜|个月|月|年|岁|人|位|名|个|份|套|台|次|遍|轮|面|万|千|百|(?:k|K)(?![a-zA-Z])|%|元|块|楼|层|室)/;
 
-function isAmbiguousNumericContent(raw) {
+function isAmbiguousBareNumericContent(raw) {
   return (
     DISAMBIGUATION_TIME_PREFIX_RE.test(raw) ||
     DISAMBIGUATION_NUMERIC_RANGE_PREFIX_RE.test(raw) ||
-    DISAMBIGUATION_DECIMAL_PREFIX_RE.test(raw)
+    DISAMBIGUATION_DECIMAL_PREFIX_RE.test(raw) ||
+    DISAMBIGUATION_UNIT_AFTER_SPACE_RE.test(raw)
   );
 }
 
-export function parseDisambiguationOptionPrefix(text, maxOptions = null) {
-  const trimmed = String(text ?? '').trim();
-  if (!trimmed) return null;
-  if (isAmbiguousNumericContent(trimmed)) return null;
-  const afterVerb = trimmed.replace(/^(?:回复|选择|选)\s*/, '');
-  if (afterVerb !== trimmed && isAmbiguousNumericContent(afterVerb)) return null;
-  const m = DISAMBIGUATION_OPTION_PREFIX_RE.exec(trimmed);
-  if (!m) return null;
-  const index = Number(m[1]);
+function buildParsedDisambiguationChoice(match, maxOptions) {
+  const index = Number(match[1]);
   const upper =
     maxOptions !== null && maxOptions !== undefined && Number.isFinite(Number(maxOptions))
       ? Number(maxOptions)
       : 99;
   if (!Number.isInteger(index) || index < 1 || index > upper) return null;
-  const trailingText = String(m[2] ?? '').trim();
+  const trailingText = String(match[2] ?? '').trim();
   return {
     index,
     trailingText,
     isBare: trailingText.length === 0,
   };
+}
+
+export function parseDisambiguationOptionPrefix(text, maxOptions = null) {
+  const trimmed = String(text ?? '').trim();
+  if (!trimmed) return null;
+
+  // 1. Explicit choice prefixes take priority before clock-time/range/quantifier exclusions.
+  const explicitMatch = DISAMBIGUATION_EXPLICIT_OPTION_PREFIX_RE.exec(trimmed);
+  if (explicitMatch) {
+    return buildParsedDisambiguationChoice(explicitMatch, maxOptions);
+  }
+
+  // 2. Bare numeric prefixes exclude ambiguous clock times, ranges, decimals, and spaced units.
+  if (isAmbiguousBareNumericContent(trimmed)) return null;
+  const bareMatch = DISAMBIGUATION_BARE_OPTION_PREFIX_RE.exec(trimmed);
+  if (!bareMatch) return null;
+  return buildParsedDisambiguationChoice(bareMatch, maxOptions);
 }
 
 export function isGroupChannel(channelKey, conversationType = '') {
