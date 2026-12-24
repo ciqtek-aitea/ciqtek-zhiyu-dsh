@@ -117,6 +117,7 @@ export interface HygieneAuditEntry {
     | 'schedule_paused'
     | 'schedule_resumed'
     | 'schedule_run_now'
+    | 'schedule_activation_blocked'
     | 'ticket_stopped_by_hr'
     | 'ticket_closed_by_hr'
     | 'boss_paid_search_configured'
@@ -132,6 +133,11 @@ export interface HygieneAuditEntry {
 export interface RoundHygieneSupervisorOptions {
   coordinator?: ChannelSessionCoordinator
   listProcesses?: () => Promise<string>
+  inspectStartupFn?: typeof inspectStartup
+  logger?: {
+    warn?: (...args: unknown[]) => void
+    error?: (...args: unknown[]) => void
+  }
   validScheduleBinding?: (bot: { id: string; handle: string }, platform: PlatformId | null, slot: string | null) => boolean
   botsCacheDir?: string
   scheduleJsonPath?: string
@@ -296,6 +302,8 @@ function asRecord(v: unknown): Record<string, unknown> | null {
 export class RoundHygieneSupervisor {
   private readonly coordinator?: ChannelSessionCoordinator
   private readonly listProcesses?: () => Promise<string>
+  private readonly inspectStartupFn: typeof inspectStartup
+  private readonly logger?: RoundHygieneSupervisorOptions['logger']
   private readonly validScheduleBinding?: RoundHygieneSupervisorOptions['validScheduleBinding']
   private readonly botsCacheDir: string
   private readonly scheduleJsonPath: string
@@ -340,6 +348,8 @@ export class RoundHygieneSupervisor {
     const dshHome = path.join(os.homedir(), '.dsh')
     this.coordinator = options.coordinator
     this.listProcesses = options.listProcesses
+    this.inspectStartupFn = options.inspectStartupFn ?? inspectStartup
+    this.logger = options.logger
     this.validScheduleBinding = options.validScheduleBinding
     this.botsCacheDir = options.botsCacheDir ?? path.join(dshHome, 'cache', 'bots')
     this.scheduleJsonPath =
@@ -1346,7 +1356,42 @@ export class RoundHygieneSupervisor {
     if (!owner.bot || owner.activeBotSessionId !== sessionId) {
       throw new ScheduleBlocked('SCHEDULE_BINDING_CHANGED', '定时目标已过期或归属不唯一，未打开会话。')
     }
-    await inspectStartup({ handle: owner.bot.handle })
+    try {
+      await this.inspectStartupFn({ handle: owner.bot.handle })
+    } catch (err) {
+      const errObj = err as Error & { code?: unknown; spawnCode?: unknown; probeCwd?: unknown }
+      const errorMessage = err instanceof Error ? err.message : String(err)
+      const errorCode =
+        typeof errObj?.code === 'string' && errObj.code.trim()
+          ? errObj.code.trim()
+          : 'WORKSPACE_PROBE_FAILED'
+      const meta = {
+        event: 'schedule_activation_blocked',
+        sessionId,
+        botId: owner.bot.id,
+        botHandle: owner.bot.handle ?? null,
+        errorCode,
+        spawnCode: typeof errObj?.spawnCode === 'string' ? errObj.spawnCode : null,
+        probeCwd: typeof errObj?.probeCwd === 'string' ? errObj.probeCwd : null,
+        tmpdir: process.env.TMPDIR ?? null,
+        error: errorMessage
+      }
+      this.logger?.warn?.(
+        `[recruiting] schedule activation blocked by startup probe: bot=@${owner.bot.handle ?? 'unknown'} session=${sessionId} code=${errorCode} error=${errorMessage}`,
+        meta
+      )
+      await this.recordAudit({
+        at: new Date(this.now()).toISOString(),
+        action: 'schedule_activation_blocked',
+        targetId: sessionId,
+        botHandle: owner.bot.handle ?? null,
+        platform: this.resolveRecruitingBotTarget(owner.bot).platform,
+        reason: `startup_probe_failed:${errorCode}`,
+        ok: false,
+        error: errorMessage
+      })
+      throw err
+    }
     await assertSingleWriter(this.listProcesses)
   }
 

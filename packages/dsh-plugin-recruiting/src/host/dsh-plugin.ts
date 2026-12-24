@@ -112,6 +112,7 @@ import {
   normalizeTrackerSessionKey
 } from './services/round-progress-tracker.js'
 import { createPlatformProtocolClient } from './services/channel-coordinator.js'
+import { sanitizeProcessTempEnv } from './services/safe-temp-dir.js'
 import {
   buildOutboundMessagePolicyBlockedCliResult,
   classifyPlatformSignal,
@@ -11916,6 +11917,16 @@ export async function apply(
   ctx: DshCordisContext,
   config: RecruitingDshPluginConfig = {}
 ): Promise<void> {
+  // Item #699: Heal stale/ephemeral sandbox TMPDIR/TEMP/TMP (e.g. deleted `/tmp/oacp-*`)
+  // at the earliest host-plugin boundary before startup probes, Cordis services, or dsh-bots calls.
+  const tempEnvRepair = sanitizeProcessTempEnv()
+  if (tempEnvRepair.repaired) {
+    ctx.logger?.warn?.(
+      `[recruiting] repaired unsafe/missing process temp env (${tempEnvRepair.repairedKeys.join(',')}) -> TMPDIR=${tempEnvRepair.safeTempDir}`,
+      tempEnvRepair
+    )
+  }
+
   // Cordis 4.x strict proxy forbids accessing un-injected optional services directly on root `ctx`.
   // Bind `llm`, `settings`, and `agents` exclusively inside `ctx.inject([...], ...)` callbacks below.
   let activeLlm: DshLlmServiceLike | null = null
@@ -11961,6 +11972,10 @@ export async function apply(
       isDingTalkHmSession: (sid) => activeDingTalkHmSessions.has(sid),
       logger: ctx.logger,
       ...(config.blockerWatcherOptions ?? {})
+    },
+    roundHygieneOptions: {
+      logger: ctx.logger,
+      ...(config.roundHygieneOptions ?? {})
     }
   })
 

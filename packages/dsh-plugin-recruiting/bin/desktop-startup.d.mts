@@ -1,4 +1,9 @@
 export function privateWorkspace(home?: string): string
+export function resolveSafeProbeCwd(options?: {
+  env?: NodeJS.ProcessEnv
+  home?: string
+  platform?: NodeJS.Platform
+}): string
 export function inspectStartup(options?: {
   home?: string
   directory?: string
@@ -7,4 +12,5 @@ export function inspectStartup(options?: {
   skillsPath?: string
   handle?: string
   timeoutMs?: number
+  execPath?: string
 }): Promise<{ configured: boolean; directory: string }>

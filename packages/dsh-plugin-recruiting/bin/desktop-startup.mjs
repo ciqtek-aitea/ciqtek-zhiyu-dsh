@@ -9,6 +9,60 @@ import { fileURLToPath } from 'node:url'
 export const privateWorkspace = (home = os.homedir()) =>
   path.join(home, '.local', 'share', 'zhiyu-workbench', 'agent-workdir')
 
+const UNSAFE_EPHEMERAL_TEMP_RE = /(?:^|\/)(?:private\/)?tmp\/oacp-[^/]*(?:\/|$)/i
+
+function isTccProtectedPath(candidate, home = os.homedir(), platform = process.platform) {
+  if (platform !== 'darwin') return false
+  const root = path.resolve(home)
+  const absolutePath = path.resolve(candidate)
+  const rel = path.relative(root, absolutePath)
+  if (rel.startsWith('..' + path.sep) || rel === '..' || !rel) return false
+  const first = rel.split(path.sep)[0]
+  return privateFolders.some(name => name.toLowerCase() === first.toLowerCase())
+}
+
+function isSafeExistingDir(candidate, home, platform) {
+  if (typeof candidate !== 'string') return false
+  const trimmed = candidate.trim()
+  if (!trimmed || !path.isAbsolute(trimmed)) return false
+  if (UNSAFE_EPHEMERAL_TEMP_RE.test(trimmed.replace(/\\/g, '/'))) return false
+  if (isTccProtectedPath(trimmed, home, platform)) return false
+  try {
+    if (platform === 'darwin') {
+      // Check symlink hops before statSync so a symlinked TMPDIR cannot touch TCC folders.
+      checkBeforeOpen(trimmed, home)
+    }
+    if (!fs.statSync(trimmed).isDirectory()) return false
+    fs.accessSync(trimmed, fs.constants.R_OK | fs.constants.X_OK)
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Resolves a safe, existing directory for the read-only startup probe child's `cwd` and `TMPDIR`.
+ * Rejects empty, `/tmp/oacp-*`, macOS TCC-protected, missing, or non-directory paths so an
+ * expired outer sandbox TMPDIR can never fail `spawn()` with `ENOENT`.
+ */
+export function resolveSafeProbeCwd(options = {}) {
+  const env = options.env ?? process.env
+  const home = options.home ?? os.homedir()
+  const platform = options.platform ?? process.platform
+  const candidates = platform === 'darwin'
+    ? [env.TMPDIR, env.DARWIN_USER_TEMP_DIR, env.TEMP, env.TMP, '/tmp', '/']
+    : platform === 'win32'
+      ? [env.TMPDIR, env.TEMP, env.TMP, path.parse(process.cwd()).root]
+      : [env.TMPDIR, env.TEMP, env.TMP, '/tmp', '/']
+
+  for (const candidate of candidates) {
+    if (isSafeExistingDir(candidate, home, platform)) {
+      return candidate.trim()
+    }
+  }
+  return platform === 'win32' ? (path.parse(process.cwd()).root || os.tmpdir()) : '/'
+}
+
 // No system authorization database access. A user-selected retry permits a bounded check,
 // never grants permission. macOS still decides whether the child may read the selected folder.
 const privateFolders = ['Documents', 'Desktop', 'Downloads']
@@ -175,37 +229,68 @@ if (process.argv[1] === self && process.argv[2] === '--inspect') {
 
 export function inspectStartup(options = {}) {
   const limit = Math.max(50, options.timeoutMs ?? 1500)
+  const home = options.home ?? os.homedir()
+  const probeCwd = resolveSafeProbeCwd({ env: process.env, home })
+  const execPath = typeof options.execPath === 'string' && options.execPath.trim()
+    ? options.execPath.trim()
+    : process.execPath
+  const childOptions = { ...options }
+  delete childOptions.execPath
   return new Promise((resolve, reject) => {
     let child
+    let settled = false
     let output = ''
     let failure = ''
+    const finishReject = (error) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      reject(error)
+    }
+    const finishResolve = (value) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolve(value)
+    }
     const timer = setTimeout(() => {
       child?.stdout?.destroy()
       child?.stderr?.destroy()
       child?.kill('SIGTERM')
       child?.unref()
-      reject(new Error('WORKSPACE_ACCESS_TIMEOUT'))
+      finishReject(new Error('WORKSPACE_ACCESS_TIMEOUT'))
     }, limit)
-    child = spawn(process.execPath, [self, '--inspect', JSON.stringify(options)], {
-      cwd: os.tmpdir(),
+    child = spawn(execPath, [self, '--inspect', JSON.stringify(childOptions)], {
+      cwd: probeCwd,
       env: {
-        HOME: options.home ?? os.homedir(), ELECTRON_RUN_AS_NODE: '1',
+        HOME: home,
+        TMPDIR: probeCwd,
+        ELECTRON_RUN_AS_NODE: '1',
         DSH_RECRUITING_APPROVED_FOLDERS: process.env.DSH_RECRUITING_APPROVED_FOLDERS ?? ''
       },
       stdio: ['ignore', 'pipe', 'pipe']
     })
     child.stdout.on('data', data => { output += data })
     child.stderr.on('data', data => { failure += data })
-    child.on('error', () => {
-      clearTimeout(timer)
-      reject(new Error('WORKSPACE_PROBE_FAILED'))
+    child.on('error', (err) => {
+      const spawnCode = typeof err?.code === 'string' && err.code.trim() ? err.code.trim() : ''
+      const detail = [
+        spawnCode ? `code=${spawnCode}` : '',
+        typeof err?.errno === 'number' ? `errno=${err.errno}` : '',
+        `cwd=${probeCwd}`
+      ].filter(Boolean).join(' ')
+      const wrapped = new Error(detail ? `WORKSPACE_PROBE_FAILED (${detail})` : 'WORKSPACE_PROBE_FAILED', { cause: err })
+      wrapped.code = 'WORKSPACE_PROBE_FAILED'
+      if (spawnCode) wrapped.spawnCode = spawnCode
+      wrapped.probeCwd = probeCwd
+      finishReject(wrapped)
     })
     child.on('close', code => {
-      clearTimeout(timer)
+      if (settled) return
       if (code === 0) {
-        try { return resolve(JSON.parse(output)) } catch { /* fail closed */ }
+        try { return finishResolve(JSON.parse(output)) } catch { /* fail closed */ }
       }
-      reject(new Error(/^(WORKSPACE_PERMISSION_REQUIRED_(?:Documents|Desktop|Downloads)|WORKSPACE_[A-Z_]+|EPERM|EACCES|ENOENT)$/.test(failure) ? failure : 'WORKSPACE_PROBE_FAILED'))
+      finishReject(new Error(/^(WORKSPACE_PERMISSION_REQUIRED_(?:Documents|Desktop|Downloads)|WORKSPACE_[A-Z_]+|EPERM|EACCES|ENOENT)$/.test(failure) ? failure : 'WORKSPACE_PROBE_FAILED'))
     })
   })
 }
