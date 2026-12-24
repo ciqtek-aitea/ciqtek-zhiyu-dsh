@@ -1046,7 +1046,7 @@ test('REG-P1-R3-12 & REG-P1-R3-03 (local bridge): Isolates per-speaker sessions 
 
   // 2. P1-R3-03 on local DshBotsBridgeClient: draining lease blocks while running, then releases on idle & succeeds on normal 0.24.2 reply (NO replyTo!)
   const timeline = []
-  let botStatus = 'running'
+  let botStatus = 'idle'
   let postCount = 0
   const client = new DshBotsBridgeClient({
     baseUrl: 'http://127.0.0.1:49999/__dsh_bots',
@@ -1064,6 +1064,9 @@ test('REG-P1-R3-12 & REG-P1-R3-03 (local bridge): Isolates per-speaker sessions 
         postCount += 1
         const id = postCount === 1 ? 'loc-a-1' : 'loc-b-1'
         timeline.push({ id, from: 'user', kind: 'user', thread: 'panel:s1', text: body.text })
+        if (postCount === 1) {
+          botStatus = 'running'
+        }
         if (postCount === 2) {
           // Normal DSH 0.24.2 reply with NO replyTo field!
           setTimeout(() => {
@@ -1104,4 +1107,189 @@ test('REG-P1-R3-12 & REG-P1-R3-03 (local bridge): Isolates per-speaker sessions 
   const resB = await client.sendAndWaitForReply({ text: '乙问' })
   assert.equal(postCount, 2)
   assert.equal(resB.replyText, '乙的正常0.24.2答复')
+})
+
+test('REG-P0-R4-01, REG-P0-R4-02 & REG-P1-R4-10 (local bridge): Fail-closed 502/partial-timeout lease drain, busy/pending-on-POST HR leak block, and durable ACK-after-persist retry', async () => {
+  // 1. P0-R4-01 (local DshBotsBridgeClient): /state 502 NEVER releases draining lease; partial reply while still running keeps lease draining!
+  let mode1 = 'idle'
+  let post1 = 0
+  const tl1 = []
+  const c1 = new DshBotsBridgeClient({
+    baseUrl: 'http://127.0.0.1:49999/__dsh_bots',
+    pollIntervalMs: 8,
+    replyTimeoutMs: 30,
+    fetchImpl: async (url, init) => {
+      const u = String(url)
+      if (u.endsWith('/state')) {
+        if (mode1 === '502') return new Response('bad gateway', { status: 502 })
+        return new Response(JSON.stringify({ bots: [{ id: 'bot-zp', handle: 'zp', status: mode1 }] }), { status: 200 })
+      }
+      if (u.endsWith('/send')) {
+        post1 += 1
+        const body = JSON.parse(init.body || '{}')
+        const id = `r401-u-${post1}`
+        tl1.push({ id, from: 'user', kind: 'user', thread: 'panel:s1', text: body.text })
+        if (post1 === 1) {
+          mode1 = 'running'
+          tl1.push({ id: 'r401-stage1', from: 'bot-zp', to: 'user', kind: 'reply', thread: 'panel:s1', text: '阶段进度...' })
+        }
+        return new Response(JSON.stringify({ ok: true, message: { id, thread: 'panel:s1' } }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ items: tl1.map((x) => ({ ...x })), threads: {} }), { status: 200 })
+    }
+  })
+  const partialRes = await c1.sendAndWaitForReply({ text: '甲问' })
+  assert.equal(partialRes.timedOut, true)
+  assert.equal(partialRes.botIdleConfirmed, false)
+  assert.equal(c1.mainTimelineLeases.get('bot-zp')?.state, 'draining')
+
+  // /state returns 502 -> draining probe MUST fail closed (TIMELINE_LEASE_BUSY, 0 POST for B!)
+  mode1 = '502'
+  await assert.rejects(() => c1.sendAndWaitForReply({ text: '乙问' }), /TIMELINE_LEASE_BUSY/)
+  assert.equal(post1, 1)
+
+  // 2. P0-R4-02 (local DshBotsBridgeClient): Layer 1 blocks POST while HR is running; Layer 2 blocks unlinked HR internal reply when POST returns pending:true!
+  let hrBusy = true
+  let post2 = 0
+  const tl2 = []
+  const streamed2 = []
+  const c2 = new DshBotsBridgeClient({
+    baseUrl: 'http://127.0.0.1:49999/__dsh_bots',
+    pollIntervalMs: 8,
+    replyTimeoutMs: 60,
+    fetchImpl: async (url, init) => {
+      const u = String(url)
+      if (u.endsWith('/state')) {
+        return new Response(JSON.stringify({ bots: [{ id: 'bot-zp', handle: 'zp', status: hrBusy ? 'running' : 'idle' }] }), {
+          status: 200
+        })
+      }
+      if (u.endsWith('/send')) {
+        post2 += 1
+        const body = JSON.parse(init.body || '{}')
+        // Simulate TOCTOU race: bot was idle 1ms ago, HR raced in, POST responds with pending:true!
+        tl2.push({ id: 'r402-u-ext', from: 'user', kind: 'user', thread: 'panel:s1', text: body.text, pending: false })
+        tl2.push({ id: 'r402-b-hr', from: 'bot-zp', to: 'user', kind: 'reply', thread: 'panel:s1', text: 'HR机密内部回复' })
+        return new Response(JSON.stringify({ ok: true, message: { id: 'r402-u-ext', thread: 'panel:s1', pending: true } }), {
+          status: 200
+        })
+      }
+      return new Response(JSON.stringify({ items: tl2.map((x) => ({ ...x })), threads: {} }), { status: 200 })
+    }
+  })
+  await assert.rejects(() => c2.sendAndWaitForReply({ text: '外部提问' }), /BOT_MAIN_TIMELINE_BUSY/)
+  assert.equal(post2, 0)
+
+  hrBusy = false
+  await assert.rejects(
+    () => c2.sendAndWaitForReply({ text: '外部提问', onProgress: ({ text }) => streamed2.push(text) }),
+    /DSH_BOT_REPLY_UNATTRIBUTABLE/
+  )
+  assert.equal(streamed2.length, 0)
+
+  // 3. P1-R4-10 (local DingTalkHmBridge): Persist before ACK -> A hits 502 while bot stays busy -> B queued in SQLite -> redelivery deduped -> idle recovery delivers B!
+  const store = new DingTalkBridgeStore({ dbPath: ':memory:' })
+  const sentDms = []
+  let botStat = 'idle'
+  let failPollOnce = true
+  let sendSeq = 0
+  const tl3 = []
+  const dshClient3 = new DshBotsBridgeClient({
+    baseUrl: 'http://127.0.0.1:49999/__dsh_bots',
+    pollIntervalMs: 8,
+    replyTimeoutMs: 80,
+    fetchImpl: async (url, init) => {
+      const u = String(url)
+      if (u.endsWith('/state')) {
+        return new Response(JSON.stringify({ bots: [{ id: 'bot-zp', handle: 'zp', status: botStat }] }), { status: 200 })
+      }
+      if (u.endsWith('/send')) {
+        sendSeq += 1
+        const body = JSON.parse(init.body || '{}')
+        const id = sendSeq === 1 ? 'r410-u-a' : 'r410-u-b'
+        tl3.push({ id, from: 'user', kind: 'user', thread: 'panel:s1', text: body.text })
+        if (sendSeq === 1) {
+          botStat = 'running'
+        } else {
+          tl3.push({ id: 'r410-b-b', from: 'bot-zp', to: 'user', kind: 'reply', thread: 'panel:s1', text: '乙已收到处理' })
+        }
+        return new Response(JSON.stringify({ ok: true, message: { id, thread: 'panel:s1' } }), { status: 200 })
+      }
+      if (sendSeq === 1 && failPollOnce) {
+        failPollOnce = false
+        return new Response('502', { status: 502 })
+      }
+      return new Response(JSON.stringify({ items: tl3.map((x) => ({ ...x })), threads: {} }), { status: 200 })
+    }
+  })
+
+  const bridge = new DingTalkHmBridge({
+    dingtalkApi: {
+      getSecretsForRedaction: () => [],
+      async sendDirectMarkdown(p) {
+        sentDms.push(p)
+      }
+    },
+    dshBotsClient: dshClient3,
+    store,
+    retryIntervalMs: 0,
+    retryBaseDelayMs: 0,
+    logger: { info() {}, warn() {}, error() {} }
+  })
+
+  const fakeWs = new FakeWebSocket('wss://fake')
+  // A hits mid-poll 502 while bot remains running -> lease stays draining
+  await assert.rejects(
+    () =>
+      bridge.handleStreamFrame(
+        fakeWs,
+        JSON.stringify({
+          type: 'CALLBACK',
+          headers: { topic: DINGTALK_BOT_CALLBACK_TOPIC, messageId: 'cb-r410-a' },
+          data: JSON.stringify({
+            msgId: 'dt-r410-a',
+            conversationType: '1',
+            conversationId: 'cid-a',
+            senderStaffId: 'staff-a',
+            senderNick: '甲',
+            msgtype: 'text',
+            text: { content: '甲的问题' }
+          })
+        })
+      ),
+    /DSH_BOTS_GET_FAILED/
+  )
+
+  // B arrives via Stream CALLBACK -> persisted BEFORE ACK, gets TIMELINE_LEASE_BUSY -> stays pending_retry (NOT lost!)
+  const bFrame = JSON.stringify({
+    type: 'CALLBACK',
+    headers: { topic: DINGTALK_BOT_CALLBACK_TOPIC, messageId: 'cb-r410-b' },
+    data: JSON.stringify({
+      msgId: 'dt-r410-b',
+      conversationType: '1',
+      conversationId: 'cid-b',
+      senderStaffId: 'staff-b',
+      senderNick: '乙',
+      msgtype: 'text',
+      text: { content: '乙的面试时间' }
+    })
+  })
+  await bridge.handleStreamFrame(fakeWs, bFrame)
+  assert.equal(store.countPendingInboundEvents(), 1)
+  assert.equal(sendSeq, 1)
+
+  // DingTalk redelivers duplicate B frame -> deduplicated cleanly while original stays pending_retry!
+  await bridge.handleStreamFrame(fakeWs, bFrame)
+  assert.equal(bridge.getHealth().stats.dedupDroppedCount, 1)
+  assert.equal(store.countPendingInboundEvents(), 1)
+
+  // Bot becomes idle -> periodic recovery drains lease and delivers B cleanly!
+  botStat = 'idle'
+  const rec = await bridge.processPendingInboundEvents({ ignoreBackoff: true })
+  assert.equal(rec.delivered, 1)
+  assert.equal(store.countPendingInboundEvents(), 0)
+  assert.equal(sendSeq, 2)
+  assert.ok(sentDms.some((d) => d.userIds.includes('staff-b') && d.markdown === '乙已收到处理'))
+  bridge.stop()
+  store.close()
 })

@@ -98,6 +98,21 @@ export class DingTalkBridgeStore {
         received_at INTEGER NOT NULL
       );
 
+      CREATE TABLE IF NOT EXISTS dingtalk_inbound_events (
+        inbound_seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        msg_id TEXT NOT NULL UNIQUE,
+        channel_key TEXT NOT NULL,
+        sender_staff_id TEXT NOT NULL DEFAULT '',
+        msg_json TEXT NOT NULL,
+        received_at INTEGER NOT NULL,
+        processed_at INTEGER,
+        next_retry_at INTEGER NOT NULL DEFAULT 0,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        last_error TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'received'
+      );
+      CREATE INDEX IF NOT EXISTS idx_bridge_inbound_channel ON dingtalk_inbound_events(channel_key, status, inbound_seq ASC);
+
       CREATE TABLE IF NOT EXISTS dingtalk_outbound_asks (
         ask_id TEXT PRIMARY KEY,
         channel_key TEXT NOT NULL,
@@ -225,6 +240,134 @@ export class DingTalkBridgeStore {
     if (!cols.some((c) => c.name === colName)) {
       this.db.exec(`ALTER TABLE ${tableName} ADD COLUMN ${colName} ${definition};`)
     }
+  }
+
+  /**
+   * P1-R4-10: Persist incoming DingTalk callback atomically BEFORE sending Stream ACK!
+   * Deduplicates against both `dingtalk_inbound_events` and legacy `dingtalk_dedup`.
+   */
+  recordInboundEvent(msg, nowMs = Date.now()) {
+    const cleanMsgId = String(msg?.msgId || '').trim() || `anon-${nowMs}-${Math.random().toString(16).slice(2, 10)}`
+    const channelKey = String(msg?.channelKey || '')
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      const existing = this.db
+        .prepare('SELECT inbound_seq, status FROM dingtalk_inbound_events WHERE msg_id = ?')
+        .get(cleanMsgId)
+      if (existing) {
+        this.db.exec('COMMIT')
+        return { duplicate: true, inboundSeq: Number(existing.inbound_seq), status: String(existing.status) }
+      }
+      const legacyDup = this.db
+        .prepare('SELECT msg_id FROM dingtalk_dedup WHERE msg_id = ?')
+        .get(cleanMsgId)
+      if (legacyDup) {
+        this.db.exec('COMMIT')
+        return { duplicate: true, inboundSeq: 0, status: 'processed' }
+      }
+      const info = this.db
+        .prepare(
+          `INSERT INTO dingtalk_inbound_events
+            (msg_id, channel_key, sender_staff_id, msg_json, received_at, next_retry_at, attempts, last_error, status)
+           VALUES (?, ?, ?, ?, ?, 0, 0, '', 'received')`
+        )
+        .run(
+          cleanMsgId,
+          channelKey,
+          String(msg?.hmStaffId || ''),
+          JSON.stringify(msg || {}),
+          nowMs
+        )
+      this.db
+        .prepare('INSERT OR IGNORE INTO dingtalk_dedup (msg_id, received_at) VALUES (?, ?)')
+        .run(cleanMsgId, nowMs)
+      this.db.exec('COMMIT')
+      return { duplicate: false, inboundSeq: Number(info.lastInsertRowid), status: 'received' }
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK')
+      } catch {}
+      throw err
+    }
+  }
+
+  getOldestPendingInboundEvent(channelKey, nowMs = Date.now(), { ignoreBackoff = false } = {}) {
+    const row = this.db
+      .prepare(
+        `SELECT * FROM dingtalk_inbound_events
+         WHERE channel_key = ? AND status IN ('received', 'pending_retry')
+         ORDER BY inbound_seq ASC LIMIT 1`
+      )
+      .get(channelKey)
+    if (!row) return null
+    if (!ignoreBackoff && row.status === 'pending_retry' && Number(row.next_retry_at || 0) > nowMs) {
+      return null
+    }
+    let msg = {}
+    try {
+      msg = JSON.parse(String(row.msg_json || '{}'))
+    } catch {
+      msg = {}
+    }
+    return {
+      inboundSeq: Number(row.inbound_seq),
+      msgId: String(row.msg_id),
+      channelKey: String(row.channel_key),
+      senderStaffId: String(row.sender_staff_id || ''),
+      msg,
+      receivedAt: Number(row.received_at || 0),
+      nextRetryAt: Number(row.next_retry_at || 0),
+      attempts: Number(row.attempts || 0),
+      lastError: String(row.last_error || ''),
+      status: String(row.status || 'received')
+    }
+  }
+
+  listChannelsWithPendingInboundEvents() {
+    return this.db
+      .prepare(
+        `SELECT channel_key, MIN(inbound_seq) AS first_seq
+         FROM dingtalk_inbound_events
+         WHERE status IN ('received', 'pending_retry')
+         GROUP BY channel_key
+         ORDER BY first_seq ASC`
+      )
+      .all()
+      .map((r) => String(r.channel_key))
+  }
+
+  markInboundEventStatus(
+    inboundSeq,
+    status,
+    { lastError = '', nextRetryAt = 0, incrementAttempts = false, nowMs = Date.now() } = {}
+  ) {
+    if (!inboundSeq || inboundSeq <= 0) return
+    this.db
+      .prepare(
+        `UPDATE dingtalk_inbound_events
+         SET status = ?,
+             last_error = ?,
+             next_retry_at = ?,
+             attempts = attempts + ?,
+             processed_at = CASE WHEN ? IN ('received', 'pending_retry') THEN processed_at ELSE ? END
+         WHERE inbound_seq = ?`
+      )
+      .run(
+        String(status),
+        String(lastError || '').slice(0, 300),
+        Number(nextRetryAt || 0),
+        incrementAttempts ? 1 : 0,
+        String(status),
+        nowMs,
+        Number(inboundSeq)
+      )
+  }
+
+  countPendingInboundEvents() {
+    const row = this.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM dingtalk_inbound_events WHERE status IN ('received', 'pending_retry')`)
+      .get()
+    return Number(row?.cnt ?? 0)
   }
 
   /**

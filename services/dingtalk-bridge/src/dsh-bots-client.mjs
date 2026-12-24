@@ -131,14 +131,42 @@ export class DshBotsBridgeClient {
     return this.cachedBotId
   }
 
+  /**
+   * P0-R4-01 & P0-R4-02: Strict fail-closed bot state probe.
+   * Throws on any HTTP error, invalid JSON, missing bots array, or missing target bot!
+   */
+  async probeBotStateStrict(botId) {
+    const state = await this.apiGet('state')
+    if (!state || typeof state !== 'object' || !Array.isArray(state.bots)) {
+      const err = new Error('DSH_BOT_STATE_INVALID: /__dsh_bots/state 缺少有效 bots 列表')
+      err.code = 'DSH_BOT_STATE_INVALID'
+      throw err
+    }
+    const bot = state.bots.find((b) => String(b?.id || '') === String(botId))
+    if (!bot) {
+      const err = new Error(`DSH_BOT_STATE_MISSING: 未找到目标 bot=${botId}`)
+      err.code = 'DSH_BOT_STATE_MISSING'
+      throw err
+    }
+    const running = Boolean(
+      bot.status === 'running' ||
+        bot.status === 'working' ||
+        bot.busy === true ||
+        bot.answering === true
+    )
+    return { running, bot }
+  }
+
+  /**
+   * Fail-closed running check: ANY probe error (502 / timeout / invalid JSON) treats bot as busy (`true`),
+   * NEVER treating an error as idle! (P0-R4-01)
+   */
   async isBotRunning(botId) {
     try {
-      const state = await this.apiGet('state')
-      const bots = Array.isArray(state.bots) ? state.bots : []
-      const bot = bots.find((b) => String(b.id) === String(botId))
-      return bot?.status === 'running' || bot?.status === 'working'
+      const probe = await this.probeBotStateStrict(botId)
+      return probe.running
     } catch {
-      return false
+      return true
     }
   }
 
@@ -164,23 +192,34 @@ export class DshBotsBridgeClient {
   }
 
   /**
-   * Check whether a draining main-timeline lease can safely be released (P1-R3-03).
-   * Releases ONLY when the bot is not running AND the previous sent message is no longer pending.
+   * P0-R4-01 & P0-R4-02: Strict fail-closed main-timeline idle probe!
+   * Returns `idle: true` ONLY when BOTH `/state` explicitly confirms target `botId` is NOT running
+   * AND `/messages` explicitly returns valid JSON with ZERO `pending: true` main-timeline user messages.
    */
-  async probeMainTimelineIdle(botId, lease) {
-    const [view, running] = await Promise.all([
-      this.apiGet(`messages?bot=${encodeURIComponent(botId)}&limit=50`),
-      this.isBotRunning(botId)
-    ])
-    if (running) {
-      return { idle: false, running: true, sentPending: false }
+  async probeMainTimelineIdle(botId, lease = null) {
+    try {
+      const [stateProbe, view] = await Promise.all([
+        this.probeBotStateStrict(botId),
+        this.apiGet(`messages?bot=${encodeURIComponent(botId)}&limit=50`)
+      ])
+      if (stateProbe.running) {
+        return { idle: false, running: true, sentPending: false }
+      }
+      if (!view || typeof view !== 'object' || !Array.isArray(view.items)) {
+        return { idle: false, running: true, sentPending: false }
+      }
+      const anyMainPending = view.items.some((m) => {
+        if (!m || typeof m !== 'object' || m.pending !== true) return false
+        if (lease?.sentMsgId && String(m.id || '') === String(lease.sentMsgId)) return true
+        return !m.topic && (m.from === 'user' || m.kind === 'user')
+      })
+      if (anyMainPending) {
+        return { idle: false, running: false, sentPending: true }
+      }
+      return { idle: true, running: false, sentPending: false }
+    } catch (err) {
+      return { idle: false, running: true, sentPending: false, error: err?.message || String(err) }
     }
-    const items = Array.isArray(view.items) ? view.items : []
-    const sentMsg = lease?.sentMsgId
-      ? items.find((m) => String(m?.id || '') === String(lease.sentMsgId))
-      : null
-    const sentPending = Boolean(sentMsg && sentMsg.pending === true)
-    return { idle: !sentPending, running: false, sentPending }
   }
 
   /**
@@ -236,6 +275,16 @@ export class DshBotsBridgeClient {
             throw err
           }
           this.mainTimelineLeases.delete(resolvedBotId)
+        } else {
+          // P0-R4-02 Layer 1: Before any Turn-1 main-timeline POST, strictly verify bot is idle & has no pending messages!
+          const prePostIdle = await this.probeMainTimelineIdle(resolvedBotId, null)
+          if (!prePostIdle.idle) {
+            const err = new Error(
+              `BOT_MAIN_TIMELINE_BUSY: @${this.targetHandle} 主会话当前忙碌或状态未知，暂缓写入以防串入 HR 内部对话`
+            )
+            err.code = 'BOT_MAIN_TIMELINE_BUSY'
+            throw err
+          }
         }
         const baseline = await this.snapshotTimelineBaseline(resolvedBotId)
         baselineItems = baseline.baselineItems
@@ -289,6 +338,7 @@ export class DshBotsBridgeClient {
         throw err
       }
       const sentThread = String(sendRes.message?.thread || '')
+      const sentPendingOnPost = !usingExistingTopic && Boolean(sendRes.message?.pending === true)
       const effectiveRootId = topicRootId || sentMsgId
 
       if (!usingExistingTopic) {
@@ -350,7 +400,8 @@ export class DshBotsBridgeClient {
             effectiveRootId,
             usingExistingTopic,
             fellBackToMainTimeline,
-            ignoredReplyIds
+            ignoredReplyIds,
+            requireExplicitReplyTo: sentPendingOnPost
           })
 
           let excludedChanged = false
@@ -403,7 +454,11 @@ export class DshBotsBridgeClient {
                 replyText: String(latestBotMessage.text || '').trim()
               }
             }
-          } else if (!latestBotMessage && attribution.interruptedByNextUser && !stillAnswering) {
+          } else if (
+            !latestBotMessage &&
+            !stillAnswering &&
+            (attribution.interruptedByNextUser || (sentPendingOnPost && attribution.unlinkedRepliesBlocked))
+          ) {
             if (!usingExistingTopic) {
               this.mainTimelineLeases.set(resolvedBotId, {
                 state: 'draining',
@@ -413,7 +468,7 @@ export class DshBotsBridgeClient {
               })
             }
             const err = new Error(
-              `DSH_BOT_REPLY_UNATTRIBUTABLE: 无法安全归属 @${this.targetHandle} 回复（主时间线已被其他消息打断），已拦截以防串投`
+              `DSH_BOT_REPLY_UNATTRIBUTABLE: 无法安全归属 @${this.targetHandle} 回复（主时间线并发冲突或缺少显式 replyTo），已拦截以防串投`
             )
             err.code = 'DSH_BOT_REPLY_UNATTRIBUTABLE'
             throw err
@@ -437,16 +492,30 @@ export class DshBotsBridgeClient {
       }
 
       if (latestBotMessage) {
+        // P0-R4-01: On timeout with intermediate reply, verify bot is strictly idle before releasing lease!
+        let botIdleConfirmed = true
         if (!usingExistingTopic) {
+          const idleCheck = await this.probeMainTimelineIdle(resolvedBotId, { sentMsgId })
+          botIdleConfirmed = Boolean(idleCheck.idle)
           const curLease = this.mainTimelineLeases.get(resolvedBotId)
           if (curLease && curLease.sentMsgId === sentMsgId) {
-            this.mainTimelineLeases.delete(resolvedBotId)
+            if (botIdleConfirmed) {
+              this.mainTimelineLeases.delete(resolvedBotId)
+            } else {
+              this.mainTimelineLeases.set(resolvedBotId, {
+                state: 'draining',
+                sentMsgId,
+                sentThread,
+                updatedAt: Date.now()
+              })
+            }
           }
         }
         this.excludedRepliesBySentMsg.delete(sentMsgId)
         return {
           ok: true,
           timedOut: true,
+          botIdleConfirmed,
           botId: resolvedBotId,
           topicRootId: effectiveRootId,
           sentMessageId: sentMsgId,

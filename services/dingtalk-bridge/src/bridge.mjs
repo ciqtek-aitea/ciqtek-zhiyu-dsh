@@ -45,6 +45,14 @@ export class DingTalkHmBridge {
     this.connected = false
     this.reconnectAttempt = 0
     this.reconnectTimer = null
+    this.retryIntervalMs =
+      options.retryIntervalMs === undefined ? 1500 : Number(options.retryIntervalMs)
+    this.retryBaseDelayMs =
+      options.retryBaseDelayMs === undefined ? 500 : Number(options.retryBaseDelayMs)
+    this.retryMaxDelayMs =
+      options.retryMaxDelayMs === undefined ? 15_000 : Number(options.retryMaxDelayMs)
+    this.retryTimer = null
+    this.retryTickActive = false
     this.stats = {
       connectedAt: null,
       receivedCount: 0,
@@ -82,7 +90,26 @@ export class DingTalkHmBridge {
 
   async start() {
     this.stopped = false
+    this._startRetryTimer()
     await this.connectStream()
+  }
+
+  _startRetryTimer() {
+    if (this.retryTimer || !(this.retryIntervalMs > 0)) return
+    this.retryTimer = setInterval(() => {
+      if (this.stopped || this.retryTickActive) return
+      this.retryTickActive = true
+      void this.processPendingInboundEvents({ ignoreBackoff: false })
+        .catch((err) => {
+          this.logger.warn(
+            `[dingtalk-bridge] periodic inbound retry failed: ${redactDingTalkSecrets(err?.message || String(err), this.dingtalkApi.getSecretsForRedaction())}`
+          )
+        })
+        .finally(() => {
+          this.retryTickActive = false
+        })
+    }, this.retryIntervalMs)
+    this.retryTimer.unref?.()
   }
 
   stop() {
@@ -91,6 +118,10 @@ export class DingTalkHmBridge {
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer)
       this.reconnectTimer = null
+    }
+    if (this.retryTimer) {
+      clearInterval(this.retryTimer)
+      this.retryTimer = null
     }
     if (this.ws) {
       try {
@@ -204,45 +235,122 @@ export class DingTalkHmBridge {
     }
 
     if (type === 'CALLBACK' && topic === DINGTALK_BOT_CALLBACK_TOPIC) {
-      // Immediate ACK prevents DingTalk redelivery timeouts while @zp thinks
-      this.sendStreamAck(ws, messageId, { response: null })
       const payload = typeof frame.data === 'string' ? JSON.parse(frame.data) : frame.data
       const msg = extractDingTalkCallbackMessage(payload)
-      await this.enqueueIncomingMessage(msg)
+      // P1-R4-10: Persist incoming callback into SQLite BEFORE sending DingTalk Stream ACK!
+      const recorded = msg.text
+        ? this.store.recordInboundEvent(msg)
+        : { duplicate: false, inboundSeq: 0 }
+      this.sendStreamAck(ws, messageId, { response: null })
+      if (!msg.text) return
+      if (recorded.duplicate) {
+        this.stats.dedupDroppedCount += 1
+        return
+      }
+      await this.enqueueIncomingMessage(msg, recorded.inboundSeq)
     }
+  }
+
+  /**
+   * P1-R4-10: Drain persisted inbound events per channelKey strictly in ascending `inbound_seq` order.
+   */
+  drainChannelInboundEvents(channelKey, { targetInboundSeq = 0, ignoreBackoff = false } = {}) {
+    const prev = this.channelQueues.get(channelKey) ?? Promise.resolve()
+    let targetResult = null
+    let deliveredCount = 0
+    const next = prev
+      .catch(() => undefined)
+      .then(async () => {
+        while (!this.stopped) {
+          const ev = this.store.getOldestPendingInboundEvent(channelKey, Date.now(), {
+            ignoreBackoff: ignoreBackoff || Boolean(targetInboundSeq)
+          })
+          if (!ev) break
+          const res = await this._processPersistedInboundEvent(ev)
+          if (targetInboundSeq && ev.inboundSeq === targetInboundSeq) {
+            targetResult = res
+          }
+          if (res?.status === 'queued_timeline_busy') {
+            break
+          }
+          if (res?.ok && !res?.skipped) {
+            deliveredCount += 1
+          }
+        }
+        return targetResult ?? { ok: true, delivered: deliveredCount }
+      })
+      .finally(() => {
+        if (this.channelQueues.get(channelKey) === next) {
+          this.channelQueues.delete(channelKey)
+        }
+      })
+    this.channelQueues.set(channelKey, next)
+    return next
+  }
+
+  /**
+   * P1-R4-10: Periodic / manual recovery draining all persisted pending inbound events once lease/bot becomes idle.
+   */
+  async processPendingInboundEvents({ ignoreBackoff = false } = {}) {
+    if (this.stopped) return { delivered: 0 }
+    const channels = this.store.listChannelsWithPendingInboundEvents()
+    let delivered = 0
+    for (const ck of channels) {
+      if (this.channelQueues.has(ck)) continue
+      const out = await this.drainChannelInboundEvents(ck, { ignoreBackoff })
+      delivered += Number(out?.delivered || 0)
+    }
+    return { delivered }
   }
 
   /**
    * Serialize turns per channelKey so rapid follow-up messages from the same HM stay ordered.
    */
-  enqueueIncomingMessage(msg) {
-    const prev = this.channelQueues.get(msg.channelKey) ?? Promise.resolve()
-    const next = prev
-      .catch(() => undefined)
-      .then(() => this.processIncomingMessage(msg))
-      .finally(() => {
-        if (this.channelQueues.get(msg.channelKey) === next) {
-          this.channelQueues.delete(msg.channelKey)
-        }
-      })
-    this.channelQueues.set(msg.channelKey, next)
-    return next
+  enqueueIncomingMessage(msg, existingInboundSeq = 0) {
+    if (!msg?.text) return Promise.resolve({ ok: true, skipped: 'empty_text' })
+    let inboundSeq = Number(existingInboundSeq || 0)
+    if (!inboundSeq) {
+      const recorded = this.store.recordInboundEvent(msg)
+      if (recorded.duplicate) {
+        this.stats.dedupDroppedCount += 1
+        return Promise.resolve({ ok: true, skipped: 'duplicate' })
+      }
+      inboundSeq = recorded.inboundSeq
+    }
+    return this.drainChannelInboundEvents(msg.channelKey, { targetInboundSeq: inboundSeq })
   }
 
-  async processIncomingMessage(msg) {
-    if (!msg.text) return { ok: true, skipped: 'empty_text' }
-
-    // 1. Idempotent dedup
-    if (!this.store.tryClaimMessage(msg.msgId)) {
-      this.stats.dedupDroppedCount += 1
-      return { ok: true, skipped: 'duplicate' }
+  async processIncomingMessage(msg, existingInboundSeq = 0) {
+    if (!msg?.text) return { ok: true, skipped: 'empty_text' }
+    let inboundSeq = Number(existingInboundSeq || 0)
+    if (!inboundSeq) {
+      const recorded = this.store.recordInboundEvent(msg)
+      if (recorded.duplicate) {
+        this.stats.dedupDroppedCount += 1
+        return { ok: true, skipped: 'duplicate' }
+      }
+      inboundSeq = recorded.inboundSeq
     }
-    this.stats.receivedCount += 1
+    return await this.drainChannelInboundEvents(msg.channelKey, { targetInboundSeq: inboundSeq })
+  }
+
+  async _processPersistedInboundEvent(ev) {
+    const msg = ev.msg
+    const inboundSeq = ev.inboundSeq
+    if (!msg?.text) {
+      this.store.markInboundEventStatus(inboundSeq, 'empty_text')
+      return { ok: true, skipped: 'empty_text' }
+    }
+
+    if (ev.status === 'received') {
+      this.stats.receivedCount += 1
+    }
 
     // 2. Allowlist enforcement
     if (!this.isAllowed(msg)) {
       this.stats.blockedByAllowlistCount += 1
       await this.sendReply(msg, 'AI寻聘bot', '当前仅对已授权的招聘试点部门开放，请联系 HR 开启权限。')
+      this.store.markInboundEventStatus(inboundSeq, 'blocked_allowlist')
       return { ok: false, blocked: 'allowlist' }
     }
 
@@ -311,6 +419,7 @@ export class DingTalkHmBridge {
             'AI寻聘bot',
             `您选择的事项（${chosen?.jobTitle || chosen?.askId || '该项'}）已完成回复或已关闭，已暂停投递以免重复。`
           )
+          this.store.markInboundEventStatus(inboundSeq, 'disambiguation_option_closed')
           return { ok: true, status: 'disambiguation_option_closed', askId: chosen?.askId || '' }
         }
         openAsk = freshAsk
@@ -359,6 +468,7 @@ export class DingTalkHmBridge {
           ...pending.options.map((o) => `${o.index}. ${o.jobTitle}｜${getDingTalkSceneLabel(o.scene)}`)
         ]
         await this.sendReply(msg, 'AI寻聘bot', promptLines.join('\n'))
+        this.store.markInboundEventStatus(inboundSeq, 'disambiguation_buffered')
         return { ok: true, status: 'disambiguation_buffered', messageCount: updatedMessages.length }
       }
     } else if (disambigState.state === 'expired' && BRIDGE_BARE_CHOICE_RE.test(trimmedText)) {
@@ -372,6 +482,7 @@ export class DingTalkHmBridge {
           .catch(() => undefined)
       }
       await this.sendReply(msg, 'AI寻聘bot', '上次选择已超时，请重新说明您的回复内容。')
+      this.store.markInboundEventStatus(inboundSeq, 'disambiguation_expired')
       return { ok: true, status: 'disambiguation_expired' }
     } else {
       const newOpenAsks = this.store.listOpenAsksByChannel(msg.channelKey, confirmedSentSeq)
@@ -422,6 +533,7 @@ export class DingTalkHmBridge {
           ...options.map((o) => `${o.index}. ${o.jobTitle}｜${getDingTalkSceneLabel(o.scene)}`)
         ]
         await this.sendReply(msg, 'AI寻聘bot', promptLines.join('\n'))
+        this.store.markInboundEventStatus(inboundSeq, 'disambiguation_prompted')
         return { ok: true, status: 'disambiguation_prompted', optionCount: options.length }
       }
     }
@@ -501,6 +613,35 @@ export class DingTalkHmBridge {
         }
       })
     } catch (err) {
+      const isBusyWait =
+        err?.code === 'TIMELINE_LEASE_BUSY' || err?.code === 'BOT_MAIN_TIMELINE_BUSY'
+      if (isBusyWait) {
+        // P1-R4-10: Keep persisted event pending for ordered auto-retry once lease/bot becomes idle (ZERO message loss!)
+        this.store.markInboundEventStatus(inboundSeq, 'pending_retry', {
+          lastError: err?.code || err?.message || 'TIMELINE_LEASE_BUSY',
+          nextRetryAt: Date.now() + Math.min(this.retryMaxDelayMs, Math.max(this.retryBaseDelayMs, 50)),
+          incrementAttempts: false
+        })
+        if (emotionAttached && typeof this.dingtalkApi.recallEmotion === 'function') {
+          await this.dingtalkApi
+            .recallEmotion({
+              openMsgId: msg.msgId,
+              openConversationId: msg.conversationId,
+              emotionName: thinkingEmotion
+            })
+            .catch(() => undefined)
+        }
+        return {
+          ok: true,
+          status: 'queued_timeline_busy',
+          code: err?.code || 'TIMELINE_LEASE_BUSY',
+          inboundSeq
+        }
+      }
+      this.store.markInboundEventStatus(inboundSeq, 'error', {
+        lastError: err?.message || String(err),
+        incrementAttempts: true
+      })
       if (activeCardTrackId) {
         const errText = '处理超时或暂时中断，请稍后重试。'
         if (typeof this.dingtalkApi.streamAiCard === 'function') {
@@ -527,6 +668,7 @@ export class DingTalkHmBridge {
     }
 
     // 6. Persist per-speaker session mapping (P1-R3-12) + channel session + isolated topic + mark open ask replied
+    this.store.markInboundEventStatus(inboundSeq, 'delivered')
     this.store.upsertScopedTopic({
       channelKey: msg.channelKey,
       scene: effectiveScene,

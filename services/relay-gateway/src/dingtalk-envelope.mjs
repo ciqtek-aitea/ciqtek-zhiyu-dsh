@@ -273,6 +273,7 @@ export function selectAttributableBotReplies({
   usingExistingTopic = false,
   fellBackToMainTimeline = false,
   ignoredReplyIds = null,
+  requireExplicitReplyTo = false,
 }) {
   const list = Array.isArray(items) ? items : [];
   if (!sentMsgId) {
@@ -281,6 +282,7 @@ export function selectAttributableBotReplies({
       sentPending: false,
       interruptedByNextUser: false,
       preStartReplyIds: [],
+      unlinkedRepliesBlocked: false,
       replies: [],
     };
   }
@@ -291,6 +293,7 @@ export function selectAttributableBotReplies({
       sentPending: false,
       interruptedByNextUser: false,
       preStartReplyIds: [],
+      unlinkedRepliesBlocked: false,
       replies: [],
     };
   }
@@ -326,6 +329,7 @@ export function selectAttributableBotReplies({
       sentPending,
       interruptedByNextUser: false,
       preStartReplyIds: [],
+      unlinkedRepliesBlocked: false,
       replies: explicitLinked,
     };
   }
@@ -334,6 +338,7 @@ export function selectAttributableBotReplies({
   const windowReplies = [];
   const preStartReplyIds = [];
   let interruptedByNextUser = false;
+  let unlinkedRepliesBlocked = false;
   for (let i = sentIdx + 1; i < list.length; i += 1) {
     const m = list[i];
     if (!m || typeof m !== 'object') continue;
@@ -394,6 +399,14 @@ export function selectAttributableBotReplies({
       continue;
     }
 
+    // P0-R4-02: If POST itself returned `message.pending === true` (concurrent HR message race),
+    // unlinked replies cannot be safely distinguished from HR's internal reply -> fail closed!
+    if (requireExplicitReplyTo) {
+      unlinkedRepliesBlocked = true;
+      if (m.id) preStartReplyIds.push(String(m.id));
+      continue;
+    }
+
     windowReplies.push(m);
   }
 
@@ -402,6 +415,7 @@ export function selectAttributableBotReplies({
     sentPending,
     interruptedByNextUser,
     preStartReplyIds,
+    unlinkedRepliesBlocked,
     replies: windowReplies,
   };
 }

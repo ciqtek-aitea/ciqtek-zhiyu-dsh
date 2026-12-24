@@ -193,22 +193,48 @@ export function createTunnelAgent({
   /** @type {Map<string, number>} */
   const lastSeenWriteAt = new Map();
 
+  function isCacheableSendSuccessFrame(frame) {
+    if (!frame || typeof frame !== 'object') return false;
+    const status = Number(frame.status || 0);
+    if (status < 200 || status >= 300) return false;
+    if (typeof frame.body !== 'string' || !frame.body.trim()) return false;
+    let parsed;
+    try {
+      parsed = JSON.parse(frame.body);
+    } catch {
+      return false;
+    }
+    if (!parsed || typeof parsed !== 'object') return false;
+    if (parsed.ok === false) return false;
+    const msgId = String(parsed.message?.id ?? parsed.id ?? '').trim();
+    return msgId.length > 0;
+  }
+
   function loadDeliveryIdempotencyStore() {
     if (!deliveryIdempotencyFile || !existsSync(deliveryIdempotencyFile)) return;
     const doc = readJsonSafe(deliveryIdempotencyFile);
     const entries = doc && typeof doc === 'object' && doc.entries && typeof doc.entries === 'object' ? doc.entries : null;
     if (!entries) return;
     const ts = Date.now();
+    let droppedDirty = false;
     for (const [key, val] of Object.entries(entries)) {
-      if (!val || typeof val !== 'object' || !val.frame) continue;
-      const expiresAt = Number(val.expiresAt || 0);
-      if (expiresAt > ts) {
-        internalSendIdempotency.set(key, {
-          createdAt: Number(val.createdAt || ts),
-          expiresAt,
-          frame: val.frame,
-        });
+      if (!val || typeof val !== 'object' || !val.frame) {
+        droppedDirty = true;
+        continue;
       }
+      const expiresAt = Number(val.expiresAt || 0);
+      if (expiresAt <= ts || !isCacheableSendSuccessFrame(val.frame)) {
+        droppedDirty = true;
+        continue;
+      }
+      internalSendIdempotency.set(key, {
+        createdAt: Number(val.createdAt || ts),
+        expiresAt,
+        frame: val.frame,
+      });
+    }
+    if (droppedDirty) {
+      persistDeliveryIdempotencyStore();
     }
   }
 
@@ -727,7 +753,8 @@ export function createTunnelAgent({
       if (finished) return;
       finished = true;
       activeInternal.delete(id);
-      if (sendDeliveryKey && frame.status >= 200 && frame.status < 300) {
+      // P1-R4-05: Cache ONLY verified business-success frames (HTTP 2xx, JSON ok !== false, non-empty message.id)
+      if (sendDeliveryKey && isCacheableSendSuccessFrame(frame)) {
         const ts = Date.now();
         internalSendIdempotency.set(sendDeliveryKey, {
           createdAt: ts,
