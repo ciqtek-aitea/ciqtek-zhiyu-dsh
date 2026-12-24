@@ -174,21 +174,26 @@ export class DshBotsBridgeClient {
    * Snapshot existing bot reply IDs on the main timeline prior to POST /__dsh_bots/send
    * so any pre-existing or late reply from a prior turn can never be attributed to the new turn.
    */
-  async snapshotTimelineBaseline(botId) {
-    try {
-      const view = await this.apiGet(`messages?bot=${encodeURIComponent(botId)}&limit=100`)
-      const items = Array.isArray(view.items) ? view.items : []
-      const baselineItems = items
-        .filter((m) => m && m.id)
-        .map((m) => ({
-          id: String(m.id),
-          isBot: String(m.from || '') === String(botId) || (m.from !== 'user' && m.kind !== 'user')
-        }))
-      const tailMsgId = items.length > 0 ? String(items[items.length - 1]?.id || '') : ''
-      return { tailMsgId, baselineItems }
-    } catch {
-      return { tailMsgId: '', baselineItems: [] }
+  async snapshotTimelineBaseline(botId, { topicRootId = '', usingExistingTopic = false } = {}) {
+    const qs =
+      usingExistingTopic && topicRootId
+        ? `messages?bot=${encodeURIComponent(botId)}&topic=${encodeURIComponent(topicRootId)}&limit=100`
+        : `messages?bot=${encodeURIComponent(botId)}&limit=100`
+    const view = await this.apiGet(qs)
+    if (!view || typeof view !== 'object' || !Array.isArray(view.items)) {
+      const err = new Error('BASELINE_SNAPSHOT_FAILED: /__dsh_bots/messages 返回非法结构')
+      err.code = 'BASELINE_SNAPSHOT_FAILED'
+      throw err
     }
+    const items = view.items
+    const baselineItems = items
+      .filter((m) => m && m.id)
+      .map((m) => ({
+        id: String(m.id),
+        isBot: String(m.from || '') === String(botId) || (m.from !== 'user' && m.kind !== 'user')
+      }))
+    const tailMsgId = items.length > 0 ? String(items[items.length - 1]?.id || '') : ''
+    return { tailMsgId, baselineItems }
   }
 
   /**
@@ -220,6 +225,311 @@ export class DshBotsBridgeClient {
     } catch (err) {
       return { idle: false, running: true, sentPending: false, error: err?.message || String(err) }
     }
+  }
+
+  /**
+   * P1-R5-06: Window-bounded fail-closed reconcile of `posting_unknown` by `[DINGTALK_DELIVERY_ID:...]`.
+   */
+  async findPostedDeliveryMessage({
+    botId,
+    topicRootId = '',
+    usingExistingTopic = false,
+    deliveryId,
+    prePostTailMsgId = ''
+  }) {
+    const RECONCILE_LIMIT = 100
+    const needle = `[DINGTALK_DELIVERY_ID:${deliveryId}]`
+    const matchIn = (items) =>
+      (Array.isArray(items) ? items : []).find(
+        (m) =>
+          m &&
+          (m.from === 'user' || m.kind === 'user') &&
+          typeof m.text === 'string' &&
+          m.text.includes(needle)
+      ) || null
+
+    const provesCoverage = (items) => {
+      if (prePostTailMsgId) {
+        return items.some((m) => String(m?.id || '') === prePostTailMsgId)
+      }
+      return items.length < RECONCILE_LIMIT
+    }
+
+    if (usingExistingTopic && topicRootId) {
+      const topicView = await this.apiGet(
+        `messages?bot=${encodeURIComponent(botId)}&topic=${encodeURIComponent(topicRootId)}&limit=${RECONCILE_LIMIT}`
+      )
+      const topicItems = Array.isArray(topicView.items) ? topicView.items : []
+      const foundInTopic = matchIn(topicItems)
+      if (foundInTopic) return { outcome: 'found', message: foundInTopic }
+      const topicCovered = provesCoverage(topicItems)
+      const mainView = await this.apiGet(
+        `messages?bot=${encodeURIComponent(botId)}&limit=${RECONCILE_LIMIT}`
+      )
+      const mainItems = Array.isArray(mainView.items) ? mainView.items : []
+      const foundInMain = matchIn(mainItems)
+      if (foundInMain) return { outcome: 'found', message: foundInMain }
+      return topicCovered
+        ? { outcome: 'not_found_proven', message: null }
+        : { outcome: 'window_truncated', message: null }
+    }
+
+    const mainView = await this.apiGet(
+      `messages?bot=${encodeURIComponent(botId)}&limit=${RECONCILE_LIMIT}`
+    )
+    const mainItems = Array.isArray(mainView.items) ? mainView.items : []
+    const foundInMain = matchIn(mainItems)
+    if (foundInMain) return { outcome: 'found', message: foundInMain }
+    if (provesCoverage(mainItems)) return { outcome: 'not_found_proven', message: null }
+    return { outcome: 'window_truncated', message: null }
+  }
+
+  /**
+   * P1-R5-05 & P1-R5-06: Modular main-timeline lease acquisition + pre-POST idle gate for Bridge 4-stage state machine.
+   */
+  async acquireMainTimelineLease(botId, ownerId, { checkIdleBeforePost = true } = {}) {
+    const existing = this.mainTimelineLeases.get(botId)
+    if (existing) {
+      if (existing.ownerId === ownerId) {
+        if (checkIdleBeforePost) {
+          const preIdle = await this.probeMainTimelineIdle(botId, null)
+          if (!preIdle.idle) {
+            this.mainTimelineLeases.delete(botId)
+            const err = new Error(
+              `BOT_MAIN_TIMELINE_BUSY: @${this.targetHandle} 主会话当前忙碌或状态未知，暂缓写入以防串入 HR 内部对话`
+            )
+            err.code = 'BOT_MAIN_TIMELINE_BUSY'
+            throw err
+          }
+        }
+        return
+      }
+      if (existing.state === 'active') {
+        const err = new Error(
+          `TIMELINE_LEASE_BUSY: @${this.targetHandle} 主时间线首轮尚在处理中，拒绝并发写入以防串答`
+        )
+        err.code = 'TIMELINE_LEASE_BUSY'
+        throw err
+      }
+      const probe = await this.probeMainTimelineIdle(botId, existing)
+      if (!probe.idle) {
+        const err = new Error(
+          `TIMELINE_LEASE_BUSY: @${this.targetHandle} 主时间线前序超时轮次尚未空闲，拒绝并发写入以防串答`
+        )
+        err.code = 'TIMELINE_LEASE_BUSY'
+        throw err
+      }
+      this.mainTimelineLeases.delete(botId)
+    } else if (checkIdleBeforePost) {
+      const preIdle = await this.probeMainTimelineIdle(botId, null)
+      if (!preIdle.idle) {
+        const err = new Error(
+          `BOT_MAIN_TIMELINE_BUSY: @${this.targetHandle} 主会话当前忙碌或状态未知，暂缓写入以防串入 HR 内部对话`
+        )
+        err.code = 'BOT_MAIN_TIMELINE_BUSY'
+        throw err
+      }
+    }
+    this.mainTimelineLeases.set(botId, {
+      state: 'active',
+      ownerId,
+      sentMsgId: '',
+      sentThread: '',
+      updatedAt: Date.now()
+    })
+  }
+
+  updateMainTimelineLease(botId, ownerId, { sentMsgId = '', sentThread = '' } = {}) {
+    const cur = this.mainTimelineLeases.get(botId)
+    if (cur && (!ownerId || cur.ownerId === ownerId)) {
+      this.mainTimelineLeases.set(botId, {
+        ...cur,
+        sentMsgId: sentMsgId || cur.sentMsgId,
+        sentThread: sentThread || cur.sentThread,
+        updatedAt: Date.now()
+      })
+    }
+  }
+
+  releaseMainTimelineLease(botId, ownerId = '') {
+    const cur = this.mainTimelineLeases.get(botId)
+    if (cur && (!ownerId || cur.ownerId === ownerId)) {
+      this.mainTimelineLeases.delete(botId)
+    }
+  }
+
+  markMainTimelineLeaseDraining(botId, ownerId = '', { sentMsgId = '', sentThread = '' } = {}) {
+    const cur = this.mainTimelineLeases.get(botId)
+    if (!cur || !ownerId || cur.ownerId === ownerId) {
+      this.mainTimelineLeases.set(botId, {
+        state: 'draining',
+        ownerId: ownerId || cur?.ownerId || '',
+        sentMsgId: sentMsgId || cur?.sentMsgId || '',
+        sentThread: sentThread || cur?.sentThread || '',
+        updatedAt: Date.now()
+      })
+    }
+  }
+
+  async postMessage({ text, topicRootId = '', botId = '' }) {
+    const resolvedBotId = botId || (await this.resolveTargetBotId())
+    const usingExistingTopic = Boolean(topicRootId)
+    const sendRes = await this.apiPost('send', {
+      to: resolvedBotId,
+      text,
+      ...(usingExistingTopic ? { replyTo: topicRootId } : {})
+    })
+    const sentMsgId = String(sendRes.message?.id || '')
+    if (!sentMsgId) {
+      const err = new Error('DSH_BOT_SEND_MISSING_ID: /__dsh_bots/send 未返回消息 ID')
+      err.code = 'DSH_BOT_SEND_MISSING_ID'
+      throw err
+    }
+    const sentThread = String(sendRes.message?.thread || '')
+    const sentPendingOnPost = !usingExistingTopic && Boolean(sendRes.message?.pending === true)
+    const effectiveRootId = topicRootId || sentMsgId
+    return {
+      botId: resolvedBotId,
+      sentMsgId,
+      sentThread,
+      sentPendingOnPost,
+      topicRootId: effectiveRootId,
+      usingExistingTopic
+    }
+  }
+
+  async waitForReply({
+    botId,
+    sentMsgId,
+    sentThread = '',
+    topicRootId = '',
+    usingExistingTopic = false,
+    requireExplicitReplyTo = false,
+    initialExcludedReplyIds = [],
+    onExcludeReplyIds = null,
+    timeoutMs,
+    onProgress
+  }) {
+    const resolvedBotId = botId || (await this.resolveTargetBotId())
+    const effectiveRootId = topicRootId || sentMsgId
+    const deadline = Date.now() + (timeoutMs ?? this.replyTimeoutMs)
+    let latestBotMessage = null
+    let lastStreamedText = ''
+    let idleStableChecks = 0
+    const ignoredReplyIds = new Set([
+      ...(initialExcludedReplyIds || []),
+      ...(this.excludedRepliesBySentMsg.get(sentMsgId) || [])
+    ])
+
+    while (Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, this.pollIntervalMs))
+      const qs = usingExistingTopic
+        ? `messages?bot=${encodeURIComponent(resolvedBotId)}&topic=${encodeURIComponent(effectiveRootId)}&limit=100`
+        : `messages?bot=${encodeURIComponent(resolvedBotId)}&limit=50`
+      let view = await this.apiGet(qs)
+      let items = Array.isArray(view.items) ? view.items : []
+      let fellBackToMainTimeline = false
+
+      if (usingExistingTopic && !items.some((m) => String(m?.id || '') === sentMsgId)) {
+        const mainView = await this.apiGet(`messages?bot=${encodeURIComponent(resolvedBotId)}&limit=50`)
+        const mainItems = Array.isArray(mainView.items) ? mainView.items : []
+        if (mainItems.some((m) => String(m?.id || '') === sentMsgId)) {
+          view = mainView
+          items = mainItems
+          fellBackToMainTimeline = true
+        }
+      }
+
+      const attribution = selectAttributableBotReplies({
+        items,
+        resolvedBotId,
+        sentMsgId,
+        sentThread,
+        effectiveRootId,
+        usingExistingTopic,
+        fellBackToMainTimeline,
+        ignoredReplyIds,
+        requireExplicitReplyTo
+      })
+
+      const newlyExcluded = []
+      for (const preId of attribution.preStartReplyIds) {
+        if (!ignoredReplyIds.has(preId)) {
+          ignoredReplyIds.add(preId)
+          newlyExcluded.push(preId)
+        }
+      }
+      if (newlyExcluded.length > 0) {
+        this.excludedRepliesBySentMsg.set(sentMsgId, new Set(ignoredReplyIds))
+        if (typeof onExcludeReplyIds === 'function') {
+          await Promise.resolve(onExcludeReplyIds(newlyExcluded)).catch(() => undefined)
+        }
+      }
+
+      if (!attribution.sentPending && attribution.replies.length > 0) {
+        latestBotMessage = attribution.replies[attribution.replies.length - 1]
+        const currentText = String(latestBotMessage.text || '').trim()
+        if (typeof onProgress === 'function' && currentText && currentText !== lastStreamedText) {
+          lastStreamedText = currentText
+          await Promise.resolve(onProgress({ text: currentText })).catch(() => undefined)
+        }
+      }
+
+      const threadInfo = usingExistingTopic && effectiveRootId ? view.threads?.[effectiveRootId] : null
+      const stillAnswering =
+        attribution.sentPending ||
+        (threadInfo
+          ? Boolean(threadInfo.answering || threadInfo.running)
+          : await this.isBotRunning(resolvedBotId))
+
+      if (latestBotMessage && !stillAnswering) {
+        idleStableChecks += 1
+        if (idleStableChecks >= 1) {
+          this.excludedRepliesBySentMsg.delete(sentMsgId)
+          return {
+            ok: true,
+            botIdleConfirmed: true,
+            botId: resolvedBotId,
+            topicRootId: effectiveRootId,
+            sentMessageId: sentMsgId,
+            replyMessageId: String(latestBotMessage.id || ''),
+            replyText: String(latestBotMessage.text || '').trim()
+          }
+        }
+      } else if (
+        !latestBotMessage &&
+        !stillAnswering &&
+        (attribution.interruptedByNextUser || (requireExplicitReplyTo && attribution.unlinkedRepliesBlocked))
+      ) {
+        const err = new Error(
+          `DSH_BOT_REPLY_UNATTRIBUTABLE: 无法安全归属 @${this.targetHandle} 回复（主时间线并发冲突或缺少显式 replyTo），已拦截以防串投`
+        )
+        err.code = 'DSH_BOT_REPLY_UNATTRIBUTABLE'
+        throw err
+      } else {
+        idleStableChecks = 0
+      }
+    }
+
+    if (latestBotMessage) {
+      const idleCheck = usingExistingTopic
+        ? { idle: true }
+        : await this.probeMainTimelineIdle(resolvedBotId, { sentMsgId })
+      this.excludedRepliesBySentMsg.delete(sentMsgId)
+      return {
+        ok: true,
+        timedOut: true,
+        botIdleConfirmed: Boolean(idleCheck.idle),
+        botId: resolvedBotId,
+        topicRootId: effectiveRootId,
+        sentMessageId: sentMsgId,
+        replyMessageId: String(latestBotMessage.id || ''),
+        replyText: String(latestBotMessage.text || '').trim()
+      }
+    }
+    const err = new Error(`DSH_BOT_REPLY_TIMEOUT: 等待 @${this.targetHandle} 回复超时`)
+    err.code = 'DSH_BOT_REPLY_TIMEOUT'
+    throw err
   }
 
   /**

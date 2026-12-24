@@ -2571,9 +2571,10 @@ test('REG-P1-R2-04: Mid-POST WSS drop after DSH persists message reconciles via 
           const body = JSON.parse(req.body || '{}');
           postCount += 1;
           // DSH ALREADY persisted the message and answered, THEN WSS drops BEFORE `internal_dsh_res` reaches gateway!
+          // (Isolated topic Turn-2 or explicit replyTo reconciles cleanly with 0 duplicate POST; main-timeline blind-window unlinked recovery is fail-closed per P0-R5-01!)
           persistedMessages.push(
-            { id: 'u-persisted-1', from: 'user', kind: 'user', thread: 'panel:s1', text: body.text },
-            { id: 'b-persisted-1', from: 'bot-zp', to: 'user', kind: 'reply', thread: 'panel:s1', text: '仅收到一次的回答' },
+            { id: 'u-persisted-1', from: 'user', kind: 'user', topic: 'topic-r204', thread: 'panel:s1:topic-r204', text: body.text },
+            { id: 'b-persisted-1', from: 'bot-zp', to: 'user', kind: 'reply', topic: 'topic-r204', thread: 'panel:s1:topic-r204', text: '仅收到一次的回答' },
           );
           hostOnline = false;
           const err = new Error('host_disconnected_before_res');
@@ -2588,6 +2589,19 @@ test('REG-P1-R2-04: Mid-POST WSS drop after DSH persists message reconciles via 
     },
   });
   gw.store.issue({ hostId: 'hr-zhupeng-mac', label: '朱鹏' });
+  // Pre-bind an existing topic so Turn-2+ reconciles cleanly without main-timeline blind-window ambiguity
+  gw.dingtalkHub.store.recordOutboundAsk({
+    askId: 'ask-r204',
+    hostId: 'hr-zhupeng-mac',
+    hrLabel: '朱鹏',
+    channelKey: 'dm:staff-1',
+    targetType: 'dm',
+    targetId: 'staff-1',
+    jobTitle: '测试岗',
+    scene: 'interview_schedule',
+    questions: ['确认时间'],
+    topicRootId: 'topic-r204',
+  });
 
   try {
     const r1 = await gw.dingtalkHub.processIncomingMessage(
@@ -5885,6 +5899,695 @@ test('REG-P1-R4-09: Opening a standalone dingtalk-bridge SQLite DB (missing host
       assert.equal(migratedSpeaker?.scene, 'interview_schedule');
       assert.equal(migratedSpeaker?.topicRootId, 'topic-iv-409');
       assert.equal(migratedSpeaker?.lastInboundSeq, 0);
+    } finally {
+      await gw.close();
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('REG-P0-R5-01: Main-timeline posting_unknown recovery enforces sentPendingOnPost (blocks unlinked HR reply) AND not_found_proven->pending re-runs probeMainTimelineIdle', async () => {
+  // Part A: Main-timeline posting_unknown recovery sees found.pending=true -> persists sentPendingOnPost=true -> blocks unlinked HR reply!
+  const fakeApiA = createFakeDingTalkApi();
+  let hostOnlineA = true;
+  let postCountA = 0;
+  let phaseA = 1;
+  const tlA = [];
+  const gwA = createGateway({
+    dbPath: ':memory:',
+    heartbeatMs: 0,
+    logger: silent,
+    dingtalkHub: {
+      dingtalkApi: fakeApiA,
+      allowedHosts: ['hr-zhupeng-mac'],
+      defaultHostId: 'hr-zhupeng-mac',
+      pollIntervalMs: 8,
+      replyTimeoutMs: 60,
+      retryIntervalMs: 0,
+      retryBaseDelayMs: 0,
+      isHostOnline: () => hostOnlineA,
+      hostSupportsInternalDsh: () => hostOnlineA,
+      dispatchInternalDshRequest: async (_hostId, req) => {
+        if (req.path === '/__dsh_bots/state') {
+          return { status: 200, body: JSON.stringify({ bots: [{ id: 'bot-zp', handle: 'zp', status: 'idle' }] }) };
+        }
+        if (req.path === '/__dsh_bots/send') {
+          postCountA += 1;
+          const body = JSON.parse(req.body || '{}');
+          tlA.push({ id: 'r501-u-1', from: 'user', kind: 'user', thread: 'panel:s1', text: body.text, pending: true });
+          hostOnlineA = false;
+          const err = new Error('wss_drop_after_post');
+          err.code = 'HOST_OFFLINE';
+          throw err;
+        }
+        if (req.path.startsWith('/__dsh_bots/messages')) {
+          if (postCountA > 0) {
+            if (phaseA === 2) {
+              // After recovery sees pending=true, pending clears and HR internal reply sits after u-1!
+              const u = tlA.find((m) => m.id === 'r501-u-1');
+              if (u) u.pending = false;
+              if (!tlA.some((m) => m.id === 'r501-b-hr')) {
+                tlA.push({ id: 'r501-b-hr', from: 'bot-zp', to: 'user', kind: 'reply', thread: 'panel:s1', text: 'HR机密内部讨论' });
+              }
+            }
+            phaseA = 2;
+          }
+          return { status: 200, body: JSON.stringify({ items: tlA.map((x) => ({ ...x })), threads: {} }) };
+        }
+        return { status: 404, body: '{}' };
+      },
+    },
+  });
+  gwA.store.issue({ hostId: 'hr-zhupeng-mac', label: '朱鹏' });
+
+  try {
+    const rA = await gwA.dingtalkHub.processIncomingMessage(
+      extractDingTalkCallbackMessage({
+        msgId: 'r501-a1',
+        conversationType: '1',
+        conversationId: 'cid-501a',
+        senderStaffId: 'staff-501a',
+        senderNick: '面试官A',
+        msgtype: 'text',
+        text: { content: '请问安排在几点' },
+      }),
+    );
+    assert.equal(gwA.dingtalkHub.store.getDelivery(rA.deliveryId).status, 'posting_unknown');
+
+    hostOnlineA = true;
+    await gwA.dingtalkHub.onHostConnected('hr-zhupeng-mac');
+    const dlvA = gwA.dingtalkHub.store.getDelivery(rA.deliveryId);
+    assert.equal(postCountA, 1);
+    assert.equal(dlvA.sentPendingOnPost, true);
+    assert.equal(dlvA.status, 'unattributable_blocked');
+    assert.ok(!fakeApiA.sentDms.some((d) => d.markdown.includes('HR机密内部讨论')));
+  } finally {
+    await gwA.close();
+  }
+
+  // Part B: posting_unknown -> not_found_proven -> reverts to pending while HR is now running -> MUST NOT POST!
+  const fakeApiB = createFakeDingTalkApi();
+  let hostOnlineB = true;
+  let botStatusB = 'idle';
+  let postCountB = 0;
+  const gwB = createGateway({
+    dbPath: ':memory:',
+    heartbeatMs: 0,
+    logger: silent,
+    dingtalkHub: {
+      dingtalkApi: fakeApiB,
+      allowedHosts: ['hr-zhupeng-mac'],
+      defaultHostId: 'hr-zhupeng-mac',
+      pollIntervalMs: 8,
+      replyTimeoutMs: 60,
+      retryIntervalMs: 0,
+      retryBaseDelayMs: 0,
+      isHostOnline: () => hostOnlineB,
+      hostSupportsInternalDsh: () => hostOnlineB,
+      dispatchInternalDshRequest: async (_hostId, req) => {
+        if (req.path === '/__dsh_bots/state') {
+          return { status: 200, body: JSON.stringify({ bots: [{ id: 'bot-zp', handle: 'zp', status: botStatusB }] }) };
+        }
+        if (req.path === '/__dsh_bots/send') {
+          postCountB += 1;
+          hostOnlineB = false;
+          const err = new Error('wss_drop_before_dsh');
+          err.code = 'HOST_OFFLINE';
+          throw err;
+        }
+        if (req.path.startsWith('/__dsh_bots/messages')) {
+          return { status: 200, body: JSON.stringify({ items: [], threads: {} }) };
+        }
+        return { status: 404, body: '{}' };
+      },
+    },
+  });
+  gwB.store.issue({ hostId: 'hr-zhupeng-mac', label: '朱鹏' });
+
+  try {
+    const rB = await gwB.dingtalkHub.processIncomingMessage(
+      extractDingTalkCallbackMessage({
+        msgId: 'r501-b1',
+        conversationType: '1',
+        conversationId: 'cid-501b',
+        senderStaffId: 'staff-501b',
+        senderNick: '面试官B',
+        msgtype: 'text',
+        text: { content: '测试重发前忙碌探测' },
+      }),
+    );
+    assert.equal(postCountB, 1);
+    assert.equal(gwB.dingtalkHub.store.getDelivery(rB.deliveryId).status, 'posting_unknown');
+
+    // Reconnect while HR is NOW running -> reconcile sees not_found_proven -> reverts to pending -> MUST check probeMainTimelineIdle & abort before POST!
+    hostOnlineB = true;
+    botStatusB = 'running';
+    await gwB.dingtalkHub.onHostConnected('hr-zhupeng-mac');
+    assert.equal(postCountB, 1, 'Reverting posting_unknown->pending MUST NOT skip probeMainTimelineIdle when bot is running!');
+    const dlvB = gwB.dingtalkHub.store.getDelivery(rB.deliveryId);
+    assert.equal(dlvB.status, 'pending');
+    assert.equal(dlvB.attempts, 0);
+  } finally {
+    await gwB.close();
+  }
+});
+
+test('REG-P0-R5-02: Upgrading 6ce058f DB blocks require_explicit_reply_to=1 rows even in expired_offline/failed_permanent so requeueExpired NEVER leaks A late reply to B', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dt-r502-exp-explicit-'));
+  const dbPath = path.join(tmpDir, 'relay.sqlite');
+  try {
+    const raw = new DatabaseSync(dbPath);
+    raw.exec(`
+      CREATE TABLE dingtalk_pending_deliveries (
+        delivery_id TEXT PRIMARY KEY,
+        inbound_seq INTEGER NOT NULL DEFAULT 0,
+        host_id TEXT NOT NULL,
+        channel_key TEXT NOT NULL,
+        msg_id TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        envelope_text TEXT NOT NULL,
+        scene TEXT NOT NULL DEFAULT 'general_notice',
+        job_title TEXT NOT NULL DEFAULT '',
+        topic_root_id TEXT NOT NULL DEFAULT '',
+        ask_id TEXT NOT NULL DEFAULT '',
+        bot_id TEXT NOT NULL DEFAULT '',
+        sent_msg_id TEXT NOT NULL DEFAULT '',
+        sent_thread TEXT NOT NULL DEFAULT '',
+        using_existing_topic INTEGER NOT NULL DEFAULT 0,
+        require_explicit_reply_to INTEGER NOT NULL DEFAULT 0,
+        reply_msg_id TEXT NOT NULL DEFAULT '',
+        reply_text TEXT NOT NULL DEFAULT '',
+        offline_notified INTEGER NOT NULL DEFAULT 0,
+        claim_token TEXT NOT NULL DEFAULT '',
+        claimed_at INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL,
+        next_retry_at INTEGER NOT NULL DEFAULT 0,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        max_attempts INTEGER NOT NULL DEFAULT 20,
+        last_error TEXT NOT NULL DEFAULT '',
+        delivered_at INTEGER,
+        status TEXT NOT NULL DEFAULT 'pending'
+      );
+    `);
+    const payload = JSON.stringify({ channelKey: 'dm:staff-yi', conversationType: 'dm', conversationId: 'cid-yi', hmStaffId: 'staff-yi' });
+    raw
+      .prepare(
+        `INSERT INTO dingtalk_pending_deliveries
+          (delivery_id, inbound_seq, host_id, channel_key, msg_id, payload_json, envelope_text, bot_id, sent_msg_id, sent_thread, using_existing_topic, require_explicit_reply_to, created_at, status)
+         VALUES ('dlv-r502-exp', 2, 'hr-zhupeng-mac', 'dm:staff-yi', 'm-exp', ?, 'env', 'bot-zp', 'u-yi', 'panel:s1', 0, 1, ?, 'expired_offline')`,
+      )
+      .run(payload, Date.now() - 100_000);
+    raw
+      .prepare(
+        `INSERT INTO dingtalk_pending_deliveries
+          (delivery_id, inbound_seq, host_id, channel_key, msg_id, payload_json, envelope_text, bot_id, sent_msg_id, sent_thread, using_existing_topic, require_explicit_reply_to, created_at, status)
+         VALUES ('dlv-r502-fp', 3, 'hr-zhupeng-mac', 'dm:staff-yi', 'm-fp', ?, 'env', 'bot-zp', 'u-yi2', 'panel:s1', 0, 1, ?, 'failed_permanent')`,
+      )
+      .run(payload, Date.now() - 90_000);
+    raw.close();
+
+    const fakeApi = createFakeDingTalkApi();
+    const gw = createGateway({
+      dbPath: ':memory:',
+      heartbeatMs: 0,
+      logger: silent,
+      dingtalkHub: {
+        dbPath,
+        dingtalkApi: fakeApi,
+        allowedHosts: ['hr-zhupeng-mac'],
+        retryIntervalMs: 0,
+        isHostOnline: () => true,
+        hostSupportsInternalDsh: () => true,
+        dispatchInternalDshRequest: async (_hostId, req) => {
+          if (req.path === '/__dsh_bots/state') {
+            return { status: 200, body: JSON.stringify({ bots: [{ id: 'bot-zp', handle: 'zp', status: 'idle' }] }) };
+          }
+          return {
+            status: 200,
+            body: JSON.stringify({
+              items: [
+                { id: 'u-jia', from: 'user', kind: 'user', thread: 'panel:s1', text: '甲' },
+                { id: 'u-yi', from: 'user', kind: 'user', thread: 'panel:s1', text: '乙' },
+                { id: 'b-jia-late', from: 'bot-zp', to: 'user', kind: 'reply', thread: 'panel:s1', text: '甲无关联迟答' },
+              ],
+              threads: {},
+            }),
+          };
+        },
+      },
+    });
+    gw.store.issue({ hostId: 'hr-zhupeng-mac', label: '朱鹏' });
+
+    try {
+      const store = gw.dingtalkHub.store;
+      assert.equal(store.getDelivery('dlv-r502-exp')?.status, 'unattributable_blocked');
+      assert.equal(store.getDelivery('dlv-r502-fp')?.status, 'unattributable_blocked');
+      assert.equal(store.requeueExpiredDeliveries('hr-zhupeng-mac'), 0);
+
+      await gw.dingtalkHub.onHostConnected('hr-zhupeng-mac');
+      assert.ok(!fakeApi.sentDms.some((d) => d.markdown.includes('甲无关联迟答')));
+    } finally {
+      await gw.close();
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('REG-P1-R5-03: Failed corrective C/A prompt after late B/A sets numeric_choice_blocked=1 and blocks bare "1" until C/A card is confirmed delivered', async () => {
+  const fakeApi = createFakeDingTalkApi();
+  let failInitialBa = true;
+  let failCorrectiveCa = true;
+  let releaseDelayedBa = null;
+  let delayedBaStarted = null;
+  const delayedBaStartedPromise = new Promise((resolve) => {
+    delayedBaStarted = resolve;
+  });
+  const origSendDm = fakeApi.sendDirectMarkdown.bind(fakeApi);
+  fakeApi.sendDirectMarkdown = async (p) => {
+    if (p.markdown.includes('岗位B（HR-B）')) {
+      if (failInitialBa) {
+        failInitialBa = false;
+        throw new Error('INIT_BA_500');
+      }
+      delayedBaStarted();
+      await new Promise((resolve) => {
+        releaseDelayedBa = resolve;
+      });
+    }
+    if (p.markdown.includes('提醒：您的待回复事项已更新') && failCorrectiveCa) {
+      throw new Error('CORRECTIVE_CA_500');
+    }
+    return origSendDm(p);
+  };
+
+  const sentHosts = [];
+  let sendSeq = 0;
+  const gw = createGateway({
+    dbPath: ':memory:',
+    heartbeatMs: 0,
+    logger: silent,
+    dingtalkHub: {
+      dingtalkApi: fakeApi,
+      allowedHosts: ['hr-a', 'hr-b', 'hr-c'],
+      pollIntervalMs: 8,
+      retryIntervalMs: 0,
+      retryBaseDelayMs: 0,
+      isHostOnline: () => true,
+      hostSupportsInternalDsh: () => true,
+      dispatchInternalDshRequest: async (hostId, req) => {
+        if (req.path === '/__dsh_bots/state') {
+          return { status: 200, body: JSON.stringify({ bots: [{ id: `bot-${hostId}`, handle: 'zp', status: 'idle' }] }) };
+        }
+        if (req.path === '/__dsh_bots/send') {
+          sendSeq += 1;
+          sentHosts.push(hostId);
+          return { status: 200, body: JSON.stringify({ ok: true, message: { id: `u-${sendSeq}`, thread: 'panel:s1' } }) };
+        }
+        if (req.path.startsWith('/__dsh_bots/messages')) {
+          return {
+            status: 200,
+            body: JSON.stringify({
+              items: [
+                { id: `u-${sendSeq}`, from: 'user', kind: 'user', thread: 'panel:s1', text: 'q' },
+                { id: `b-${sendSeq}`, from: `bot-${hostId}`, to: 'user', kind: 'reply', thread: 'panel:s1', text: 'ok' },
+              ],
+              threads: {},
+            }),
+          };
+        }
+        return { status: 404, body: '{}' };
+      },
+    },
+  });
+  gw.store.issue({ hostId: 'hr-a', label: 'HR-A' });
+  gw.store.issue({ hostId: 'hr-b', label: 'HR-B' });
+  gw.store.issue({ hostId: 'hr-c', label: 'HR-C' });
+
+  try {
+    const store = gw.dingtalkHub.store;
+    store.recordOutboundAsk({ askId: 'ask-aa503001', hostId: 'hr-a', hrLabel: 'HR-A', channelKey: 'dm:staff-503', targetType: 'dm', targetId: 'staff-503', jobTitle: '岗位A', scene: 'interview_schedule', questions: ['QA'] });
+    store.recordOutboundAsk({ askId: 'ask-bb503002', hostId: 'hr-b', hrLabel: 'HR-B', channelKey: 'dm:staff-503', targetType: 'dm', targetId: 'staff-503', jobTitle: '岗位B', scene: 'screening_reminder', questions: ['QB'] });
+
+    await gw.dingtalkHub.processIncomingMessage(
+      extractDingTalkCallbackMessage({ msgId: 'r503-m1', conversationType: '1', conversationId: 'c503', senderStaffId: 'staff-503', senderNick: '面试官', msgtype: 'text', text: { content: '明天下午' } }),
+    );
+    const inFlightRetry = gw.dingtalkHub.processPendingDeliveries({ ignoreBackoff: true });
+    await delayedBaStartedPromise;
+
+    // Resolve B via explicit code, then C & D arrive and trigger C/D disambiguation
+    await gw.dingtalkHub.processIncomingMessage(
+      extractDingTalkCallbackMessage({ msgId: 'r503-m2', conversationType: '1', conversationId: 'c503', senderStaffId: 'staff-503', senderNick: '面试官', msgtype: 'text', text: { content: '#ask-bb503002 确认B' } }),
+    );
+    store.recordOutboundAsk({ askId: 'ask-cc503003', hostId: 'hr-c', hrLabel: 'HR-C', channelKey: 'dm:staff-503', targetType: 'dm', targetId: 'staff-503', jobTitle: '岗位C', scene: 'interview_schedule', questions: ['QC'] });
+    store.recordOutboundAsk({ askId: 'ask-dd503004', hostId: 'hr-a', hrLabel: 'HR-A', channelKey: 'dm:staff-503', targetType: 'dm', targetId: 'staff-503', jobTitle: '岗位D', scene: 'general_notice', questions: ['QD'] });
+    await gw.dingtalkHub.processIncomingMessage(
+      extractDingTalkCallbackMessage({ msgId: 'r503-m3', conversationType: '1', conversationId: 'c503', senderStaffId: 'staff-503', senderNick: '面试官', msgtype: 'text', text: { content: '周五方便' } }),
+    );
+
+    // Late B/A finishes -> corrective C/D prompt FAILS -> numeric_choice_blocked MUST remain 1!
+    releaseDelayedBa();
+    await inFlightRetry;
+    assert.equal(store.getDisambiguationState('dm:staff-503', 'staff-503').record?.numericChoiceBlocked, true);
+
+    // User (looking at stale 1=B card!) replies "1" -> MUST be blocked (ZERO delivery to hr-c or hr-a)!
+    const hostsBeforeNum = sentHosts.length;
+    const blockedRes = await gw.dingtalkHub.processIncomingMessage(
+      extractDingTalkCallbackMessage({ msgId: 'r503-m4', conversationType: '1', conversationId: 'c503', senderStaffId: 'staff-503', senderNick: '面试官', msgtype: 'text', text: { content: '1' } }),
+    );
+    assert.equal(blockedRes.status, 'disambiguation_numeric_blocked');
+    assert.equal(sentHosts.length, hostsBeforeNum, 'MUST NOT route bare "1" while corrective prompt has not been ACKed!');
+    assert.equal(store.getDisambiguationState('dm:staff-503', 'staff-503').record?.numericChoiceBlocked, true);
+
+    // DingTalk recovers -> corrective prompt succeeds -> clears numeric_choice_blocked=0 -> user "1" now routes cleanly!
+    failCorrectiveCa = false;
+    const retryPrompts = await gw.dingtalkHub.processPendingDeliveries({ ignoreBackoff: true });
+    assert.equal(retryPrompts.promptsDelivered, 1);
+    assert.equal(store.getDisambiguationState('dm:staff-503', 'staff-503').record?.numericChoiceBlocked, false);
+
+    await gw.dingtalkHub.processIncomingMessage(
+      extractDingTalkCallbackMessage({ msgId: 'r503-m5', conversationType: '1', conversationId: 'c503', senderStaffId: 'staff-503', senderNick: '面试官', msgtype: 'text', text: { content: '1' } }),
+    );
+    assert.equal(sentHosts.length, hostsBeforeNum + 1);
+  } finally {
+    await gw.close();
+  }
+});
+
+test('REG-P1-R5-08: Importing standalone bridge DB with pending_retry & awaiting_reply events into Cloud Hub reclaims & delivers them with zero message black hole', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dt-r508-bridge-import-'));
+  const dbPath = path.join(tmpDir, 'bridge-import.sqlite');
+  const t0 = Date.now() - 20_000;
+  const t1 = t0 + 5000;
+  try {
+    const raw = new DatabaseSync(dbPath);
+    raw.exec(`
+      CREATE TABLE dingtalk_outbound_asks (
+        ask_id TEXT PRIMARY KEY,
+        channel_key TEXT NOT NULL,
+        target_type TEXT NOT NULL,
+        target_id TEXT NOT NULL,
+        job_title TEXT NOT NULL,
+        scene TEXT NOT NULL DEFAULT 'jd_clarify',
+        questions_json TEXT NOT NULL,
+        topic_root_id TEXT NOT NULL DEFAULT '',
+        sent_at INTEGER NOT NULL,
+        sent_seq INTEGER NOT NULL DEFAULT 0,
+        replied_at INTEGER,
+        status TEXT NOT NULL DEFAULT 'open'
+      );
+      CREATE TABLE dingtalk_inbound_events (
+        inbound_seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        msg_id TEXT NOT NULL UNIQUE,
+        channel_key TEXT NOT NULL,
+        sender_staff_id TEXT NOT NULL DEFAULT '',
+        msg_json TEXT NOT NULL,
+        received_at INTEGER NOT NULL,
+        processed_at INTEGER,
+        next_retry_at INTEGER NOT NULL DEFAULT 0,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        last_error TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'received'
+      );
+    `);
+    raw
+      .prepare(
+        `INSERT INTO dingtalk_outbound_asks (ask_id, channel_key, target_type, target_id, job_title, scene, questions_json, sent_at, sent_seq, status)
+         VALUES ('ask-r508-1', 'dm:staff-508', 'dm', 'staff-508', '光学岗', 'interview_schedule', '["约面"]', ?, 1, 'open')`,
+      )
+      .run(t0);
+    const msgObj = extractDingTalkCallbackMessage({
+      msgId: 'r508-pending-1',
+      conversationType: '1',
+      conversationId: 'cid-508',
+      senderStaffId: 'staff-508',
+      senderNick: '面试官',
+      msgtype: 'text',
+      text: { content: '明天下午两点方便' },
+    });
+    raw
+      .prepare(
+        `INSERT INTO dingtalk_inbound_events (msg_id, channel_key, sender_staff_id, msg_json, received_at, status, last_error)
+         VALUES ('r508-pending-1', 'dm:staff-508', 'staff-508', ?, ?, 'pending_retry', 'TIMELINE_LEASE_BUSY')`,
+      )
+      .run(JSON.stringify(msgObj), t1);
+    raw.close();
+
+    const fakeApi = createFakeDingTalkApi();
+    const sentTexts = [];
+    const gw = createGateway({
+      dbPath: ':memory:',
+      heartbeatMs: 0,
+      logger: silent,
+      dingtalkHub: {
+        dbPath,
+        dingtalkApi: fakeApi,
+        allowedHosts: ['hr-zhupeng-mac'],
+        legacyHostId: 'hr-zhupeng-mac',
+        pollIntervalMs: 8,
+        retryIntervalMs: 0,
+        isHostOnline: () => true,
+        hostSupportsInternalDsh: () => true,
+        dispatchInternalDshRequest: async (_hostId, req) => {
+          if (req.path === '/__dsh_bots/state') {
+            return { status: 200, body: JSON.stringify({ bots: [{ id: 'bot-zp', handle: 'zp', status: 'idle' }] }) };
+          }
+          if (req.path === '/__dsh_bots/send') {
+            sentTexts.push(JSON.parse(req.body || '{}').text);
+            return { status: 200, body: JSON.stringify({ ok: true, message: { id: 'u-r508-1', thread: 'panel:s1' } }) };
+          }
+          return {
+            status: 200,
+            body: JSON.stringify({
+              items: [
+                { id: 'u-r508-1', from: 'user', kind: 'user', thread: 'panel:s1', text: 'q' },
+                { id: 'b-r508-1', from: 'bot-zp', to: 'user', kind: 'reply', thread: 'panel:s1', text: '已导入并同步' },
+              ],
+              threads: {},
+            }),
+          };
+        },
+      },
+    });
+    gw.store.issue({ hostId: 'hr-zhupeng-mac', label: '朱鹏' });
+
+    try {
+      const evMigrated = gw.dingtalkHub.store.db
+        .prepare(`SELECT status, ask_horizon_sent_seq FROM dingtalk_inbound_events WHERE msg_id = 'r508-pending-1'`)
+        .get();
+      assert.equal(evMigrated.status, 'received');
+      assert.equal(Number(evMigrated.ask_horizon_sent_seq), 1);
+
+      await gw.dingtalkHub.processPendingDeliveries({ ignoreBackoff: true });
+      assert.equal(sentTexts.length, 1);
+      assert.ok(sentTexts[0].includes('明天下午两点方便'));
+      assert.ok(sentTexts[0].includes('[DINGTALK_SCENE:interview_schedule]'));
+      assert.ok(fakeApi.sentDms.some((d) => d.markdown === '已导入并同步'));
+    } finally {
+      await gw.close();
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('REG-P1-R5-09: Chained b269dad->a3e97f6->401ab81 upgrade marks archived negative-seq duplicates as deduped_migration so reconnect sends 0 extra POST/DM', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dt-r509-chain-dedup-'));
+  const dbPath = path.join(tmpDir, 'relay.sqlite');
+  try {
+    const raw = new DatabaseSync(dbPath);
+    raw.exec(`
+      CREATE TABLE dingtalk_pending_deliveries (
+        delivery_id TEXT PRIMARY KEY,
+        inbound_seq INTEGER NOT NULL DEFAULT 0,
+        host_id TEXT NOT NULL,
+        channel_key TEXT NOT NULL,
+        msg_id TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        envelope_text TEXT NOT NULL,
+        scene TEXT NOT NULL DEFAULT 'general_notice',
+        job_title TEXT NOT NULL DEFAULT '',
+        topic_root_id TEXT NOT NULL DEFAULT '',
+        ask_id TEXT NOT NULL DEFAULT '',
+        bot_id TEXT NOT NULL DEFAULT '',
+        sent_msg_id TEXT NOT NULL DEFAULT '',
+        sent_thread TEXT NOT NULL DEFAULT '',
+        using_existing_topic INTEGER NOT NULL DEFAULT 0,
+        reply_msg_id TEXT NOT NULL DEFAULT '',
+        reply_text TEXT NOT NULL DEFAULT '',
+        offline_notified INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL,
+        next_retry_at INTEGER NOT NULL DEFAULT 0,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        max_attempts INTEGER NOT NULL DEFAULT 20,
+        last_error TEXT NOT NULL DEFAULT '',
+        delivered_at INTEGER,
+        status TEXT NOT NULL DEFAULT 'pending'
+      );
+      CREATE TABLE dingtalk_pending_deliveries_dedup_archive (
+        archive_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        original_delivery_id TEXT NOT NULL,
+        original_inbound_seq INTEGER NOT NULL,
+        host_id TEXT NOT NULL DEFAULT '',
+        channel_key TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT '',
+        row_json TEXT NOT NULL,
+        archived_at INTEGER NOT NULL
+      );
+    `);
+    const pJson = JSON.stringify({ channelKey: 'dm:staff-509', conversationType: 'dm', conversationId: 'c509', hmStaffId: 'staff-509' });
+    // Exact a3e97f6 state: winner has seq=5 completed, archived copy has seq=-2 STILL status='pending'!
+    raw
+      .prepare(
+        `INSERT INTO dingtalk_pending_deliveries (delivery_id, inbound_seq, host_id, channel_key, msg_id, payload_json, envelope_text, created_at, status)
+         VALUES ('dlv-509-win', 5, 'hr-zhupeng-mac', 'dm:staff-509', 'm509', ?, 'env', ?, 'completed')`,
+      )
+      .run(pJson, Date.now() - 5000);
+    raw
+      .prepare(
+        `INSERT INTO dingtalk_pending_deliveries (delivery_id, inbound_seq, host_id, channel_key, msg_id, payload_json, envelope_text, created_at, last_error, status)
+         VALUES ('dlv-509-neg-pending', -2, 'hr-zhupeng-mac', 'dm:staff-509', 'm509', ?, 'env', ?, 'deduped_migration', 'pending')`,
+      )
+      .run(pJson, Date.now() - 4000);
+    raw
+      .prepare(
+        `INSERT INTO dingtalk_pending_deliveries_dedup_archive (original_delivery_id, original_inbound_seq, host_id, channel_key, status, row_json, archived_at)
+         VALUES ('dlv-509-neg-pending', 5, 'hr-zhupeng-mac', 'dm:staff-509', 'pending', '{}', ?)`,
+      )
+      .run(Date.now() - 3000);
+    raw.close();
+
+    const fakeApi = createFakeDingTalkApi();
+    let dshCalls = 0;
+    const gw = createGateway({
+      dbPath: ':memory:',
+      heartbeatMs: 0,
+      logger: silent,
+      dingtalkHub: {
+        dbPath,
+        dingtalkApi: fakeApi,
+        allowedHosts: ['hr-zhupeng-mac'],
+        retryIntervalMs: 0,
+        isHostOnline: () => true,
+        hostSupportsInternalDsh: () => true,
+        dispatchInternalDshRequest: async () => {
+          dshCalls += 1;
+          return { status: 200, body: '{}' };
+        },
+      },
+    });
+    gw.store.issue({ hostId: 'hr-zhupeng-mac', label: '朱鹏' });
+
+    try {
+      assert.equal(gw.dingtalkHub.store.getDelivery('dlv-509-neg-pending')?.status, 'deduped_migration');
+      assert.equal(gw.dingtalkHub.store.countPendingDeliveries('hr-zhupeng-mac'), 0);
+      await gw.dingtalkHub.onHostConnected('hr-zhupeng-mac');
+      assert.equal(dshCalls, 0);
+      assert.equal(fakeApi.sentDms.length, 0);
+    } finally {
+      await gw.close();
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('REG-P1-R5-10: Chained 6ce058f->a3e97f6->401ab81 upgrade catches old B/A prompt misbound to positive C/A version, supersedes it, and rebuilds clean C/A prompt', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dt-r510-chain-prompt-'));
+  const dbPath = path.join(tmpDir, 'relay.sqlite');
+  try {
+    const raw = new DatabaseSync(dbPath);
+    raw.exec(`
+      CREATE TABLE dingtalk_disambiguation_pending (
+        channel_key TEXT NOT NULL,
+        sender_staff_id TEXT NOT NULL,
+        sender_name TEXT NOT NULL DEFAULT '',
+        messages_json TEXT NOT NULL,
+        options_json TEXT NOT NULL,
+        displayed_max_sent_seq INTEGER NOT NULL DEFAULT 0,
+        version INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending',
+        PRIMARY KEY (channel_key, sender_staff_id)
+      );
+      CREATE TABLE dingtalk_pending_prompts (
+        prompt_id TEXT PRIMARY KEY,
+        inbound_seq INTEGER NOT NULL DEFAULT 0,
+        channel_key TEXT NOT NULL,
+        sender_staff_id TEXT NOT NULL DEFAULT '',
+        disambiguation_version INTEGER NOT NULL DEFAULT 0,
+        msg_json TEXT NOT NULL,
+        title TEXT NOT NULL DEFAULT 'AI寻聘bot',
+        markdown TEXT NOT NULL,
+        prompt_kind TEXT NOT NULL DEFAULT 'control_prompt',
+        terminal_event_status TEXT NOT NULL DEFAULT 'processed',
+        claim_token TEXT NOT NULL DEFAULT '',
+        claimed_at INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL,
+        next_retry_at INTEGER NOT NULL DEFAULT 0,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        max_attempts INTEGER NOT NULL DEFAULT 20,
+        last_error TEXT NOT NULL DEFAULT '',
+        delivered_at INTEGER,
+        status TEXT NOT NULL DEFAULT 'awaiting_prompt_ack'
+      );
+    `);
+    // Exact a3e97f6 misbound state: active disambiguation is C/A at version=5, AND stale B/A prompt was misbound to version=5!
+    raw
+      .prepare(
+        `INSERT INTO dingtalk_disambiguation_pending
+          (channel_key, sender_staff_id, sender_name, messages_json, options_json, displayed_max_sent_seq, version, created_at, expires_at, status)
+         VALUES ('dm:staff-510', 'staff-510', '面试官', ?, ?, 4, 5, ?, ?, 'pending')`,
+      )
+      .run(
+        JSON.stringify([{ text: '周四下午' }]),
+        JSON.stringify([
+          { index: 1, hostId: 'hr-c', hrLabel: 'HR-C', askId: 'ask-c', jobTitle: '岗位C', scene: 'interview_schedule', sentSeq: 4 },
+          { index: 2, hostId: 'hr-a', hrLabel: 'HR-A', askId: 'ask-a', jobTitle: '岗位A', scene: 'screening_reminder', sentSeq: 1 },
+        ]),
+        Date.now() - 5000,
+        Date.now() + 600_000,
+      );
+    raw
+      .prepare(
+        `INSERT INTO dingtalk_pending_prompts
+          (prompt_id, inbound_seq, channel_key, sender_staff_id, disambiguation_version, msg_json, markdown, prompt_kind, created_at, status)
+         VALUES ('prm-misbound-ba', 0, 'dm:staff-510', 'staff-510', 5, ?, ?, 'disambiguation_prompted', ?, 'awaiting_prompt_ack')`,
+      )
+      .run(
+        JSON.stringify({ channelKey: 'dm:staff-510', conversationType: 'dm', conversationId: 'c510', hmStaffId: 'staff-510' }),
+        '请选择：\n1. 岗位B（HR-B）｜JD画像澄清\n2. 岗位A（HR-A）｜简历筛选进度提醒',
+        Date.now() - 4000,
+      );
+    raw.close();
+
+    const fakeApi = createFakeDingTalkApi();
+    const gw = createGateway({
+      dbPath: ':memory:',
+      heartbeatMs: 0,
+      logger: silent,
+      dingtalkHub: {
+        dbPath,
+        dingtalkApi: fakeApi,
+        allowedHosts: ['hr-a', 'hr-b', 'hr-c'],
+        retryIntervalMs: 0,
+        retryBaseDelayMs: 0,
+      },
+    });
+    try {
+      const store = gw.dingtalkHub.store;
+      assert.equal(
+        store.db.prepare(`SELECT status FROM dingtalk_pending_prompts WHERE prompt_id = 'prm-misbound-ba'`).get().status,
+        'superseded',
+      );
+      await gw.dingtalkHub.processPendingDeliveries({ ignoreBackoff: true });
+      assert.ok(!fakeApi.sentDms.some((d) => d.markdown.includes('岗位B（HR-B）')));
+      const caDm = fakeApi.sentDms.find((d) => d.userIds.includes('staff-510'));
+      assert.ok(caDm);
+      assert.ok(caDm.markdown.includes('1. 岗位C（HR-C）'));
+      assert.ok(caDm.markdown.includes('2. 岗位A（HR-A）'));
     } finally {
       await gw.close();
     }

@@ -104,6 +104,26 @@ export class DingTalkBridgeStore {
         channel_key TEXT NOT NULL,
         sender_staff_id TEXT NOT NULL DEFAULT '',
         msg_json TEXT NOT NULL,
+        delivery_id TEXT NOT NULL DEFAULT '',
+        merged_text TEXT NOT NULL DEFAULT '',
+        effective_sender_staff_id TEXT NOT NULL DEFAULT '',
+        effective_sender_name TEXT NOT NULL DEFAULT '',
+        resolved_ask_id TEXT NOT NULL DEFAULT '',
+        resolved_scene TEXT NOT NULL DEFAULT '',
+        resolved_job_title TEXT NOT NULL DEFAULT '',
+        resolved_topic_root_id TEXT NOT NULL DEFAULT '',
+        confirmed_sent_seq INTEGER NOT NULL DEFAULT 0,
+        envelope_text TEXT NOT NULL DEFAULT '',
+        bot_id TEXT NOT NULL DEFAULT '',
+        using_existing_topic INTEGER NOT NULL DEFAULT 0,
+        pre_post_tail_msg_id TEXT NOT NULL DEFAULT '',
+        sent_msg_id TEXT NOT NULL DEFAULT '',
+        sent_thread TEXT NOT NULL DEFAULT '',
+        sent_pending_on_post INTEGER NOT NULL DEFAULT 0,
+        excluded_reply_ids_json TEXT NOT NULL DEFAULT '[]',
+        reply_msg_id TEXT NOT NULL DEFAULT '',
+        reply_text TEXT NOT NULL DEFAULT '',
+        ai_card_track_id TEXT NOT NULL DEFAULT '',
         received_at INTEGER NOT NULL,
         processed_at INTEGER,
         next_retry_at INTEGER NOT NULL DEFAULT 0,
@@ -112,6 +132,35 @@ export class DingTalkBridgeStore {
         status TEXT NOT NULL DEFAULT 'received'
       );
       CREATE INDEX IF NOT EXISTS idx_bridge_inbound_channel ON dingtalk_inbound_events(channel_key, status, inbound_seq ASC);
+
+      CREATE TABLE IF NOT EXISTS dingtalk_bridge_pending_prompts (
+        prompt_id TEXT PRIMARY KEY,
+        inbound_seq INTEGER NOT NULL DEFAULT 0,
+        channel_key TEXT NOT NULL,
+        sender_staff_id TEXT NOT NULL DEFAULT '',
+        msg_json TEXT NOT NULL,
+        title TEXT NOT NULL DEFAULT 'AI寻聘bot',
+        markdown TEXT NOT NULL,
+        terminal_event_status TEXT NOT NULL DEFAULT 'processed',
+        created_at INTEGER NOT NULL,
+        next_retry_at INTEGER NOT NULL DEFAULT 0,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        max_attempts INTEGER NOT NULL DEFAULT 20,
+        last_error TEXT NOT NULL DEFAULT '',
+        delivered_at INTEGER,
+        status TEXT NOT NULL DEFAULT 'awaiting_prompt_ack'
+      );
+      CREATE INDEX IF NOT EXISTS idx_bridge_prompts_status ON dingtalk_bridge_pending_prompts(status, next_retry_at ASC, created_at ASC);
+
+      CREATE TABLE IF NOT EXISTS dingtalk_bridge_main_timeline_leases (
+        bot_id TEXT PRIMARY KEY,
+        owner_delivery_id TEXT NOT NULL,
+        state TEXT NOT NULL DEFAULT 'active',
+        sent_msg_id TEXT NOT NULL DEFAULT '',
+        sent_thread TEXT NOT NULL DEFAULT '',
+        acquired_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
 
       CREATE TABLE IF NOT EXISTS dingtalk_outbound_asks (
         ask_id TEXT PRIMARY KEY,
@@ -136,6 +185,26 @@ export class DingTalkBridgeStore {
     this._ensureColumn('dingtalk_outbound_asks', 'scene', "TEXT NOT NULL DEFAULT 'jd_clarify'")
     this._ensureColumn('dingtalk_outbound_asks', 'sent_seq', 'INTEGER NOT NULL DEFAULT 0')
     this._ensureColumn('dingtalk_disambiguation_pending', 'displayed_max_sent_seq', 'INTEGER NOT NULL DEFAULT 0')
+    this._ensureColumn('dingtalk_inbound_events', 'delivery_id', "TEXT NOT NULL DEFAULT ''")
+    this._ensureColumn('dingtalk_inbound_events', 'merged_text', "TEXT NOT NULL DEFAULT ''")
+    this._ensureColumn('dingtalk_inbound_events', 'effective_sender_staff_id', "TEXT NOT NULL DEFAULT ''")
+    this._ensureColumn('dingtalk_inbound_events', 'effective_sender_name', "TEXT NOT NULL DEFAULT ''")
+    this._ensureColumn('dingtalk_inbound_events', 'resolved_ask_id', "TEXT NOT NULL DEFAULT ''")
+    this._ensureColumn('dingtalk_inbound_events', 'resolved_scene', "TEXT NOT NULL DEFAULT ''")
+    this._ensureColumn('dingtalk_inbound_events', 'resolved_job_title', "TEXT NOT NULL DEFAULT ''")
+    this._ensureColumn('dingtalk_inbound_events', 'resolved_topic_root_id', "TEXT NOT NULL DEFAULT ''")
+    this._ensureColumn('dingtalk_inbound_events', 'confirmed_sent_seq', 'INTEGER NOT NULL DEFAULT 0')
+    this._ensureColumn('dingtalk_inbound_events', 'envelope_text', "TEXT NOT NULL DEFAULT ''")
+    this._ensureColumn('dingtalk_inbound_events', 'bot_id', "TEXT NOT NULL DEFAULT ''")
+    this._ensureColumn('dingtalk_inbound_events', 'using_existing_topic', 'INTEGER NOT NULL DEFAULT 0')
+    this._ensureColumn('dingtalk_inbound_events', 'pre_post_tail_msg_id', "TEXT NOT NULL DEFAULT ''")
+    this._ensureColumn('dingtalk_inbound_events', 'sent_msg_id', "TEXT NOT NULL DEFAULT ''")
+    this._ensureColumn('dingtalk_inbound_events', 'sent_thread', "TEXT NOT NULL DEFAULT ''")
+    this._ensureColumn('dingtalk_inbound_events', 'sent_pending_on_post', 'INTEGER NOT NULL DEFAULT 0')
+    this._ensureColumn('dingtalk_inbound_events', 'excluded_reply_ids_json', "TEXT NOT NULL DEFAULT '[]'")
+    this._ensureColumn('dingtalk_inbound_events', 'reply_msg_id', "TEXT NOT NULL DEFAULT ''")
+    this._ensureColumn('dingtalk_inbound_events', 'reply_text', "TEXT NOT NULL DEFAULT ''")
+    this._ensureColumn('dingtalk_inbound_events', 'ai_card_track_id', "TEXT NOT NULL DEFAULT ''")
     this._backfillSentSeq()
     this._backfillDisambiguationSentSeq()
     this.db.exec(
@@ -291,23 +360,20 @@ export class DingTalkBridgeStore {
     }
   }
 
-  getOldestPendingInboundEvent(channelKey, nowMs = Date.now(), { ignoreBackoff = false } = {}) {
-    const row = this.db
-      .prepare(
-        `SELECT * FROM dingtalk_inbound_events
-         WHERE channel_key = ? AND status IN ('received', 'pending_retry')
-         ORDER BY inbound_seq ASC LIMIT 1`
-      )
-      .get(channelKey)
+  _mapInboundEventRow(row) {
     if (!row) return null
-    if (!ignoreBackoff && row.status === 'pending_retry' && Number(row.next_retry_at || 0) > nowMs) {
-      return null
-    }
     let msg = {}
     try {
       msg = JSON.parse(String(row.msg_json || '{}'))
     } catch {
       msg = {}
+    }
+    let excludedReplyIds = []
+    try {
+      const parsed = JSON.parse(String(row.excluded_reply_ids_json || '[]'))
+      if (Array.isArray(parsed)) excludedReplyIds = parsed.map(String).filter(Boolean)
+    } catch {
+      excludedReplyIds = []
     }
     return {
       inboundSeq: Number(row.inbound_seq),
@@ -315,6 +381,26 @@ export class DingTalkBridgeStore {
       channelKey: String(row.channel_key),
       senderStaffId: String(row.sender_staff_id || ''),
       msg,
+      deliveryId: String(row.delivery_id || ''),
+      mergedText: String(row.merged_text || ''),
+      effectiveSenderStaffId: String(row.effective_sender_staff_id || ''),
+      effectiveSenderName: String(row.effective_sender_name || ''),
+      resolvedAskId: String(row.resolved_ask_id || ''),
+      resolvedScene: String(row.resolved_scene || ''),
+      resolvedJobTitle: String(row.resolved_job_title || ''),
+      resolvedTopicRootId: String(row.resolved_topic_root_id || ''),
+      confirmedSentSeq: Number(row.confirmed_sent_seq || 0),
+      envelopeText: String(row.envelope_text || ''),
+      botId: String(row.bot_id || ''),
+      usingExistingTopic: Number(row.using_existing_topic || 0) === 1,
+      prePostTailMsgId: String(row.pre_post_tail_msg_id || ''),
+      sentMsgId: String(row.sent_msg_id || ''),
+      sentThread: String(row.sent_thread || ''),
+      sentPendingOnPost: Number(row.sent_pending_on_post || 0) === 1,
+      excludedReplyIds,
+      replyMsgId: String(row.reply_msg_id || ''),
+      replyText: String(row.reply_text || ''),
+      aiCardTrackId: String(row.ai_card_track_id || ''),
       receivedAt: Number(row.received_at || 0),
       nextRetryAt: Number(row.next_retry_at || 0),
       attempts: Number(row.attempts || 0),
@@ -323,17 +409,174 @@ export class DingTalkBridgeStore {
     }
   }
 
+  getInboundEvent(inboundSeq) {
+    const row = this.db
+      .prepare('SELECT * FROM dingtalk_inbound_events WHERE inbound_seq = ?')
+      .get(Number(inboundSeq))
+    return this._mapInboundEventRow(row)
+  }
+
+  getOldestPendingInboundEvent(channelKey, nowMs = Date.now(), { ignoreBackoff = false } = {}) {
+    const row = this.db
+      .prepare(
+        `SELECT * FROM dingtalk_inbound_events
+         WHERE channel_key = ?
+           AND status IN ('received', 'pending_retry', 'pending_post', 'posting_unknown', 'awaiting_reply', 'awaiting_dingtalk_ack')
+         ORDER BY inbound_seq ASC LIMIT 1`
+      )
+      .get(channelKey)
+    if (!row) return null
+    if (!ignoreBackoff && row.status !== 'received' && Number(row.next_retry_at || 0) > nowMs) {
+      return null
+    }
+    return this._mapInboundEventRow(row)
+  }
+
   listChannelsWithPendingInboundEvents() {
     return this.db
       .prepare(
         `SELECT channel_key, MIN(inbound_seq) AS first_seq
          FROM dingtalk_inbound_events
-         WHERE status IN ('received', 'pending_retry')
+         WHERE status IN ('received', 'pending_retry', 'pending_post', 'posting_unknown', 'awaiting_reply', 'awaiting_dingtalk_ack')
          GROUP BY channel_key
          ORDER BY first_seq ASC`
       )
       .all()
       .map((r) => String(r.channel_key))
+  }
+
+  _mapMainTimelineLease(row) {
+    if (!row) return null
+    return {
+      botId: String(row.bot_id),
+      ownerDeliveryId: String(row.owner_delivery_id),
+      state: String(row.state || 'active'),
+      sentMsgId: String(row.sent_msg_id || ''),
+      sentThread: String(row.sent_thread || ''),
+      acquiredAt: Number(row.acquired_at || 0),
+      updatedAt: Number(row.updated_at || 0)
+    }
+  }
+
+  getMainTimelineLease(botId) {
+    return this._mapMainTimelineLease(
+      this.db.prepare('SELECT * FROM dingtalk_bridge_main_timeline_leases WHERE bot_id = ?').get(String(botId || ''))
+    )
+  }
+
+  tryAcquireMainTimelineLease(botId, ownerDeliveryId, nowMs = Date.now()) {
+    const b = String(botId || '').trim()
+    const owner = String(ownerDeliveryId || '').trim()
+    if (!b || !owner) return { acquired: false, lease: null }
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      const existing = this.getMainTimelineLease(b)
+      if (existing) {
+        if (existing.ownerDeliveryId === owner) {
+          this.db
+            .prepare('UPDATE dingtalk_bridge_main_timeline_leases SET state = \'active\', updated_at = ? WHERE bot_id = ?')
+            .run(nowMs, b)
+          this.db.exec('COMMIT')
+          return { acquired: true, lease: this.getMainTimelineLease(b) }
+        }
+        this.db.exec('COMMIT')
+        return { acquired: false, lease: existing }
+      }
+      this.db
+        .prepare(
+          `INSERT INTO dingtalk_bridge_main_timeline_leases
+            (bot_id, owner_delivery_id, state, sent_msg_id, sent_thread, acquired_at, updated_at)
+           VALUES (?, ?, 'active', '', '', ?, ?)`
+        )
+        .run(b, owner, nowMs, nowMs)
+      this.db.exec('COMMIT')
+      return { acquired: true, lease: this.getMainTimelineLease(b) }
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK')
+      } catch {}
+      throw err
+    }
+  }
+
+  updateMainTimelineLeaseMeta(botId, ownerDeliveryId, { sentMsgId = '', sentThread = '' } = {}, nowMs = Date.now()) {
+    const b = String(botId || '').trim()
+    if (!b) return
+    this.db
+      .prepare(
+        `UPDATE dingtalk_bridge_main_timeline_leases
+         SET sent_msg_id = CASE WHEN ? != '' THEN ? ELSE sent_msg_id END,
+             sent_thread = CASE WHEN ? != '' THEN ? ELSE sent_thread END,
+             updated_at = ?
+         WHERE bot_id = ? AND (? = '' OR owner_delivery_id = ?)`
+      )
+      .run(
+        String(sentMsgId || ''),
+        String(sentMsgId || ''),
+        String(sentThread || ''),
+        String(sentThread || ''),
+        nowMs,
+        b,
+        String(ownerDeliveryId || ''),
+        String(ownerDeliveryId || '')
+      )
+  }
+
+  markMainTimelineLeaseDraining(botId, ownerDeliveryId = '', { sentMsgId = '', sentThread = '' } = {}, nowMs = Date.now()) {
+    const b = String(botId || '').trim()
+    if (!b) return
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      const cur = this.getMainTimelineLease(b)
+      if (!cur) {
+        this.db
+          .prepare(
+            `INSERT INTO dingtalk_bridge_main_timeline_leases
+              (bot_id, owner_delivery_id, state, sent_msg_id, sent_thread, acquired_at, updated_at)
+             VALUES (?, ?, 'draining', ?, ?, ?, ?)`
+          )
+          .run(b, String(ownerDeliveryId || 'unknown'), String(sentMsgId || ''), String(sentThread || ''), nowMs, nowMs)
+      } else if (!ownerDeliveryId || cur.ownerDeliveryId === ownerDeliveryId) {
+        this.db
+          .prepare(
+            `UPDATE dingtalk_bridge_main_timeline_leases
+             SET state = 'draining',
+                 sent_msg_id = CASE WHEN ? != '' THEN ? ELSE sent_msg_id END,
+                 sent_thread = CASE WHEN ? != '' THEN ? ELSE sent_thread END,
+                 updated_at = ?
+             WHERE bot_id = ?`
+          )
+          .run(
+            String(sentMsgId || ''),
+            String(sentMsgId || ''),
+            String(sentThread || ''),
+            String(sentThread || ''),
+            nowMs,
+            b
+          )
+      }
+      this.db.exec('COMMIT')
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK')
+      } catch {}
+      throw err
+    }
+  }
+
+  releaseMainTimelineLease(botId, ownerDeliveryId = '') {
+    const b = String(botId || '').trim()
+    if (!b) return
+    this.db
+      .prepare('DELETE FROM dingtalk_bridge_main_timeline_leases WHERE bot_id = ? AND (? = \'\' OR owner_delivery_id = ?)')
+      .run(b, String(ownerDeliveryId || ''), String(ownerDeliveryId || ''))
+  }
+
+  listDrainingMainTimelineLeases() {
+    return this.db
+      .prepare('SELECT * FROM dingtalk_bridge_main_timeline_leases WHERE state = \'draining\'')
+      .all()
+      .map((r) => this._mapMainTimelineLease(r))
   }
 
   markInboundEventStatus(
@@ -342,6 +585,14 @@ export class DingTalkBridgeStore {
     { lastError = '', nextRetryAt = 0, incrementAttempts = false, nowMs = Date.now() } = {}
   ) {
     if (!inboundSeq || inboundSeq <= 0) return
+    const activeStatuses = new Set([
+      'received',
+      'pending_retry',
+      'pending_post',
+      'posting_unknown',
+      'awaiting_reply',
+      'awaiting_dingtalk_ack'
+    ])
     this.db
       .prepare(
         `UPDATE dingtalk_inbound_events
@@ -349,7 +600,7 @@ export class DingTalkBridgeStore {
              last_error = ?,
              next_retry_at = ?,
              attempts = attempts + ?,
-             processed_at = CASE WHEN ? IN ('received', 'pending_retry') THEN processed_at ELSE ? END
+             processed_at = CASE WHEN ? = 1 THEN processed_at ELSE ? END
          WHERE inbound_seq = ?`
       )
       .run(
@@ -357,15 +608,447 @@ export class DingTalkBridgeStore {
         String(lastError || '').slice(0, 300),
         Number(nextRetryAt || 0),
         incrementAttempts ? 1 : 0,
-        String(status),
+        activeStatuses.has(String(status)) ? 1 : 0,
         nowMs,
         Number(inboundSeq)
       )
   }
 
+  /**
+   * P1-R5-04: Atomically commit disambiguation/routing resolution into `pending_post`
+   * AND clear `dingtalk_disambiguation_pending` in the same `BEGIN IMMEDIATE` transaction
+   * so busy retries NEVER re-prompt or lose merged text!
+   */
+  commitInboundRoutingAtomic({
+    inboundSeq,
+    deliveryId,
+    mergedText,
+    effectiveSenderStaffId,
+    effectiveSenderName,
+    resolvedAskId = '',
+    resolvedScene,
+    resolvedJobTitle = '',
+    resolvedTopicRootId = '',
+    confirmedSentSeq = 0,
+    envelopeText,
+    botId = '',
+    clearDisambiguationFor = null
+  }) {
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      this.db
+        .prepare(
+          `UPDATE dingtalk_inbound_events
+           SET delivery_id = ?,
+               merged_text = ?,
+               effective_sender_staff_id = ?,
+               effective_sender_name = ?,
+               resolved_ask_id = ?,
+               resolved_scene = ?,
+               resolved_job_title = ?,
+               resolved_topic_root_id = ?,
+               confirmed_sent_seq = ?,
+               envelope_text = ?,
+               bot_id = CASE WHEN ? != '' THEN ? ELSE bot_id END,
+               using_existing_topic = ?,
+               status = 'pending_post',
+               next_retry_at = 0,
+               last_error = ''
+           WHERE inbound_seq = ?`
+        )
+        .run(
+          String(deliveryId || ''),
+          String(mergedText || ''),
+          String(effectiveSenderStaffId || ''),
+          String(effectiveSenderName || ''),
+          String(resolvedAskId || ''),
+          normalizeStoredDingTalkScene(resolvedScene, DEFAULT_DINGTALK_SCENE),
+          String(resolvedJobTitle || ''),
+          String(resolvedTopicRootId || ''),
+          Number(confirmedSentSeq || 0),
+          String(envelopeText || ''),
+          String(botId || ''),
+          String(botId || ''),
+          resolvedTopicRootId ? 1 : 0,
+          Number(inboundSeq)
+        )
+      if (clearDisambiguationFor?.channelKey) {
+        const sk = String(clearDisambiguationFor.senderStaffId || 'unknown').trim() || 'unknown'
+        this.db
+          .prepare(
+            'DELETE FROM dingtalk_disambiguation_pending WHERE channel_key = ? AND sender_staff_id = ?'
+          )
+          .run(clearDisambiguationFor.channelKey, sk)
+      }
+      this.db.exec('COMMIT')
+      return this.getInboundEvent(inboundSeq)
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK')
+      } catch {}
+      throw err
+    }
+  }
+
+  setInboundAiCardTrackId(inboundSeq, aiCardTrackId) {
+    if (!inboundSeq || !aiCardTrackId) return
+    this.db
+      .prepare('UPDATE dingtalk_inbound_events SET ai_card_track_id = ? WHERE inbound_seq = ?')
+      .run(String(aiCardTrackId), Number(inboundSeq))
+  }
+
+  markInboundPostingUnknown(
+    inboundSeq,
+    { botId = '', topicRootId = '', usingExistingTopic = false, prePostTailMsgId = '', excludedReplyIds = [] }
+  ) {
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      const existing = this.getInboundEvent(inboundSeq)
+      const merged = [...new Set([...(existing?.excludedReplyIds || []), ...excludedReplyIds.map(String).filter(Boolean)])]
+      this.db
+        .prepare(
+          `UPDATE dingtalk_inbound_events
+           SET status = 'posting_unknown',
+               bot_id = CASE WHEN ? != '' THEN ? ELSE bot_id END,
+               resolved_topic_root_id = CASE WHEN ? != '' THEN ? ELSE resolved_topic_root_id END,
+               using_existing_topic = ?,
+               pre_post_tail_msg_id = CASE WHEN ? != '' THEN ? ELSE pre_post_tail_msg_id END,
+               excluded_reply_ids_json = ?,
+               last_error = ''
+           WHERE inbound_seq = ?`
+        )
+        .run(
+          String(botId || ''),
+          String(botId || ''),
+          String(topicRootId || ''),
+          String(topicRootId || ''),
+          usingExistingTopic ? 1 : 0,
+          String(prePostTailMsgId || ''),
+          String(prePostTailMsgId || ''),
+          JSON.stringify(merged),
+          Number(inboundSeq)
+        )
+      this.db.exec('COMMIT')
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK')
+      } catch {}
+      throw err
+    }
+  }
+
+  revertInboundToPendingPost(inboundSeq) {
+    this.db
+      .prepare(
+        `UPDATE dingtalk_inbound_events
+         SET status = 'pending_post', last_error = ''
+         WHERE inbound_seq = ? AND status = 'posting_unknown'`
+      )
+      .run(Number(inboundSeq))
+  }
+
+  markInboundSentToBot(
+    inboundSeq,
+    { botId = '', sentMsgId, sentThread = '', topicRootId = '', usingExistingTopic = false, sentPendingOnPost = false }
+  ) {
+    this.db
+      .prepare(
+        `UPDATE dingtalk_inbound_events
+         SET status = 'awaiting_reply',
+             bot_id = CASE WHEN ? != '' THEN ? ELSE bot_id END,
+             sent_msg_id = ?,
+             sent_thread = ?,
+             resolved_topic_root_id = CASE WHEN ? != '' THEN ? ELSE resolved_topic_root_id END,
+             using_existing_topic = ?,
+             sent_pending_on_post = CASE WHEN ? = 1 THEN 1 ELSE sent_pending_on_post END,
+             next_retry_at = 0,
+             last_error = ''
+         WHERE inbound_seq = ?`
+      )
+      .run(
+        String(botId || ''),
+        String(botId || ''),
+        String(sentMsgId || ''),
+        String(sentThread || ''),
+        String(topicRootId || ''),
+        String(topicRootId || ''),
+        usingExistingTopic ? 1 : 0,
+        !usingExistingTopic && sentPendingOnPost ? 1 : 0,
+        Number(inboundSeq)
+      )
+  }
+
+  mergeInboundExcludedReplyIds(inboundSeq, newIds) {
+    const clean = [...new Set((newIds || []).map(String).filter(Boolean))]
+    if (clean.length === 0) return []
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      const ev = this.getInboundEvent(inboundSeq)
+      const merged = [...new Set([...(ev?.excludedReplyIds || []), ...clean])]
+      this.db
+        .prepare('UPDATE dingtalk_inbound_events SET excluded_reply_ids_json = ? WHERE inbound_seq = ?')
+        .run(JSON.stringify(merged), Number(inboundSeq))
+      this.db.exec('COMMIT')
+      return merged
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK')
+      } catch {}
+      throw err
+    }
+  }
+
+  setInboundExcludedReplyIds(inboundSeq, ids) {
+    const clean = [...new Set((ids || []).map(String).filter(Boolean))]
+    this.db
+      .prepare('UPDATE dingtalk_inbound_events SET excluded_reply_ids_json = ? WHERE inbound_seq = ?')
+      .run(JSON.stringify(clean), Number(inboundSeq))
+  }
+
+  markInboundAwaitingDingTalkAck(inboundSeq, { botId = '', topicRootId = '', replyMsgId = '', replyText = '' }) {
+    this.db
+      .prepare(
+        `UPDATE dingtalk_inbound_events
+         SET status = 'awaiting_dingtalk_ack',
+             bot_id = CASE WHEN ? != '' THEN ? ELSE bot_id END,
+             resolved_topic_root_id = CASE WHEN ? != '' THEN ? ELSE resolved_topic_root_id END,
+             reply_msg_id = ?,
+             reply_text = ?,
+             next_retry_at = 0,
+             last_error = ''
+         WHERE inbound_seq = ?`
+      )
+      .run(
+        String(botId || ''),
+        String(botId || ''),
+        String(topicRootId || ''),
+        String(topicRootId || ''),
+        String(replyMsgId || ''),
+        String(replyText || ''),
+        Number(inboundSeq)
+      )
+  }
+
+  markInboundDelivered(inboundSeq, nowMs = Date.now()) {
+    this.db
+      .prepare(
+        `UPDATE dingtalk_inbound_events
+         SET status = 'delivered', processed_at = ?, next_retry_at = 0, last_error = ''
+         WHERE inbound_seq = ?`
+      )
+      .run(nowMs, Number(inboundSeq))
+  }
+
+  /**
+   * P1-R5-07: Persist control/disambiguation prompt atomically alongside deduplicated disambiguation state!
+   */
+  enqueueControlPromptAtomic({
+    inboundSeq = 0,
+    msg,
+    title = 'AI寻聘bot',
+    markdown,
+    terminalEventStatus = 'processed',
+    disambiguationSave = null,
+    clearDisambiguation = null,
+    maxAttempts = 20,
+    nowMs = Date.now()
+  }) {
+    const senderKey = String(msg?.hmStaffId || 'unknown').trim() || 'unknown'
+    const promptId = `bprm-${nowMs}-${Math.random().toString(16).slice(2, 10)}`
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      if (inboundSeq > 0) {
+        const existing = this.db
+          .prepare('SELECT prompt_id FROM dingtalk_bridge_pending_prompts WHERE inbound_seq = ? LIMIT 1')
+          .get(Number(inboundSeq))
+        if (existing) {
+          this.db.exec('COMMIT')
+          return { alreadyQueued: true, promptId: String(existing.prompt_id) }
+        }
+      }
+
+      if (disambiguationSave) {
+        const sk = String(disambiguationSave.senderStaffId || senderKey).trim() || 'unknown'
+        // P1-R5-07: Deduplicate buffered messages by msgId so retries NEVER duplicate the same text!
+        const seenMsgIds = new Set()
+        const dedupedMessages = []
+        for (const entry of disambiguationSave.messages || []) {
+          const mid = String(entry?.msgId || '').trim()
+          if (mid && seenMsgIds.has(mid)) continue
+          if (mid) seenMsgIds.add(mid)
+          dedupedMessages.push(entry)
+        }
+        const computedMax = Math.max(
+          Number(disambiguationSave.displayedMaxSentSeq || 0),
+          ...(Array.isArray(disambiguationSave.options)
+            ? disambiguationSave.options.map((o) => Number(o?.sentSeq || 0))
+            : [0])
+        )
+        this.db
+          .prepare(
+            `INSERT INTO dingtalk_disambiguation_pending
+              (channel_key, sender_staff_id, sender_name, messages_json, options_json, displayed_max_sent_seq, created_at, expires_at, status)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending')
+             ON CONFLICT(channel_key, sender_staff_id) DO UPDATE SET
+               sender_name = CASE WHEN excluded.sender_name != '' THEN excluded.sender_name ELSE dingtalk_disambiguation_pending.sender_name END,
+               messages_json = excluded.messages_json,
+               options_json = excluded.options_json,
+               displayed_max_sent_seq = excluded.displayed_max_sent_seq,
+               created_at = excluded.created_at,
+               expires_at = excluded.expires_at,
+               status = 'pending'`
+          )
+          .run(
+            disambiguationSave.channelKey,
+            sk,
+            String(disambiguationSave.senderName || ''),
+            JSON.stringify(dedupedMessages),
+            JSON.stringify(disambiguationSave.options || []),
+            computedMax,
+            nowMs,
+            nowMs + Number(disambiguationSave.ttlMs || 30 * 60_000)
+          )
+      }
+      if (clearDisambiguation?.channelKey) {
+        const sk = String(clearDisambiguation.senderStaffId || senderKey).trim() || 'unknown'
+        this.db
+          .prepare(
+            'DELETE FROM dingtalk_disambiguation_pending WHERE channel_key = ? AND sender_staff_id = ?'
+          )
+          .run(clearDisambiguation.channelKey, sk)
+      }
+
+      this.db
+        .prepare(
+          `INSERT INTO dingtalk_bridge_pending_prompts
+            (prompt_id, inbound_seq, channel_key, sender_staff_id, msg_json, title, markdown, terminal_event_status, created_at, next_retry_at, attempts, max_attempts, last_error, status)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, '', 'awaiting_prompt_ack')`
+        )
+        .run(
+          promptId,
+          Number(inboundSeq || 0),
+          String(msg?.channelKey || ''),
+          senderKey,
+          JSON.stringify(msg || {}),
+          String(title || 'AI寻聘bot'),
+          String(markdown || ''),
+          String(terminalEventStatus || 'processed'),
+          nowMs,
+          Number(maxAttempts || 20)
+        )
+      if (inboundSeq > 0) {
+        this.db
+          .prepare(
+            `UPDATE dingtalk_inbound_events
+             SET status = 'awaiting_prompt_ack', processed_at = ?
+             WHERE inbound_seq = ?`
+          )
+          .run(nowMs, Number(inboundSeq))
+      }
+      this.db.exec('COMMIT')
+      return { alreadyQueued: false, promptId }
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK')
+      } catch {}
+      throw err
+    }
+  }
+
+  listPendingPrompts(nowMs = Date.now(), { ignoreBackoff = false } = {}) {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM dingtalk_bridge_pending_prompts
+         WHERE status = 'awaiting_prompt_ack'
+         ORDER BY created_at ASC`
+      )
+      .all()
+    return rows
+      .filter((r) => ignoreBackoff || Number(r.next_retry_at || 0) <= nowMs)
+      .map((r) => {
+        let msg = {}
+        try {
+          msg = JSON.parse(String(r.msg_json || '{}'))
+        } catch {
+          msg = {}
+        }
+        return {
+          promptId: String(r.prompt_id),
+          inboundSeq: Number(r.inbound_seq || 0),
+          channelKey: String(r.channel_key),
+          senderStaffId: String(r.sender_staff_id || ''),
+          msg,
+          title: String(r.title || 'AI寻聘bot'),
+          markdown: String(r.markdown || ''),
+          terminalEventStatus: String(r.terminal_event_status || 'processed'),
+          attempts: Number(r.attempts || 0),
+          maxAttempts: Number(r.max_attempts || 20),
+          status: String(r.status || 'awaiting_prompt_ack')
+        }
+      })
+  }
+
+  markPromptCompleted(promptId, nowMs = Date.now()) {
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      const row = this.db
+        .prepare('SELECT inbound_seq, terminal_event_status FROM dingtalk_bridge_pending_prompts WHERE prompt_id = ?')
+        .get(promptId)
+      this.db
+        .prepare(
+          `UPDATE dingtalk_bridge_pending_prompts
+           SET status = 'completed', delivered_at = ?, last_error = '', attempts = attempts + 1
+           WHERE prompt_id = ?`
+        )
+        .run(nowMs, promptId)
+      if (row && Number(row.inbound_seq) > 0) {
+        this.db
+          .prepare(
+            `UPDATE dingtalk_inbound_events
+             SET status = ?, processed_at = ?
+             WHERE inbound_seq = ? AND status = 'awaiting_prompt_ack'`
+          )
+          .run(String(row.terminal_event_status || 'processed'), nowMs, Number(row.inbound_seq))
+      }
+      this.db.exec('COMMIT')
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK')
+      } catch {}
+      throw err
+    }
+  }
+
+  recordPromptError(promptId, errMsg, { nextRetryAt = 0, maxAttempts = 20 } = {}) {
+    const row = this.db
+      .prepare('SELECT attempts, max_attempts FROM dingtalk_bridge_pending_prompts WHERE prompt_id = ?')
+      .get(promptId)
+    const nextAttempts = Number(row?.attempts || 0) + 1
+    const limit = Number(row?.max_attempts || maxAttempts)
+    const nextStatus = nextAttempts >= limit ? 'failed_prompt_retry_exhausted' : 'awaiting_prompt_ack'
+    this.db
+      .prepare(
+        `UPDATE dingtalk_bridge_pending_prompts
+         SET attempts = ?, last_error = ?, next_retry_at = ?, status = ?
+         WHERE prompt_id = ?`
+      )
+      .run(nextAttempts, String(errMsg || '').slice(0, 300), Number(nextRetryAt || 0), nextStatus, promptId)
+    return { attempts: nextAttempts, status: nextStatus }
+  }
+
+  countPendingPrompts() {
+    const row = this.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM dingtalk_bridge_pending_prompts WHERE status = 'awaiting_prompt_ack'`)
+      .get()
+    return Number(row?.cnt ?? 0)
+  }
+
   countPendingInboundEvents() {
     const row = this.db
-      .prepare(`SELECT COUNT(*) AS cnt FROM dingtalk_inbound_events WHERE status IN ('received', 'pending_retry')`)
+      .prepare(
+        `SELECT COUNT(*) AS cnt FROM dingtalk_inbound_events
+         WHERE status IN ('received', 'pending_retry', 'pending_post', 'posting_unknown', 'awaiting_reply', 'awaiting_dingtalk_ack')`
+      )
       .get()
     return Number(row?.cnt ?? 0)
   }

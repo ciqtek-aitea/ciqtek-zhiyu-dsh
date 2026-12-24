@@ -1238,29 +1238,26 @@ test('REG-P0-R4-01, REG-P0-R4-02 & REG-P1-R4-10 (local bridge): Fail-closed 502/
   })
 
   const fakeWs = new FakeWebSocket('wss://fake')
-  // A hits mid-poll 502 while bot remains running -> lease stays draining
-  await assert.rejects(
-    () =>
-      bridge.handleStreamFrame(
-        fakeWs,
-        JSON.stringify({
-          type: 'CALLBACK',
-          headers: { topic: DINGTALK_BOT_CALLBACK_TOPIC, messageId: 'cb-r410-a' },
-          data: JSON.stringify({
-            msgId: 'dt-r410-a',
-            conversationType: '1',
-            conversationId: 'cid-a',
-            senderStaffId: 'staff-a',
-            senderNick: '甲',
-            msgtype: 'text',
-            text: { content: '甲的问题' }
-          })
-        })
-      ),
-    /DSH_BOTS_GET_FAILED/
+  // A hits mid-poll 502 while bot remains running -> stays durable `awaiting_reply` holding active lease (P1-R5-06)!
+  await bridge.handleStreamFrame(
+    fakeWs,
+    JSON.stringify({
+      type: 'CALLBACK',
+      headers: { topic: DINGTALK_BOT_CALLBACK_TOPIC, messageId: 'cb-r410-a' },
+      data: JSON.stringify({
+        msgId: 'dt-r410-a',
+        conversationType: '1',
+        conversationId: 'cid-a',
+        senderStaffId: 'staff-a',
+        senderNick: '甲',
+        msgtype: 'text',
+        text: { content: '甲的问题' }
+      })
+    })
   )
+  assert.equal(store.getInboundEvent(1)?.status, 'awaiting_reply')
 
-  // B arrives via Stream CALLBACK -> persisted BEFORE ACK, gets TIMELINE_LEASE_BUSY -> stays pending_retry (NOT lost!)
+  // B arrives via Stream CALLBACK -> persisted BEFORE ACK, gets TIMELINE_LEASE_BUSY -> stays pending_post (NOT lost!)
   const bFrame = JSON.stringify({
     type: 'CALLBACK',
     headers: { topic: DINGTALK_BOT_CALLBACK_TOPIC, messageId: 'cb-r410-b' },
@@ -1275,21 +1272,351 @@ test('REG-P0-R4-01, REG-P0-R4-02 & REG-P1-R4-10 (local bridge): Fail-closed 502/
     })
   })
   await bridge.handleStreamFrame(fakeWs, bFrame)
-  assert.equal(store.countPendingInboundEvents(), 1)
+  assert.equal(store.countPendingInboundEvents(), 2)
   assert.equal(sendSeq, 1)
 
-  // DingTalk redelivers duplicate B frame -> deduplicated cleanly while original stays pending_retry!
+  // DingTalk redelivers duplicate B frame -> deduplicated cleanly while original stays pending_post!
   await bridge.handleStreamFrame(fakeWs, bFrame)
   assert.equal(bridge.getHealth().stats.dedupDroppedCount, 1)
-  assert.equal(store.countPendingInboundEvents(), 1)
+  assert.equal(store.countPendingInboundEvents(), 2)
 
-  // Bot becomes idle -> periodic recovery drains lease and delivers B cleanly!
+  // A's reply arrives & bot becomes idle -> periodic recovery finishes A, releases lease, and delivers B cleanly!
+  tl3.push({ id: 'r410-b-a', from: 'bot-zp', to: 'user', kind: 'reply', thread: 'panel:s1', text: '甲已收到处理' })
   botStat = 'idle'
   const rec = await bridge.processPendingInboundEvents({ ignoreBackoff: true })
-  assert.equal(rec.delivered, 1)
+  assert.equal(rec.delivered, 2)
   assert.equal(store.countPendingInboundEvents(), 0)
   assert.equal(sendSeq, 2)
+  assert.ok(sentDms.some((d) => d.userIds.includes('staff-a') && d.markdown === '甲已收到处理'))
   assert.ok(sentDms.some((d) => d.userIds.includes('staff-b') && d.markdown === '乙已收到处理'))
   bridge.stop()
   store.close()
+})
+
+test('REG-P1-R5-04 & REG-P1-R5-05 (local bridge): Persists disambiguation selection across busy retry (never loses original text) AND creates max 1 AI card only when sendable', async () => {
+  const store = new DingTalkBridgeStore({ dbPath: ':memory:' })
+  const createdCards = []
+  const finalizedCards = []
+  const postedTexts = []
+  let botStat = 'running'
+  let failPollOnce = true
+  let postSeq = 0
+  const tl = []
+
+  const dshClient = new DshBotsBridgeClient({
+    baseUrl: 'http://127.0.0.1:49999/__dsh_bots',
+    pollIntervalMs: 8,
+    replyTimeoutMs: 100,
+    fetchImpl: async (url, init) => {
+      const u = String(url)
+      if (u.endsWith('/state')) {
+        return new Response(JSON.stringify({ bots: [{ id: 'bot-zp', handle: 'zp', status: botStat }] }), { status: 200 })
+      }
+      if (u.endsWith('/send')) {
+        postSeq += 1
+        const body = JSON.parse(init.body || '{}')
+        postedTexts.push(body.text)
+        const id = `r504-u-${postSeq}`
+        tl.push({ id, from: 'user', kind: 'user', thread: 'panel:s1', text: body.text })
+        return new Response(JSON.stringify({ ok: true, message: { id, thread: 'panel:s1' } }), { status: 200 })
+      }
+      if (postSeq === 1 && failPollOnce) {
+        failPollOnce = false
+        return new Response('502', { status: 502 })
+      }
+      if (postSeq === 1 && !tl.some((m) => m.id === 'r504-b-1')) {
+        tl.push({ id: 'r504-b-1', from: 'bot-zp', to: 'user', kind: 'reply', thread: 'panel:s1', text: '周五上午十点已确认' })
+      }
+      return new Response(JSON.stringify({ items: tl.map((x) => ({ ...x })), threads: {} }), { status: 200 })
+    }
+  })
+
+  const sentDms = []
+  const bridge = new DingTalkHmBridge({
+    dingtalkApi: {
+      getSecretsForRedaction: () => [],
+      async sendDirectMarkdown(p) {
+        sentDms.push(p)
+      },
+      async createAndDeliverAiCard() {
+        const id = `card-${createdCards.length + 1}`
+        createdCards.push(id)
+        return { ok: true, outTrackId: id }
+      },
+      async markAiCardInputing() {
+        return { ok: true }
+      },
+      async streamAiCard() {
+        return { ok: true }
+      },
+      async finalizeAiCard(p) {
+        finalizedCards.push(p)
+        return { ok: true }
+      }
+    },
+    dshBotsClient: dshClient,
+    store,
+    aiCardTemplateId: 'tpl.schema',
+    retryIntervalMs: 0,
+    retryBaseDelayMs: 0,
+    logger: { info() {}, warn() {}, error() {} }
+  })
+
+  store.recordOutboundAsk({
+    askId: 'ask-r504-jd',
+    channelKey: 'dm:staff-r504',
+    targetType: 'dm',
+    targetId: 'staff-r504',
+    jobTitle: '后端架构师',
+    scene: 'jd_clarify',
+    questions: ['确认JD']
+  })
+  store.recordOutboundAsk({
+    askId: 'ask-r504-iv',
+    channelKey: 'dm:staff-r504',
+    targetType: 'dm',
+    targetId: 'staff-r504',
+    jobTitle: '后端架构师',
+    scene: 'interview_schedule',
+    questions: ['确认时间']
+  })
+
+  // 1. User sends "周五上午十点" -> prompted for disambiguation (0 AI cards created!)
+  const p1 = await bridge.processIncomingMessage(
+    extractDingTalkCallbackMessage({
+      msgId: 'r504-m1',
+      conversationType: '1',
+      conversationId: 'cid-504',
+      senderStaffId: 'staff-r504',
+      senderNick: '面试官',
+      msgtype: 'text',
+      text: { content: '周五上午十点' }
+    })
+  )
+  assert.equal(p1.status, 'disambiguation_prompted')
+  assert.equal(createdCards.length, 0)
+
+  // 2. User picks "1" (interview_schedule) while bot is BUSY -> commits merged text atomically to pending_post & clears disambiguation, creates 0 AI cards!
+  const p2 = await bridge.processIncomingMessage(
+    extractDingTalkCallbackMessage({
+      msgId: 'r504-m2',
+      conversationType: '1',
+      conversationId: 'cid-504',
+      senderStaffId: 'staff-r504',
+      senderNick: '面试官',
+      msgtype: 'text',
+      text: { content: '1' }
+    })
+  )
+  assert.equal(p2.status, 'queued_timeline_busy')
+  assert.equal(store.getDisambiguationState('dm:staff-r504', 'staff-r504').state, 'none')
+  assert.equal(createdCards.length, 0)
+
+  // 3. 5 busy retry ticks -> STILL 0 empty AI cards created, STILL no re-disambiguation!
+  for (let i = 0; i < 5; i += 1) {
+    await bridge.processPendingInboundEvents({ ignoreBackoff: true })
+  }
+  assert.equal(createdCards.length, 0)
+  assert.equal(postSeq, 0)
+
+  // 4. Bot becomes idle -> Attempt 1 creates EXACTLY 1 card, POSTs merged text "周五上午十点", hits poll 502 (stays awaiting_reply);
+  //    Attempt 2 reuses the SAME 1 card (0 extra POST, 0 extra card!) and finalizes it!
+  botStat = 'idle'
+  await bridge.processPendingInboundEvents({ ignoreBackoff: true })
+  assert.equal(createdCards.length, 1)
+  assert.equal(postSeq, 1)
+  assert.ok(postedTexts[0].includes('周五上午十点'), 'MUST preserve merged original text across busy retry!')
+  assert.ok(postedTexts[0].includes('[DINGTALK_SCENE:interview_schedule]'))
+
+  const done = await bridge.processPendingInboundEvents({ ignoreBackoff: true })
+  assert.equal(done.delivered, 1)
+  assert.equal(postSeq, 1, 'Poll 502 retry MUST NOT double-POST!')
+  assert.equal(createdCards.length, 1, 'MUST create at most 1 AI card across busy & poll retries!')
+  assert.equal(finalizedCards.length, 1)
+  assert.equal(finalizedCards[0].outTrackId, createdCards[0])
+  bridge.stop()
+  store.close()
+})
+
+test('REG-P1-R5-06 & REG-P1-R5-07 (local bridge): Survives restart during awaiting_reply with 0 dup POST, keeps awaiting_dingtalk_ack on DT failure, dedupes prompt buffers, and isolates channel errors', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dt-bridge-r506-'))
+  const dbPath = path.join(tmpDir, 'bridge.sqlite')
+  try {
+    // Part A (P1-R5-06): Restart during awaiting_reply -> 0 duplicate POST; DingTalk fail -> stays awaiting_dingtalk_ack until DT succeeds!
+    const tl = []
+    let postCount = 0
+    let failPoll = true
+    let failDingTalk = true
+    const sentDms = []
+
+    const makeFetch = () => async (url, init) => {
+      const u = String(url)
+      if (u.endsWith('/state')) {
+        return new Response(JSON.stringify({ bots: [{ id: 'bot-zp', handle: 'zp', status: 'idle' }] }), { status: 200 })
+      }
+      if (u.endsWith('/send')) {
+        postCount += 1
+        const body = JSON.parse(init.body || '{}')
+        tl.push({ id: 'r506-u-1', from: 'user', kind: 'user', thread: 'panel:s1', text: body.text })
+        return new Response(JSON.stringify({ ok: true, message: { id: 'r506-u-1', thread: 'panel:s1' } }), { status: 200 })
+      }
+      if (postCount > 0 && failPoll) {
+        return new Response('502', { status: 502 })
+      }
+      if (postCount > 0 && !tl.some((m) => m.id === 'r506-b-1')) {
+        tl.push({ id: 'r506-b-1', from: 'bot-zp', to: 'user', kind: 'reply', thread: 'panel:s1', text: '重启恢复后的答复' })
+      }
+      return new Response(JSON.stringify({ items: tl.map((x) => ({ ...x })), threads: {} }), { status: 200 })
+    }
+
+    const store1 = new DingTalkBridgeStore({ dbPath })
+    const bridge1 = new DingTalkHmBridge({
+      dingtalkApi: {
+        getSecretsForRedaction: () => [],
+        async sendDirectMarkdown(p) {
+          if (failDingTalk) throw new Error('DT_500')
+          sentDms.push(p)
+        }
+      },
+      dshBotsClient: new DshBotsBridgeClient({
+        baseUrl: 'http://127.0.0.1:49999/__dsh_bots',
+        pollIntervalMs: 8,
+        replyTimeoutMs: 60,
+        fetchImpl: makeFetch()
+      }),
+      store: store1,
+      retryIntervalMs: 0,
+      retryBaseDelayMs: 0,
+      logger: { info() {}, warn() {}, error() {} }
+    })
+
+    // POST succeeds, poll hits 502 -> persisted at `awaiting_reply`
+    const r1 = await bridge1.processIncomingMessage(
+      extractDingTalkCallbackMessage({
+        msgId: 'r506-m1',
+        conversationType: '1',
+        conversationId: 'cid-506',
+        senderStaffId: 'staff-506',
+        senderNick: '面试官',
+        msgtype: 'text',
+        text: { content: '测试重启续查' }
+      })
+    )
+    assert.equal(r1.status, 'awaiting_reply')
+    assert.equal(postCount, 1)
+    bridge1.stop()
+    store1.close()
+
+    // Simulate full process restart -> brand new store2 + bridge2 + dshBotsClient2 on same dbPath!
+    failPoll = false
+    const store2 = new DingTalkBridgeStore({ dbPath })
+    const bridge2 = new DingTalkHmBridge({
+      dingtalkApi: {
+        getSecretsForRedaction: () => [],
+        async sendDirectMarkdown(p) {
+          if (failDingTalk) throw new Error('DT_500')
+          sentDms.push(p)
+        }
+      },
+      dshBotsClient: new DshBotsBridgeClient({
+        baseUrl: 'http://127.0.0.1:49999/__dsh_bots',
+        pollIntervalMs: 8,
+        replyTimeoutMs: 60,
+        fetchImpl: makeFetch()
+      }),
+      store: store2,
+      retryIntervalMs: 0,
+      retryBaseDelayMs: 0,
+      logger: { info() {}, warn() {}, error() {} }
+    })
+
+    // Recovery poll succeeds with 0 duplicate POST -> DingTalk throws 500 -> MUST stay `awaiting_dingtalk_ack` (NOT delivered!)
+    await bridge2.processPendingInboundEvents({ ignoreBackoff: true })
+    assert.equal(postCount, 1, 'Restart recovery of awaiting_reply MUST NOT send a duplicate POST!')
+    const evAfterDtFail = store2.getInboundEvent(1)
+    assert.equal(evAfterDtFail?.status, 'awaiting_dingtalk_ack')
+    assert.equal(evAfterDtFail?.replyText, '重启恢复后的答复')
+
+    // DingTalk recovers -> delivers cleanly and marks `delivered` with 0 extra POST!
+    failDingTalk = false
+    const recFinal = await bridge2.processPendingInboundEvents({ ignoreBackoff: true })
+    assert.equal(recFinal.delivered, 1)
+    assert.equal(postCount, 1)
+    assert.equal(store2.getInboundEvent(1)?.status, 'delivered')
+    assert.ok(sentDms.some((d) => d.markdown === '重启恢复后的答复'))
+    bridge2.stop()
+    store2.close()
+
+    // Part B (P1-R5-07): Prompt retry NEVER duplicates buffered message into 6 copies AND Channel A error NEVER blocks Channel B!
+    const storeB = new DingTalkBridgeStore({ dbPath: ':memory:' })
+    const dmsB = []
+    let failChannelA = true
+    const bridgeB = new DingTalkHmBridge({
+      dingtalkApi: {
+        getSecretsForRedaction: () => [],
+        async sendDirectMarkdown(p) {
+          if (failChannelA && p.userIds.includes('staff-a')) {
+            throw new Error('CHANNEL_A_PROMPT_FAIL')
+          }
+          dmsB.push(p)
+        }
+      },
+      dshBotsClient: {
+        async sendAndWaitForReply({ text }) {
+          return { ok: true, botId: 'bot-zp', topicRootId: 'tp-b', replyMessageId: 'rb-1', replyText: `OK:${text.slice(-4)}` }
+        }
+      },
+      store: storeB,
+      retryIntervalMs: 0,
+      retryBaseDelayMs: 0,
+      logger: { info() {}, warn() {}, error() {} }
+    })
+
+    storeB.recordOutboundAsk({ askId: 'a-1', channelKey: 'dm:staff-a', targetType: 'dm', targetId: 'staff-a', jobTitle: '岗1', scene: 'jd_clarify', questions: ['q1'] })
+    storeB.recordOutboundAsk({ askId: 'a-2', channelKey: 'dm:staff-a', targetType: 'dm', targetId: 'staff-a', jobTitle: '岗2', scene: 'interview_schedule', questions: ['q2'] })
+
+    const pA = await bridgeB.processIncomingMessage(
+      extractDingTalkCallbackMessage({
+        msgId: 'r507-a1',
+        conversationType: '1',
+        conversationId: 'cid-a',
+        senderStaffId: 'staff-a',
+        senderNick: '甲',
+        msgtype: 'text',
+        text: { content: '甲唯一原话' }
+      })
+    )
+    assert.equal(pA.promptPendingAck, true)
+
+    // Queue idle Channel B message directly into persisted inbound events
+    storeB.recordInboundEvent(
+      extractDingTalkCallbackMessage({
+        msgId: 'r507-b1',
+        conversationType: '1',
+        conversationId: 'cid-b',
+        senderStaffId: 'staff-b',
+        senderNick: '乙',
+        msgtype: 'text',
+        text: { content: '乙的消息' }
+      })
+    )
+
+    // Run 5 recovery ticks while Channel A prompt keeps failing -> Channel A's buffer MUST remain 1 copy AND Channel B MUST deliver on tick 1!
+    for (let i = 0; i < 5; i += 1) {
+      await bridgeB.processPendingInboundEvents({ ignoreBackoff: true })
+    }
+    const disA = storeB.getDisambiguationState('dm:staff-a', 'staff-a')
+    assert.equal(disA.record?.messages.length, 1, 'Repeated prompt retries MUST NOT duplicate buffered text into 6 copies!')
+    assert.ok(dmsB.some((d) => d.userIds.includes('staff-b')), 'Channel A prompt error MUST NOT block Channel B recovery!')
+
+    // Channel A DingTalk recovers -> pending prompt delivers cleanly!
+    failChannelA = false
+    const pRec = await bridgeB.processPendingInboundEvents({ ignoreBackoff: true })
+    assert.equal(pRec.promptsDelivered, 1)
+    assert.equal(storeB.countPendingPrompts(), 0)
+    bridgeB.stop()
+    storeB.close()
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
 })
