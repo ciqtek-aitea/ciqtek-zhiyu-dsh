@@ -698,23 +698,24 @@ export class DingTalkHmBridge {
               Number(ev.receivedDisambiguationVersion) !== Number(pending.version || 0))
           const activelyBlockedNumeric =
             pending.numericChoiceBlocked ||
+            Number(pending.promptConfirmedAt || 0) <= 0 ||
             this._hasOlderInFlightDisambigPrompt(msg.channelKey, senderKey, pending.version)
           if (activelyBlockedNumeric || staleReceivedNumeric) {
-            let promptPendingAck = Boolean(pending.numericChoiceBlocked)
+            let promptPendingAck = Boolean(pending.numericChoiceBlocked || Number(pending.promptConfirmedAt || 0) <= 0)
             if (activelyBlockedNumeric) {
               const existingCorrective = this.store.db
                 .prepare(
                   `SELECT prompt_id FROM dingtalk_bridge_pending_prompts
                    WHERE channel_key = ? AND sender_staff_id = ? AND disambiguation_version = ?
                      AND status = 'awaiting_prompt_ack'
-                     AND rowid > ?
-                   ORDER BY rowid DESC LIMIT 1`
+                     AND prompt_seq > ?
+                   ORDER BY prompt_seq DESC LIMIT 1`
                 )
                 .get(
                   msg.channelKey,
                   senderKey,
                   Number(pending.version || 0),
-                  Number(pending.numericBlockAfterRowid || 0)
+                  Number(pending.numericBlockAfterPromptSeq || 0)
                 )
               if (existingCorrective?.prompt_id) {
                 const retryOut = await this._attemptPromptDelivery(String(existingCorrective.prompt_id), {
@@ -814,6 +815,71 @@ export class DingTalkHmBridge {
           markdown: '上次选择已超时，请重新说明您的回复内容。',
           terminalEventStatus: 'disambiguation_expired',
           successResult: { ok: true, status: 'disambiguation_expired' }
+        })
+      } else if (
+        Number(ev.receivedDisambiguationVersion || 0) > 0 ||
+        Boolean(ev.receivedNumericBlocked)
+      ) {
+        // P1-R7-02: Received while a disambiguation menu was active, which has since been consumed/cleared/expired ->
+        // NEVER fall back to the just-selected speaker session!
+        const remainingOpenAsks =
+          Number(ev.askHorizonSentSeq || 0) >= 0
+            ? this.store.listOpenAsksByChannel(msg.channelKey, 0, ev.askHorizonSentSeq)
+            : []
+        const remainingByScope = new Map()
+        for (const ask of remainingOpenAsks) {
+          const scopeKey = `${ask.scene}::${ask.jobTitle}`
+          if (!remainingByScope.has(scopeKey)) {
+            remainingByScope.set(scopeKey, ask)
+          }
+        }
+        if (remainingByScope.size >= 1) {
+          const optionList = [...remainingByScope.values()]
+          const displayedMaxSentSeq = Math.max(...optionList.map((a) => Number(a.sentSeq || 0)))
+          const options = optionList.map((ask, i) => ({
+            index: i + 1,
+            askId: ask.askId,
+            jobTitle: ask.jobTitle,
+            scene: ask.scene,
+            topicRootId: ask.topicRootId,
+            questions: ask.questions,
+            sentSeq: ask.sentSeq
+          }))
+          return await this._deliverControlPromptDurable({
+            inboundSeq,
+            msg,
+            markdown: this._formatDisambiguationPrompt(
+              options,
+              '上一条菜单选择已生效，本条消息暂未自动转交以免发错对象；请确认本条消息要发送的对象并回复对应序号（如 `1`）：'
+            ),
+            terminalEventStatus: 'disambiguation_stale_reconfirm',
+            disambiguationSave: {
+              channelKey: msg.channelKey,
+              senderStaffId: senderKey,
+              senderName: msg.hmName,
+              messages: [{ text: msg.text, msgId: msg.msgId, receivedAt: Date.now() }],
+              options,
+              ttlMs: 30 * 60_000,
+              displayedMaxSentSeq
+            },
+            successResult: {
+              ok: true,
+              status: 'disambiguation_stale_reconfirm',
+              optionCount: options.length
+            }
+          })
+        }
+        return await this._deliverControlPromptDurable({
+          inboundSeq,
+          msg,
+          markdown:
+            '上一条菜单选择已生效，本条消息暂未自动转交以免发错对象；请说明要发送的岗位或事项后重新发送。',
+          terminalEventStatus: 'disambiguation_stale_reconfirm',
+          successResult: {
+            ok: true,
+            status: 'disambiguation_stale_reconfirm',
+            optionCount: 0
+          }
         })
       } else {
         // P1-R6-05: Filter open asks strictly by receipt-time `ev.askHorizonSentSeq` so asks sent AFTER
@@ -1407,43 +1473,32 @@ export class DingTalkHmBridge {
         await this.sendReply(msg, 'AI寻聘bot', current.replyText)
       }
     } catch (dtErr) {
-      // P1-R5-06 & P1-R6-07: Classify permanent 4xx (or bounded maxAckAttempts) -> terminal `ack_failed_permanent`
-      // so a permanently rejected reply NEVER blocks urgent follow-up messages on the same channel!
+      // P1-R5-06, P1-R6-07 & P1-R7-06: Track DingTalk ACK retries via independent `ack_attempts` (NEVER DSH `attempts`!)
       this.stats.errorCount += 1
-      const nextAttempts = Number(current.attempts || 0) + 1
-      const isPermanentAckErr =
-        isPermanentDingTalkDeliveryError(dtErr) || nextAttempts >= this.maxAckAttempts
-      if (isPermanentAckErr) {
-        this.store.markInboundEventStatus(inboundSeq, 'ack_failed_permanent', {
-          lastError: `DINGTALK_REPLY_FAILED_PERMANENT: ${dtErr?.message || String(dtErr)}`,
-          nextRetryAt: 0,
-          incrementAttempts: true
-        })
-        return {
-          ok: false,
-          status: 'ack_failed_permanent',
-          error: dtErr?.message || String(dtErr),
-          inboundSeq,
-          deferred: false,
-          advance: true
-        }
-      }
+      const nextAckAttempt = Number(current.ackAttempts || 0) + 1
+      const isPermanentAckErr = isPermanentDingTalkDeliveryError(dtErr)
       const expDelay = Math.min(
         this.retryMaxDelayMs,
-        Math.max(this.retryBaseDelayMs, 50) * Math.pow(2, Math.min(nextAttempts - 1, 5))
+        Math.max(this.retryBaseDelayMs, 50) * Math.pow(2, Math.min(nextAckAttempt - 1, 5))
       )
-      this.store.markInboundEventStatus(inboundSeq, 'awaiting_dingtalk_ack', {
-        lastError: dtErr?.message || String(dtErr),
-        nextRetryAt: Date.now() + expDelay,
-        incrementAttempts: true
-      })
+      const ackInfo = this.store.recordInboundAckError(
+        inboundSeq,
+        `${isPermanentAckErr || nextAckAttempt >= this.maxAckAttempts ? 'DINGTALK_REPLY_FAILED_PERMANENT' : 'DINGTALK_REPLY_FAILED'}: ${dtErr?.message || String(dtErr)}`,
+        {
+          nextRetryAt: Date.now() + expDelay,
+          maxAckAttempts: this.maxAckAttempts,
+          isPermanent: isPermanentAckErr,
+          nowMs: Date.now()
+        }
+      )
+      const permanent = ackInfo.status === 'ack_failed_permanent'
       return {
         ok: false,
-        status: 'awaiting_dingtalk_ack',
+        status: ackInfo.status,
         error: dtErr?.message || String(dtErr),
         inboundSeq,
-        deferred: true,
-        advance: false
+        deferred: !permanent,
+        advance: permanent
       }
     }
 

@@ -84,14 +84,29 @@ export class DshBotsBridgeClient {
       headers: this.buildHeaders()
     })
     const txt = await res.text()
-    let data = {}
+    if (!res.ok) {
+      throw new Error(`DSH_BOTS_GET_FAILED (${res.status} ${relPath}): ${txt.slice(0, 200)}`)
+    }
+    // P1-R7-07: Fail closed on HTTP 2xx non-JSON, non-object, or `{ ok: false }` responses!
+    let data
     try {
       data = JSON.parse(txt)
     } catch {
-      data = {}
+      const err = new Error(`DSH_BOTS_INVALID_JSON (${res.status} ${relPath}): ${txt.slice(0, 200)}`)
+      err.code = 'DSH_BOTS_INVALID_JSON'
+      throw err
     }
-    if (!res.ok) {
-      throw new Error(`DSH_BOTS_GET_FAILED (${res.status} ${relPath}): ${txt.slice(0, 200)}`)
+    if (!data || typeof data !== 'object' || Array.isArray(data)) {
+      const err = new Error(`DSH_BOTS_INVALID_PAYLOAD (${res.status} ${relPath}): expected JSON object`)
+      err.code = 'DSH_BOTS_INVALID_PAYLOAD'
+      throw err
+    }
+    if (data.ok === false) {
+      const err = new Error(
+        `DSH_BOTS_GET_NOT_OK (${res.status} ${relPath}): ${data.reason || txt.slice(0, 200)}`
+      )
+      err.code = 'DSH_BOTS_RESPONSE_NOT_OK'
+      throw err
     }
     return data
   }
@@ -106,18 +121,44 @@ export class DshBotsBridgeClient {
       body: JSON.stringify(body ?? {})
     })
     const txt = await res.text()
-    let data = {}
+    if (!res.ok) {
+      let reason = txt.slice(0, 200)
+      try {
+        const parsedErr = txt ? JSON.parse(txt) : null
+        if (parsedErr && typeof parsedErr === 'object' && parsedErr.reason) {
+          reason = String(parsedErr.reason)
+        }
+      } catch {}
+      throw new Error(`DSH_BOTS_POST_FAILED (${res.status} ${relPath}): ${reason}`)
+    }
+    let data
     try {
       data = JSON.parse(txt)
     } catch {
-      data = {}
+      const err = new Error(`DSH_BOTS_INVALID_JSON (${res.status} ${relPath}): ${txt.slice(0, 200)}`)
+      err.code = 'DSH_BOTS_INVALID_JSON'
+      throw err
     }
-    if (!res.ok || data.ok === false) {
+    if (!data || typeof data !== 'object' || Array.isArray(data)) {
+      const err = new Error(`DSH_BOTS_INVALID_PAYLOAD (${res.status} ${relPath}): expected JSON object`)
+      err.code = 'DSH_BOTS_INVALID_PAYLOAD'
+      throw err
+    }
+    if (data.ok === false) {
       throw new Error(
         `DSH_BOTS_POST_FAILED (${res.status} ${relPath}): ${data.reason || txt.slice(0, 200)}`
       )
     }
     return data
+  }
+
+  _extractStrictMessagesItems(view, label) {
+    if (!view || typeof view !== 'object' || view.ok === false || !Array.isArray(view.items)) {
+      const err = new Error(`DSH_BOTS_INVALID_MESSAGES_PAYLOAD (${label}): 缺少合法 items 数组`)
+      err.code = 'DSH_BOTS_INVALID_MESSAGES_PAYLOAD'
+      throw err
+    }
+    return view.items
   }
 
   /**
@@ -285,14 +326,14 @@ export class DshBotsBridgeClient {
       const topicView = await this.apiGet(
         `messages?bot=${encodeURIComponent(botId)}&topic=${encodeURIComponent(topicRootId)}&limit=${RECONCILE_LIMIT}`
       )
-      const topicItems = Array.isArray(topicView.items) ? topicView.items : []
+      const topicItems = this._extractStrictMessagesItems(topicView, `topic=${topicRootId}`)
       const foundInTopic = matchIn(topicItems)
       if (foundInTopic) return { outcome: 'found', message: foundInTopic }
       const topicCovered = provesCoverage(topicItems)
       const mainView = await this.apiGet(
         `messages?bot=${encodeURIComponent(botId)}&limit=${RECONCILE_LIMIT}`
       )
-      const mainItems = Array.isArray(mainView.items) ? mainView.items : []
+      const mainItems = this._extractStrictMessagesItems(mainView, 'main')
       const foundInMain = matchIn(mainItems)
       if (foundInMain) return { outcome: 'found', message: foundInMain }
       return topicCovered
@@ -303,7 +344,7 @@ export class DshBotsBridgeClient {
     const mainView = await this.apiGet(
       `messages?bot=${encodeURIComponent(botId)}&limit=${RECONCILE_LIMIT}`
     )
-    const mainItems = Array.isArray(mainView.items) ? mainView.items : []
+    const mainItems = this._extractStrictMessagesItems(mainView, 'main')
     const foundInMain = matchIn(mainItems)
     if (foundInMain) return { outcome: 'found', message: foundInMain }
     if (provesCoverage(mainItems)) return { outcome: 'not_found_proven', message: null }
@@ -458,12 +499,12 @@ export class DshBotsBridgeClient {
         ? `messages?bot=${encodeURIComponent(resolvedBotId)}&topic=${encodeURIComponent(effectiveRootId)}&limit=100`
         : `messages?bot=${encodeURIComponent(resolvedBotId)}&limit=50`
       let view = await this.apiGet(qs)
-      let items = Array.isArray(view.items) ? view.items : []
+      let items = this._extractStrictMessagesItems(view, 'poll')
       let fellBackToMainTimeline = false
 
       if (usingExistingTopic && !items.some((m) => String(m?.id || '') === sentMsgId)) {
         const mainView = await this.apiGet(`messages?bot=${encodeURIComponent(resolvedBotId)}&limit=50`)
-        const mainItems = Array.isArray(mainView.items) ? mainView.items : []
+        const mainItems = this._extractStrictMessagesItems(mainView, 'poll-main')
         if (mainItems.some((m) => String(m?.id || '') === sentMsgId)) {
           view = mainView
           items = mainItems

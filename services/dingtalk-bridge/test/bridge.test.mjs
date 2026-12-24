@@ -1827,7 +1827,6 @@ test('REG-P1-R6-04 & REG-P1-R6-05 (local bridge): Versioned CAS prompts never re
       getSecretsForRedaction: () => [],
       async sendDirectMarkdown(p) {
         if (p.markdown.includes('岗位B｜') && failInitialBa) {
-          failInitialBa = false
           throw new Error('BA_PROMPT_500')
         }
         if (p.markdown.includes('岗位D｜') && !slowDcRelease) {
@@ -1859,9 +1858,20 @@ test('REG-P1-R6-04 & REG-P1-R6-05 (local bridge): Versioned CAS prompts never re
   )
   assert.equal(r1.promptPendingAck, true)
 
-  await bridge.processIncomingMessage(
+  // P1-R7-03: Bare "1" while initial B/A prompt never succeeded is strictly blocked!
+  const rBlocked = await bridge.processIncomingMessage(
     extractDingTalkCallbackMessage({ msgId: 'r604-m2', conversationType: '1', conversationId: 'c604', senderStaffId: 'staff-604', senderNick: '面试官', msgtype: 'text', text: { content: '1' } })
   )
+  assert.equal(rBlocked.status, 'disambiguation_numeric_blocked')
+
+  // Simulate B/A disambiguation TTL expiry while old failed B/A prompt remains `awaiting_prompt_ack` in DB,
+  // then DingTalk recovers (`failInitialBa = false`) and newer asks C/D start a fresh disambiguation!
+  store.db
+    .prepare(`UPDATE dingtalk_disambiguation_pending SET expires_at = 1 WHERE channel_key = 'dm:staff-604'`)
+    .run()
+  store.markAskReplied('a-604-1')
+  store.markAskReplied('a-604-2')
+  failInitialBa = false
 
   store.recordOutboundAsk({ askId: 'a-604-3', channelKey: 'dm:staff-604', targetType: 'dm', targetId: 'staff-604', jobTitle: '岗位C', scene: 'screening_reminder', questions: ['Q3'] })
   store.recordOutboundAsk({ askId: 'a-604-4', channelKey: 'dm:staff-604', targetType: 'dm', targetId: 'staff-604', jobTitle: '岗位D', scene: 'interview_schedule', questions: ['Q4'] })
@@ -2015,4 +2025,505 @@ test('REG-P1-R6-06 & REG-P1-R6-07 (local bridge): Allowlist-removed lease owner 
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true })
   }
+})
+
+test('REG-P0-R7-01 (local bridge): Upgrading aa34055 bridge DB with shared-topic in-flight records forces sent_pending_on_post=1 + draining topic lease so A reply NEVER leaks to B', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dt-bridge-r701-'))
+  const dbPath = path.join(tmpDir, 'bridge-aa34055.sqlite')
+  try {
+    const raw = new DatabaseSync(dbPath)
+    const nowTs = Date.now()
+    raw.exec(`
+      CREATE TABLE dingtalk_bridge_main_timeline_leases (
+        bot_id TEXT PRIMARY KEY,
+        owner_delivery_id TEXT NOT NULL,
+        state TEXT NOT NULL DEFAULT 'active',
+        sent_msg_id TEXT NOT NULL DEFAULT '',
+        sent_thread TEXT NOT NULL DEFAULT '',
+        acquired_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE dingtalk_inbound_events (
+        inbound_seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        msg_id TEXT NOT NULL UNIQUE,
+        channel_key TEXT NOT NULL,
+        sender_staff_id TEXT NOT NULL DEFAULT '',
+        msg_json TEXT NOT NULL,
+        delivery_id TEXT NOT NULL DEFAULT '',
+        resolved_scene TEXT NOT NULL DEFAULT 'interview_schedule',
+        resolved_job_title TEXT NOT NULL DEFAULT '共享岗位',
+        resolved_topic_root_id TEXT NOT NULL DEFAULT '',
+        envelope_text TEXT NOT NULL DEFAULT '',
+        bot_id TEXT NOT NULL DEFAULT '',
+        using_existing_topic INTEGER NOT NULL DEFAULT 1,
+        sent_msg_id TEXT NOT NULL DEFAULT '',
+        sent_thread TEXT NOT NULL DEFAULT '',
+        sent_pending_on_post INTEGER NOT NULL DEFAULT 0,
+        excluded_reply_ids_json TEXT NOT NULL DEFAULT '[]',
+        reply_msg_id TEXT NOT NULL DEFAULT '',
+        reply_text TEXT NOT NULL DEFAULT '',
+        received_at INTEGER NOT NULL,
+        processed_at INTEGER,
+        next_retry_at INTEGER NOT NULL DEFAULT 0,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        last_error TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'awaiting_reply'
+      );
+    `)
+    raw
+      .prepare(
+        `INSERT INTO dingtalk_inbound_events
+          (msg_id, channel_key, sender_staff_id, msg_json, delivery_id, resolved_topic_root_id, envelope_text, bot_id, using_existing_topic, sent_msg_id, sent_thread, sent_pending_on_post, received_at, status)
+         VALUES (?, ?, ?, ?, ?, 'tp-b701', ?, 'bot-zp', 1, ?, 'panel:s1', 0, ?, 'awaiting_reply')`
+      )
+      .run(
+        'b701-a',
+        'dm:staff-a',
+        'staff-a',
+        JSON.stringify({ channelKey: 'dm:staff-a', conversationType: 'dm', conversationId: 'cid-a', hmStaffId: 'staff-a', text: '甲问' }),
+        'bdlv-701-a',
+        'env-a',
+        'u-b701-a',
+        nowTs - 5000
+      )
+    raw
+      .prepare(
+        `INSERT INTO dingtalk_inbound_events
+          (msg_id, channel_key, sender_staff_id, msg_json, delivery_id, resolved_topic_root_id, envelope_text, bot_id, using_existing_topic, sent_msg_id, sent_thread, sent_pending_on_post, received_at, status)
+         VALUES (?, ?, ?, ?, ?, 'tp-b701', ?, 'bot-zp', 1, ?, 'panel:s1', 0, ?, 'awaiting_reply')`
+      )
+      .run(
+        'b701-b',
+        'dm:staff-b',
+        'staff-b',
+        JSON.stringify({ channelKey: 'dm:staff-b', conversationType: 'dm', conversationId: 'cid-b', hmStaffId: 'staff-b', text: '乙问' }),
+        'bdlv-701-b',
+        'env-b',
+        'u-b701-b',
+        nowTs - 4000
+      )
+    raw.close()
+
+    const sentDms = []
+    const store = new DingTalkBridgeStore({ dbPath })
+    assert.equal(store.getInboundEvent(1).sentPendingOnPost, true)
+    assert.equal(store.getInboundEvent(2).sentPendingOnPost, true)
+    assert.equal(store.getMainTimelineLease('bot-zp', 'topic:tp-b701')?.state, 'draining')
+
+    const bridge = new DingTalkHmBridge({
+      dingtalkApi: {
+        getSecretsForRedaction: () => [],
+        async sendDirectMarkdown(p) {
+          sentDms.push(p)
+        }
+      },
+      dshBotsClient: new DshBotsBridgeClient({
+        baseUrl: 'http://127.0.0.1:49999/__dsh_bots',
+        pollIntervalMs: 8,
+        replyTimeoutMs: 120,
+        fetchImpl: async (url) => {
+          if (String(url).endsWith('/state')) {
+            return new Response(JSON.stringify({ bots: [{ id: 'bot-zp', handle: 'zp', status: 'idle' }] }), { status: 200 })
+          }
+          return new Response(
+            JSON.stringify({
+              items: [
+                { id: 'u-b701-a', from: 'user', kind: 'user', topic: 'tp-b701', text: '甲问' },
+                { id: 'u-b701-b', from: 'user', kind: 'user', topic: 'tp-b701', text: '乙问' },
+                { id: 'b-b701-a', from: 'bot-zp', to: 'user', kind: 'reply', topic: 'tp-b701', text: '甲私密答复-bridge701' }
+              ],
+              threads: { 'tp-b701': { answering: false, running: false } }
+            }),
+            { status: 200 }
+          )
+        }
+      }),
+      store,
+      retryIntervalMs: 0,
+      retryBaseDelayMs: 0,
+      logger: { info() {}, warn() {}, error() {} }
+    })
+
+    await bridge.processPendingInboundEvents({ ignoreBackoff: true })
+    assert.equal(store.getInboundEvent(2).status, 'unattributable_blocked')
+    assert.equal(
+      sentDms.some((d) => d.userIds.includes('staff-b') && d.markdown.includes('甲私密答复')),
+      false,
+      'Local bridge upgrade MUST leak 0 bytes of A reply to B!'
+    )
+    bridge.stop()
+    store.close()
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('REG-P1-R7-02 & REG-P1-R7-03 (local bridge): Consecutive "1 改到下午" + "2 给A的岗位要求" never routes msg 2 to B AND unconfirmed new C/A blocks bare "1"', async () => {
+  const store = new DingTalkBridgeStore({ dbPath: ':memory:' })
+  const sentPrompts = []
+  const postedEnvelopes = []
+  let failCaPrompt = false
+
+  const bridge = new DingTalkHmBridge({
+    dingtalkApi: {
+      getSecretsForRedaction: () => [],
+      async sendDirectMarkdown(p) {
+        if (p.markdown.includes('岗位C｜') && failCaPrompt) {
+          throw new Error('BRIDGE_CA_503')
+        }
+        sentPrompts.push(p)
+      }
+    },
+    dshBotsClient: {
+      async sendAndWaitForReply({ text }) {
+        postedEnvelopes.push(text)
+        return { ok: true, botId: 'bot-zp', topicRootId: `tp-${postedEnvelopes.length}`, replyMessageId: `r-${postedEnvelopes.length}`, replyText: '收到' }
+      }
+    },
+    store,
+    retryIntervalMs: 0,
+    retryBaseDelayMs: 0,
+    logger: { info() {}, warn() {}, error() {} }
+  })
+
+  // --- Part A: P1-R7-02 ---
+  store.recordOutboundAsk({ askId: 'ba-702-a', channelKey: 'dm:staff-702', targetType: 'dm', targetId: 'staff-702', jobTitle: 'A岗位', scene: 'jd_clarify', questions: ['QA'] })
+  store.recordOutboundAsk({ askId: 'ba-702-b', channelKey: 'dm:staff-702', targetType: 'dm', targetId: 'staff-702', jobTitle: 'B约面', scene: 'interview_schedule', questions: ['QB'] })
+  await bridge.processIncomingMessage(
+    extractDingTalkCallbackMessage({ msgId: 'br702-0', conversationType: '1', conversationId: 'c702', senderStaffId: 'staff-702', senderNick: '面试官', msgtype: 'text', text: { content: '下午沟通' } })
+  )
+  const rec1 = store.recordInboundEvent(
+    extractDingTalkCallbackMessage({ msgId: 'br702-1', conversationType: '1', conversationId: 'c702', senderStaffId: 'staff-702', senderNick: '面试官', msgtype: 'text', text: { content: '1 改到下午' } })
+  )
+  const rec2 = store.recordInboundEvent(
+    extractDingTalkCallbackMessage({ msgId: 'br702-2', conversationType: '1', conversationId: 'c702', senderStaffId: 'staff-702', senderNick: '面试官', msgtype: 'text', text: { content: '2 给A的岗位要求' } })
+  )
+  assert.ok(rec1.receivedDisambiguationVersion > 0)
+  assert.equal(rec2.receivedDisambiguationVersion, rec1.receivedDisambiguationVersion)
+
+  await bridge.processPendingInboundEvents({ ignoreBackoff: true })
+  assert.equal(postedEnvelopes.length, 1, 'Message 2 MUST NOT fall back to B!')
+  assert.ok(postedEnvelopes[0].includes('B约面') && !postedEnvelopes[0].includes('给A的岗位要求'))
+  assert.equal(store.getInboundEvent(rec2.inboundSeq).status, 'disambiguation_stale_reconfirm')
+  assert.ok(sentPrompts.some((p) => p.markdown.includes('上一条菜单选择已生效') && p.markdown.includes('A岗位')))
+
+  // Confirm 1 on re-confirmation card -> delivers msg 2 to A岗位
+  await bridge.processIncomingMessage(
+    extractDingTalkCallbackMessage({ msgId: 'br702-3', conversationType: '1', conversationId: 'c702', senderStaffId: 'staff-702', senderNick: '面试官', msgtype: 'text', text: { content: '1' } })
+  )
+  assert.equal(postedEnvelopes.length, 2)
+  assert.ok(postedEnvelopes[1].includes('A岗位') && postedEnvelopes[1].includes('给A的岗位要求'))
+
+  // --- Part B: P1-R7-03 ---
+  failCaPrompt = true
+  store.recordOutboundAsk({ askId: 'ba-703-d', channelKey: 'dm:staff-702', targetType: 'dm', targetId: 'staff-702', jobTitle: '岗位D', scene: 'general_notice', questions: ['QD'] })
+  store.recordOutboundAsk({ askId: 'ba-703-c', channelKey: 'dm:staff-702', targetType: 'dm', targetId: 'staff-702', jobTitle: '岗位C', scene: 'interview_schedule', questions: ['QC'] })
+  const rCa = await bridge.processIncomingMessage(
+    extractDingTalkCallbackMessage({ msgId: 'br703-1', conversationType: '1', conversationId: 'c702', senderStaffId: 'staff-702', senderNick: '面试官', msgtype: 'text', text: { content: '下一轮' } })
+  )
+  assert.equal(rCa.promptPendingAck, true)
+  const disRec = store.getDisambiguationState('dm:staff-702', 'staff-702').record
+  assert.equal(disRec.numericChoiceBlocked, true)
+  assert.equal(disRec.promptConfirmedAt, 0)
+
+  const blindOne = await bridge.processIncomingMessage(
+    extractDingTalkCallbackMessage({ msgId: 'br703-2', conversationType: '1', conversationId: 'c702', senderStaffId: 'staff-702', senderNick: '面试官', msgtype: 'text', text: { content: '1' } })
+  )
+  assert.equal(blindOne.status, 'disambiguation_numeric_blocked')
+  assert.equal(postedEnvelopes.length, 2, 'Blind "1" MUST NOT route to C while C/D prompt failed!')
+
+  failCaPrompt = false
+  await bridge.processPendingInboundEvents({ ignoreBackoff: true })
+  assert.equal(store.getDisambiguationState('dm:staff-702', 'staff-702').record.numericChoiceBlocked, false)
+
+  await bridge.processIncomingMessage(
+    extractDingTalkCallbackMessage({ msgId: 'br703-3', conversationType: '1', conversationId: 'c702', senderStaffId: 'staff-702', senderNick: '面试官', msgtype: 'text', text: { content: '1' } })
+  )
+  assert.equal(postedEnvelopes.length, 3)
+  assert.ok(postedEnvelopes[2].includes('岗位C'))
+
+  bridge.stop()
+  store.close()
+})
+
+test('REG-P1-R7-04 (local bridge): Upgrading aa34055 bridge DB audits unversioned B/A prompt, supersedes mismatch, and rebuilds clean D/C prompt', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dt-bridge-r704-'))
+  const dbPath = path.join(tmpDir, 'bridge-r704.sqlite')
+  try {
+    const raw = new DatabaseSync(dbPath)
+    const nowTs = Date.now()
+    // Simulate aa34055 schema: NO disambiguation_version/prompt_kind on pending_prompts, version=0 on disambiguation_pending
+    raw.exec(`
+      CREATE TABLE dingtalk_outbound_asks (
+        ask_id TEXT PRIMARY KEY,
+        channel_key TEXT NOT NULL,
+        target_type TEXT NOT NULL,
+        target_id TEXT NOT NULL,
+        job_title TEXT NOT NULL,
+        scene TEXT NOT NULL DEFAULT 'jd_clarify',
+        questions_json TEXT NOT NULL,
+        topic_root_id TEXT NOT NULL DEFAULT '',
+        sent_at INTEGER NOT NULL,
+        sent_seq INTEGER NOT NULL DEFAULT 0,
+        replied_at INTEGER,
+        status TEXT NOT NULL DEFAULT 'open'
+      );
+      CREATE TABLE dingtalk_disambiguation_pending (
+        channel_key TEXT NOT NULL,
+        sender_staff_id TEXT NOT NULL,
+        sender_name TEXT NOT NULL DEFAULT '',
+        messages_json TEXT NOT NULL,
+        options_json TEXT NOT NULL,
+        displayed_max_sent_seq INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending',
+        PRIMARY KEY (channel_key, sender_staff_id)
+      );
+      CREATE TABLE dingtalk_bridge_pending_prompts (
+        prompt_id TEXT PRIMARY KEY,
+        inbound_seq INTEGER NOT NULL DEFAULT 0,
+        channel_key TEXT NOT NULL,
+        sender_staff_id TEXT NOT NULL DEFAULT '',
+        msg_json TEXT NOT NULL,
+        title TEXT NOT NULL DEFAULT 'AI寻聘bot',
+        markdown TEXT NOT NULL,
+        terminal_event_status TEXT NOT NULL DEFAULT 'processed',
+        created_at INTEGER NOT NULL,
+        next_retry_at INTEGER NOT NULL DEFAULT 0,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        max_attempts INTEGER NOT NULL DEFAULT 20,
+        last_error TEXT NOT NULL DEFAULT '',
+        delivered_at INTEGER,
+        status TEXT NOT NULL DEFAULT 'awaiting_prompt_ack'
+      );
+    `)
+    raw
+      .prepare(
+        `INSERT INTO dingtalk_outbound_asks (ask_id, channel_key, target_type, target_id, job_title, scene, questions_json, sent_at, sent_seq, status)
+         VALUES ('ask-704-c', 'dm:staff-704', 'dm', 'staff-704', '岗位C', 'screening_reminder', '["QC"]', ?, 3, 'open'),
+                ('ask-704-d', 'dm:staff-704', 'dm', 'staff-704', '岗位D', 'interview_schedule', '["QD"]', ?, 4, 'open')`
+      )
+      .run(nowTs - 5000, nowTs - 4000)
+    const dcOpts = [
+      { index: 1, askId: 'ask-704-d', jobTitle: '岗位D', scene: 'interview_schedule', sentSeq: 4 },
+      { index: 2, askId: 'ask-704-c', jobTitle: '岗位C', scene: 'screening_reminder', sentSeq: 3 }
+    ]
+    raw
+      .prepare(
+        `INSERT INTO dingtalk_disambiguation_pending (channel_key, sender_staff_id, sender_name, messages_json, options_json, displayed_max_sent_seq, created_at, expires_at, status)
+         VALUES ('dm:staff-704', 'staff-704', '面试官', ?, ?, 4, ?, ?, 'pending')`
+      )
+      .run(
+        JSON.stringify([{ text: '周六上午', msgId: 'm-704-dc', receivedAt: nowTs - 2000 }]),
+        JSON.stringify(dcOpts),
+        nowTs - 2000,
+        nowTs + 30 * 60_000
+      )
+    // Stale unversioned B/A buffered prompt left over from aa34055!
+    raw
+      .prepare(
+        `INSERT INTO dingtalk_bridge_pending_prompts (prompt_id, inbound_seq, channel_key, sender_staff_id, msg_json, title, markdown, terminal_event_status, created_at, status)
+         VALUES ('bprm-old-ba', 0, 'dm:staff-704', 'staff-704', ?, 'AI寻聘bot', ?, 'disambiguation_buffered', ?, 'awaiting_prompt_ack')`
+      )
+      .run(
+        JSON.stringify({ channelKey: 'dm:staff-704', conversationType: 'dm', conversationId: 'c704', hmStaffId: 'staff-704' }),
+        '已为您暂存补充内容，请回复对应序号（如 `1`）将上述内容一并同步：\n1. 岗位B｜面试协调\n2. 岗位A｜筛选提醒',
+        nowTs - 6000
+      )
+    raw.close()
+
+    const sentPrompts = []
+    const postedEnvelopes = []
+    const store = new DingTalkBridgeStore({ dbPath })
+    const oldPromptRow = store.db.prepare(`SELECT status, last_error FROM dingtalk_bridge_pending_prompts WHERE prompt_id = 'bprm-old-ba'`).get()
+    assert.equal(oldPromptRow.status, 'superseded')
+    assert.equal(oldPromptRow.last_error, 'superseded_legacy_options_mismatch')
+    assert.ok(store.getDisambiguationState('dm:staff-704', 'staff-704').record.version >= 1)
+
+    const bridge = new DingTalkHmBridge({
+      dingtalkApi: {
+        getSecretsForRedaction: () => [],
+        async sendDirectMarkdown(p) {
+          sentPrompts.push(p)
+        }
+      },
+      dshBotsClient: {
+        async sendAndWaitForReply({ text }) {
+          postedEnvelopes.push(text)
+          return { ok: true, botId: 'bot-zp', topicRootId: 'tp-704', replyMessageId: 'r-704', replyText: '收到D' }
+        }
+      },
+      store,
+      retryIntervalMs: 0,
+      retryBaseDelayMs: 0,
+      logger: { info() {}, warn() {}, error() {} }
+    })
+
+    await bridge.processPendingInboundEvents({ ignoreBackoff: true })
+    assert.equal(sentPrompts.some((p) => p.markdown.includes('岗位B｜')), false, 'Old B/A prompt MUST NEVER be sent!')
+    assert.equal(sentPrompts.some((p) => p.markdown.includes('1. 岗位D｜')), true, 'Rebuilt D/C prompt MUST be sent!')
+
+    await bridge.processIncomingMessage(
+      extractDingTalkCallbackMessage({ msgId: 'r704-pick1', conversationType: '1', conversationId: 'c704', senderStaffId: 'staff-704', senderNick: '面试官', msgtype: 'text', text: { content: '1' } })
+    )
+    assert.equal(postedEnvelopes.length, 1)
+    assert.ok(postedEnvelopes[0].includes('岗位D'))
+
+    bridge.stop()
+    store.close()
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('REG-P1-R7-06 & REG-P1-R7-07 (local bridge): Independent ack_attempts survives 9 DSH 502s + 1 DingTalk 503 AND empty-timeline posting_unknown rejects HTTP 200 non-JSON / ok=false with 0 dup POST', async () => {
+  // --- Part A: P1-R7-06 ---
+  const storeA = new DingTalkBridgeStore({ dbPath: ':memory:' })
+  const sentDmsA = []
+  let dt503Left = 1
+  let poll502Left = 9
+  let postCountA = 0
+  const bridgeA = new DingTalkHmBridge({
+    dingtalkApi: {
+      getSecretsForRedaction: () => [],
+      async sendDirectMarkdown(p) {
+        if (dt503Left > 0) {
+          dt503Left -= 1
+          const err = new Error('DingTalk API failed (503 Service Unavailable)')
+          err.status = 503
+          throw err
+        }
+        sentDmsA.push(p)
+      }
+    },
+    dshBotsClient: new DshBotsBridgeClient({
+      baseUrl: 'http://127.0.0.1:49999/__dsh_bots',
+      pollIntervalMs: 5,
+      replyTimeoutMs: 120,
+      fetchImpl: async (url) => {
+        const u = String(url)
+        if (u.endsWith('/state')) {
+          return new Response(JSON.stringify({ bots: [{ id: 'bot-zp', handle: 'zp', status: 'idle' }] }), { status: 200 })
+        }
+        if (u.endsWith('/send')) {
+          postCountA += 1
+          return new Response(JSON.stringify({ ok: true, message: { id: 'u-b706-1', thread: 'panel:s1' } }), { status: 200 })
+        }
+        if (postCountA === 0) {
+          return new Response(JSON.stringify({ items: [], threads: {} }), { status: 200 })
+        }
+        if (poll502Left > 0) {
+          poll502Left -= 1
+          return new Response('502 Bad Gateway', { status: 502 })
+        }
+        return new Response(
+          JSON.stringify({
+            items: [
+              { id: 'u-b706-1', from: 'user', kind: 'user', thread: 'panel:s1', text: 'q' },
+              { id: 'b-b706-1', from: 'bot-zp', to: 'user', kind: 'reply', thread: 'panel:s1', text: '桥接第10次答复-706' }
+            ],
+            threads: {}
+          }),
+          { status: 200 }
+        )
+      }
+    }),
+    store: storeA,
+    retryIntervalMs: 0,
+    retryBaseDelayMs: 0,
+    maxDeliveryAttempts: 12,
+    maxAckAttempts: 3,
+    logger: { info() {}, warn() {}, error() {} }
+  })
+
+  const r0 = await bridgeA.processIncomingMessage(
+    extractDingTalkCallbackMessage({ msgId: 'br706-1', conversationType: '1', conversationId: 'c706', senderStaffId: 'staff-706', senderNick: '面试官', msgtype: 'text', text: { content: '测试独立ack计数' } })
+  )
+  for (let i = 0; i < 9; i += 1) {
+    await bridgeA.processPendingInboundEvents({ ignoreBackoff: true })
+  }
+  const midEv = storeA.getInboundEvent(r0.inboundSeq)
+  assert.equal(midEv.attempts, 9)
+  assert.equal(midEv.ackAttempts, 1)
+  assert.equal(midEv.status, 'awaiting_dingtalk_ack', '1 retryable DingTalk 503 after 9 DSH 502s MUST NOT become ack_failed_permanent!')
+
+  await bridgeA.processPendingInboundEvents({ ignoreBackoff: true })
+  assert.equal(storeA.getInboundEvent(r0.inboundSeq).status, 'delivered')
+  assert.equal(postCountA, 1)
+  assert.ok(sentDmsA.some((d) => d.markdown === '桥接第10次答复-706'))
+  bridgeA.stop()
+  storeA.close()
+
+  // --- Part B: P1-R7-07 ---
+  const storeB = new DingTalkBridgeStore({ dbPath: ':memory:' })
+  const sentDmsB = []
+  let postCountB = 0
+  let capturedEnvB = ''
+  let reconcileStepB = 0
+  const bridgeB = new DingTalkHmBridge({
+    dingtalkApi: {
+      getSecretsForRedaction: () => [],
+      async sendDirectMarkdown(p) {
+        sentDmsB.push(p)
+      }
+    },
+    dshBotsClient: new DshBotsBridgeClient({
+      baseUrl: 'http://127.0.0.1:49999/__dsh_bots',
+      pollIntervalMs: 8,
+      replyTimeoutMs: 120,
+      fetchImpl: async (url, init) => {
+        const u = String(url)
+        if (u.endsWith('/state')) {
+          return new Response(JSON.stringify({ bots: [{ id: 'bot-zp', handle: 'zp', status: 'idle' }] }), { status: 200 })
+        }
+        if (u.endsWith('/send')) {
+          postCountB += 1
+          capturedEnvB = JSON.parse(init.body || '{}').text || ''
+          return new Response('502 response lost', { status: 502 })
+        }
+        if (postCountB === 0) {
+          return new Response(JSON.stringify({ items: [], threads: {} }), { status: 200 })
+        }
+        reconcileStepB += 1
+        if (reconcileStepB === 1) return new Response('<html>non-json-200</html>', { status: 200 })
+        if (reconcileStepB === 2) return new Response(JSON.stringify({ ok: false, reason: 'temp_fail' }), { status: 200 })
+        if (reconcileStepB === 3) return new Response(JSON.stringify({ ok: true }), { status: 200 })
+        return new Response(
+          JSON.stringify({
+            items: [
+              { id: 'u-b707-1', from: 'user', kind: 'user', thread: 'panel:s1', text: capturedEnvB },
+              { id: 'b-b707-1', from: 'bot-zp', to: 'user', kind: 'reply', replyTo: 'u-b707-1', thread: 'panel:s1', text: '桥接空线对账恢复-707' }
+            ],
+            threads: {}
+          }),
+          { status: 200 }
+        )
+      }
+    }),
+    store: storeB,
+    retryIntervalMs: 0,
+    retryBaseDelayMs: 0,
+    logger: { info() {}, warn() {}, error() {} }
+  })
+
+  const rb0 = await bridgeB.processIncomingMessage(
+    extractDingTalkCallbackMessage({ msgId: 'br707-1', conversationType: '1', conversationId: 'c707', senderStaffId: 'staff-707', senderNick: '面试官', msgtype: 'text', text: { content: '桥接空时间线对账' } })
+  )
+  assert.equal(storeB.getInboundEvent(rb0.inboundSeq).status, 'posting_unknown')
+  assert.equal(storeB.getInboundEvent(rb0.inboundSeq).prePostTailMsgId, '__empty__')
+  assert.equal(postCountB, 1)
+
+  for (let i = 0; i < 3; i += 1) {
+    await bridgeB.processPendingInboundEvents({ ignoreBackoff: true })
+    assert.equal(postCountB, 1, `Malformed HTTP 200 #${i + 1} MUST NOT trigger duplicate POST!`)
+    assert.equal(storeB.getInboundEvent(rb0.inboundSeq).status, 'posting_unknown')
+  }
+
+  await bridgeB.processPendingInboundEvents({ ignoreBackoff: true })
+  assert.equal(postCountB, 1)
+  assert.equal(storeB.getInboundEvent(rb0.inboundSeq).status, 'delivered')
+  assert.ok(sentDmsB.some((d) => d.markdown === '桥接空线对账恢复-707'))
+  bridgeB.stop()
+  storeB.close()
 })
