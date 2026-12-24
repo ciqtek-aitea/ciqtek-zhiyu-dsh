@@ -229,6 +229,10 @@ export interface RecruitingPreferencesView {
   disabledPlatforms?: PlatformId[]
   enabledPlatforms?: PlatformId[]
   autoOpenBotsOnStartup?: boolean
+  zhiyuOrigin?: string
+  enableCommission?: boolean
+  enableBeisen?: boolean
+  tenantBrandName?: string
 }
 
 export interface CliStatusView {

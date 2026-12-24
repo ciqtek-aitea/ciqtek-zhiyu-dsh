@@ -1137,6 +1137,12 @@ export interface RecruitingPluginConfig {
   autoOpenBotsOnStartup?: boolean
   /** 北森官方 OpenAPI 传输模式：'proxy' 走知遇云端零密钥托管代理（默认），'direct' 仅过渡期本机直连回退 */
   beisenOpenApiMode?: BeisenOpenApiMode
+  /** 可选租户品牌名（外部租户默认「知遇 AI 招聘」） */
+  tenantBrandName?: string
+  /** 是否启用销售提成域（未显式设置时仅 zhiyu.ciqtek.com 默认 true，外部域名默认 false） */
+  enableCommission?: boolean
+  /** 是否启用北森双引擎与 AI 电话域（未显式设置时仅 zhiyu.ciqtek.com 默认 true，外部域名默认 false） */
+  enableBeisen?: boolean
   /** 四平台多账号槽位配置（缺失时自动无损映射为每平台唯一 default 主槽位） */
   channelAccounts?: ChannelAccountsConfigMap
 }
@@ -2922,6 +2928,7 @@ export interface RecruitingGuideReadinessResponse {
     readonly relayConfigured: boolean
   }
   readonly commissionVisible: boolean
+  readonly enableBeisen?: boolean
   readonly degradedSubsystems: GuideReadinessSubsystem[]
   readonly checkedAt: string
 }

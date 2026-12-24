@@ -18,12 +18,12 @@ import type {
 } from '../../shared/types.js'
 import type { ConfigStore } from './config-store.js'
 
-export type ParkedBotReason = 'disabledPlatforms' | 'account_removed'
+export type ParkedBotReason = 'disabledPlatforms' | 'account_removed' | 'beisen_disabled'
 
 export interface ParkedBotEntry {
-  readonly platform: PlatformId
+  readonly platform: PlatformId | 'beisen'
   readonly accountId: string
-  readonly slotKey: ChannelSlotKey
+  readonly slotKey: ChannelSlotKey | 'beisen:default'
   readonly handle: string
   readonly parkedAt: string
   readonly reason: ParkedBotReason
@@ -53,6 +53,7 @@ export interface ReconcileBotVisibilityOptions {
   readonly parkedBotsPath: string
   readonly bindingsPath?: string
   readonly disabledPlatforms: readonly PlatformId[]
+  readonly enableBeisen?: boolean
   readonly now?: () => string
 }
 
@@ -135,12 +136,16 @@ function normalizeReasons(rawReason: unknown, rawReasons: unknown): ParkedBotRea
   const set = new Set<ParkedBotReason>()
   if (Array.isArray(rawReasons)) {
     for (const r of rawReasons) {
-      if (r === 'disabledPlatforms' || r === 'account_removed') {
+      if (r === 'disabledPlatforms' || r === 'account_removed' || r === 'beisen_disabled') {
         set.add(r)
       }
     }
   }
-  if (rawReason === 'disabledPlatforms' || rawReason === 'account_removed') {
+  if (
+    rawReason === 'disabledPlatforms' ||
+    rawReason === 'account_removed' ||
+    rawReason === 'beisen_disabled'
+  ) {
     set.add(rawReason)
   }
   if (set.size === 0) {
@@ -151,6 +156,7 @@ function normalizeReasons(rawReason: unknown, rawReasons: unknown): ParkedBotRea
 
 function pickPrimaryReason(reasons: readonly ParkedBotReason[]): ParkedBotReason {
   if (reasons.includes('account_removed')) return 'account_removed'
+  if (reasons.includes('beisen_disabled')) return 'beisen_disabled'
   return 'disabledPlatforms'
 }
 
@@ -169,24 +175,33 @@ export async function readParkedBotsFile(filePath: string): Promise<ParkedBotsFi
             : null
         if (!recordObj) continue
 
-        const platform = isKnownPlatformId(rec.platform)
-          ? rec.platform
-          : resolvePlatformFromBotHandle(rec.handle ?? key ?? String(recordObj.handle ?? ''))
+        const isBeisenEntry =
+          rec.platform === 'beisen' ||
+          normalizeHandle(rec.handle) === 'beisen' ||
+          normalizeHandle(recordObj.handle) === 'beisen' ||
+          normalizeHandle(key) === 'beisen'
+        const platform: PlatformId | 'beisen' | null = isBeisenEntry
+          ? 'beisen'
+          : isKnownPlatformId(rec.platform)
+            ? rec.platform
+            : resolvePlatformFromBotHandle(rec.handle ?? key ?? String(recordObj.handle ?? ''))
         if (!platform) continue
 
         const handle =
           normalizeHandle(rec.handle) ||
           normalizeHandle(recordObj.handle) ||
           normalizeHandle(key) ||
-          PLATFORM_TO_BOT_HANDLE[platform]
+          (platform === 'beisen' ? 'beisen' : PLATFORM_TO_BOT_HANDLE[platform])
         const accountId =
           typeof rec.accountId === 'string' && rec.accountId.trim()
             ? rec.accountId.trim()
             : DEFAULT_ACCOUNT_SLOT_ID
-        const slotKey: ChannelSlotKey =
-          typeof rec.slotKey === 'string' && rec.slotKey.includes(':')
-            ? (rec.slotKey as ChannelSlotKey)
-            : makeChannelSlotKey(platform, accountId)
+        const slotKey: ChannelSlotKey | 'beisen:default' =
+          platform === 'beisen'
+            ? 'beisen:default'
+            : typeof rec.slotKey === 'string' && rec.slotKey.includes(':')
+              ? (rec.slotKey as ChannelSlotKey)
+              : makeChannelSlotKey(platform, accountId)
         const reasons = normalizeReasons(rec.reason, rec.reasons)
 
         bots[handle] = {
@@ -460,6 +475,7 @@ export async function reconcileBotVisibilityFiles(
 ): Promise<BotVisibilityReconcileResult> {
   const disabledPlatforms = normalizeDisabledPlatforms(options.disabledPlatforms)
   const disabledSet = new Set<PlatformId>(disabledPlatforms)
+  const enableBeisen = options.enableBeisen !== false
   const botsJsonPath = path.resolve(options.botsJsonPath)
   const parkedBotsPath = path.resolve(options.parkedBotsPath)
   const bindingsPath = options.bindingsPath
@@ -509,8 +525,31 @@ export async function reconcileBotVisibilityFiles(
   const parkedHandles: string[] = []
   const liveHandles = new Set<string>()
 
-  // 1. Park any live specialist bots (primary + bound secondary) whose platform is disabled
+  // 1. Park any live specialist bots (primary + bound secondary) whose platform is disabled,
+  //    and park `@beisen` when `enableBeisen === false` (external tenant zero-Beisen mode).
   for (const bot of existingBots) {
+    if (!enableBeisen && bot && typeof bot === 'object' && !Array.isArray(bot)) {
+      const rec = bot as Record<string, unknown>
+      if (rec.role !== 'primary' && normalizeHandle(rec.handle) === 'beisen') {
+        const prevEntry = nextParkedBots.beisen
+        const reasons = normalizeReasons('beisen_disabled', [
+          ...(prevEntry?.reasons ?? []),
+          'beisen_disabled'
+        ])
+        nextParkedBots.beisen = {
+          platform: 'beisen',
+          accountId: DEFAULT_ACCOUNT_SLOT_ID,
+          slotKey: 'beisen:default',
+          handle: 'beisen',
+          parkedAt: nowIso,
+          reason: pickPrimaryReason(reasons),
+          reasons,
+          record: { ...rec }
+        }
+        parkedHandles.push('beisen')
+        continue
+      }
+    }
     const parkable = isParkableSpecialistRecord(bot, disabledSet, bindingsLookup)
     if (parkable) {
       const prevEntry = nextParkedBots[parkable.handle]
@@ -543,6 +582,29 @@ export async function reconcileBotVisibilityFiles(
   let parkedMapDirty = parkedHandles.length > 0
 
   for (const [handleKey, entry] of Object.entries(nextParkedBots)) {
+    if (entry.platform === 'beisen') {
+      if (!enableBeisen) continue
+      if (!entry.reasons.includes('beisen_disabled')) continue
+      const remainingReasons = entry.reasons.filter((r) => r !== 'beisen_disabled')
+      if (remainingReasons.length > 0) {
+        nextParkedBots[handleKey] = {
+          ...entry,
+          reason: pickPrimaryReason(remainingReasons),
+          reasons: remainingReasons
+        }
+        parkedMapDirty = true
+        continue
+      }
+      const restoreHandle = normalizeHandle(entry.handle) || normalizeHandle(handleKey) || 'beisen'
+      if (!liveHandles.has(restoreHandle)) {
+        nextBots.push({ ...entry.record })
+        liveHandles.add(restoreHandle)
+        restoredHandles.push(restoreHandle)
+      }
+      delete nextParkedBots[handleKey]
+      parkedMapDirty = true
+      continue
+    }
     if (disabledSet.has(entry.platform)) continue
     if (!entry.reasons.includes('disabledPlatforms')) continue
 
@@ -656,12 +718,17 @@ export class BotVisibilityReconciler {
   }
 
   async reconcile(
-    explicitDisabledPlatforms?: readonly PlatformId[]
+    explicitDisabledPlatforms?: readonly PlatformId[],
+    explicitEnableBeisen?: boolean
   ): Promise<BotVisibilityReconcileResult> {
     const disabledPlatforms =
       explicitDisabledPlatforms !== undefined
         ? normalizeDisabledPlatforms(explicitDisabledPlatforms)
         : this.configStore.getDisabledPlatformsSync()
+    const enableBeisen =
+      explicitEnableBeisen !== undefined
+        ? explicitEnableBeisen
+        : this.configStore.getEnableBeisenSync()
 
     const run = async (): Promise<BotVisibilityReconcileResult> => {
       const result = await reconcileBotVisibilityFiles({
@@ -669,6 +736,7 @@ export class BotVisibilityReconciler {
         parkedBotsPath: this.parkedBotsPath,
         bindingsPath: this.bindingsPath,
         disabledPlatforms,
+        enableBeisen,
         now: this.now
       })
       if (result.changed) {

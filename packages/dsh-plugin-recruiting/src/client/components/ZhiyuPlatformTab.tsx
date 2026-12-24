@@ -8,7 +8,9 @@ import {
 import {
   attachBrowserTabUrlMemory,
   clearRememberedBrowserUrl,
-  loadRememberedBrowserUrl
+  getConfiguredZhiyuOrigin,
+  loadRememberedBrowserUrl,
+  setConfiguredZhiyuOrigin
 } from '../lib/browser-tab-url-memory.js'
 import {
   useEmbeddedFullWidth,
@@ -73,19 +75,24 @@ export interface ZhiyuPlatformTabProps {
   headerAction?: ReactNode
 }
 
-const DEFAULT_ZHIYU_ORIGIN = 'https://zhiyu.ciqtek.com'
-
 export function ZhiyuPlatformTab({
   apiClient,
   browserBridge,
   isActive = true,
-  origin = DEFAULT_ZHIYU_ORIGIN,
+  origin,
   targetBatchId,
   targetBatchNonce,
   onAuthStatusChanged,
   headerAction
 }: ZhiyuPlatformTabProps) {
-  const normalizedOrigin = origin.replace(/\/+$/, '')
+  const explicitOrigin =
+    typeof origin === 'string' && origin.trim() ? origin.trim().replace(/\/+$/, '') : null
+  const [discoveredOrigin, setDiscoveredOrigin] = useState<string | null>(null)
+  const normalizedOrigin = (
+    explicitOrigin ??
+    discoveredOrigin ??
+    getConfiguredZhiyuOrigin()
+  ).replace(/\/+$/, '')
   const initialUrl = (() => {
     const trimmedBatchId = targetBatchId?.trim()
     if (trimmedBatchId) {
@@ -102,6 +109,7 @@ export function ZhiyuPlatformTab({
 
   const stackHandleRef = useRef<MultiPageWebviewHandle | null>(null)
   const pendingUrlRef = useRef<string>(initialUrl)
+  const prevOriginRef = useRef<string>(normalizedOrigin)
   const wasActiveRef = useRef(isActive)
   const onAuthStatusChangedRef = useRef(onAuthStatusChanged)
   onAuthStatusChangedRef.current = onAuthStatusChanged
@@ -110,10 +118,37 @@ export function ZhiyuPlatformTab({
   const { fullWidth, toggleFullWidth } = useEmbeddedFullWidth()
 
   useEffect(() => {
+    if (explicitOrigin) {
+      setConfiguredZhiyuOrigin(explicitOrigin)
+      return
+    }
+    let active = true
+    void apiClient
+      .getPreferences?.()
+      .then((prefs) => {
+        if (!active) return
+        if (typeof prefs?.zhiyuOrigin === 'string' && prefs.zhiyuOrigin.trim()) {
+          const clean = prefs.zhiyuOrigin.trim().replace(/\/+$/, '')
+          setConfiguredZhiyuOrigin(clean)
+          setDiscoveredOrigin(clean)
+        }
+      })
+      .catch(() => undefined)
+    return () => {
+      active = false
+    }
+  }, [apiClient, explicitOrigin])
+
+  useEffect(() => {
     const onChange = (next: SharedDeviceAuthState) => {
       setDeviceState(next)
       if (next.authStatus) {
         setAuthStatus(next.authStatus)
+        if (!explicitOrigin && typeof next.authStatus.origin === 'string' && next.authStatus.origin.trim()) {
+          const clean = next.authStatus.origin.trim().replace(/\/+$/, '')
+          setConfiguredZhiyuOrigin(clean)
+          setDiscoveredOrigin(clean)
+        }
         onAuthStatusChangedRef.current?.(next.authStatus)
       }
     }
@@ -122,20 +157,25 @@ export function ZhiyuPlatformTab({
     return () => {
       sharedDeviceAuthListeners.delete(onChange)
     }
-  }, [])
+  }, [explicitOrigin])
 
   const refreshAuthStatus = useCallback(async () => {
     setLoadingAuth(true)
     try {
       const next = await apiClient.getZhiyuAuth(false)
       setAuthStatus(next)
+      if (!explicitOrigin && typeof next?.origin === 'string' && next.origin.trim()) {
+        const clean = next.origin.trim().replace(/\/+$/, '')
+        setConfiguredZhiyuOrigin(clean)
+        setDiscoveredOrigin(clean)
+      }
       onAuthStatusChangedRef.current?.(next)
     } catch {
       // Non-fatal in preview or offline mode
     } finally {
       setLoadingAuth(false)
     }
-  }, [apiClient])
+  }, [apiClient, explicitOrigin])
 
   useEffect(() => {
     void refreshAuthStatus()
@@ -175,6 +215,17 @@ export function ZhiyuPlatformTab({
   const handleStackReady = useCallback((handle: MultiPageWebviewHandle | null) => {
     stackHandleRef.current = handle
   }, [])
+
+  // Re-navigate immediately whenever tenant `zhiyuOrigin` resolves/changes (prevents staying on default origin)
+  useEffect(() => {
+    if (prevOriginRef.current === normalizedOrigin) return
+    prevOriginRef.current = normalizedOrigin
+    const trimmedBatchId = targetBatchId?.trim()
+    const nextUrl = trimmedBatchId
+      ? `${normalizedOrigin}/batches/${encodeURIComponent(trimmedBatchId)}`
+      : (loadRememberedBrowserUrl('zhiyu', { origin: normalizedOrigin }) ?? normalizedOrigin)
+    navigateWebview(nextUrl)
+  }, [normalizedOrigin, targetBatchId, navigateWebview])
 
   // Navigate directly to batch page when user clicks a pushed batch link in Review tab
   // (works both on initial cold mount AND on subsequent jumps while kept alive)
@@ -310,7 +361,7 @@ export function ZhiyuPlatformTab({
   }
 
   return (
-    <div className="flex h-full min-h-0 flex-col bg-bg-canvas">
+    <div data-zhiyu-origin={normalizedOrigin} className="flex h-full min-h-0 flex-col bg-bg-canvas">
       {/* Compact 34px OneID & Device-Code One-Click Authorization Bar */}
       <div
         data-window-drag="true"

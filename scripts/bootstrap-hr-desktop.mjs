@@ -34,11 +34,200 @@ import os from 'node:os'
 import path from 'node:path'
 
 const ALL_RECRUITING_PLATFORMS = ['liepin', 'boss', 'zhilian', '51job']
+const DEFAULT_CIQTEK_ZHIYU_ORIGIN = 'https://zhiyu.ciqtek.com'
+const DEFAULT_EXTERNAL_TENANT_BRAND_NAME = '知遇 AI 招聘'
 const PLATFORM_TO_BOT_HANDLE = {
   liepin: 'liepin',
   boss: 'boss',
   zhilian: 'zhilian',
   '51job': 'job51'
+}
+
+function normalizeZhiyuOriginUrl(raw) {
+  const trimmed = typeof raw === 'string' ? raw.trim().replace(/\/+$/, '') : ''
+  if (!trimmed) return DEFAULT_CIQTEK_ZHIYU_ORIGIN
+  try {
+    return new URL(trimmed).origin
+  } catch {
+    return trimmed
+  }
+}
+
+function isCiqtekZhiyuOrigin(origin) {
+  const trimmed = typeof origin === 'string' ? origin.trim() : ''
+  if (!trimmed) return true
+  try {
+    return new URL(trimmed).hostname.toLowerCase() === 'zhiyu.ciqtek.com'
+  } catch {
+    return trimmed.toLowerCase().includes('zhiyu.ciqtek.com')
+  }
+}
+
+function parseOptionalBooleanEnv(raw) {
+  if (typeof raw !== 'string') return null
+  const v = raw.trim().toLowerCase()
+  if (v === '1' || v === 'true' || v === 'yes') return true
+  if (v === '0' || v === 'false' || v === 'no') return false
+  return null
+}
+
+function neutralizeExternalTenantText(rawText, options = {}) {
+  const brand =
+    typeof options.brandName === 'string' && options.brandName.trim()
+      ? options.brandName.trim()
+      : DEFAULT_EXTERNAL_TENANT_BRAND_NAME
+  const enableCommission = options.enableCommission === true
+  const enableBeisen = options.enableBeisen === true
+
+  let text = String(rawText ?? '')
+
+  // 1. Replace CIQTEK company / location / internal reviewer examples
+  text = text
+    .replace(/国仪量子（CIQTEK）/g, brand)
+    .replace(/国仪量子\(CIQTEK\)/g, brand)
+    .replace(/国仪量子/g, brand)
+    .replace(/合肥市高新区量子科仪谷[^）)"'」\n]*/g, '公司面试地点')
+    .replace(/P001\s*量子科仪谷/g, '公司面试地点')
+    .replace(/量子科仪谷/g, '公司面试地点')
+    .replace(/宋效明/g, '用人部门面试官')
+    .replace(/国仪北森/g, '企业北森')
+    .replace(/国仪当前/g, '当前租户')
+    .replace(/国仪默认/g, '默认')
+    .replace(/国仪租户/g, '当前租户')
+    .replace(/国仪/g, brand)
+    .replace(/\bCIQTEK\b/g, brand)
+
+  // 2. Strip CIQTEK internal domains / commission workspace tokens
+  text = text
+    .replace(/https?:\/\/commission\.ciqtek\.com[^\s)`"']*/gi, '')
+    .replace(/https?:\/\/horizon\.ciqtek\.com[^\s)`"']*/gi, '')
+    .replace(/https?:\/\/cas\.ciqtek\.com[^\s)`"']*/gi, '')
+    .replace(/https?:\/\/zhiyu\.ciqtek\.com/gi, '知遇平台')
+    .replace(/commission\.ciqtek\.com/gi, '')
+    .replace(/horizon\.ciqtek\.com/gi, '')
+    .replace(/cas\.ciqtek\.com/gi, '')
+    .replace(/zhiyu\.ciqtek\.com/gi, '知遇平台')
+    .replace(/cas\/glm-5\.3(?:-flash)?/gi, '')
+    .replace(/~\/\.local\/share\/zhiyu-commission[^\s)`"'，。；]*/gi, '')
+    .replace(/zhiyu-commission/gi, '')
+
+  // 3. Remove sales commission references when commission domain is disabled
+  if (!enableCommission) {
+    text = text
+      .replace(/[；;，,]?\s*销售提成专员\s*`?@xs`?\s*与招聘域完全隔离/g, '')
+      .replace(/[；;，,]?\s*销售提成专员\s*`?@xs`?\s*完全隔离/g, '')
+      .replace(/[；;，,]?\s*销售提成\s*Bot（`?@xs`?）[^。；\n]*/g, '')
+      .replace(/[、/／]\s*`?@xs`?(?:（[^）]*）)?/g, '')
+      .replace(/`?@xs`?\s*[、/／]/g, '')
+      .replace(/与\s*`?@xs`?\s*销售提成域/g, '')
+      .replace(/`?@xs`?\s*销售提成域/g, '')
+      .replace(/（?不含\s*`?@xs`?[^）]*）?/g, '')
+      .replace(/、?销售提成等非招聘定时任务/g, '等非招聘定时任务')
+      .replace(/销售提成专员/g, '')
+      .replace(/`?@xs`?/g, '')
+  }
+
+  // 4. Remove Beisen references when Beisen domain is disabled
+  if (!enableBeisen) {
+    text = text
+      .replace(/\n---\n+\s*## 六、后半程闭环：[\s\S]*?(?=\n---\n+\s*## 七、|\n## 七、|$)/g, '')
+      .replace(/^\s*## 六、后半程闭环：[\s\S]*?(?=\n---\n|\n## 七、|$)/gm, '')
+      .replace(/^\s*-\s*\*\*北森\s*Mavens\+[\s\S]*?(?=\n\s*-\s*\*\*|\n### |\n## |$)/gm, '')
+      .replace(/^\s*5\.\s*后半程北森推动[^\n]*\n?/gm, '')
+      .replace(/与后半程北森衔接手册/g, '手册')
+      .replace(/\s*\+\s*北森[^。\n]*?(?=团队|[。；\n]|$)/g, '')
+      .replace(/[；;，,]?\s*北森双引擎[^\n。；]*[。；]?/g, '')
+      .replace(/、?北森\s*AI\s*电话外呼\s*3\s*工具[^）]*）/g, '')
+      .replace(/与北森流程专员（`?@beisen`?）/g, '')
+      .replace(/、北森流程专员（`?@beisen`?）/g, '')
+      .replace(/→北森业务筛选、固定时段约面与评价回读闭环/g, '闭环')
+      .replace(/[、/／]\s*`?@beisen`?/g, '')
+      .replace(/`?@beisen`?\s*[、/／]/g, '')
+      .replace(/`?@beisen`?/g, '')
+      .replace(/北森流程专员/g, '')
+      .replace(/④\s*\*\*北森\s*AI\s*电话外呼\*\*[^⑤\n]*/g, '')
+      .replace(/⑤\s*\*\*手机端与华为安装排障\*\*/g, '④ **手机端与华为安装排障**')
+      .replace(/\/AI\s*电话/g, '')
+      .replace(/北森\s*AI\s*电话外呼[^；。\n]*[；。]?/g, '')
+      .replace(/、?北森\s*HITL-2?\s*确认/g, '')
+      .replace(/或任何北森写操作/g, '')
+      .replace(/或北森写操作/g, '')
+      .replace(/及一切北森个人\/写操作/g, '')
+      .replace(/绝不跳过北森\s*HITL\s*门禁对外发通知\/入职[；;]?/g, '')
+      .replace(/绝不静默把知遇筛选通过候选人自动导入北森（留待独立规划项）[；;]?/g, '')
+      .replace(/北森\s*Mavens\+\s*AI\s*电话/g, '')
+      .replace(/北森/g, '')
+  }
+
+  // 5. Clean up minor punctuation artifacts left by removals
+  text = text
+    .replace(/（\s*）/g, '')
+    .replace(/\(\s*\)/g, '')
+    .replace(/[；;]{2,}/g, '；')
+    .replace(/、{2,}/g, '、')
+    .replace(/\/{2,}/g, '/')
+    .replace(/[ \t]{2,}/g, ' ')
+    .replace(/\n{3,}/g, '\n\n')
+
+  return text
+}
+
+function resolveEffectiveTenantConfig(homeDir, opts) {
+  const cfgPath = path.join(homeDir, '.local', 'share', 'zhiyu-workbench', '.workbench', 'config.json')
+  let existing = null
+  if (fsSync.existsSync(cfgPath)) {
+    try {
+      const parsed = JSON.parse(fsSync.readFileSync(cfgPath, 'utf8'))
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        existing = parsed
+      }
+    } catch {
+      existing = null
+    }
+  }
+
+  const rawOrigin =
+    opts.zhiyuOrigin ||
+    (typeof existing?.zhiyuOrigin === 'string' && existing.zhiyuOrigin.trim() ? existing.zhiyuOrigin.trim() : null) ||
+    (typeof process.env.ZHIYU_ORIGIN === 'string' && process.env.ZHIYU_ORIGIN.trim()
+      ? process.env.ZHIYU_ORIGIN.trim()
+      : null) ||
+    DEFAULT_CIQTEK_ZHIYU_ORIGIN
+  const zhiyuOrigin = normalizeZhiyuOriginUrl(rawOrigin)
+
+  const isExternalTenant =
+    opts.tenant === 'external'
+      ? true
+      : opts.tenant === 'ciqtek'
+        ? false
+        : !isCiqtekZhiyuOrigin(zhiyuOrigin)
+
+  const enableCommission =
+    typeof opts.enableCommission === 'boolean'
+      ? opts.enableCommission
+      : typeof existing?.enableCommission === 'boolean'
+        ? existing.enableCommission
+        : !isExternalTenant
+
+  const enableBeisen =
+    typeof opts.enableBeisen === 'boolean'
+      ? opts.enableBeisen
+      : typeof existing?.enableBeisen === 'boolean'
+        ? existing.enableBeisen
+        : !isExternalTenant
+
+  const tenantBrandName =
+    (typeof opts.tenantBrandName === 'string' && opts.tenantBrandName.trim()) ||
+    (typeof existing?.tenantBrandName === 'string' && existing.tenantBrandName.trim()) ||
+    DEFAULT_EXTERNAL_TENANT_BRAND_NAME
+
+  return {
+    zhiyuOrigin,
+    isExternalTenant,
+    enableCommission,
+    enableBeisen,
+    tenantBrandName
+  }
 }
 
 function normalizeDisabledPlatforms(raw) {
@@ -65,6 +254,12 @@ function parseArgs(argv) {
     nodeBin: process.execPath,
     disabledPlatforms: null,
     workdirMode: 'default',
+    zhiyuOrigin: null,
+    tenant: null,
+    tenantBrandName: null,
+    enableCommission: null,
+    enableBeisen: null,
+    hasExplicitTenantArgs: false,
     force: false
   }
   for (let i = 0; i < argv.length; i += 1) {
@@ -81,6 +276,42 @@ function parseArgs(argv) {
       opts.disabledPlatforms = normalizeDisabledPlatforms(argv[++i])
     } else if (a.startsWith('--disabled-platforms=')) {
       opts.disabledPlatforms = normalizeDisabledPlatforms(a.slice('--disabled-platforms='.length))
+    } else if (a === '--zhiyu-origin' && argv[i + 1]) {
+      opts.zhiyuOrigin = normalizeZhiyuOriginUrl(argv[++i])
+      opts.hasExplicitTenantArgs = true
+    } else if (a.startsWith('--zhiyu-origin=')) {
+      opts.zhiyuOrigin = normalizeZhiyuOriginUrl(a.slice('--zhiyu-origin='.length))
+      opts.hasExplicitTenantArgs = true
+    } else if (a === '--tenant' && argv[i + 1]) {
+      const val = String(argv[++i]).trim().toLowerCase()
+      if (val === 'external' || val === 'ciqtek') {
+        opts.tenant = val
+        opts.hasExplicitTenantArgs = true
+      }
+    } else if (a.startsWith('--tenant=')) {
+      const val = a.slice('--tenant='.length).trim().toLowerCase()
+      if (val === 'external' || val === 'ciqtek') {
+        opts.tenant = val
+        opts.hasExplicitTenantArgs = true
+      }
+    } else if (a === '--tenant-brand' && argv[i + 1]) {
+      opts.tenantBrandName = String(argv[++i]).trim()
+      opts.hasExplicitTenantArgs = true
+    } else if (a.startsWith('--tenant-brand=')) {
+      opts.tenantBrandName = a.slice('--tenant-brand='.length).trim()
+      opts.hasExplicitTenantArgs = true
+    } else if (a === '--disable-commission') {
+      opts.enableCommission = false
+      opts.hasExplicitTenantArgs = true
+    } else if (a === '--enable-commission') {
+      opts.enableCommission = true
+      opts.hasExplicitTenantArgs = true
+    } else if (a === '--disable-beisen') {
+      opts.enableBeisen = false
+      opts.hasExplicitTenantArgs = true
+    } else if (a === '--enable-beisen') {
+      opts.enableBeisen = true
+      opts.hasExplicitTenantArgs = true
     } else if (a === '--force') opts.force = true
   }
   if (opts.workdirMode === 'default' && process.env.ZHIYU_TCC_SAFE_WORKDIR === '1') {
@@ -88,6 +319,19 @@ function parseArgs(argv) {
   }
   if (opts.disabledPlatforms === null && typeof process.env.ZHIYU_DISABLED_PLATFORMS === 'string') {
     opts.disabledPlatforms = normalizeDisabledPlatforms(process.env.ZHIYU_DISABLED_PLATFORMS)
+  }
+  if (opts.tenant === null && typeof process.env.ZHIYU_TENANT === 'string') {
+    const v = process.env.ZHIYU_TENANT.trim().toLowerCase()
+    if (v === 'external' || v === 'ciqtek') opts.tenant = v
+  }
+  if (opts.tenantBrandName === null && typeof process.env.ZHIYU_TENANT_BRAND === 'string' && process.env.ZHIYU_TENANT_BRAND.trim()) {
+    opts.tenantBrandName = process.env.ZHIYU_TENANT_BRAND.trim()
+  }
+  if (opts.enableCommission === null) {
+    opts.enableCommission = parseOptionalBooleanEnv(process.env.ZHIYU_ENABLE_COMMISSION)
+  }
+  if (opts.enableBeisen === null) {
+    opts.enableBeisen = parseOptionalBooleanEnv(process.env.ZHIYU_ENABLE_BEISEN)
   }
   if (!opts.bundleDir) {
     throw new Error('Missing required --bundle-dir')
@@ -288,7 +532,7 @@ async function seedProfileManifest(
   recruitingWorkdir,
   commissionWorkdir,
   bundledBotsVersion = null,
-  { pinLocalBots = false } = {}
+  { pinLocalBots = false, enableCommission = true } = {}
 ) {
   await fs.mkdir(profileDir, { recursive: true })
   const pkgPath = path.join(profileDir, 'package.json')
@@ -357,26 +601,31 @@ async function seedProfileManifest(
     await ensureHoistedPnpmWorkspace(profileDir)
   }
 
-  // Ensure cordis.patch.yml sets bots workdir + isolated sales-commission per-bot workdirs
+  // Ensure cordis.patch.yml sets bots workdir (+ isolated sales-commission per-bot workdirs ONLY when enabled)
   const patchPath = path.join(profileDir, 'cordis.patch.yml')
   let patchRaw = fsSync.existsSync(patchPath) ? await fs.readFile(patchPath, 'utf8') : ''
   if (!patchRaw.includes('@kadaliao/dsh-bots')) {
-    const botsEntry = [
+    const botsEntryLines = [
       '- id: bots',
       '  name: "@kadaliao/dsh-bots"',
       '  config:',
       '    enabled: true',
-      `    workdir: ${recruitingWorkdir}`,
-      '    workdirs:',
-      `      commission: ${commissionWorkdir}`,
-      `      xs: ${commissionWorkdir}`,
-      ''
-    ].join('\n')
+      `    workdir: ${recruitingWorkdir}`
+    ]
+    if (enableCommission && commissionWorkdir) {
+      botsEntryLines.push(
+        '    workdirs:',
+        `      commission: ${commissionWorkdir}`,
+        `      xs: ${commissionWorkdir}`
+      )
+    }
+    botsEntryLines.push('')
+    const botsEntry = botsEntryLines.join('\n')
     const trimmed = patchRaw.trim()
     const nextPatch =
       !trimmed || trimmed === '[]' ? botsEntry : `${patchRaw.trimEnd()}\n${botsEntry}`
     await fs.writeFile(patchPath, nextPatch, { encoding: 'utf8', mode: 0o600 })
-  } else if (commissionWorkdir && !patchRaw.includes(`commission: ${commissionWorkdir}`)) {
+  } else if (enableCommission && commissionWorkdir && !patchRaw.includes(`commission: ${commissionWorkdir}`)) {
     const replaced = patchRaw.replace(
       /^(\s+)workdirs:\s*\{\s*\}\s*$/m,
       `$1workdirs:\n$1  commission: ${commissionWorkdir}\n$1  xs: ${commissionWorkdir}`
@@ -566,7 +815,7 @@ async function writePrivateJsonAtomic(filePath, payload) {
   await fs.rename(tmpPath, filePath)
 }
 
-async function ensureBotsSettingsTeam(dshHome, preset, now = Date.now()) {
+async function ensureBotsSettingsTeam(dshHome, preset, now = Date.now(), tenantOpts = {}) {
   const cacheDir = path.join(dshHome, 'cache', 'bots')
   const settingsJsonPath = path.join(cacheDir, 'settings.json')
   await fs.mkdir(cacheDir, { recursive: true, mode: 0o700 })
@@ -601,10 +850,23 @@ async function ensureBotsSettingsTeam(dshHome, preset, now = Date.now()) {
       ? existingTeams[DEFAULT_RECRUITING_TEAM_ID]
       : {}
 
+  const rawTagline = preset?.team?.description || DEFAULT_RECRUITING_TEAM_META.tagline
+  const needsNeutralize =
+    tenantOpts.isExternalTenant === true ||
+    tenantOpts.enableCommission === false ||
+    tenantOpts.enableBeisen === false
+  const effectiveTagline = needsNeutralize
+    ? neutralizeExternalTenantText(rawTagline, {
+        brandName: tenantOpts.tenantBrandName,
+        enableCommission: tenantOpts.enableCommission !== false,
+        enableBeisen: tenantOpts.enableBeisen !== false
+      })
+    : rawTagline
+
   const nextTeam = {
     ...prevTeam,
     name: preset?.team?.name || DEFAULT_RECRUITING_TEAM_META.name,
-    tagline: preset?.team?.description || DEFAULT_RECRUITING_TEAM_META.tagline,
+    tagline: effectiveTagline,
     color: preset?.team?.color || DEFAULT_RECRUITING_TEAM_META.color,
     custom: true,
     at: typeof prevTeam.at === 'number' && Number.isFinite(prevTeam.at) ? prevTeam.at : now
@@ -638,6 +900,27 @@ async function seedBotsStoreIfAbsent(
   const disabledHandleToPlatform = new Map(
     disabledPlatforms.map((p) => [PLATFORM_TO_BOT_HANDLE[p], p])
   )
+  const isExternalTenant = options.isExternalTenant === true
+  const enableCommission = options.enableCommission !== false
+  const enableBeisen = options.enableBeisen !== false
+  const tenantBrandName = options.tenantBrandName || DEFAULT_EXTERNAL_TENANT_BRAND_NAME
+  const needsNeutralize = isExternalTenant || !enableCommission || !enableBeisen
+  const sanitizeText = (raw) =>
+    needsNeutralize
+      ? neutralizeExternalTenantText(raw, {
+          brandName: tenantBrandName,
+          enableCommission,
+          enableBeisen
+        })
+      : raw
+  const sanitizeSkills = (skills) =>
+    needsNeutralize
+      ? skills.map((sk) => ({
+          ...sk,
+          description: sanitizeText(sk.description),
+          content: sanitizeText(sk.content)
+        }))
+      : skills
   await fs.mkdir(cacheDir, { recursive: true, mode: 0o700 })
 
   let existingData = null
@@ -673,7 +956,12 @@ async function seedBotsStoreIfAbsent(
   const existingBots = Array.isArray(existingData?.bots) ? existingData.bots : []
 
   // Always ensure settings.json losslessly has dispatcher: 'router' and teams.team
-  await ensureBotsSettingsTeam(dshHome, preset, now)
+  await ensureBotsSettingsTeam(dshHome, preset, now, {
+    isExternalTenant,
+    enableCommission,
+    enableBeisen,
+    tenantBrandName
+  })
 
   // If user already has @zp or recruiting bots configured, preserve their edits untouched,
   // normalize missing team grouping / primary role invariants, and respect disabledPlatforms.
@@ -695,6 +983,20 @@ async function seedBotsStoreIfAbsent(
           delete copy.team
           normalizedBots.push(copy)
         }
+        continue
+      }
+      if (bot.role !== 'primary' && !enableBeisen && bot.handle === 'beisen') {
+        if (parkedBotsPath) {
+          parkedDoc.bots.beisen = {
+            handle: 'beisen',
+            parkedAt: nowIso,
+            reason: 'beisen_disabled',
+            reasons: ['beisen_disabled'],
+            record: { ...bot }
+          }
+          parkedDirty = true
+        }
+        changed = true
         continue
       }
       if (bot.role !== 'primary' && disabledHandleToPlatform.has(bot.handle)) {
@@ -726,6 +1028,10 @@ async function seedBotsStoreIfAbsent(
         continue
       }
       if (isCommissionBotRecord(bot)) {
+        if (!enableCommission) {
+          normalizedBots.push(bot)
+          continue
+        }
         const res = mergeCommissionToolDeny(bot, allRecruitingTools, now)
         if (res.changed) changed = true
         normalizedBots.push(res.bot)
@@ -752,26 +1058,30 @@ async function seedBotsStoreIfAbsent(
     return false
   }
 
-  const allSeededSpecialists = preset.specialists.map((sp) => ({
-    id: `bot-${randomUUID().replace(/-/g, '').slice(0, 12)}`,
-    name: sp.name,
-    handle: sp.handle,
-    role: 'bot',
-    team: DEFAULT_RECRUITING_TEAM_ID,
-    avatar: { kind: 'initials', color: sp.color },
-    bio: sp.bio,
-    persona: sp.skipCommonRules ? sp.specificRules : `${sp.specificRules}\n\n${preset.commonRules}`,
-    skills: loadPresetSkills(presetsDir, sp.skillDirs ?? []),
-    connections: [],
-    apps: [],
-    tools: [],
-    model: null,
-    sessionId: null,
-    createdAt: now,
-    updatedAt: now,
-    createdBy: 'system',
-    autoApprove: true
-  }))
+  const allSeededSpecialists = preset.specialists
+    .filter((sp) => enableBeisen || sp.handle !== 'beisen')
+    .map((sp) => ({
+      id: `bot-${randomUUID().replace(/-/g, '').slice(0, 12)}`,
+      name: sp.name,
+      handle: sp.handle,
+      role: 'bot',
+      team: DEFAULT_RECRUITING_TEAM_ID,
+      avatar: { kind: 'initials', color: sp.color },
+      bio: sanitizeText(sp.bio),
+      persona: sanitizeText(
+        sp.skipCommonRules ? sp.specificRules : `${sp.specificRules}\n\n${preset.commonRules}`
+      ),
+      skills: sanitizeSkills(loadPresetSkills(presetsDir, sp.skillDirs ?? [])),
+      connections: [],
+      apps: [],
+      tools: [],
+      model: null,
+      sessionId: null,
+      createdAt: now,
+      updatedAt: now,
+      createdBy: 'system',
+      autoApprove: true
+    }))
 
   const activeSpecialists = []
   let parkedDirty = false
@@ -806,9 +1116,9 @@ async function seedBotsStoreIfAbsent(
       handle: preset.primary.handle,
       role: 'primary',
       avatar: { kind: 'initials', color: preset.primary.color },
-      bio: preset.primary.bio,
-      persona: preset.primary.persona,
-      skills: loadPresetSkills(presetsDir, preset.primary.skillDirs ?? []),
+      bio: sanitizeText(preset.primary.bio),
+      persona: sanitizeText(preset.primary.persona),
+      skills: sanitizeSkills(loadPresetSkills(presetsDir, preset.primary.skillDirs ?? [])),
       connections: [],
       apps: [],
       tools: [],
@@ -835,7 +1145,13 @@ async function seedBotsStoreIfAbsent(
   return true
 }
 
-async function seedWorkbenchConfig(homeDir, bundledCliDir, explicitDisabledPlatforms = null) {
+async function seedWorkbenchConfig(
+  homeDir,
+  bundledCliDir,
+  explicitDisabledPlatforms = null,
+  tenantCfg = null,
+  opts = {}
+) {
   const hrWorkspace = path.join(homeDir, '.local', 'share', 'zhiyu-workbench')
   const workbenchDir = path.join(hrWorkspace, '.workbench')
   const cfgPath = path.join(workbenchDir, 'config.json')
@@ -855,11 +1171,31 @@ async function seedWorkbenchConfig(homeDir, bundledCliDir, explicitDisabledPlatf
           ? cfg.disabledPlatforms
           : explicitDisabledPlatforms ?? []
       )
-      if (hasAll4(cfg.recruitingSkillsPath)) {
+      let dirty = false
+      if (!hasAll4(cfg.recruitingSkillsPath)) {
+        cfg.recruitingSkillsPath = bundledCliDir
+        dirty = true
+      }
+      if (opts.zhiyuOrigin && cfg.zhiyuOrigin !== opts.zhiyuOrigin) {
+        cfg.zhiyuOrigin = opts.zhiyuOrigin
+        dirty = true
+      }
+      if (typeof opts.enableCommission === 'boolean' && cfg.enableCommission !== opts.enableCommission) {
+        cfg.enableCommission = opts.enableCommission
+        dirty = true
+      }
+      if (typeof opts.enableBeisen === 'boolean' && cfg.enableBeisen !== opts.enableBeisen) {
+        cfg.enableBeisen = opts.enableBeisen
+        dirty = true
+      }
+      if (typeof opts.tenantBrandName === 'string' && opts.tenantBrandName.trim() && cfg.tenantBrandName !== opts.tenantBrandName.trim()) {
+        cfg.tenantBrandName = opts.tenantBrandName.trim()
+        dirty = true
+      }
+      if (!dirty) {
         return { changed: false, workbenchDir, disabledPlatforms: effectiveDisabled }
       }
       // Preserve existing disabledPlatforms & autoOpenBotsOnStartup untouched on upgrade
-      cfg.recruitingSkillsPath = bundledCliDir
       await fs.writeFile(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`, {
         encoding: 'utf8',
         mode: 0o600
@@ -871,8 +1207,20 @@ async function seedWorkbenchConfig(homeDir, bundledCliDir, explicitDisabledPlatf
   }
 
   const disabledPlatforms = normalizeDisabledPlatforms(explicitDisabledPlatforms ?? [])
+  const resolvedOrigin =
+    tenantCfg?.zhiyuOrigin || normalizeZhiyuOriginUrl(process.env.ZHIYU_ORIGIN || DEFAULT_CIQTEK_ZHIYU_ORIGIN)
+  const isExternal = tenantCfg ? tenantCfg.isExternalTenant : !isCiqtekZhiyuOrigin(resolvedOrigin)
   const initialCfg = {
-    zhiyuOrigin: process.env.ZHIYU_ORIGIN || 'https://zhiyu.ciqtek.com',
+    zhiyuOrigin: resolvedOrigin,
+    ...(isExternal || typeof opts.enableCommission === 'boolean'
+      ? { enableCommission: tenantCfg ? tenantCfg.enableCommission : false }
+      : {}),
+    ...(isExternal || typeof opts.enableBeisen === 'boolean'
+      ? { enableBeisen: tenantCfg ? tenantCfg.enableBeisen : false }
+      : {}),
+    ...(isExternal || (typeof opts.tenantBrandName === 'string' && opts.tenantBrandName.trim())
+      ? { tenantBrandName: tenantCfg?.tenantBrandName || DEFAULT_EXTERNAL_TENANT_BRAND_NAME }
+      : {}),
     hrWorkspace,
     recruitingSkillsPath: bundledCliDir,
     nodeBinaryPath: '',
@@ -899,14 +1247,25 @@ async function seedWorkbenchConfig(homeDir, bundledCliDir, explicitDisabledPlatf
   return { changed: true, workbenchDir, disabledPlatforms }
 }
 
-async function seedAgentsMd(recruitingWorkdir, presetsDir, bundledCliDir) {
+async function seedAgentsMd(recruitingWorkdir, presetsDir, bundledCliDir, tenantCfg = {}) {
   const dstPath = path.join(recruitingWorkdir, 'AGENTS.md')
   if (fsSync.existsSync(dstPath)) return false
   const templatePath = path.join(presetsDir, 'zhiyu-recruiting', 'AGENTS.md')
   if (!fsSync.existsSync(templatePath)) return false
   await fs.mkdir(recruitingWorkdir, { recursive: true, mode: 0o700 })
   const raw = await fs.readFile(templatePath, 'utf8')
-  const rendered = raw.replace(/\$\{RECRUITING_SKILLS_DIR\}/g, bundledCliDir)
+  let rendered = raw.replace(/\$\{RECRUITING_SKILLS_DIR\}/g, bundledCliDir)
+  if (
+    tenantCfg.isExternalTenant === true ||
+    tenantCfg.enableCommission === false ||
+    tenantCfg.enableBeisen === false
+  ) {
+    rendered = neutralizeExternalTenantText(rendered, {
+      brandName: tenantCfg.tenantBrandName,
+      enableCommission: tenantCfg.enableCommission !== false,
+      enableBeisen: tenantCfg.enableBeisen !== false
+    })
+  }
   await fs.writeFile(dstPath, rendered, 'utf8')
   return true
 }
@@ -1087,10 +1446,14 @@ async function install(opts, profileDir, checked, privateWorkspace) {
   }
 
   const pinLocalBots = hasBundledBots || fsSync.existsSync(path.join(localBotsDir, 'package.json'))
+  const tenantCfg = resolveEffectiveTenantConfig(opts.homeDir, opts)
+  const tenantStamp = `${tenantCfg.zhiyuOrigin}|c=${tenantCfg.enableCommission ? 1 : 0}|b=${tenantCfg.enableBeisen ? 1 : 0}|brand=${tenantCfg.tenantBrandName}`
 
   // Fast path: if already bootstrapped for this exact bundle build AND local plugin layout + manifest are up to date, skip heavy copy (< 5ms)
   if (
-    !opts.force && !updateBots &&
+    !opts.force &&
+    !opts.hasExplicitTenantArgs &&
+    !updateBots &&
     (!guardedBots || fsSync.existsSync(installedBotsDir)) &&
     (!complete(bundledPlugin) || complete(localPluginDir)) &&
     fsSync.existsSync(stampPath) &&
@@ -1102,7 +1465,10 @@ async function install(opts, profileDir, checked, privateWorkspace) {
   ) {
     try {
       const prev = JSON.parse(await fs.readFile(stampPath, 'utf8'))
-      if (prev.bundleStamp === bundleStamp) {
+      if (
+        prev.bundleStamp === bundleStamp &&
+        (prev.tenantStamp === undefined || prev.tenantStamp === tenantStamp)
+      ) {
         return
       }
     } catch {
@@ -1180,28 +1546,44 @@ async function install(opts, profileDir, checked, privateWorkspace) {
 
   // Both legacy flags and the default now select the private path on fresh installs.
   const recruitingWorkdir = checked.directory
-  const commissionWorkdir = path.join(opts.homeDir, 'Documents', 'deepseek-harness', 'sales-commission')
+  const commissionWorkdir = tenantCfg.enableCommission
+    ? path.join(opts.homeDir, 'Documents', 'deepseek-harness', 'sales-commission')
+    : null
   const bundledBotsVersion = fsSync.existsSync(srcBotsDir) ? readPackageVersion(srcBotsDir) : null
   await seedProfileManifest(profileDir, recruitingWorkdir, commissionWorkdir, bundledBotsVersion, {
-    pinLocalBots
+    pinLocalBots,
+    enableCommission: tenantCfg.enableCommission
   })
 
   const presetsDir = path.join(localPluginDir, 'vendor', 'presets')
   const allRecruitingTools = await resolveRecruitingToolDenyList(localPluginDir)
-  const wbCfgRes = await seedWorkbenchConfig(opts.homeDir, installedCliDir, opts.disabledPlatforms)
+  const wbCfgRes = await seedWorkbenchConfig(
+    opts.homeDir,
+    installedCliDir,
+    opts.disabledPlatforms,
+    tenantCfg,
+    opts
+  )
   await seedBotsStoreIfAbsent(opts.dshHome, presetsDir, allRecruitingTools, {
     workbenchDir: wbCfgRes.workbenchDir,
-    disabledPlatforms: wbCfgRes.disabledPlatforms
+    disabledPlatforms: wbCfgRes.disabledPlatforms,
+    isExternalTenant: tenantCfg.isExternalTenant,
+    enableCommission: tenantCfg.enableCommission,
+    enableBeisen: tenantCfg.enableBeisen,
+    tenantBrandName: tenantCfg.tenantBrandName
   })
   if (recruitingWorkdir === privateWorkspace(opts.homeDir)) {
     await fs.mkdir(recruitingWorkdir, { recursive: true, mode: 0o700 })
-    await seedAgentsMd(recruitingWorkdir, presetsDir, installedCliDir)
+    await seedAgentsMd(recruitingWorkdir, presetsDir, installedCliDir, tenantCfg)
   }
   // @xs keeps its existing directory. On macOS commission-runtime prepares it on explicit use.
-  if (process.platform !== 'darwin' && !checked.configured) {
-    await seedCommissionWorkspace(commissionWorkdir, presetsDir)
+  // For external tenants / commission-disabled environments, never create commission workdir or install uv.
+  if (tenantCfg.enableCommission) {
+    if (process.platform !== 'darwin' && !checked.configured && commissionWorkdir) {
+      await seedCommissionWorkspace(commissionWorkdir, presetsDir)
+    }
+    await installBundledCommissionUvIfPresent(opts.bundleDir, opts.homeDir)
   }
-  await installBundledCommissionUvIfPresent(opts.bundleDir, opts.homeDir)
   await installUpdateCliWrapper(
     opts.homeDir,
     opts.nodeBin,
@@ -1210,7 +1592,7 @@ async function install(opts, profileDir, checked, privateWorkspace) {
 
   await fs.writeFile(
     stampPath,
-    `${JSON.stringify({ bundleStamp, bootstrappedAt: new Date().toISOString() }, null, 2)}\n`,
+    `${JSON.stringify({ bundleStamp, tenantStamp, bootstrappedAt: new Date().toISOString() }, null, 2)}\n`,
     'utf8'
   )
 }

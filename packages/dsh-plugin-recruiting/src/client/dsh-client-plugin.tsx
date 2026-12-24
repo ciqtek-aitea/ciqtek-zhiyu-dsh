@@ -8,6 +8,7 @@ import { CommissionPlatformTab } from './components/CommissionPlatformTab.js'
 import { RecruitingReviewTab } from './components/RecruitingReviewTab.js'
 import { ZhiyuPlatformTab } from './components/ZhiyuPlatformTab.js'
 import { installBotsPanelCalibrationBridge } from './lib/bots-panel-bridge.js'
+import { setConfiguredZhiyuOrigin } from './lib/browser-tab-url-memory.js'
 import {
   installColdStartAutoOpenBots,
   type DshLayoutPanelInfoLike
@@ -136,6 +137,7 @@ interface SharedNavigationState {
   layout: DshLayoutServiceLike | null
   sidebarRight: DshSidebarRightServiceLike | null
   pendingZhiyuBatchId: string | null
+  zhiyuOrigin?: string
 }
 
 /**
@@ -446,6 +448,7 @@ function createZhiyuTabBody(
         <ZhiyuPlatformTab
           apiClient={apiClient}
           browserBridge={browserBridge}
+          origin={navState.zhiyuOrigin}
           targetBatchId={targetBatchId}
           headerAction={
             surface === 'main' ? (
@@ -838,6 +841,8 @@ export function apply(ctx: DshClientContext): void {
     let sidebarDisposers: Array<() => void> = []
     let standaloneVisible = false
     let disabledPlatformSet = new Set<PlatformId>()
+    let enableCommission = true
+    let enableBeisen = true
     let disposed = false
 
     const clearStandaloneSidebars = () => {
@@ -851,7 +856,12 @@ export function apply(ctx: DshClientContext): void {
       clearStandaloneSidebars()
       if (!standaloneVisible || disposed) return
       sidebarDisposers = leftEntries
-        .filter((entry) => !entry.platform || !disabledPlatformSet.has(entry.platform))
+        .filter((entry) => {
+          if (entry.platform && disabledPlatformSet.has(entry.platform)) return false
+          if (entry.id === RECRUITING_COMMISSION_PANEL_ID && !enableCommission) return false
+          if (entry.id === RECRUITING_CHANNEL_BEISEN_PANEL_ID && !enableBeisen) return false
+          return true
+        })
         .map((entry) =>
           ctx.slots.inject('sidebar.panellist', () =>
             ctx.slots.register(
@@ -882,14 +892,24 @@ export function apply(ctx: DshClientContext): void {
       .getPreferences?.()
       .then((prefs) => {
         if (disposed) return
+        if (typeof prefs?.zhiyuOrigin === 'string' && prefs.zhiyuOrigin.trim()) {
+          navState.zhiyuOrigin = prefs.zhiyuOrigin.trim().replace(/\/+$/, '')
+          setConfiguredZhiyuOrigin(navState.zhiyuOrigin)
+        }
         const nextDisabled = new Set<PlatformId>(
           normalizeDisabledPlatforms(prefs?.disabledPlatforms)
         )
+        const nextEnableCommission = prefs?.enableCommission !== false
+        const nextEnableBeisen = prefs?.enableBeisen !== false
         const changed =
           nextDisabled.size !== disabledPlatformSet.size ||
-          [...nextDisabled].some((p) => !disabledPlatformSet.has(p))
+          [...nextDisabled].some((p) => !disabledPlatformSet.has(p)) ||
+          nextEnableCommission !== enableCommission ||
+          nextEnableBeisen !== enableBeisen
         if (changed) {
           disabledPlatformSet = nextDisabled
+          enableCommission = nextEnableCommission
+          enableBeisen = nextEnableBeisen
           if (standaloneVisible) {
             rebuildStandaloneSidebars()
           }

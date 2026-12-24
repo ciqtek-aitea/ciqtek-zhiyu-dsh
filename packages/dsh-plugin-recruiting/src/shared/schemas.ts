@@ -543,6 +543,9 @@ export const recruitingPluginConfigSchema = z.object({
   disabledPlatforms: z.array(platformIdSchema).default([]),
   autoOpenBotsOnStartup: z.boolean().default(true),
   beisenOpenApiMode: beisenOpenApiModeSchema.default('proxy'),
+  tenantBrandName: z.string().trim().min(1).max(80).optional(),
+  enableCommission: z.boolean().optional(),
+  enableBeisen: z.boolean().optional(),
   channelAccounts: channelAccountsConfigMapSchema
 })
 

@@ -1,10 +1,29 @@
 import type { PlatformId } from '../../shared/types.js'
+import { DEFAULT_CIQTEK_ZHIYU_ORIGIN } from '../../shared/tenant.js'
 import type { WebviewNavigationEventLike } from './channel-auto-sync.js'
 
 export type BrowserTabMemoryChannel = PlatformId | 'beisen' | 'zhiyu' | 'commission'
 
 export const BROWSER_TAB_URL_MEMORY_PREFIX = 'zhiyu.recruiting.lastUrl.'
 export const MAX_PERSISTABLE_URL_LENGTH = 2048
+
+let configuredZhiyuOrigin: string | null = null
+
+export function setConfiguredZhiyuOrigin(origin?: string | null): void {
+  if (typeof origin === 'string' && origin.trim()) {
+    try {
+      configuredZhiyuOrigin = new URL(origin.trim()).origin
+      return
+    } catch {
+      // Ignore malformed origin
+    }
+  }
+  configuredZhiyuOrigin = null
+}
+
+export function getConfiguredZhiyuOrigin(): string {
+  return configuredZhiyuOrigin ?? DEFAULT_CIQTEK_ZHIYU_ORIGIN
+}
 
 const DEFAULT_CHANNEL_ALLOWED_DOMAINS: Readonly<Record<BrowserTabMemoryChannel, readonly string[]>> = {
   beisen: ['italent.cn'],
@@ -260,9 +279,10 @@ function matchesChannelDomain(
 
   if ((channel === 'zhiyu' || channel === 'commission') && !options?.allowedDomains?.length) {
     let expectedOrigin: URL | null = null
-    if (options?.origin) {
+    const rawOrigin = options?.origin || (channel === 'zhiyu' ? configuredZhiyuOrigin : null)
+    if (rawOrigin) {
       try {
-        expectedOrigin = new URL(options.origin)
+        expectedOrigin = new URL(rawOrigin)
       } catch {
         expectedOrigin = null
       }

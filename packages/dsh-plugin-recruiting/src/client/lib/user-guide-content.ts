@@ -186,7 +186,8 @@ export function resolveOrderedEnabledPlatforms(
 
 export function createFallbackGuideReadiness(
   disabledPlatforms?: readonly PlatformId[] | null,
-  commissionVisible = false
+  commissionVisible = false,
+  enableBeisen = true
 ): RecruitingGuideReadinessResponse {
   const normalizedDisabled = normalizeDisabledPlatforms(disabledPlatforms)
   const enabledPlatforms = resolveOrderedEnabledPlatforms(normalizedDisabled)
@@ -224,7 +225,10 @@ export function createFallbackGuideReadiness(
       relayConfigured: false
     },
     commissionVisible,
-    degradedSubsystems: ['channels', 'zhiyu', 'beisen', 'mobile'],
+    enableBeisen,
+    degradedSubsystems: enableBeisen
+      ? ['channels', 'zhiyu', 'beisen', 'mobile']
+      : ['channels', 'zhiyu', 'mobile'],
     checkedAt: new Date().toISOString()
   }
 }
@@ -248,13 +252,14 @@ function buildReadinessCards(
   const zhiyuDone = readiness.zhiyu.ready
   const zhiyuDegraded = degradedSet.has('zhiyu')
 
+  const beisenEnabled = readiness.enableBeisen !== false
   const beisenDone = readiness.beisen.ready
   const beisenDegraded = degradedSet.has('beisen')
 
   const mobileDone = readiness.mobile.ready
   const mobileDegraded = degradedSet.has('mobile')
 
-  return [
+  const cards: GuideReadinessCard[] = [
     {
       id: 'ready-platforms',
       icon: '🌐',
@@ -294,8 +299,11 @@ function buildReadinessCards(
           : '点左下角「知遇」完成一次扫码授权，之后即可一键推送候选人并自动收回面试官意见。',
       ctaLabel: zhiyuDone ? '打开知遇 →' : '去授权知遇 →',
       target: { kind: 'zhiyu' }
-    },
-    {
+    }
+  ]
+
+  if (beisenEnabled) {
+    cards.push({
       id: 'ready-beisen',
       icon: '📞',
       title: '北森工作台登录',
@@ -317,27 +325,32 @@ function buildReadinessCards(
           : '点左下角「北森」扫码登录个人工作台，解锁候选人进度查询、Offer 预览与 AI 电话外呼。',
       ctaLabel: beisenDone ? '打开北森 →' : '去登录北森 →',
       target: { kind: 'beisen', subView: 'web' }
-    },
-    {
-      id: 'ready-mobile',
-      icon: '📱',
-      title: '手机端扫码配对',
-      done: mobileDone,
-      degraded: mobileDegraded,
-      statusText: mobileDegraded
-        ? '待配置 · 点击查看手机配对'
-        : mobileDone
-          ? `已就绪 · 已连接 ${readiness.mobile.pairedDeviceCount} 台手机`
-          : '待完成 · 暂未配对手机',
-      desc: mobileDegraded
-        ? '暂时未能读取手机配对状态，点击右侧按钮前往「设置 → 手机」查看配对二维码。'
-        : mobileDone
-          ? '外出通勤也能在手机上浏览校准台、查知遇进度与收异常提醒，电脑离线时照常查看历史缓存。'
-          : '用手机打开 DSH Bots 扫一扫电脑配对码，外出也能随时看简历、推知遇、听 AI 电话结果。',
-      ctaLabel: mobileDone ? '查看已连手机 →' : '打开手机配对 →',
-      target: { kind: 'mobile-pairing' }
-    }
-  ]
+    })
+  }
+
+  cards.push({
+    id: 'ready-mobile',
+    icon: '📱',
+    title: '手机端扫码配对',
+    done: mobileDone,
+    degraded: mobileDegraded,
+    statusText: mobileDegraded
+      ? '待配置 · 点击查看手机配对'
+      : mobileDone
+        ? `已就绪 · 已连接 ${readiness.mobile.pairedDeviceCount} 台手机`
+        : '待完成 · 暂未配对手机',
+    desc: mobileDegraded
+      ? '暂时未能读取手机配对状态，点击右侧按钮前往「设置 → 手机」查看配对二维码。'
+      : mobileDone
+        ? '外出通勤也能在手机上浏览校准台、查知遇进度与收异常提醒，电脑离线时照常查看历史缓存。'
+        : beisenEnabled
+          ? '用手机打开 DSH Bots 扫一扫电脑配对码，外出也能随时看简历、推知遇、听 AI 电话结果。'
+          : '用手机打开 DSH Bots 扫一扫电脑配对码，外出也能随时看简历、推知遇与查看筛选进度。',
+    ctaLabel: mobileDone ? '查看已连手机 →' : '打开手机配对 →',
+    target: { kind: 'mobile-pairing' }
+  })
+
+  return cards
 }
 
 export function buildGuideViewModel(readiness: RecruitingGuideReadinessResponse): GuideViewModel {
@@ -350,6 +363,7 @@ export function buildGuideViewModel(readiness: RecruitingGuideReadinessResponse)
   const primaryLabel = enabledLabels[0] ?? 'BOSS'
   const secondaryLabel = enabledLabels[1] ?? primaryLabel
   const commissionVisible = Boolean(readiness.commissionVisible)
+  const beisenEnabled = readiness.enableBeisen !== false
 
   const readinessCards = buildReadinessCards(readiness, enabledPlatforms, enabledLabels)
   const doneCount = readinessCards.filter((card) => card.done).length
@@ -698,6 +712,12 @@ export function buildGuideViewModel(readiness: RecruitingGuideReadinessResponse)
     }
   ]
 
+  const visibleChapters = beisenEnabled
+    ? chapters
+    : chapters
+        .filter((ch) => ch.id !== 'beisen')
+        .map((ch) => (ch.id === 'faq' ? { ...ch, shortLabel: '④ 常见排障 & 手机端' } : ch))
+
   return {
     enabledPlatforms,
     disabledPlatforms: normalizedDisabled,
@@ -709,7 +729,7 @@ export function buildGuideViewModel(readiness: RecruitingGuideReadinessResponse)
     doneCount,
     totalReadinessCount,
     pendingCount,
-    chapters
+    chapters: visibleChapters
   }
 }
 
@@ -800,8 +820,10 @@ export function buildDingTalkGuideMarkdown(options: {
   readonly mode: GuideExportMode
   readonly enabledPlatforms: readonly PlatformId[]
   readonly commissionVisible?: boolean
+  readonly enableBeisen?: boolean
 }): string {
   const isFull = options.mode === 'full'
+  const enableBeisen = options.enableBeisen !== false
   const orderedEnabled = GUIDE_PLATFORM_ORDER.filter((p) => options.enabledPlatforms.includes(p))
   const effectivePlatforms = orderedEnabled.length > 0 ? orderedEnabled : (['boss', 'zhilian'] as const)
   const localLabels = effectivePlatforms.map((p) => GUIDE_PLATFORM_SHORT_LABELS[p]).join('、')
@@ -815,8 +837,12 @@ export function buildDingTalkGuideMarkdown(options: {
     '',
     '## 一、3 分钟开箱准备',
     `1. 点左下角已开放招聘平台图标（${isFull ? 'BOSS、智联、猎聘、前程无忧' : localLabels}）完成扫码登录；`,
-    '2. 点左下角「知遇」与「北森」分别完成一次扫码授权；',
-    '3. 打开电脑左上角「⚙️ 设置 → 手机」，用手机端 DSH Bots 扫码配对，外出也能随时看校准台、知遇与 AI 电话。',
+    enableBeisen
+      ? '2. 点左下角「知遇」与「北森」分别完成一次扫码授权；'
+      : '2. 点左下角「知遇」完成一次扫码授权；',
+    enableBeisen
+      ? '3. 打开电脑左上角「⚙️ 设置 → 手机」，用手机端 DSH Bots 扫码配对，外出也能随时看校准台、知遇与 AI 电话。'
+      : '3. 打开电脑左上角「⚙️ 设置 → 手机」，用手机端 DSH Bots 扫码配对，外出也能随时看校准台与知遇进展。',
     '',
     '## 二、日常寻聘与校准闭环',
     '- 同步在招岗：点「校准台 → 岗位校准与标准库 → 同步在招岗」，新岗可一键复用「过往标准库」副本；',
@@ -827,8 +853,10 @@ export function buildDingTalkGuideMarkdown(options: {
     '- 平台顶栏点「+ 添加账号」（默认勾选同时一键创建专属 Bot），扫码自动同步实名；',
     '- 已有副号点「一键补建全部副号 Bot」，点击 @名字 直达专属助手，多号并行零串号、风控零连坐。',
     '',
-    '## 四、北森 AI 电话与常见排障',
-    '- 北森 AI 电话：在「北森」顶栏切「AI 电话」，两段确认后拨打，挂机约 5 分钟自动回读通话纪要；',
+    enableBeisen ? '## 四、北森 AI 电话与常见排障' : '## 四、常见排障',
+    ...(enableBeisen
+      ? ['- 北森 AI 电话：在「北森」顶栏切「AI 电话」，两段确认后拨打，挂机约 5 分钟自动回读通话纪要；']
+      : []),
     '- 任务疑似卡住：直接告诉 @zp「帮我安全清一下死锁」；',
     '- 手机端升级：打开 App「我的 → 设置 → 检查更新」；',
     '- 华为/鸿蒙装不上：手机「设置 → 系统和更新 → 纯净模式 → 关闭增强防护」后即可安装；',
