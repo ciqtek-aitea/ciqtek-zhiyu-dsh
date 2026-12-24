@@ -2863,3 +2863,119 @@ test('REG-P1-R8-04 & REG-P1-R8-07 (local bridge): Soft-consumed menu intercepts 
   bridgeB.stop()
   storeB.close()
 })
+
+test('REG-P1-R9-01 & REG-P1-R9-02 (local bridge): Legacy group speaker backfill preserves same-speaker topic AND full-width "2：..." / "2，..." intercepted while "2点半可以"/"2026年毕业" pass', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dt-bridge-r9-'))
+  const dbPath = path.join(tmpDir, 'bridge-r9.sqlite')
+  const nowTs = Date.now()
+  try {
+    // --- Part A (P1-R9-01): Legacy 04ddb5e group dingtalk_sessions backfills dingtalk_speaker_sessions ---
+    const raw = new DatabaseSync(dbPath)
+    raw.exec(`
+      CREATE TABLE dingtalk_sessions (
+        channel_key TEXT PRIMARY KEY,
+        conversation_type TEXT NOT NULL,
+        conversation_id TEXT NOT NULL,
+        hm_staff_id TEXT NOT NULL DEFAULT '',
+        hm_name TEXT NOT NULL DEFAULT '',
+        zp_bot_id TEXT NOT NULL DEFAULT '',
+        topic_root_id TEXT NOT NULL DEFAULT '',
+        job_title TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'active',
+        updated_at INTEGER NOT NULL
+      );
+    `)
+    raw
+      .prepare(
+        `INSERT INTO dingtalk_sessions (channel_key, conversation_type, conversation_id, hm_staff_id, hm_name, zp_bot_id, topic_root_id, job_title, status, updated_at)
+         VALUES ('group:cid-br901', 'group', 'cid-br901', 'staff-a', '甲', 'bot-zp', 'tp-br901', '视觉算法', 'active', ?)`
+      )
+      .run(nowTs - 10_000)
+    raw.close()
+
+    const store = new DingTalkBridgeStore({ dbPath })
+    const spA = store.getSpeakerSession('group:cid-br901', 'staff-a')
+    assert.equal(spA?.jobTitle, '视觉算法')
+    assert.equal(spA?.topicRootId, 'tp-br901')
+    assert.equal(spA?.scene, 'jd_clarify')
+    assert.equal(store.getSpeakerSession('group:cid-br901', 'staff-b'), null)
+
+    // --- Part B (P1-R9-02): Full-width colon & comma option prefixes intercepted after menu consumption ---
+    const posted = []
+    let releaseFirst = null
+    let firstStarted = null
+    const firstStartedPromise = new Promise((r) => {
+      firstStarted = r
+    })
+    const bridge = new DingTalkHmBridge({
+      dingtalkApi: { getSecretsForRedaction: () => [], async sendDirectMarkdown() {} },
+      dshBotsClient: {
+        async sendAndWaitForReply({ text }) {
+          posted.push(text)
+          if (posted.length === 1) {
+            firstStarted()
+            await new Promise((r) => {
+              releaseFirst = r
+            })
+          }
+          return { ok: true, botId: 'bot-zp', topicRootId: `tp-br902-${posted.length}`, replyMessageId: `r-br902-${posted.length}`, replyText: '收到' }
+        }
+      },
+      store,
+      retryIntervalMs: 0,
+      retryBaseDelayMs: 0,
+      logger: { info() {}, warn() {}, error() {} }
+    })
+
+    store.recordOutboundAsk({ askId: 'br902-a', channelKey: 'dm:staff-902', targetType: 'dm', targetId: 'staff-902', jobTitle: 'A岗位', scene: 'jd_clarify', questions: ['QA'] })
+    store.recordOutboundAsk({ askId: 'br902-b', channelKey: 'dm:staff-902', targetType: 'dm', targetId: 'staff-902', jobTitle: 'B约面', scene: 'interview_schedule', questions: ['QB'] })
+    await bridge.processIncomingMessage(
+      extractDingTalkCallbackMessage({ msgId: 'br902-0', conversationType: '1', conversationId: 'c902', senderStaffId: 'staff-902', senderNick: '面试官', msgtype: 'text', text: { content: '下午沟通用' } })
+    )
+    const p1 = bridge.processIncomingMessage(
+      extractDingTalkCallbackMessage({ msgId: 'br902-1', conversationType: '1', conversationId: 'c902', senderStaffId: 'staff-902', senderNick: '面试官', msgtype: 'text', text: { content: '1' } })
+    )
+    await firstStartedPromise
+    const p2 = bridge.processIncomingMessage(
+      extractDingTalkCallbackMessage({ msgId: 'br902-2', conversationType: '1', conversationId: 'c902', senderStaffId: 'staff-902', senderNick: '面试官', msgtype: 'text', text: { content: '2：给A的岗位要求' } })
+    )
+    releaseFirst()
+    await p1
+    await p2
+    assert.equal(posted.length, 1, '"2：给A的岗位要求" MUST NOT fall through to B約面!')
+    assert.equal(
+      store.db.prepare(`SELECT status FROM dingtalk_inbound_events WHERE msg_id = 'br902-2'`).get()?.status,
+      'disambiguation_stale_reconfirm'
+    )
+
+    // Confirm A via full-width comma, then verify another full-width comma after consumption is intercepted
+    const dis = store.getDisambiguationState('dm:staff-902', 'staff-902').record
+    const aIdx = dis.options.findIndex((o) => o.askId === 'br902-a') + 1
+    await bridge.processIncomingMessage(
+      extractDingTalkCallbackMessage({ msgId: 'br902-3', conversationType: '1', conversationId: 'c902', senderStaffId: 'staff-902', senderNick: '面试官', msgtype: 'text', text: { content: `${aIdx}，补充说明` } })
+    )
+    assert.equal(posted.length, 2)
+    assert.ok(posted[1].includes('A岗位') && posted[1].includes('补充说明'))
+
+    await bridge.processIncomingMessage(
+      extractDingTalkCallbackMessage({ msgId: 'br902-4', conversationType: '1', conversationId: 'c902', senderStaffId: 'staff-902', senderNick: '面试官', msgtype: 'text', text: { content: '1，岗位要求是三年经验' } })
+    )
+    assert.equal(posted.length, 2, '"1，岗位要求是三年经验" MUST be intercepted after consumed menu!')
+    assert.equal(
+      store.db.prepare(`SELECT status FROM dingtalk_inbound_events WHERE msg_id = 'br902-4'`).get()?.status,
+      'disambiguation_stale_reconfirm'
+    )
+
+    // Normal non-numbered messages pass cleanly!
+    for (const [idx, text] of ['改到明天下午', '2点半可以', '2026年毕业'].entries()) {
+      await bridge.processIncomingMessage(
+        extractDingTalkCallbackMessage({ msgId: `br902-norm-${idx}`, conversationType: '1', conversationId: 'c902', senderStaffId: 'staff-902', senderNick: '面试官', msgtype: 'text', text: { content: text } })
+      )
+    }
+    assert.equal(posted.length, 5)
+    bridge.stop()
+    store.close()
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+})

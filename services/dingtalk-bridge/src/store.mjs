@@ -1,7 +1,10 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { getDingTalkSceneLabel } from '../../relay-gateway/src/dingtalk-envelope.mjs'
+import {
+  getDingTalkSceneLabel,
+  parseDisambiguationOptionPrefix
+} from '../../relay-gateway/src/dingtalk-envelope.mjs'
 
 export const DINGTALK_SCENES = [
   'jd_clarify',
@@ -13,7 +16,6 @@ export const DEFAULT_DINGTALK_SCENE = 'jd_clarify'
 export const MAIN_TIMELINE_SCOPE_KEY = '__main__'
 export const EMPTY_TIMELINE_ANCHOR = '__empty__'
 const VALID_DINGTALK_SCENES = new Set(DINGTALK_SCENES)
-const BRIDGE_DISAMBIGUATION_CHOICE_RE = /^(?:回复|选择|选|#)?\s*(\d{1,2})(?:[.。、:\s]+(.*))?$/s
 
 export function scopeKeyForTopic(topicRootId) {
   const clean = String(topicRootId || '').trim()
@@ -283,6 +285,7 @@ export class DingTalkBridgeStore {
     this._backfillPromptSeqIfNeeded()
     this._migrateLegacyPendingPromptsIfNeeded()
     this._backfillDisambiguationPromptConfirmedAtIfNeeded(addedPromptConfirmedAtCol)
+    this._backfillLegacyGroupSpeakerSessionsIfNeeded()
     this._backfillInboundHorizonIfNeeded(addedAskHorizonCol)
     this.recoverInterruptedState()
     this.db.exec(
@@ -424,6 +427,43 @@ export class DingTalkBridgeStore {
         }
       }
 
+      this.db.exec('COMMIT')
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK')
+      } catch {}
+      throw err
+    }
+  }
+
+  /**
+   * P1-R9-01 (Bridge symmetry): Materialize legacy `dingtalk_sessions` group rows with `hm_staff_id`
+   * into per-speaker `dingtalk_speaker_sessions` (`INSERT OR IGNORE`) on startup.
+   */
+  _backfillLegacyGroupSpeakerSessionsIfNeeded() {
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      this.db.exec(`
+        INSERT OR IGNORE INTO dingtalk_speaker_sessions
+          (channel_key, sender_staff_id, conversation_type, conversation_id, hm_name, zp_bot_id, topic_root_id, job_title, scene, active_ask_id, confirmed_sent_seq, status, updated_at)
+        SELECT
+          channel_key,
+          hm_staff_id,
+          conversation_type,
+          conversation_id,
+          hm_name,
+          zp_bot_id,
+          topic_root_id,
+          job_title,
+          scene,
+          active_ask_id,
+          confirmed_sent_seq,
+          status,
+          updated_at
+        FROM dingtalk_sessions
+        WHERE hm_staff_id != ''
+          AND (conversation_type = 'group' OR channel_key LIKE 'group:%');
+      `)
       this.db.exec('COMMIT')
     } catch (err) {
       try {
@@ -1038,15 +1078,12 @@ export class DingTalkBridgeStore {
       const isPendingAtReceipt = disValidAtReceipt && String(activeDis.status) === 'pending'
       let isConsumedMenuRefAtReceipt = false
       if (disValidAtReceipt && String(activeDis.status) === 'consumed') {
-        const trimmedMsg = String(msg?.text || '').trim()
-        const cm = BRIDGE_DISAMBIGUATION_CHOICE_RE.exec(trimmedMsg)
-        const cIdx = cm ? Number(cm[1]) : NaN
         let optLen = 0
         try {
           const parsedOpts = JSON.parse(String(activeDis.options_json || '[]'))
           if (Array.isArray(parsedOpts)) optLen = parsedOpts.length
         } catch {}
-        if (Number.isInteger(cIdx) && cIdx >= 1 && cIdx <= optLen) {
+        if (optLen > 0 && parseDisambiguationOptionPrefix(msg?.text, optLen)) {
           isConsumedMenuRefAtReceipt = true
         }
       }

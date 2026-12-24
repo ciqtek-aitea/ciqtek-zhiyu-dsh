@@ -4,6 +4,7 @@ import {
   buildHmSecurityEnvelope,
   extractDingTalkCallbackMessage,
   getDingTalkSceneLabel,
+  parseDisambiguationOptionPrefix,
   sanitizeExternalUserText
 } from '../../relay-gateway/src/dingtalk-envelope.mjs'
 import {
@@ -13,9 +14,6 @@ import {
   scopeKeyForTopic,
   topicRootIdFromScopeKey
 } from './store.mjs'
-
-const BRIDGE_DISAMBIGUATION_CHOICE_RE = /^(?:回复|选择|选|#)?\s*(\d{1,2})(?:[.。、:\s]+(.*))?$/s
-const BRIDGE_BARE_CHOICE_RE = /^(?:回复|选择|选|#)?\s*\d{1,2}[.。、\s]*$/
 
 function isPermanentDingTalkDeliveryError(err) {
   if (!err) return false
@@ -686,9 +684,9 @@ export class DingTalkHmBridge {
       const disambigState = this.store.getDisambiguationState(msg.channelKey, senderKey)
       if (disambigState.state === 'active' && disambigState.record) {
         const pending = disambigState.record
-        const m = BRIDGE_DISAMBIGUATION_CHOICE_RE.exec(trimmedText)
-        const idx = m ? Number(m[1]) : NaN
-        if (Number.isInteger(idx) && idx >= 1 && idx <= pending.options.length) {
+        const parsedChoice = parseDisambiguationOptionPrefix(trimmedText, pending.options.length)
+        if (parsedChoice) {
+          const idx = parsedChoice.index
           // P1-R6-02 & P1-R6-04: Block stale/pre-confirmation bare numeric choices!
           const staleReceivedNumeric =
             Boolean(ev.receivedNumericBlocked) ||
@@ -766,7 +764,7 @@ export class DingTalkHmBridge {
           openAsk = freshAsk
           effectiveScene = normalizeStoredDingTalkScene(freshAsk.scene, DEFAULT_DINGTALK_SCENE)
           const buffered = pending.messages.map((x) => String(x?.text || '').trim()).filter(Boolean)
-          const trailing = String(m[2] || '').trim()
+          const trailing = parsedChoice.trailingText
           if (trailing) buffered.push(`（补充说明：${trailing}）`)
           effectiveUserText = buffered.join('\n').trim() || msg.text
           effectiveMsg = {
@@ -813,7 +811,7 @@ export class DingTalkHmBridge {
             successResult: { ok: true, status: 'disambiguation_buffered', messageCount: updatedMessages.length }
           })
         }
-      } else if (disambigState.state === 'expired' && BRIDGE_BARE_CHOICE_RE.test(trimmedText)) {
+      } else if (disambigState.state === 'expired' && parseDisambiguationOptionPrefix(trimmedText)?.isBare) {
         return await this._deliverControlPromptDurable({
           inboundSeq,
           msg,
@@ -824,16 +822,11 @@ export class DingTalkHmBridge {
       } else if (
         Number(ev.receivedDisambiguationVersion || 0) > 0 ||
         Boolean(ev.receivedNumericBlocked) ||
-        (() => {
-          if (!disambigState.consumedRecord) return false
-          const cm = BRIDGE_DISAMBIGUATION_CHOICE_RE.exec(trimmedText)
-          const cIdx = cm ? Number(cm[1]) : NaN
-          return (
-            Number.isInteger(cIdx) &&
-            cIdx >= 1 &&
-            cIdx <= disambigState.consumedRecord.options.length
-          )
-        })()
+        Boolean(
+          disambigState.consumedRecord &&
+            disambigState.consumedRecord.options.length > 0 &&
+            parseDisambiguationOptionPrefix(trimmedText, disambigState.consumedRecord.options.length)
+        )
       ) {
         // P1-R7-02: Received while a disambiguation menu was active, which has since been consumed/cleared/expired ->
         // NEVER fall back to the just-selected speaker session!

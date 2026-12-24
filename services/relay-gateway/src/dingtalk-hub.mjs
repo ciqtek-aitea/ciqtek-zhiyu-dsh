@@ -17,6 +17,7 @@ import {
   getDingTalkSceneLabel,
   isDingTalkScene,
   normalizeStoredDingTalkScene,
+  parseDisambiguationOptionPrefix,
   selectAttributableBotReplies,
 } from './dingtalk-envelope.mjs';
 import { OneIdDirectoryClient } from './oneid-directory.mjs';
@@ -37,8 +38,6 @@ const MAX_HUB_BODY_BYTES = 64 * 1024;
 const RECONCILE_WINDOW_LIMIT = 100;
 const EXPLICIT_ASK_CODE_GLOBAL_RE =
   /(?<![a-z0-9_-])(?:(ask-[a-f0-9]{6,16}(?:-[a-z0-9_-]{1,32})?)|#([a-f0-9]{6,16}))(?![a-z0-9_-])/gi;
-const DISAMBIGUATION_CHOICE_RE = /^(?:回复|选择|选|#)?\s*(\d{1,2})(?:[.。、:\s]+(.*))?$/s;
-const BARE_CHOICE_REPLY_RE = /^(?:回复|选择|选|#)?\s*\d{1,2}[.。、\s]*$/;
 
 const STATUS_PROGRESS_RANK = {
   completed: 6,
@@ -579,6 +578,7 @@ export class DingTalkHubStore {
     this._backfillPromptSeqIfNeeded();
     this._migrateLegacyPendingPromptsIfNeeded();
     this._backfillDisambiguationPromptConfirmedAtIfNeeded(addedPromptConfirmedAtCol);
+    this._backfillLegacyGroupSpeakerSessionsIfNeeded();
     this._backfillInboundHorizonIfNeeded(addedAskHorizonCol);
     this.recoverInterruptedDeliveries();
 
@@ -2181,6 +2181,51 @@ export class DingTalkHubStore {
   }
 
   /**
+   * P1-R9-01: Materialize legacy `dingtalk_sessions` group rows that recorded `hm_staff_id`
+   * into per-speaker `dingtalk_speaker_sessions` (`INSERT OR IGNORE`) so the original group
+   * speaker keeps their host/scene/job/topic across upgrades without ever leaking to other members!
+   */
+  _backfillLegacyGroupSpeakerSessionsInTx() {
+    this.db.exec(`
+      INSERT OR IGNORE INTO dingtalk_speaker_sessions
+        (channel_key, sender_staff_id, conversation_type, conversation_id, hm_name, zp_bot_id, topic_root_id, job_title, scene, host_id, active_ask_id, confirmed_sent_seq, last_confirmed_at, last_inbound_seq, status, updated_at)
+      SELECT
+        channel_key,
+        hm_staff_id,
+        conversation_type,
+        conversation_id,
+        hm_name,
+        zp_bot_id,
+        topic_root_id,
+        job_title,
+        scene,
+        host_id,
+        active_ask_id,
+        confirmed_sent_seq,
+        last_confirmed_at,
+        last_inbound_seq,
+        status,
+        updated_at
+      FROM dingtalk_sessions
+      WHERE hm_staff_id != ''
+        AND (conversation_type = 'group' OR channel_key LIKE 'group:%');
+    `);
+  }
+
+  _backfillLegacyGroupSpeakerSessionsIfNeeded() {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this._backfillLegacyGroupSpeakerSessionsInTx();
+      this.db.exec('COMMIT');
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {}
+      throw err;
+    }
+  }
+
+  /**
    * Atomically backfill empty `host_id` rows from legacy single-host SQLite DBs.
    */
   migrateLegacyHostId(legacyHostId) {
@@ -2201,6 +2246,7 @@ export class DingTalkHubStore {
       this.db
         .prepare(`UPDATE dingtalk_speaker_sessions SET host_id = ? WHERE host_id = ''`)
         .run(target);
+      this._backfillLegacyGroupSpeakerSessionsInTx();
       this.db
         .prepare(`UPDATE dingtalk_pending_deliveries SET host_id = ? WHERE host_id = ''`)
         .run(target);
@@ -2593,15 +2639,12 @@ export class DingTalkHubStore {
       const isPendingAtReceipt = disValidAtReceipt && String(activeDis.status) === 'pending';
       let isConsumedMenuRefAtReceipt = false;
       if (disValidAtReceipt && String(activeDis.status) === 'consumed') {
-        const trimmedMsg = String(msg?.text || '').trim();
-        const cm = DISAMBIGUATION_CHOICE_RE.exec(trimmedMsg);
-        const cIdx = cm ? Number(cm[1]) : NaN;
         let optLen = 0;
         try {
           const parsedOpts = JSON.parse(String(activeDis.options_json || '[]'));
           if (Array.isArray(parsedOpts)) optLen = parsedOpts.length;
         } catch {}
-        if (Number.isInteger(cIdx) && cIdx >= 1 && cIdx <= optLen) {
+        if (optLen > 0 && parseDisambiguationOptionPrefix(msg?.text, optLen)) {
           isConsumedMenuRefAtReceipt = true;
         }
       }
@@ -5961,8 +6004,18 @@ export function createDingTalkHub({
   function getRoutingSessionForSpeaker(msg, senderKey) {
     const speaker = store.getSpeakerSession(msg.channelKey, senderKey);
     if (speaker) return speaker;
+    const legacy = store.getSession(msg.channelKey);
     if (msg.conversationType === 'dm') {
-      return store.getSession(msg.channelKey);
+      return legacy;
+    }
+    // P1-R9-01: Safe same-speaker fallback for legacy group sessions (strictly same hmStaffId; NEVER leaks to others!)
+    if (
+      legacy &&
+      senderKey &&
+      senderKey !== 'unknown' &&
+      String(legacy.hmStaffId || '').trim() === senderKey
+    ) {
+      return legacy;
     }
     return null;
   }
@@ -6975,9 +7028,9 @@ export function createDingTalkHub({
       const disambigState = store.getDisambiguationState(msg.channelKey, senderKey, now());
       if (disambigState.state === 'active' && disambigState.record) {
         const pending = disambigState.record;
-        const m = DISAMBIGUATION_CHOICE_RE.exec(trimmedText);
-        const idx = m ? Number(m[1]) : NaN;
-        if (Number.isInteger(idx) && idx >= 1 && idx <= pending.options.length) {
+        const parsedChoice = parseDisambiguationOptionPrefix(trimmedText, pending.options.length);
+        if (parsedChoice) {
+          const idx = parsedChoice.index;
           // P1-R5-03 & P1-R6-02: Block bare numeric choice whenever:
           // 1. Corrective confirmation card is still pending (`pending.numericChoiceBlocked`) or older prompt is in-flight, OR
           // 2. This numeric event was ALREADY RECEIVED while blocked (`ev.receivedNumericBlocked`), OR
@@ -7070,7 +7123,7 @@ export function createDingTalkHub({
             const bufferedTexts = pending.messages
               .map((entry) => String(entry?.text || '').trim())
               .filter(Boolean);
-            const trailingNote = String(m[2] || '').trim();
+            const trailingNote = parsedChoice.trailingText;
             if (trailingNote) bufferedTexts.push(`（补充说明：${trailingNote}）`);
             effectiveUserText = bufferedTexts.join('\n').trim() || msg.text;
             effectiveMsg = {
@@ -7123,7 +7176,7 @@ export function createDingTalkHub({
             },
           });
         }
-      } else if (BARE_CHOICE_REPLY_RE.test(trimmedText)) {
+      } else if (parseDisambiguationOptionPrefix(trimmedText)?.isBare) {
         if (disambigState.state === 'expired') {
           return await deliverControlPromptDurable({
             inboundSeq,
@@ -7153,16 +7206,13 @@ export function createDingTalkHub({
       // or `receivedNumericBlocked`), OR starts with a valid option number of a recently consumed menu (within `expires_at`),
       // and carried no valid explicit `#<askId>`, NEVER silently fall through to the just-selected speaker session!
       let matchesConsumedMenuNumber = false;
-      if (!targetHostId && disambigState.consumedRecord) {
-        const cm = DISAMBIGUATION_CHOICE_RE.exec(trimmedText);
-        const cIdx = cm ? Number(cm[1]) : NaN;
-        if (
-          Number.isInteger(cIdx) &&
-          cIdx >= 1 &&
-          cIdx <= disambigState.consumedRecord.options.length
-        ) {
-          matchesConsumedMenuNumber = true;
-        }
+      if (
+        !targetHostId &&
+        disambigState.consumedRecord &&
+        disambigState.consumedRecord.options.length > 0 &&
+        parseDisambiguationOptionPrefix(trimmedText, disambigState.consumedRecord.options.length)
+      ) {
+        matchesConsumedMenuNumber = true;
       }
       if (
         !targetHostId &&

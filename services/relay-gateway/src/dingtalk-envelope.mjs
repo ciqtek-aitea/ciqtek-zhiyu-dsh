@@ -18,6 +18,32 @@ export const DEFAULT_DINGTALK_SCENE = 'jd_clarify';
 const VALID_DINGTALK_SCENES = new Set(DINGTALK_SCENES);
 const MAX_CUSTOM_TITLE_CHARS = 80;
 
+// P1-R9-02: Single canonical disambiguation option-prefix parser shared across Cloud Hub & standalone bridge
+// (both receipt-time freezing and routing-time matching). Supports end-of-line, whitespace, `.`, `。`, `、`,
+// `)`, `）`, `:`, `：`, `,`, `，`, `;`, `；`, `-`, `—` while never matching normal text like "改到明天下午",
+// "2点半可以", "2026年毕业", or decimals like "1.5年经验".
+const DISAMBIGUATION_OPTION_PREFIX_RE =
+  /^(?:回复|选择|选|#)?\s*([1-9]\d*)(?:$|(?:[\s。、)）:：,，;；\-—]|\.(?!\d))[\s.。、)）:：,，;；\-—]*(.*))$/s;
+
+export function parseDisambiguationOptionPrefix(text, maxOptions = null) {
+  const trimmed = String(text ?? '').trim();
+  if (!trimmed) return null;
+  const m = DISAMBIGUATION_OPTION_PREFIX_RE.exec(trimmed);
+  if (!m) return null;
+  const index = Number(m[1]);
+  const upper =
+    maxOptions !== null && maxOptions !== undefined && Number.isFinite(Number(maxOptions))
+      ? Number(maxOptions)
+      : 99;
+  if (!Number.isInteger(index) || index < 1 || index > upper) return null;
+  const trailingText = String(m[2] ?? '').trim();
+  return {
+    index,
+    trailingText,
+    isBare: trailingText.length === 0,
+  };
+}
+
 export function isDingTalkScene(value) {
   return typeof value === 'string' && VALID_DINGTALK_SCENES.has(value);
 }

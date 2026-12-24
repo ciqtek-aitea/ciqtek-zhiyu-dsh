@@ -9113,3 +9113,264 @@ test('REG-P1-R8-07: Empty-timeline posting_unknown rejects malformed items ([nul
     await gw.close();
   }
 });
+
+test('REG-P1-R9-01: Legacy 04ddb5e group session preserves original host/scene/job/topic for same speaker A (never hijacked by defaultHostId C) while isolating speaker B', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dt-r901-'));
+  const dbPath = path.join(tmpDir, 'legacy-04ddb5e-group.sqlite');
+  const nowTs = Date.now();
+  try {
+    // Simulate legacy 04ddb5e single-host DB: ONLY dingtalk_sessions + dingtalk_outbound_asks (NO dingtalk_speaker_sessions!)
+    const raw = new DatabaseSync(dbPath);
+    raw.exec(`
+      CREATE TABLE dingtalk_sessions (
+        channel_key TEXT PRIMARY KEY,
+        conversation_type TEXT NOT NULL,
+        conversation_id TEXT NOT NULL,
+        hm_staff_id TEXT NOT NULL DEFAULT '',
+        hm_name TEXT NOT NULL DEFAULT '',
+        zp_bot_id TEXT NOT NULL DEFAULT '',
+        topic_root_id TEXT NOT NULL DEFAULT '',
+        job_title TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'active',
+        updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE dingtalk_outbound_asks (
+        ask_id TEXT PRIMARY KEY,
+        channel_key TEXT NOT NULL,
+        target_type TEXT NOT NULL,
+        target_id TEXT NOT NULL,
+        job_title TEXT NOT NULL,
+        questions_json TEXT NOT NULL,
+        topic_root_id TEXT NOT NULL DEFAULT '',
+        sent_at INTEGER NOT NULL,
+        replied_at INTEGER,
+        status TEXT NOT NULL DEFAULT 'open'
+      );
+    `);
+    raw
+      .prepare(
+        `INSERT INTO dingtalk_sessions (channel_key, conversation_type, conversation_id, hm_staff_id, hm_name, zp_bot_id, topic_root_id, job_title, status, updated_at)
+         VALUES ('group:cid-grp-901', 'group', 'cid-grp-901', 'staff-a', '甲', 'bot-a', 'tp-vis-901', '视觉算法', 'active', ?)`,
+      )
+      .run(nowTs - 10_000);
+    raw
+      .prepare(
+        `INSERT INTO dingtalk_outbound_asks (ask_id, channel_key, target_type, target_id, job_title, questions_json, topic_root_id, sent_at, replied_at, status)
+         VALUES ('ask-901-vis', 'group:cid-grp-901', 'group', 'cid-grp-901', '视觉算法', '["JD确认"]', 'tp-vis-901', ?, ?, 'replied')`,
+      )
+      .run(nowTs - 20_000, nowTs - 10_000);
+    raw.close();
+
+    const fakeApi = createFakeDingTalkApi();
+    const sent = [];
+    let seq = 0;
+    const gw = createGateway({
+      dbPath: ':memory:',
+      heartbeatMs: 0,
+      logger: silent,
+      dingtalkHub: {
+        dbPath,
+        dingtalkApi: fakeApi,
+        allowedHosts: ['hr-a', 'hr-c'],
+        legacyHostId: 'hr-a',
+        defaultHostId: 'hr-c',
+        pollIntervalMs: 8,
+        retryIntervalMs: 0,
+        retryBaseDelayMs: 0,
+        isHostOnline: () => true,
+        hostSupportsInternalDsh: () => true,
+        dispatchInternalDshRequest: async (hostId, req) => {
+          if (req.path === '/__dsh_bots/state') {
+            return { status: 200, body: JSON.stringify({ bots: [{ id: `bot-${hostId}`, handle: 'zp', status: 'idle' }] }) };
+          }
+          if (req.path === '/__dsh_bots/send') {
+            seq += 1;
+            const body = JSON.parse(req.body || '{}');
+            sent.push({ hostId, replyTo: body.replyTo || '', text: body.text });
+            return { status: 200, body: JSON.stringify({ ok: true, message: { id: `u-901-${seq}`, thread: 'panel:s1' } }) };
+          }
+          if (seq === 0) {
+            return { status: 200, body: JSON.stringify({ items: [], threads: {} }) };
+          }
+          return {
+            status: 200,
+            body: JSON.stringify({
+              items: [
+                { id: `u-901-${seq}`, from: 'user', kind: 'user', topic: sent[seq - 1].replyTo || undefined, thread: 'panel:s1', text: 'q' },
+                { id: `b-901-${seq}`, from: `bot-${hostId}`, to: 'user', kind: 'reply', topic: sent[seq - 1].replyTo || undefined, thread: 'panel:s1', text: `ok-${hostId}` },
+              ],
+              threads: sent[seq - 1].replyTo ? { [sent[seq - 1].replyTo]: { answering: false, running: false } } : {},
+            }),
+          };
+        },
+      },
+    });
+    gw.store.issue({ hostId: 'hr-a', label: 'HR-A' });
+    gw.store.issue({ hostId: 'hr-c', label: 'HR-C' });
+
+    try {
+      // Speaker session MUST be materialized for staff-a with legacyHostId hr-a!
+      const spA = gw.dingtalkHub.store.getSpeakerSession('group:cid-grp-901', 'staff-a');
+      assert.equal(spA?.hostId, 'hr-a');
+      assert.equal(spA?.scene, 'jd_clarify');
+      assert.equal(spA?.jobTitle, '视觉算法');
+      assert.equal(spA?.topicRootId, 'tp-vis-901');
+
+      // Same speaker A follows up in the group -> MUST stay on hr-a / jd_clarify / 视觉算法 / tp-vis-901 (NOT defaultHostId hr-c!)
+      const resA = await gw.dingtalkHub.processIncomingMessage(
+        extractDingTalkCallbackMessage({
+          msgId: 'r901-a1',
+          conversationType: '2',
+          conversationId: 'cid-grp-901',
+          conversationTitle: '算法招聘群',
+          senderStaffId: 'staff-a',
+          senderNick: '甲',
+          msgtype: 'text',
+          text: { content: '需会 C++' },
+        }),
+      );
+      assert.equal(resA.status, 'delivered');
+      assert.equal(sent.length, 1);
+      assert.equal(sent[0].hostId, 'hr-a', 'Same group speaker MUST keep legacy host hr-a, NOT defaultHostId hr-c!');
+      assert.equal(sent[0].replyTo, 'tp-vis-901', 'Same group speaker MUST keep original topicRootId!');
+      assert.ok(sent[0].text.includes('[DINGTALK_SCENE:jd_clarify]'));
+
+      // Different group speaker B MUST NOT inherit speaker A's jd_clarify session or topic!
+      const resB = await gw.dingtalkHub.processIncomingMessage(
+        extractDingTalkCallbackMessage({
+          msgId: 'r901-b1',
+          conversationType: '2',
+          conversationId: 'cid-grp-901',
+          conversationTitle: '算法招聘群',
+          senderStaffId: 'staff-b',
+          senderNick: '乙',
+          msgtype: 'text',
+          text: { content: '你好咨询一下流程' },
+        }),
+      );
+      assert.equal(resB.status, 'delivered');
+      assert.equal(sent.length, 2);
+      assert.equal(sent[1].hostId, 'hr-c', 'Other group member B MUST NOT inherit A legacy session!');
+      assert.notEqual(sent[1].replyTo, 'tp-vis-901', 'Other group member B MUST NOT reuse A topicRootId!');
+    } finally {
+      await gw.close();
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('REG-P1-R9-02: Shared option-prefix parser intercepts full-width "2：给A的岗位要求" & "2，岗位要求是三年经验" after consuming menu, while normal text ("2点半可以", "2026年毕业", "改到明天下午") passes cleanly', async () => {
+  const fakeApi = createFakeDingTalkApi();
+  const sent = [];
+  let seq = 0;
+  let releaseFirstPost = null;
+  let firstPostStarted = null;
+  const firstPostStartedPromise = new Promise((r) => {
+    firstPostStarted = r;
+  });
+
+  const gw = createGateway({
+    dbPath: ':memory:',
+    heartbeatMs: 0,
+    logger: silent,
+    dingtalkHub: {
+      dingtalkApi: fakeApi,
+      allowedHosts: ['hr-a', 'hr-b'],
+      pollIntervalMs: 8,
+      retryIntervalMs: 0,
+      retryBaseDelayMs: 0,
+      isHostOnline: () => true,
+      hostSupportsInternalDsh: () => true,
+      dispatchInternalDshRequest: async (hostId, req) => {
+        if (req.path === '/__dsh_bots/state') {
+          return { status: 200, body: JSON.stringify({ bots: [{ id: `bot-${hostId}`, handle: 'zp', status: 'idle' }] }) };
+        }
+        if (req.path === '/__dsh_bots/send') {
+          seq += 1;
+          const body = JSON.parse(req.body || '{}');
+          sent.push({ hostId, text: body.text });
+          if (seq === 1) {
+            firstPostStarted();
+            await new Promise((r) => {
+              releaseFirstPost = r;
+            });
+          }
+          return { status: 200, body: JSON.stringify({ ok: true, message: { id: `u-902-${seq}`, thread: 'panel:s1' } }) };
+        }
+        return {
+          status: 200,
+          body: JSON.stringify({
+            items: [
+              { id: `u-902-${seq}`, from: 'user', kind: 'user', thread: 'panel:s1', text: 'q' },
+              { id: `b-902-${seq}`, from: `bot-${hostId}`, to: 'user', kind: 'reply', thread: 'panel:s1', text: `ok-${hostId}` },
+            ],
+            threads: {},
+          }),
+        };
+      },
+    },
+  });
+  gw.store.issue({ hostId: 'hr-a', label: 'HR-A' });
+  gw.store.issue({ hostId: 'hr-b', label: 'HR-B' });
+
+  try {
+    const store = gw.dingtalkHub.store;
+    store.recordOutboundAsk({ askId: 'ask-902-a', hostId: 'hr-a', hrLabel: 'HR-A', channelKey: 'dm:staff-902', targetType: 'dm', targetId: 'staff-902', jobTitle: 'A岗位', scene: 'jd_clarify', questions: ['QA'] });
+    store.recordOutboundAsk({ askId: 'ask-902-b', hostId: 'hr-b', hrLabel: 'HR-B', channelKey: 'dm:staff-902', targetType: 'dm', targetId: 'staff-902', jobTitle: 'B约面', scene: 'interview_schedule', questions: ['QB'] });
+
+    await gw.dingtalkHub.processIncomingMessage(
+      extractDingTalkCallbackMessage({ msgId: 'r902-0', conversationType: '1', conversationId: 'c902', senderStaffId: 'staff-902', senderNick: '面试官', msgtype: 'text', text: { content: '下午沟通' } }),
+    );
+
+    const p1 = gw.dingtalkHub.processIncomingMessage(
+      extractDingTalkCallbackMessage({ msgId: 'r902-1', conversationType: '1', conversationId: 'c902', senderStaffId: 'staff-902', senderNick: '面试官', msgtype: 'text', text: { content: '1' } }),
+    );
+    await firstPostStartedPromise;
+
+    // Full-width colon "2：给A的岗位要求" sent while turn 1 is in-flight -> MUST be intercepted!
+    const p2 = gw.dingtalkHub.processIncomingMessage(
+      extractDingTalkCallbackMessage({ msgId: 'r902-2', conversationType: '1', conversationId: 'c902', senderStaffId: 'staff-902', senderNick: '面试官', msgtype: 'text', text: { content: '2：给A的岗位要求' } }),
+    );
+    releaseFirstPost();
+    await p1;
+    await p2;
+
+    assert.equal(sent.length, 1, '"2：给A的岗位要求" MUST NOT route to hr-b!');
+    assert.equal(sent[0].hostId, 'hr-b');
+    assert.equal(
+      store.db.prepare(`SELECT status FROM dingtalk_inbound_events WHERE msg_id = 'r902-2'`).get()?.status,
+      'disambiguation_stale_reconfirm',
+    );
+
+    // Confirm option A with full-width comma "1，补充确认" -> delivers cleanly to hr-a!
+    const dis = store.getDisambiguationState('dm:staff-902', 'staff-902').record;
+    const aIdx = dis.options.findIndex((o) => o.askId === 'ask-902-a') + 1;
+    assert.ok(aIdx >= 1);
+    const confirmRes = await gw.dingtalkHub.processIncomingMessage(
+      extractDingTalkCallbackMessage({ msgId: 'r902-3', conversationType: '1', conversationId: 'c902', senderStaffId: 'staff-902', senderNick: '面试官', msgtype: 'text', text: { content: `${aIdx}，补充确认` } }),
+    );
+    assert.equal(confirmRes.status, 'delivered');
+    assert.equal(sent.length, 2);
+    assert.equal(sent[1].hostId, 'hr-a');
+    assert.ok(sent[1].text.includes('给A的岗位要求') && sent[1].text.includes('补充确认'));
+
+    // Now test full-width comma "1，岗位要求是三年经验" right after consumed menu -> MUST be intercepted too!
+    const commaStale = await gw.dingtalkHub.processIncomingMessage(
+      extractDingTalkCallbackMessage({ msgId: 'r902-4', conversationType: '1', conversationId: 'c902', senderStaffId: 'staff-902', senderNick: '面试官', msgtype: 'text', text: { content: '1，岗位要求是三年经验' } }),
+    );
+    assert.equal(commaStale.status, 'disambiguation_stale_reconfirm');
+    assert.equal(sent.length, 2, '"1，岗位要求是三年经验" MUST be intercepted after consumed menu!');
+
+    // Normal non-numbered continuations ("改到明天下午", "2点半可以", "2026年毕业") MUST NOT be falsely blocked!
+    for (const [idx, text] of ['改到明天下午', '2点半可以', '2026年毕业'].entries()) {
+      const ok = await gw.dingtalkHub.processIncomingMessage(
+        extractDingTalkCallbackMessage({ msgId: `r902-norm-${idx}`, conversationType: '1', conversationId: 'c902', senderStaffId: 'staff-902', senderNick: '面试官', msgtype: 'text', text: { content: text } }),
+      );
+      assert.equal(ok.status, 'delivered', `Normal text "${text}" MUST NOT be blocked!`);
+    }
+    assert.equal(sent.length, 5);
+  } finally {
+    await gw.close();
+  }
+});
