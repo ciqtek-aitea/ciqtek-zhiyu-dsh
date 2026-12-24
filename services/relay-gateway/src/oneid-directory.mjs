@@ -251,38 +251,71 @@ export class OneIdDirectoryClient {
     let page = 1;
 
     while (page <= this.maxPages) {
-      let res = await fetchPage(page, false);
-      if (res.status === 401) {
-        res = await fetchPage(page, true);
+      let res;
+      try {
+        res = await fetchPage(page, false);
+        if (res.status === 401) {
+          res = await fetchPage(page, true);
+        }
+      } catch (err) {
+        if (page > 1) {
+          truncated = true;
+          break;
+        }
+        throw err;
       }
       const txt = await res.text();
-      let data = {};
+      let data = null;
+      let parseOk = false;
       try {
         data = JSON.parse(txt);
+        parseOk = true;
       } catch {
-        data = {};
+        data = null;
+        parseOk = false;
       }
-      if (!res.ok) {
+
+      const hasBizError =
+        !parseOk ||
+        !data ||
+        typeof data !== 'object' ||
+        Array.isArray(data) ||
+        Boolean(data.error) ||
+        data.ok === false ||
+        data.success === false ||
+        (data.errcode !== undefined && Number(data.errcode) !== 0) ||
+        (typeof data.code === 'string' &&
+          data.code.trim() !== '' &&
+          data.code.trim() !== '0' &&
+          data.code.trim().toLowerCase() !== 'ok' &&
+          data.code.trim().toLowerCase() !== 'success');
+
+      const rawItems =
+        !hasBizError && Array.isArray(data.items)
+          ? data.items
+          : !hasBizError && Array.isArray(data.users)
+            ? data.users
+            : !hasBizError && Array.isArray(data.data)
+              ? data.data
+              : null;
+
+      if (!res.ok || hasBizError || !Array.isArray(rawItems)) {
+        // P1-R2-10: Any HTTP/JSON/schema/business error on page >= 2 MUST mark truncated=true (NEVER auto-send!)
         if (page > 1) {
           truncated = true;
           break;
         }
         const err = new Error(
           this.redact(
-            `ONEID_DIRECTORY_QUERY_FAILED (${res.status}): ${data.message || data.error || txt.slice(0, 160)}`,
+            `ONEID_DIRECTORY_QUERY_FAILED (${res.status}): ${
+              (data && typeof data === 'object' && (data.message || data.error || data.errmsg)) ||
+              txt.slice(0, 160)
+            }`,
           ),
         );
         err.code = 'ONEID_DIRECTORY_QUERY_FAILED';
         throw err;
       }
-
-      const rawItems = Array.isArray(data.items)
-        ? data.items
-        : Array.isArray(data.users)
-          ? data.users
-          : Array.isArray(data.data)
-            ? data.data
-            : [];
 
       let addedThisPage = 0;
       for (const item of rawItems) {
@@ -314,10 +347,15 @@ export class OneIdDirectoryClient {
       const fullPageWithoutTotal = total === null && rawItems.length >= this.pageSize;
       const morePagesExpected = explicitHasMore || countIndicatesMore || fullPageWithoutTotal;
 
+      // On page >= 2, an empty or completely duplicate page despite prior page claiming more items is truncated!
+      if (page > 1 && (rawItems.length === 0 || addedThisPage === 0)) {
+        truncated = true;
+        break;
+      }
       if (!morePagesExpected) {
         break;
       }
-      if (page >= this.maxPages || (page > 1 && addedThisPage === 0)) {
+      if (page >= this.maxPages) {
         truncated = true;
         break;
       }

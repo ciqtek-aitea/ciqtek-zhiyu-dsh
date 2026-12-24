@@ -71,6 +71,59 @@ export class DingTalkOpenApiClient {
     return [this.clientId, this.clientSecret, this.cachedToken].filter(Boolean)
   }
 
+  /**
+   * Parse JSON body and enforce BOTH HTTP 2xx AND DingTalk business success (`errcode === 0`, `success !== false`, no error `code`).
+   */
+  _parseAndCheckBusinessResponse(res, rawText, opCode, { allowEmptyBody = false, definite4xx = false } = {}) {
+    const trimmed = String(rawText ?? '').trim()
+    let data = {}
+    let parseError = false
+    if (trimmed) {
+      try {
+        data = JSON.parse(trimmed)
+      } catch {
+        data = {}
+        parseError = true
+      }
+    } else if (!allowEmptyBody) {
+      parseError = true
+    }
+
+    const hasErrCode =
+      data && typeof data === 'object' && data.errcode !== undefined && Number(data.errcode) !== 0
+    const hasSuccessFalse = data && typeof data === 'object' && data.success === false
+    const rawCode =
+      data && typeof data === 'object' && data.code !== undefined && data.code !== null
+        ? String(data.code).trim()
+        : ''
+    const hasErrorCode =
+      Boolean(rawCode) &&
+      rawCode !== '0' &&
+      rawCode.toLowerCase() !== 'ok' &&
+      rawCode.toLowerCase() !== 'success'
+
+    if (!res.ok || parseError || hasErrCode || hasSuccessFalse || hasErrorCode) {
+      const detail =
+        (data && typeof data === 'object' && (data.errmsg || data.message || data.error)) ||
+        (hasErrCode ? `errcode=${data.errcode}` : '') ||
+        (hasErrorCode ? `code=${rawCode}` : '') ||
+        (parseError ? `invalid_json: ${trimmed.slice(0, 120)}` : trimmed.slice(0, 200))
+      const err = new Error(
+        redactDingTalkSecrets(
+          `${opCode} (${res.status}${hasErrCode ? `/errcode=${data.errcode}` : ''}): ${detail}`,
+          this.getSecretsForRedaction()
+        )
+      )
+      err.status = res.status
+      if (hasErrCode) err.errcode = Number(data.errcode)
+      if (definite4xx && !res.ok && res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429) {
+        err.definitelyNotSent = true
+      }
+      throw err
+    }
+    return data
+  }
+
   async getAccessToken(forceRefresh = false) {
     const now = Date.now()
     if (!forceRefresh && this.cachedToken && now < this.tokenExpiresAt - 60_000) {
@@ -198,14 +251,9 @@ export class DingTalkOpenApiClient {
       })
     })
     const txt = await res.text()
-    if (!res.ok) {
-      throw new Error(
-        redactDingTalkSecrets(
-          `DINGTALK_EMOTION_REPLY_FAILED (${res.status}): ${txt.slice(0, 200)}`,
-          this.getSecretsForRedaction()
-        )
-      )
-    }
+    this._parseAndCheckBusinessResponse(res, txt, 'DINGTALK_EMOTION_REPLY_FAILED', {
+      allowEmptyBody: true
+    })
     return { ok: true, emotionName }
   }
 
@@ -244,14 +292,9 @@ export class DingTalkOpenApiClient {
       })
     })
     const txt = await res.text()
-    if (!res.ok) {
-      throw new Error(
-        redactDingTalkSecrets(
-          `DINGTALK_EMOTION_RECALL_FAILED (${res.status}): ${txt.slice(0, 200)}`,
-          this.getSecretsForRedaction()
-        )
-      )
-    }
+    this._parseAndCheckBusinessResponse(res, txt, 'DINGTALK_EMOTION_RECALL_FAILED', {
+      allowEmptyBody: true
+    })
     return { ok: true }
   }
 
@@ -287,14 +330,9 @@ export class DingTalkOpenApiClient {
         body: JSON.stringify(payload)
       })
       const txt = await res.text()
-      if (!res.ok) {
-        throw new Error(
-          redactDingTalkSecrets(
-            `DINGTALK_WEBHOOK_REPLY_FAILED (${res.status}): ${txt.slice(0, 200)}`,
-            this.getSecretsForRedaction()
-          )
-        )
-      }
+      this._parseAndCheckBusinessResponse(res, txt, 'DINGTALK_WEBHOOK_REPLY_FAILED', {
+        allowEmptyBody: false
+      })
       results.push({ ok: true, status: res.status })
     }
     return results
@@ -329,23 +367,10 @@ export class DingTalkOpenApiClient {
         })
       })
       const txt = await res.text()
-      let data = {}
-      try {
-        data = JSON.parse(txt)
-      } catch {
-        data = {}
-      }
-      if (!res.ok) {
-        const err = new Error(
-          redactDingTalkSecrets(
-            `DINGTALK_DM_SEND_FAILED (${res.status}): ${data.message || txt.slice(0, 200)}`,
-            this.getSecretsForRedaction()
-          )
-        )
-        err.status = res.status
-        err.definitelyNotSent = i === 0 && res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429
-        throw err
-      }
+      const data = this._parseAndCheckBusinessResponse(res, txt, 'DINGTALK_DM_SEND_FAILED', {
+        allowEmptyBody: false,
+        definite4xx: i === 0
+      })
       if (data.processQueryKey) processQueryKeys.push(String(data.processQueryKey))
     }
     return { ok: true, processQueryKeys, chunkCount: chunks.length }
@@ -380,23 +405,10 @@ export class DingTalkOpenApiClient {
         })
       })
       const txt = await res.text()
-      let data = {}
-      try {
-        data = JSON.parse(txt)
-      } catch {
-        data = {}
-      }
-      if (!res.ok) {
-        const err = new Error(
-          redactDingTalkSecrets(
-            `DINGTALK_GROUP_SEND_FAILED (${res.status}): ${data.message || txt.slice(0, 200)}`,
-            this.getSecretsForRedaction()
-          )
-        )
-        err.status = res.status
-        err.definitelyNotSent = i === 0 && res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429
-        throw err
-      }
+      const data = this._parseAndCheckBusinessResponse(res, txt, 'DINGTALK_GROUP_SEND_FAILED', {
+        allowEmptyBody: false,
+        definite4xx: i === 0
+      })
       if (data.processQueryKey) processQueryKeys.push(String(data.processQueryKey))
     }
     return { ok: true, processQueryKeys, chunkCount: chunks.length }
@@ -453,20 +465,9 @@ export class DingTalkOpenApiClient {
       body: JSON.stringify(body)
     })
     const txt = await res.text()
-    let data = {}
-    try {
-      data = JSON.parse(txt)
-    } catch {
-      data = {}
-    }
-    if (!res.ok || data.success === false) {
-      throw new Error(
-        redactDingTalkSecrets(
-          `DINGTALK_AI_CARD_CREATE_FAILED (${res.status}): ${data.message || txt.slice(0, 200)}`,
-          this.getSecretsForRedaction()
-        )
-      )
-    }
+    this._parseAndCheckBusinessResponse(res, txt, 'DINGTALK_AI_CARD_CREATE_FAILED', {
+      allowEmptyBody: false
+    })
     return { ok: true, outTrackId }
   }
 
@@ -494,14 +495,9 @@ export class DingTalkOpenApiClient {
       })
     })
     const txt = await res.text()
-    if (!res.ok) {
-      throw new Error(
-        redactDingTalkSecrets(
-          `DINGTALK_AI_CARD_INPUTING_FAILED (${res.status}): ${txt.slice(0, 200)}`,
-          this.getSecretsForRedaction()
-        )
-      )
-    }
+    this._parseAndCheckBusinessResponse(res, txt, 'DINGTALK_AI_CARD_INPUTING_FAILED', {
+      allowEmptyBody: true
+    })
     return { ok: true }
   }
 
@@ -527,14 +523,9 @@ export class DingTalkOpenApiClient {
       })
     })
     const txt = await res.text()
-    if (!res.ok) {
-      throw new Error(
-        redactDingTalkSecrets(
-          `DINGTALK_AI_CARD_STREAM_FAILED (${res.status}): ${txt.slice(0, 200)}`,
-          this.getSecretsForRedaction()
-        )
-      )
-    }
+    this._parseAndCheckBusinessResponse(res, txt, 'DINGTALK_AI_CARD_STREAM_FAILED', {
+      allowEmptyBody: true
+    })
     return { ok: true }
   }
 
@@ -562,14 +553,9 @@ export class DingTalkOpenApiClient {
       })
     })
     const txt = await res.text()
-    if (!res.ok) {
-      throw new Error(
-        redactDingTalkSecrets(
-          `DINGTALK_AI_CARD_FINALIZE_FAILED (${res.status}): ${txt.slice(0, 200)}`,
-          this.getSecretsForRedaction()
-        )
-      )
-    }
+    this._parseAndCheckBusinessResponse(res, txt, 'DINGTALK_AI_CARD_FINALIZE_FAILED', {
+      allowEmptyBody: true
+    })
     return { ok: true }
   }
 }

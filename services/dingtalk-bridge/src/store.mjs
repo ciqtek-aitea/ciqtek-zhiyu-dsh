@@ -30,6 +30,12 @@ export class DingTalkBridgeStore {
     this.db = new DatabaseSync(dbPath)
     this.db.exec('PRAGMA journal_mode = WAL;')
     this.db.exec(`
+      CREATE TABLE IF NOT EXISTS dingtalk_counters (
+        name TEXT PRIMARY KEY,
+        value INTEGER NOT NULL
+      );
+      INSERT OR IGNORE INTO dingtalk_counters (name, value) VALUES ('outbound_ask_sent_seq', 0);
+
       CREATE TABLE IF NOT EXISTS dingtalk_sessions (
         channel_key TEXT PRIMARY KEY,
         conversation_type TEXT NOT NULL,
@@ -42,6 +48,7 @@ export class DingTalkBridgeStore {
         scene TEXT NOT NULL DEFAULT 'jd_clarify',
         active_ask_id TEXT NOT NULL DEFAULT '',
         confirmed_ask_rowid INTEGER NOT NULL DEFAULT 0,
+        confirmed_sent_seq INTEGER NOT NULL DEFAULT 0,
         status TEXT NOT NULL DEFAULT 'active',
         updated_at INTEGER NOT NULL
       );
@@ -62,6 +69,7 @@ export class DingTalkBridgeStore {
         sender_name TEXT NOT NULL DEFAULT '',
         messages_json TEXT NOT NULL,
         options_json TEXT NOT NULL,
+        displayed_max_sent_seq INTEGER NOT NULL DEFAULT 0,
         created_at INTEGER NOT NULL,
         expires_at INTEGER NOT NULL,
         status TEXT NOT NULL DEFAULT 'pending',
@@ -83,6 +91,7 @@ export class DingTalkBridgeStore {
         questions_json TEXT NOT NULL,
         topic_root_id TEXT NOT NULL DEFAULT '',
         sent_at INTEGER NOT NULL,
+        sent_seq INTEGER NOT NULL DEFAULT 0,
         replied_at INTEGER,
         status TEXT NOT NULL DEFAULT 'open'
       );
@@ -91,10 +100,60 @@ export class DingTalkBridgeStore {
     this._ensureColumn('dingtalk_sessions', 'scene', "TEXT NOT NULL DEFAULT 'jd_clarify'")
     this._ensureColumn('dingtalk_sessions', 'active_ask_id', "TEXT NOT NULL DEFAULT ''")
     this._ensureColumn('dingtalk_sessions', 'confirmed_ask_rowid', 'INTEGER NOT NULL DEFAULT 0')
+    this._ensureColumn('dingtalk_sessions', 'confirmed_sent_seq', 'INTEGER NOT NULL DEFAULT 0')
     this._ensureColumn('dingtalk_outbound_asks', 'scene', "TEXT NOT NULL DEFAULT 'jd_clarify'")
+    this._ensureColumn('dingtalk_outbound_asks', 'sent_seq', 'INTEGER NOT NULL DEFAULT 0')
+    this._ensureColumn('dingtalk_disambiguation_pending', 'displayed_max_sent_seq', 'INTEGER NOT NULL DEFAULT 0')
+    this._backfillSentSeq()
     this.db.exec(
       'CREATE INDEX IF NOT EXISTS idx_asks_channel_scene ON dingtalk_outbound_asks(channel_key, scene, job_title, sent_at DESC);'
     )
+  }
+
+  _nextSentSeqInTx() {
+    this.db.exec(`INSERT OR IGNORE INTO dingtalk_counters (name, value) VALUES ('outbound_ask_sent_seq', 0);`)
+    this.db
+      .prepare(`UPDATE dingtalk_counters SET value = value + 1 WHERE name = 'outbound_ask_sent_seq'`)
+      .run()
+    const row = this.db
+      .prepare(`SELECT value FROM dingtalk_counters WHERE name = 'outbound_ask_sent_seq'`)
+      .get()
+    return Number(row?.value ?? 1)
+  }
+
+  _backfillSentSeq() {
+    const missing = this.db
+      .prepare(
+        `SELECT rowid, ask_id FROM dingtalk_outbound_asks
+         WHERE status IN ('open', 'replied') AND sent_seq = 0
+         ORDER BY sent_at ASC, rowid ASC`
+      )
+      .all()
+    if (missing.length === 0) return
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      const maxExisting = Number(
+        this.db.prepare('SELECT COALESCE(MAX(sent_seq), 0) AS m FROM dingtalk_outbound_asks').get()?.m ?? 0
+      )
+      const curCounter = Number(
+        this.db.prepare(`SELECT value FROM dingtalk_counters WHERE name = 'outbound_ask_sent_seq'`).get()?.value ?? 0
+      )
+      let seq = Math.max(maxExisting, curCounter)
+      const upd = this.db.prepare('UPDATE dingtalk_outbound_asks SET sent_seq = ? WHERE ask_id = ?')
+      for (const r of missing) {
+        seq += 1
+        upd.run(seq, r.ask_id)
+      }
+      this.db
+        .prepare(`UPDATE dingtalk_counters SET value = ? WHERE name = 'outbound_ask_sent_seq'`)
+        .run(seq)
+      this.db.exec('COMMIT')
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK')
+      } catch {}
+      throw err
+    }
   }
 
   _ensureColumn(tableName, colName, definition) {
@@ -145,6 +204,7 @@ export class DingTalkBridgeStore {
       scene: normalizeStoredDingTalkScene(row.scene),
       activeAskId: String(row.active_ask_id || ''),
       confirmedAskRowId: Number(row.confirmed_ask_rowid || 0),
+      confirmedSentSeq: Number(row.confirmed_sent_seq || 0),
       status: String(row.status || 'active'),
       updatedAt: Number(row.updated_at || 0)
     }
@@ -212,6 +272,10 @@ export class DingTalkBridgeStore {
       Number(prev?.confirmedAskRowId || 0),
       Number(session.confirmedAskRowId || 0)
     )
+    const resolvedConfirmedSentSeq = Math.max(
+      Number(prev?.confirmedSentSeq || 0),
+      Number(session.confirmedSentSeq || 0)
+    )
     const resolvedActiveAskId =
       session.activeAskId !== undefined ? String(session.activeAskId || '') : prev?.activeAskId || ''
     const resolvedJobTitle =
@@ -224,8 +288,8 @@ export class DingTalkBridgeStore {
     this.db
       .prepare(
         `INSERT INTO dingtalk_sessions
-          (channel_key, conversation_type, conversation_id, hm_staff_id, hm_name, zp_bot_id, topic_root_id, job_title, scene, active_ask_id, confirmed_ask_rowid, status, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          (channel_key, conversation_type, conversation_id, hm_staff_id, hm_name, zp_bot_id, topic_root_id, job_title, scene, active_ask_id, confirmed_ask_rowid, confirmed_sent_seq, status, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(channel_key) DO UPDATE SET
           conversation_type = excluded.conversation_type,
           conversation_id = excluded.conversation_id,
@@ -237,6 +301,7 @@ export class DingTalkBridgeStore {
           scene = excluded.scene,
           active_ask_id = excluded.active_ask_id,
           confirmed_ask_rowid = excluded.confirmed_ask_rowid,
+          confirmed_sent_seq = excluded.confirmed_sent_seq,
           status = excluded.status,
           updated_at = excluded.updated_at`
       )
@@ -252,6 +317,7 @@ export class DingTalkBridgeStore {
         resolvedScene,
         resolvedActiveAskId,
         resolvedConfirmedRowId,
+        resolvedConfirmedSentSeq,
         session.status ?? prev?.status ?? 'active',
         nowMs
       )
@@ -263,23 +329,35 @@ export class DingTalkBridgeStore {
    */
   recordOutboundAsk(ask, nowMs = Date.now()) {
     const resolvedScene = normalizeStoredDingTalkScene(ask.scene, DEFAULT_DINGTALK_SCENE)
-    this.db
-      .prepare(
-        `INSERT INTO dingtalk_outbound_asks
-          (ask_id, channel_key, target_type, target_id, job_title, scene, questions_json, topic_root_id, sent_at, status)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'open')`
-      )
-      .run(
-        ask.askId,
-        ask.channelKey,
-        ask.targetType,
-        ask.targetId,
-        ask.jobTitle,
-        resolvedScene,
-        JSON.stringify(ask.questions || []),
-        ask.topicRootId || '',
-        nowMs
-      )
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      const sentSeq = this._nextSentSeqInTx()
+      this.db
+        .prepare(
+          `INSERT INTO dingtalk_outbound_asks
+            (ask_id, channel_key, target_type, target_id, job_title, scene, questions_json, topic_root_id, sent_at, sent_seq, status)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open')`
+        )
+        .run(
+          ask.askId,
+          ask.channelKey,
+          ask.targetType,
+          ask.targetId,
+          ask.jobTitle,
+          resolvedScene,
+          JSON.stringify(ask.questions || []),
+          ask.topicRootId || '',
+          nowMs,
+          sentSeq
+        )
+      this.db.exec('COMMIT')
+      return sentSeq
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK')
+      } catch {}
+      throw err
+    }
   }
 
   /**
@@ -316,17 +394,44 @@ export class DingTalkBridgeStore {
     }
   }
 
+  getAskById(askId) {
+    const row = this.db
+      .prepare('SELECT rowid, * FROM dingtalk_outbound_asks WHERE ask_id = ?')
+      .get(String(askId || ''))
+    if (!row) return null
+    let questions = []
+    try {
+      questions = JSON.parse(String(row.questions_json || '[]'))
+    } catch {
+      questions = []
+    }
+    return {
+      rowId: Number(row.rowid || 0),
+      askId: String(row.ask_id),
+      channelKey: String(row.channel_key),
+      targetType: String(row.target_type),
+      targetId: String(row.target_id),
+      jobTitle: String(row.job_title),
+      scene: normalizeStoredDingTalkScene(row.scene),
+      questions,
+      topicRootId: String(row.topic_root_id || ''),
+      sentAt: Number(row.sent_at),
+      sentSeq: Number(row.sent_seq || 0),
+      status: String(row.status || 'open')
+    }
+  }
+
   /**
-   * Find open outbound asks for a channel strictly newer than `minRowIdExclusive`.
+   * Find open outbound asks for a channel strictly newer than `minSentSeqExclusive`.
    */
-  listOpenAsksByChannel(channelKey, minRowIdExclusive = 0) {
+  listOpenAsksByChannel(channelKey, minSentSeqExclusive = 0) {
     const rows = this.db
       .prepare(
         `SELECT rowid, * FROM dingtalk_outbound_asks
-         WHERE channel_key = ? AND status = 'open' AND rowid > ?
-         ORDER BY rowid DESC`
+         WHERE channel_key = ? AND status = 'open' AND sent_seq > ?
+         ORDER BY sent_seq DESC, rowid DESC`
       )
-      .all(channelKey, Number(minRowIdExclusive) || 0)
+      .all(channelKey, Number(minSentSeqExclusive) || 0)
     return rows.map((row) => {
       let questions = []
       try {
@@ -344,18 +449,11 @@ export class DingTalkBridgeStore {
         scene: normalizeStoredDingTalkScene(row.scene),
         questions,
         topicRootId: String(row.topic_root_id || ''),
-        sentAt: Number(row.sent_at)
+        sentAt: Number(row.sent_at),
+        sentSeq: Number(row.sent_seq || 0),
+        status: String(row.status || 'open')
       }
     })
-  }
-
-  getMaxAskRowIdForChannel(channelKey) {
-    const row = this.db
-      .prepare(
-        `SELECT COALESCE(MAX(rowid), 0) AS max_id FROM dingtalk_outbound_asks WHERE channel_key = ?`
-      )
-      .get(channelKey)
-    return Number(row?.max_id ?? 0)
   }
 
   saveDisambiguation(
@@ -365,18 +463,24 @@ export class DingTalkBridgeStore {
     messages,
     options,
     ttlMs = 30 * 60_000,
-    nowMs = Date.now()
+    nowMs = Date.now(),
+    displayedMaxSentSeq = 0
   ) {
     const senderKey = String(senderStaffId || 'unknown').trim() || 'unknown'
+    const computedMax = Math.max(
+      Number(displayedMaxSentSeq || 0),
+      ...(Array.isArray(options) ? options.map((o) => Number(o?.sentSeq || 0)) : [0])
+    )
     this.db
       .prepare(
         `INSERT INTO dingtalk_disambiguation_pending
-          (channel_key, sender_staff_id, sender_name, messages_json, options_json, created_at, expires_at, status)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 'pending')
+          (channel_key, sender_staff_id, sender_name, messages_json, options_json, displayed_max_sent_seq, created_at, expires_at, status)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending')
          ON CONFLICT(channel_key, sender_staff_id) DO UPDATE SET
            sender_name = CASE WHEN excluded.sender_name != '' THEN excluded.sender_name ELSE dingtalk_disambiguation_pending.sender_name END,
            messages_json = excluded.messages_json,
            options_json = excluded.options_json,
+           displayed_max_sent_seq = excluded.displayed_max_sent_seq,
            created_at = excluded.created_at,
            expires_at = excluded.expires_at,
            status = 'pending'`
@@ -387,6 +491,7 @@ export class DingTalkBridgeStore {
         String(senderName || ''),
         JSON.stringify(messages),
         JSON.stringify(options),
+        computedMax,
         nowMs,
         nowMs + ttlMs
       )
@@ -412,6 +517,11 @@ export class DingTalkBridgeStore {
       return { state: 'expired', record: null }
     }
     try {
+      const options = JSON.parse(String(row.options_json || '[]'))
+      const computedMax = Math.max(
+        Number(row.displayed_max_sent_seq || 0),
+        ...(Array.isArray(options) ? options.map((o) => Number(o?.sentSeq || 0)) : [0])
+      )
       return {
         state: 'active',
         record: {
@@ -419,7 +529,8 @@ export class DingTalkBridgeStore {
           senderStaffId: String(row.sender_staff_id),
           senderName: String(row.sender_name || ''),
           messages: JSON.parse(String(row.messages_json || '[]')),
-          options: JSON.parse(String(row.options_json || '[]')),
+          options,
+          displayedMaxSentSeq: computedMax,
           createdAt: Number(row.created_at),
           expiresAt: Number(row.expires_at)
         }

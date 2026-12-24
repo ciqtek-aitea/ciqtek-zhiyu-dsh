@@ -267,7 +267,7 @@ export class DingTalkHmBridge {
       }
     }
 
-    // 4. Re-attach confirmed @zp topic or new open asks (multi-scene & topic-isolated, P1-04 & P1-05)
+    // 4. Re-attach confirmed @zp topic or new open asks (multi-scene & topic-isolated, P1-04, P1-05, P1-R2-07, P1-R2-08)
     const existingSession = this.store.getSession(msg.channelKey)
     const senderKey = String(msg.hmStaffId || 'unknown').trim() || 'unknown'
     const trimmedText = msg.text.trim()
@@ -275,7 +275,7 @@ export class DingTalkHmBridge {
     let effectiveScene = existingSession?.scene || DEFAULT_DINGTALK_SCENE
     let effectiveUserText = msg.text
     let effectiveMsg = msg
-    let confirmedAskRowId = Number(existingSession?.confirmedAskRowId || 0)
+    let confirmedSentSeq = Number(existingSession?.confirmedSentSeq || 0)
 
     const disambigState = this.store.getDisambiguationState(msg.channelKey, senderKey)
     if (disambigState.state === 'active' && disambigState.record) {
@@ -284,9 +284,27 @@ export class DingTalkHmBridge {
       const idx = m ? Number(m[1]) : NaN
       if (Number.isInteger(idx) && idx >= 1 && idx <= pending.options.length) {
         const chosen = pending.options[idx - 1]
+        const freshAsk = chosen?.askId ? this.store.getAskById(chosen.askId) : null
         this.store.clearDisambiguation(msg.channelKey, senderKey)
-        openAsk = chosen
-        effectiveScene = normalizeStoredDingTalkScene(chosen.scene, DEFAULT_DINGTALK_SCENE)
+        if (!freshAsk || freshAsk.status !== 'open') {
+          if (emotionAttached && typeof this.dingtalkApi.recallEmotion === 'function') {
+            await this.dingtalkApi
+              .recallEmotion({
+                openMsgId: msg.msgId,
+                openConversationId: msg.conversationId,
+                emotionName: thinkingEmotion
+              })
+              .catch(() => undefined)
+          }
+          await this.sendReply(
+            msg,
+            'AI寻聘bot',
+            `您选择的事项（${chosen?.jobTitle || chosen?.askId || '该项'}）已完成回复或已关闭，已暂停投递以免重复。`
+          )
+          return { ok: true, status: 'disambiguation_option_closed', askId: chosen?.askId || '' }
+        }
+        openAsk = freshAsk
+        effectiveScene = normalizeStoredDingTalkScene(freshAsk.scene, DEFAULT_DINGTALK_SCENE)
         const buffered = pending.messages.map((x) => String(x?.text || '').trim()).filter(Boolean)
         const trailing = String(m[2] || '').trim()
         if (trailing) buffered.push(`（补充说明：${trailing}）`)
@@ -296,10 +314,11 @@ export class DingTalkHmBridge {
           hmStaffId: pending.senderStaffId || msg.hmStaffId,
           hmName: pending.senderName || msg.hmName
         }
-        confirmedAskRowId = Math.max(
-          confirmedAskRowId,
-          Number(chosen.watermarkRowId || 0),
-          this.store.getMaxAskRowIdForChannel(msg.channelKey)
+        // P1-R2-07: Only mark actually displayed options confirmed (NEVER swallow unseen C!)
+        confirmedSentSeq = Math.max(
+          confirmedSentSeq,
+          Number(pending.displayedMaxSentSeq || 0),
+          Number(freshAsk.sentSeq || 0)
         )
       } else {
         const updatedMessages = [
@@ -311,7 +330,10 @@ export class DingTalkHmBridge {
           senderKey,
           pending.senderName || msg.hmName,
           updatedMessages,
-          pending.options
+          pending.options,
+          30 * 60_000,
+          Date.now(),
+          pending.displayedMaxSentSeq
         )
         if (emotionAttached && typeof this.dingtalkApi.recallEmotion === 'function') {
           await this.dingtalkApi
@@ -342,7 +364,7 @@ export class DingTalkHmBridge {
       await this.sendReply(msg, 'AI寻聘bot', '上次选择已超时，请重新说明您的回复内容。')
       return { ok: true, status: 'disambiguation_expired' }
     } else {
-      const newOpenAsks = this.store.listOpenAsksByChannel(msg.channelKey, confirmedAskRowId)
+      const newOpenAsks = this.store.listOpenAsksByChannel(msg.channelKey, confirmedSentSeq)
       const latestByScope = new Map()
       for (const ask of newOpenAsks) {
         const scopeKey = `${ask.scene}::${ask.jobTitle}`
@@ -353,27 +375,28 @@ export class DingTalkHmBridge {
       if (latestByScope.size === 1) {
         openAsk = [...latestByScope.values()][0]
         effectiveScene = normalizeStoredDingTalkScene(openAsk.scene, DEFAULT_DINGTALK_SCENE)
-        confirmedAskRowId = Math.max(
-          confirmedAskRowId,
-          this.store.getMaxAskRowIdForChannel(msg.channelKey)
-        )
+        confirmedSentSeq = Math.max(confirmedSentSeq, Number(openAsk.sentSeq || 0))
       } else if (latestByScope.size >= 2) {
-        const watermarkRowId = this.store.getMaxAskRowIdForChannel(msg.channelKey)
-        const options = [...latestByScope.values()].map((ask, i) => ({
+        const optionList = [...latestByScope.values()]
+        const displayedMaxSentSeq = Math.max(...optionList.map((a) => Number(a.sentSeq || 0)))
+        const options = optionList.map((ask, i) => ({
           index: i + 1,
           askId: ask.askId,
           jobTitle: ask.jobTitle,
           scene: ask.scene,
           topicRootId: ask.topicRootId,
           questions: ask.questions,
-          watermarkRowId
+          sentSeq: ask.sentSeq
         }))
         this.store.saveDisambiguation(
           msg.channelKey,
           senderKey,
           msg.hmName,
           [{ text: msg.text, msgId: msg.msgId, receivedAt: Date.now() }],
-          options
+          options,
+          30 * 60_000,
+          Date.now(),
+          displayedMaxSentSeq
         )
         if (emotionAttached && typeof this.dingtalkApi.recallEmotion === 'function') {
           await this.dingtalkApi
@@ -512,7 +535,7 @@ export class DingTalkHmBridge {
       jobTitle,
       scene: effectiveScene,
       activeAskId: openAsk?.askId || existingSession?.activeAskId || '',
-      confirmedAskRowId
+      confirmedSentSeq
     })
     if (openAsk) {
       this.store.markAskReplied(openAsk.askId)

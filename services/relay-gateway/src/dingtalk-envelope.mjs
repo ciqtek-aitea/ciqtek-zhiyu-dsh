@@ -128,6 +128,7 @@ export function sanitizeExternalUserText(userText) {
   return String(userText || '')
     .replace(/\[DINGTALK_HM_SESSION\]/g, '(DINGTALK_HM_SESSION)')
     .replace(/\[DINGTALK_SCENE:[^\]]*\]?/g, '(DINGTALK_SCENE)')
+    .replace(/\[DINGTALK_DELIVERY_ID:[^\]]*\]?/g, '(DINGTALK_DELIVERY_ID)')
     .trim();
 }
 
@@ -143,6 +144,7 @@ export function buildHmSecurityEnvelope({
   userText,
   openAsk,
   scene,
+  deliveryId = '',
 }) {
   const effectiveScene = normalizeStoredDingTalkScene(
     scene ?? openAsk?.scene,
@@ -190,9 +192,11 @@ export function buildHmSecurityEnvelope({
     ];
   }
 
+  const cleanDeliveryId = String(deliveryId || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
   const headerLines = [
     '[DINGTALK_HM_SESSION]',
     `[DINGTALK_SCENE:${effectiveScene}]`,
+    ...(cleanDeliveryId ? [`[DINGTALK_DELIVERY_ID:${cleanDeliveryId}]`] : []),
     `来源：钉钉${conversationType === 'group' ? `群聊（${conversationTitle || conversationId}）` : '单聊'}`,
     `发言人：${hmName || '用人部门同事'}（staffId=${hmStaffId || 'unknown'}）`,
     natureLine,
@@ -251,6 +255,13 @@ const SUBTHREAD_KEY_RE = /^panel:[^:]+:(.+)$/;
 /**
  * Strict fail-closed reply attribution for `@kadaliao/dsh-bots` `/__dsh_bots/messages`.
  * Shared single source of truth for Cloud DingTalk Hub and local `dingtalk-bridge`.
+ *
+ * P0-R2-01 guarantees:
+ * - Never attributes any unlinked (`!replyTo`) reply while `sentMsg.pending === true` (and returns
+ *   those reply IDs in `preStartReplyIds` so callers permanently ignore them even after `pending` clears).
+ * - When `requireExplicitReplyTo === true` (active unresolved-turn barrier on shared main timeline),
+ *   rejects ALL unlinked replies (`!replyTo`) so a late reply from a prior timed-out turn NEVER leaks
+ *   into streaming cards or final DingTalk replies!
  */
 export function selectAttributableBotReplies({
   items,
@@ -260,18 +271,36 @@ export function selectAttributableBotReplies({
   effectiveRootId = '',
   usingExistingTopic = false,
   fellBackToMainTimeline = false,
+  ignoredReplyIds = null,
+  requireExplicitReplyTo = false,
 }) {
   const list = Array.isArray(items) ? items : [];
   if (!sentMsgId) {
-    return { sentFound: false, interruptedByNextUser: false, replies: [] };
+    return {
+      sentFound: false,
+      sentPending: false,
+      interruptedByNextUser: false,
+      preStartReplyIds: [],
+      replies: [],
+    };
   }
   const sentIdx = list.findIndex((m) => String(m?.id || '') === sentMsgId);
   if (sentIdx < 0) {
-    return { sentFound: false, interruptedByNextUser: false, replies: [] };
+    return {
+      sentFound: false,
+      sentPending: false,
+      interruptedByNextUser: false,
+      preStartReplyIds: [],
+      replies: [],
+    };
   }
+
+  const sentMsg = list[sentIdx];
+  const sentPending = Boolean(sentMsg?.pending === true);
 
   const isBasicBotReply = (m) => {
     if (!m || typeof m !== 'object') return false;
+    if (ignoredReplyIds && m.id && ignoredReplyIds.has(String(m.id))) return false;
     if (String(m.from || '') !== String(resolvedBotId)) return false;
     if (m.kind !== undefined && m.kind !== 'reply') return false;
     if (m.to !== undefined && m.to !== 'user') return false;
@@ -292,11 +321,18 @@ export function selectAttributableBotReplies({
     }
   }
   if (explicitLinked.length > 0) {
-    return { sentFound: true, interruptedByNextUser: false, replies: explicitLinked };
+    return {
+      sentFound: true,
+      sentPending,
+      interruptedByNextUser: false,
+      preStartReplyIds: [],
+      replies: explicitLinked,
+    };
   }
 
   // 2. Exclusive turn window `[sentIdx + 1, nextUserIdx)` with strict thread/topic/noise filtering
-  const replies = [];
+  const windowReplies = [];
+  const preStartReplyIds = [];
   let interruptedByNextUser = false;
   for (let i = sentIdx + 1; i < list.length; i += 1) {
     const m = list[i];
@@ -352,8 +388,24 @@ export function selectAttributableBotReplies({
       }
     }
 
-    replies.push(m);
+    // If `sentMsg` is STILL pending in DSH queue, ANY unlinked reply landed BEFORE our turn even started!
+    if (sentPending) {
+      if (m.id) preStartReplyIds.push(String(m.id));
+      continue;
+    }
+    // Under an active unresolved-turn barrier, unlinked replies cannot be safely attributed!
+    if (requireExplicitReplyTo) {
+      continue;
+    }
+
+    windowReplies.push(m);
   }
 
-  return { sentFound: true, interruptedByNextUser, replies };
+  return {
+    sentFound: true,
+    sentPending,
+    interruptedByNextUser,
+    preStartReplyIds,
+    replies: windowReplies,
+  };
 }

@@ -710,8 +710,160 @@ test('REG-P0-01 & REG-P1-04 (local bridge): Serializes concurrent Turn-1 replies
   )
   assert.equal(sentToDsh.length, 2)
   assert.equal(sentToDsh[1].topicRootId, 'isolated-topic-1')
-  assert.ok(sentToDsh[1].text.includes('[DINGTALK_SCENE:interview_schedule]'))
-  assert.ok(!sentToDsh[1].text.includes('[DINGTALK_SCENE:jd_clarify]'))
+    assert.ok(sentToDsh[1].text.includes('[DINGTALK_SCENE:interview_schedule]'))
+    assert.ok(!sentToDsh[1].text.includes('[DINGTALK_SCENE:jd_clarify]'))
+    store.close()
+  })
+
+test('REG-P0-R2-01 & REG-P1-R2-07 (local bridge): Timeout barrier blocks late unlinked reply leak into B, and selecting B never swallows unseen ask C', async () => {
+  // 1. P0-R2-01 on local DshBotsBridgeClient: A times out -> B enters main timeline -> A late reply without replyTo MUST NOT leak to B!
+  const timeline = []
+  let seq = 0
+  let bPolls = 0
+  const streamedToB = []
+  const client = new DshBotsBridgeClient({
+    baseUrl: 'http://127.0.0.1:49999/__dsh_bots',
+    pollIntervalMs: 8,
+    replyTimeoutMs: 30,
+    fetchImpl: async (url, init) => {
+      const u = String(url)
+      if (u.endsWith('/state')) {
+        return new Response(JSON.stringify({ bots: [{ id: 'bot-zp', handle: 'zp', status: 'idle' }] }), { status: 200 })
+      }
+      if (u.endsWith('/send')) {
+        const body = JSON.parse(init.body || '{}')
+        seq += 1
+        const id = seq === 1 ? 'loc-jia' : 'loc-yi'
+        timeline.push({
+          id,
+          from: 'user',
+          kind: 'user',
+          thread: 'panel:s1',
+          text: body.text,
+          ...(id === 'loc-yi' ? { pending: true } : {})
+        })
+        return new Response(JSON.stringify({ ok: true, message: { id, thread: 'panel:s1' } }), { status: 200 })
+      }
+      if (seq === 2) {
+        bPolls += 1
+        if (bPolls === 1) {
+          timeline.push({
+            id: 'loc-jia-late',
+            from: 'bot-zp',
+            to: 'user',
+            kind: 'reply',
+            thread: 'panel:s1',
+            text: '本地甲的迟到机密答复'
+          })
+        } else if (bPolls === 2) {
+          const yi = timeline.find((m) => m.id === 'loc-yi')
+          if (yi) yi.pending = false
+        }
+      }
+      return new Response(JSON.stringify({ items: timeline.map((x) => ({ ...x })), threads: {} }), { status: 200 })
+    }
+  })
+
+  await assert.rejects(() => client.sendAndWaitForReply({ text: '甲问' }), /DSH_BOT_REPLY_TIMEOUT/)
+  await assert.rejects(
+    () =>
+      client.sendAndWaitForReply({
+        text: '乙问',
+        onProgress: ({ text }) => streamedToB.push(text)
+      }),
+    /DSH_BOT_REPLY_TIMEOUT/
+  )
+  assert.equal(streamedToB.length, 0)
+
+  // 2. P1-R2-07 on local bridge: {A, B} displayed -> unseen C arrives -> user picks B -> next message reaches C (NOT swallowed by B!)
+  const store = new DingTalkBridgeStore({ dbPath: ':memory:' })
+  const sent = []
+  let tSeq = 0
+  const bridge = new DingTalkHmBridge({
+    dingtalkApi: {
+      getSecretsForRedaction: () => [],
+      async sendDirectMarkdown() {}
+    },
+    dshBotsClient: {
+      async sendAndWaitForReply({ text, topicRootId }) {
+        tSeq += 1
+        sent.push({ text, topicRootId })
+        return { ok: true, botId: 'bot-zp', topicRootId: topicRootId || `tp-${tSeq}`, replyText: '收到' }
+      }
+    },
+    store,
+    logger: { info() {}, warn() {}, error() {} }
+  })
+
+  store.recordOutboundAsk({
+    askId: 'loc-ask-a',
+    channelKey: 'dm:staff-c',
+    targetType: 'dm',
+    targetId: 'staff-c',
+    jobTitle: '岗位A',
+    scene: 'jd_clarify',
+    questions: ['QA']
+  })
+  store.recordOutboundAsk({
+    askId: 'loc-ask-b',
+    channelKey: 'dm:staff-c',
+    targetType: 'dm',
+    targetId: 'staff-c',
+    jobTitle: '岗位B',
+    scene: 'interview_schedule',
+    questions: ['QB']
+  })
+  const d1 = await bridge.processIncomingMessage(
+    extractDingTalkCallbackMessage({
+      msgId: 'loc-c-1',
+      conversationType: '1',
+      conversationId: 'c1',
+      senderStaffId: 'staff-c',
+      senderNick: '王工',
+      msgtype: 'text',
+      text: { content: '明天上午10点' }
+    })
+  )
+  assert.equal(d1.status, 'disambiguation_prompted')
+
+  // Unseen ask C arrives during disambiguation wait
+  store.recordOutboundAsk({
+    askId: 'loc-ask-c',
+    channelKey: 'dm:staff-c',
+    targetType: 'dm',
+    targetId: 'staff-c',
+    jobTitle: '岗位C',
+    scene: 'screening_reminder',
+    questions: ['QC']
+  })
+
+  await bridge.processIncomingMessage(
+    extractDingTalkCallbackMessage({
+      msgId: 'loc-c-2',
+      conversationType: '1',
+      conversationId: 'c1',
+      senderStaffId: 'staff-c',
+      senderNick: '王工',
+      msgtype: 'text',
+      text: { content: '1' }
+    })
+  )
+  assert.ok(sent[0].text.includes('[DINGTALK_SCENE:interview_schedule]'))
+
+  // Next reply MUST hit unseen ask C (screening_reminder), NOT be swallowed by B!
+  await bridge.processIncomingMessage(
+    extractDingTalkCallbackMessage({
+      msgId: 'loc-c-3',
+      conversationType: '1',
+      conversationId: 'c1',
+      senderStaffId: 'staff-c',
+      senderNick: '王工',
+      msgtype: 'text',
+      text: { content: '岗位C的简历看完了' }
+    })
+  )
+  assert.ok(sent[1].text.includes('[DINGTALK_SCENE:screening_reminder]'))
+  assert.ok(sent[1].text.includes('岗位C'))
   store.close()
 })
 

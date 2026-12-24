@@ -26,6 +26,8 @@ export class DshBotsBridgeClient {
     this.cachedBotId = null
     /** @type {Map<string, Promise<void>>} */
     this.mainTimelineLocks = new Map()
+    /** @type {Map<string, { blockingSentMsgId: string, blockingThread: string }>} */
+    this.mainTimelineBarriers = new Map()
   }
 
   async withMainTimelineLock(botId, fn) {
@@ -141,11 +143,43 @@ export class DshBotsBridgeClient {
    *
    * @param {{ text: string, topicRootId?: string, botId?: string, timeoutMs?: number }} params
    */
+  async probeMainTimelineBarrier(botId, barrier) {
+    const [view, running] = await Promise.all([
+      this.apiGet(`messages?bot=${encodeURIComponent(botId)}&limit=50`),
+      this.isBotRunning(botId)
+    ])
+    const items = Array.isArray(view.items) ? view.items : []
+    const attribution = selectAttributableBotReplies({
+      items,
+      resolvedBotId: botId,
+      sentMsgId: barrier.blockingSentMsgId,
+      sentThread: barrier.blockingThread,
+      effectiveRootId: barrier.blockingSentMsgId,
+      usingExistingTopic: false
+    })
+    const settled =
+      !running && !attribution.sentPending && (attribution.replies.length > 0 || !attribution.sentFound)
+    return { settled, running }
+  }
+
   async sendAndWaitForReply({ text, topicRootId = '', botId = '', timeoutMs, onProgress }) {
     const resolvedBotId = botId || (await this.resolveTargetBotId())
     const usingExistingTopic = Boolean(topicRootId)
 
     const executeTurn = async () => {
+      let requireExplicitReplyTo = false
+      if (!usingExistingTopic) {
+        const barrier = this.mainTimelineBarriers.get(resolvedBotId)
+        if (barrier) {
+          const probe = await this.probeMainTimelineBarrier(resolvedBotId, barrier)
+          if (probe.settled) {
+            this.mainTimelineBarriers.delete(resolvedBotId)
+          } else {
+            requireExplicitReplyTo = true
+          }
+        }
+      }
+
       const sendRes = await this.apiPost('send', {
         to: resolvedBotId,
         text,
@@ -164,6 +198,7 @@ export class DshBotsBridgeClient {
       let latestBotMessage = null
       let lastStreamedText = ''
       let idleStableChecks = 0
+      const ignoredReplyIds = new Set()
 
       while (Date.now() < deadline) {
         await new Promise((r) => setTimeout(r, this.pollIntervalMs))
@@ -191,8 +226,14 @@ export class DshBotsBridgeClient {
           sentThread,
           effectiveRootId,
           usingExistingTopic,
-          fellBackToMainTimeline
+          fellBackToMainTimeline,
+          ignoredReplyIds,
+          requireExplicitReplyTo
         })
+
+        for (const preId of attribution.preStartReplyIds) {
+          ignoredReplyIds.add(preId)
+        }
 
         if (attribution.replies.length > 0) {
           latestBotMessage = attribution.replies[attribution.replies.length - 1]
@@ -204,13 +245,21 @@ export class DshBotsBridgeClient {
         }
 
         const threadInfo = usingExistingTopic && effectiveRootId ? view.threads?.[effectiveRootId] : null
-        const stillAnswering = threadInfo
-          ? Boolean(threadInfo.answering || threadInfo.running)
-          : await this.isBotRunning(resolvedBotId)
+        const stillAnswering =
+          attribution.sentPending ||
+          (threadInfo
+            ? Boolean(threadInfo.answering || threadInfo.running)
+            : await this.isBotRunning(resolvedBotId))
 
         if (latestBotMessage && !stillAnswering) {
           idleStableChecks += 1
           if (idleStableChecks >= 1) {
+            if (!usingExistingTopic) {
+              const curBarrier = this.mainTimelineBarriers.get(resolvedBotId)
+              if (curBarrier && curBarrier.blockingSentMsgId === sentMsgId) {
+                this.mainTimelineBarriers.delete(resolvedBotId)
+              }
+            }
             return {
               ok: true,
               botId: resolvedBotId,
@@ -242,7 +291,15 @@ export class DshBotsBridgeClient {
           replyText: String(latestBotMessage.text || '').trim()
         }
       }
-      throw new Error(`DSH_BOT_REPLY_TIMEOUT: 等待 @${this.targetHandle} 回复超时`)
+      if (!usingExistingTopic && !this.mainTimelineBarriers.has(resolvedBotId)) {
+        this.mainTimelineBarriers.set(resolvedBotId, {
+          blockingSentMsgId: sentMsgId,
+          blockingThread: sentThread
+        })
+      }
+      const err = new Error(`DSH_BOT_REPLY_TIMEOUT: 等待 @${this.targetHandle} 回复超时`)
+      err.code = 'DSH_BOT_REPLY_TIMEOUT'
+      throw err
     }
 
     if (!usingExistingTopic) {

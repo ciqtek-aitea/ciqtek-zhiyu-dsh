@@ -30,6 +30,8 @@ const DEFAULT_RETRY_INTERVAL_MS = 5_000;
 const DEFAULT_RETRY_BASE_DELAY_MS = 3_000;
 const DEFAULT_RETRY_MAX_DELAY_MS = 60_000;
 const DEFAULT_MAX_DELIVERY_ATTEMPTS = 20;
+const DEFAULT_OFFLINE_MAX_AGE_MS = 24 * 60 * 60_000;
+const DEFAULT_CLAIM_LEASE_MS = 5 * 60_000;
 const MAX_HUB_BODY_BYTES = 64 * 1024;
 const EXPLICIT_ASK_CODE_GLOBAL_RE =
   /(?<![a-z0-9_-])(?:(ask-[a-f0-9]{6,16}(?:-[a-z0-9_-]{1,32})?)|#([a-f0-9]{6,16}))(?![a-z0-9_-])/gi;
@@ -117,7 +119,7 @@ export function extractExplicitAskCodes(text) {
 
 /**
  * Central SQLite store for the Cloud DingTalk Hub (`/state/dingtalk-bridge.sqlite`).
- * Supports idempotent migration from legacy single-host schemas.
+ * Supports lossless idempotent migration from legacy single-host, `1710716`, and `b269dad` schemas.
  */
 export class DingTalkHubStore {
   constructor(options = {}) {
@@ -130,6 +132,12 @@ export class DingTalkHubStore {
     this.db.exec('PRAGMA journal_mode = WAL;');
     this.db.exec('PRAGMA busy_timeout = 5000;');
     this.db.exec(`
+      CREATE TABLE IF NOT EXISTS dingtalk_counters (
+        name TEXT PRIMARY KEY,
+        value INTEGER NOT NULL
+      );
+      INSERT OR IGNORE INTO dingtalk_counters (name, value) VALUES ('outbound_ask_sent_seq', 0);
+
       CREATE TABLE IF NOT EXISTS dingtalk_sessions (
         channel_key TEXT PRIMARY KEY,
         conversation_type TEXT NOT NULL,
@@ -143,10 +151,31 @@ export class DingTalkHubStore {
         host_id TEXT NOT NULL DEFAULT '',
         active_ask_id TEXT NOT NULL DEFAULT '',
         confirmed_ask_rowid INTEGER NOT NULL DEFAULT 0,
+        confirmed_sent_seq INTEGER NOT NULL DEFAULT 0,
         last_confirmed_at INTEGER NOT NULL DEFAULT 0,
         last_inbound_seq INTEGER NOT NULL DEFAULT 0,
         status TEXT NOT NULL DEFAULT 'active',
         updated_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS dingtalk_speaker_sessions (
+        channel_key TEXT NOT NULL,
+        sender_staff_id TEXT NOT NULL,
+        conversation_type TEXT NOT NULL,
+        conversation_id TEXT NOT NULL,
+        hm_name TEXT NOT NULL DEFAULT '',
+        zp_bot_id TEXT NOT NULL DEFAULT '',
+        topic_root_id TEXT NOT NULL DEFAULT '',
+        job_title TEXT NOT NULL DEFAULT '',
+        scene TEXT NOT NULL DEFAULT 'jd_clarify',
+        host_id TEXT NOT NULL DEFAULT '',
+        active_ask_id TEXT NOT NULL DEFAULT '',
+        confirmed_sent_seq INTEGER NOT NULL DEFAULT 0,
+        last_confirmed_at INTEGER NOT NULL DEFAULT 0,
+        last_inbound_seq INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL DEFAULT 'active',
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (channel_key, sender_staff_id)
       );
 
       CREATE TABLE IF NOT EXISTS dingtalk_topics (
@@ -160,6 +189,16 @@ export class DingTalkHubStore {
         PRIMARY KEY (host_id, channel_key, scene, job_title)
       );
 
+      CREATE TABLE IF NOT EXISTS dingtalk_main_timeline_barriers (
+        host_id TEXT NOT NULL,
+        bot_id TEXT NOT NULL,
+        blocking_sent_msg_id TEXT NOT NULL,
+        blocking_delivery_id TEXT NOT NULL DEFAULT '',
+        blocking_thread TEXT NOT NULL DEFAULT '',
+        recorded_at INTEGER NOT NULL,
+        PRIMARY KEY (host_id, bot_id)
+      );
+
       CREATE TABLE IF NOT EXISTS dingtalk_dedup (
         msg_id TEXT PRIMARY KEY,
         received_at INTEGER NOT NULL
@@ -171,6 +210,7 @@ export class DingTalkHubStore {
         channel_key TEXT NOT NULL,
         sender_staff_id TEXT NOT NULL DEFAULT '',
         msg_json TEXT NOT NULL,
+        ask_horizon_sent_seq INTEGER NOT NULL DEFAULT 0,
         status TEXT NOT NULL DEFAULT 'received',
         received_at INTEGER NOT NULL,
         processed_at INTEGER
@@ -188,6 +228,7 @@ export class DingTalkHubStore {
         questions_json TEXT NOT NULL,
         topic_root_id TEXT NOT NULL DEFAULT '',
         sent_at INTEGER NOT NULL,
+        sent_seq INTEGER NOT NULL DEFAULT 0,
         replied_at INTEGER,
         status TEXT NOT NULL DEFAULT 'open'
       );
@@ -208,9 +249,12 @@ export class DingTalkHubStore {
         sent_msg_id TEXT NOT NULL DEFAULT '',
         sent_thread TEXT NOT NULL DEFAULT '',
         using_existing_topic INTEGER NOT NULL DEFAULT 0,
+        require_explicit_reply_to INTEGER NOT NULL DEFAULT 0,
         reply_msg_id TEXT NOT NULL DEFAULT '',
         reply_text TEXT NOT NULL DEFAULT '',
         offline_notified INTEGER NOT NULL DEFAULT 0,
+        claim_token TEXT NOT NULL DEFAULT '',
+        claimed_at INTEGER NOT NULL DEFAULT 0,
         created_at INTEGER NOT NULL,
         next_retry_at INTEGER NOT NULL DEFAULT 0,
         attempts INTEGER NOT NULL DEFAULT 0,
@@ -220,12 +264,33 @@ export class DingTalkHubStore {
         status TEXT NOT NULL DEFAULT 'pending'
       );
 
+      CREATE TABLE IF NOT EXISTS dingtalk_pending_prompts (
+        prompt_id TEXT PRIMARY KEY,
+        inbound_seq INTEGER NOT NULL DEFAULT 0,
+        channel_key TEXT NOT NULL,
+        msg_json TEXT NOT NULL,
+        title TEXT NOT NULL DEFAULT 'AI寻聘bot',
+        markdown TEXT NOT NULL,
+        prompt_kind TEXT NOT NULL DEFAULT 'control_prompt',
+        terminal_event_status TEXT NOT NULL DEFAULT 'processed',
+        claim_token TEXT NOT NULL DEFAULT '',
+        claimed_at INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL,
+        next_retry_at INTEGER NOT NULL DEFAULT 0,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        max_attempts INTEGER NOT NULL DEFAULT ${DEFAULT_MAX_DELIVERY_ATTEMPTS},
+        last_error TEXT NOT NULL DEFAULT '',
+        delivered_at INTEGER,
+        status TEXT NOT NULL DEFAULT 'awaiting_prompt_ack'
+      );
+
       CREATE TABLE IF NOT EXISTS dingtalk_disambiguation_pending (
         channel_key TEXT NOT NULL,
         sender_staff_id TEXT NOT NULL,
         sender_name TEXT NOT NULL DEFAULT '',
         messages_json TEXT NOT NULL,
         options_json TEXT NOT NULL,
+        displayed_max_sent_seq INTEGER NOT NULL DEFAULT 0,
         created_at INTEGER NOT NULL,
         expires_at INTEGER NOT NULL,
         status TEXT NOT NULL DEFAULT 'pending',
@@ -233,17 +298,21 @@ export class DingTalkHubStore {
       );
     `);
 
-    // Idempotent column migrations for legacy / Phase 1 / Phase 2 SQLite DBs
+    // Idempotent column migrations across all historical schema versions
     this._ensureColumn('dingtalk_sessions', 'scene', "TEXT NOT NULL DEFAULT 'jd_clarify'");
     this._ensureColumn('dingtalk_sessions', 'host_id', "TEXT NOT NULL DEFAULT ''");
     this._ensureColumn('dingtalk_sessions', 'active_ask_id', "TEXT NOT NULL DEFAULT ''");
     this._ensureColumn('dingtalk_sessions', 'confirmed_ask_rowid', 'INTEGER NOT NULL DEFAULT 0');
+    this._ensureColumn('dingtalk_sessions', 'confirmed_sent_seq', 'INTEGER NOT NULL DEFAULT 0');
     this._ensureColumn('dingtalk_sessions', 'last_confirmed_at', 'INTEGER NOT NULL DEFAULT 0');
     this._ensureColumn('dingtalk_sessions', 'last_inbound_seq', 'INTEGER NOT NULL DEFAULT 0');
+
+    this._ensureColumn('dingtalk_inbound_events', 'ask_horizon_sent_seq', 'INTEGER NOT NULL DEFAULT 0');
 
     this._ensureColumn('dingtalk_outbound_asks', 'scene', "TEXT NOT NULL DEFAULT 'jd_clarify'");
     this._ensureColumn('dingtalk_outbound_asks', 'host_id', "TEXT NOT NULL DEFAULT ''");
     this._ensureColumn('dingtalk_outbound_asks', 'hr_label', "TEXT NOT NULL DEFAULT ''");
+    this._ensureColumn('dingtalk_outbound_asks', 'sent_seq', 'INTEGER NOT NULL DEFAULT 0');
 
     this._ensureColumn('dingtalk_pending_deliveries', 'inbound_seq', 'INTEGER NOT NULL DEFAULT 0');
     this._ensureColumn('dingtalk_pending_deliveries', 'bot_id', "TEXT NOT NULL DEFAULT ''");
@@ -254,6 +323,11 @@ export class DingTalkHubStore {
       'using_existing_topic',
       'INTEGER NOT NULL DEFAULT 0',
     );
+    this._ensureColumn(
+      'dingtalk_pending_deliveries',
+      'require_explicit_reply_to',
+      'INTEGER NOT NULL DEFAULT 0',
+    );
     this._ensureColumn('dingtalk_pending_deliveries', 'reply_msg_id', "TEXT NOT NULL DEFAULT ''");
     this._ensureColumn('dingtalk_pending_deliveries', 'reply_text', "TEXT NOT NULL DEFAULT ''");
     this._ensureColumn(
@@ -261,6 +335,8 @@ export class DingTalkHubStore {
       'offline_notified',
       'INTEGER NOT NULL DEFAULT 0',
     );
+    this._ensureColumn('dingtalk_pending_deliveries', 'claim_token', "TEXT NOT NULL DEFAULT ''");
+    this._ensureColumn('dingtalk_pending_deliveries', 'claimed_at', 'INTEGER NOT NULL DEFAULT 0');
     this._ensureColumn('dingtalk_pending_deliveries', 'next_retry_at', 'INTEGER NOT NULL DEFAULT 0');
     this._ensureColumn(
       'dingtalk_pending_deliveries',
@@ -268,14 +344,21 @@ export class DingTalkHubStore {
       `INTEGER NOT NULL DEFAULT ${DEFAULT_MAX_DELIVERY_ATTEMPTS}`,
     );
 
+    // P1-R2-12: Rebuild 3-column standalone `dingtalk-bridge` `dingtalk_topics` cleanly to 4-column PK
+    this._migrateTopicsTableIfNeeded();
+    // P1-R2-11: Losslessly migrate `1710716` `dingtalk_disambiguation_pending` preserving messages/options/sender
     this._migrateDisambiguationTableIfNeeded();
+    // P1-R2-07: Backfill monotonic `sent_seq` for migrated `open`/`replied` asks missing `sent_seq`
+    this._backfillAskSentSeqIfNeeded();
     this.recoverInterruptedDeliveries();
 
     this.db.exec(`
-      CREATE INDEX IF NOT EXISTS idx_asks_channel ON dingtalk_outbound_asks(channel_key, status, sent_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_asks_channel ON dingtalk_outbound_asks(channel_key, status, sent_seq DESC);
       CREATE INDEX IF NOT EXISTS idx_asks_host_cooldown ON dingtalk_outbound_asks(host_id, channel_key, scene, job_title, sent_at DESC);
       CREATE INDEX IF NOT EXISTS idx_pending_host ON dingtalk_pending_deliveries(host_id, status, inbound_seq ASC, created_at ASC);
       CREATE INDEX IF NOT EXISTS idx_pending_queue ON dingtalk_pending_deliveries(host_id, channel_key, status, inbound_seq ASC);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_pending_unique_inbound_seq ON dingtalk_pending_deliveries(inbound_seq) WHERE inbound_seq > 0;
+      CREATE INDEX IF NOT EXISTS idx_prompts_status ON dingtalk_pending_prompts(status, next_retry_at ASC, created_at ASC);
       CREATE INDEX IF NOT EXISTS idx_inbound_status ON dingtalk_inbound_events(status, inbound_seq ASC);
     `);
   }
@@ -287,39 +370,241 @@ export class DingTalkHubStore {
     }
   }
 
+  /**
+   * P1-R2-12: Rebuild legacy 3-column `dingtalk_topics` (e.g. from standalone `dingtalk-bridge`)
+   * into the 4-column `(host_id, channel_key, scene, job_title)` PK schema losslessly.
+   */
+  _migrateTopicsTableIfNeeded() {
+    const cols = this.db.prepare('PRAGMA table_info(dingtalk_topics)').all();
+    const hasHostId = cols.some((c) => c.name === 'host_id');
+    const pkCols = cols
+      .filter((c) => Number(c.pk) > 0)
+      .sort((a, b) => Number(a.pk) - Number(b.pk))
+      .map((c) => String(c.name));
+    const expectedPk = ['host_id', 'channel_key', 'scene', 'job_title'];
+    const pkMatches =
+      pkCols.length === expectedPk.length && pkCols.every((name, idx) => name === expectedPk[idx]);
+    if (hasHostId && pkMatches) return;
+
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const existingRows = this.db.prepare('SELECT * FROM dingtalk_topics').all();
+      this.db.exec(`
+        CREATE TABLE dingtalk_topics_v2 (
+          host_id TEXT NOT NULL DEFAULT '',
+          channel_key TEXT NOT NULL,
+          scene TEXT NOT NULL,
+          job_title TEXT NOT NULL DEFAULT '',
+          topic_root_id TEXT NOT NULL,
+          zp_bot_id TEXT NOT NULL DEFAULT '',
+          updated_at INTEGER NOT NULL,
+          PRIMARY KEY (host_id, channel_key, scene, job_title)
+        );
+      `);
+      const ins = this.db.prepare(
+        `INSERT OR REPLACE INTO dingtalk_topics_v2
+          (host_id, channel_key, scene, job_title, topic_root_id, zp_bot_id, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      );
+      for (const row of existingRows) {
+        ins.run(
+          hasHostId ? String(row.host_id || '').toLowerCase() : '',
+          String(row.channel_key || ''),
+          normalizeStoredDingTalkScene(row.scene),
+          String(row.job_title || ''),
+          String(row.topic_root_id || ''),
+          String(row.zp_bot_id || ''),
+          Number(row.updated_at || Date.now()),
+        );
+      }
+      this.db.exec('DROP TABLE dingtalk_topics;');
+      this.db.exec('ALTER TABLE dingtalk_topics_v2 RENAME TO dingtalk_topics;');
+      this.db.exec('COMMIT');
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {}
+      throw err;
+    }
+  }
+
+  /**
+   * P1-R2-11: Losslessly migrate legacy `1710716` single-PK `dingtalk_disambiguation_pending`
+   * preserving original message text, sender identity, options, and timestamps.
+   */
   _migrateDisambiguationTableIfNeeded() {
     const cols = this.db.prepare('PRAGMA table_info(dingtalk_disambiguation_pending)').all();
-    if (!cols.some((c) => c.name === 'sender_staff_id')) {
-      this.db.exec('DROP TABLE IF EXISTS dingtalk_disambiguation_pending;');
+    const hasSender = cols.some((c) => c.name === 'sender_staff_id');
+    if (hasSender) {
+      this._ensureColumn(
+        'dingtalk_disambiguation_pending',
+        'displayed_max_sent_seq',
+        'INTEGER NOT NULL DEFAULT 0',
+      );
+      return;
+    }
+
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const legacyRows = this.db.prepare('SELECT * FROM dingtalk_disambiguation_pending').all();
       this.db.exec(`
-        CREATE TABLE dingtalk_disambiguation_pending (
+        CREATE TABLE dingtalk_disambiguation_pending_v2 (
           channel_key TEXT NOT NULL,
           sender_staff_id TEXT NOT NULL,
           sender_name TEXT NOT NULL DEFAULT '',
           messages_json TEXT NOT NULL,
           options_json TEXT NOT NULL,
+          displayed_max_sent_seq INTEGER NOT NULL DEFAULT 0,
           created_at INTEGER NOT NULL,
           expires_at INTEGER NOT NULL,
           status TEXT NOT NULL DEFAULT 'pending',
           PRIMARY KEY (channel_key, sender_staff_id)
         );
       `);
+      const ins = this.db.prepare(
+        `INSERT OR REPLACE INTO dingtalk_disambiguation_pending_v2
+          (channel_key, sender_staff_id, sender_name, messages_json, options_json, displayed_max_sent_seq, created_at, expires_at, status)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending')`,
+      );
+      for (const row of legacyRows) {
+        let msg = {};
+        try {
+          msg = JSON.parse(String(row.msg_json || '{}'));
+        } catch {
+          msg = {};
+        }
+        let options = [];
+        try {
+          options = JSON.parse(String(row.options_json || '[]'));
+        } catch {
+          options = [];
+        }
+        const channelKey = String(row.channel_key || '');
+        const inferredStaffId =
+          String(msg.hmStaffId || msg.senderStaffId || '').trim() ||
+          (channelKey.startsWith('dm:') ? channelKey.slice(3) : 'unknown');
+        const senderName = String(msg.hmName || msg.senderNick || '').trim();
+        const messages = msg.text
+          ? [
+              {
+                text: String(msg.text),
+                msgId: String(msg.msgId || ''),
+                receivedAt: Number(row.created_at || Date.now()),
+              },
+            ]
+          : [];
+        ins.run(
+          channelKey,
+          inferredStaffId,
+          senderName,
+          JSON.stringify(messages),
+          JSON.stringify(Array.isArray(options) ? options : []),
+          0,
+          Number(row.created_at || Date.now()),
+          Number(row.expires_at || Date.now() + DEFAULT_DISAMBIGUATION_TTL_MS),
+        );
+      }
+      this.db.exec('DROP TABLE dingtalk_disambiguation_pending;');
+      this.db.exec(
+        'ALTER TABLE dingtalk_disambiguation_pending_v2 RENAME TO dingtalk_disambiguation_pending;',
+      );
+      this.db.exec('COMMIT');
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {}
+      throw err;
+    }
+  }
+
+  _nextAskSentSeqInTx() {
+    this.db.exec(
+      `INSERT OR IGNORE INTO dingtalk_counters (name, value) VALUES ('outbound_ask_sent_seq', 0);`,
+    );
+    this.db
+      .prepare(`UPDATE dingtalk_counters SET value = value + 1 WHERE name = 'outbound_ask_sent_seq'`)
+      .run();
+    const row = this.db
+      .prepare(`SELECT value FROM dingtalk_counters WHERE name = 'outbound_ask_sent_seq'`)
+      .get();
+    return Number(row?.value ?? 1);
+  }
+
+  _backfillAskSentSeqIfNeeded() {
+    const missing = this.db
+      .prepare(
+        `SELECT rowid, ask_id FROM dingtalk_outbound_asks
+         WHERE status IN ('open', 'replied') AND sent_seq = 0
+         ORDER BY sent_at ASC, rowid ASC`,
+      )
+      .all();
+    if (missing.length === 0) return;
+
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const maxExisting = Number(
+        this.db
+          .prepare(`SELECT COALESCE(MAX(sent_seq), 0) AS m FROM dingtalk_outbound_asks`)
+          .get()?.m ?? 0,
+      );
+      const curCounter = Number(
+        this.db
+          .prepare(`SELECT value FROM dingtalk_counters WHERE name = 'outbound_ask_sent_seq'`)
+          .get()?.value ?? 0,
+      );
+      let seq = Math.max(maxExisting, curCounter);
+      const upd = this.db.prepare(`UPDATE dingtalk_outbound_asks SET sent_seq = ? WHERE ask_id = ?`);
+      for (const row of missing) {
+        seq += 1;
+        upd.run(seq, row.ask_id);
+      }
+      this.db
+        .prepare(`UPDATE dingtalk_counters SET value = ? WHERE name = 'outbound_ask_sent_seq'`)
+        .run(seq);
+      // Sync any legacy confirmed_ask_rowid onto confirmed_sent_seq
+      this.db.exec(`
+        UPDATE dingtalk_sessions
+        SET confirmed_sent_seq = COALESCE(
+          (SELECT MAX(sent_seq) FROM dingtalk_outbound_asks a
+           WHERE a.channel_key = dingtalk_sessions.channel_key
+             AND a.rowid <= dingtalk_sessions.confirmed_ask_rowid),
+          confirmed_sent_seq
+        )
+        WHERE confirmed_ask_rowid > 0 AND confirmed_sent_seq = 0;
+      `);
+      this.db.exec('COMMIT');
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {}
+      throw err;
     }
   }
 
   /**
-   * Recover any rows interrupted mid-flight by a process crash back to their safe checkpoint.
+   * Clear stale in-memory leases after crash; preserve `posting_unknown`, `awaiting_reply`,
+   * `awaiting_dingtalk_ack`, and `awaiting_prompt_ack` checkpoints cleanly!
    */
   recoverInterruptedDeliveries() {
     this.db.exec(`
       UPDATE dingtalk_pending_deliveries
-      SET status = CASE
-            WHEN reply_text != '' THEN 'awaiting_dingtalk_ack'
-            WHEN sent_msg_id != '' THEN 'awaiting_reply'
-            ELSE 'pending'
+      SET claim_token = '',
+          claimed_at = 0,
+          status = CASE
+            WHEN status = 'delivering' AND reply_text != '' THEN 'awaiting_dingtalk_ack'
+            WHEN status = 'delivering' AND sent_msg_id != '' THEN 'awaiting_reply'
+            WHEN status = 'delivering' THEN 'pending'
+            ELSE status
           END,
-          next_retry_at = 0
-      WHERE status = 'delivering';
+          next_retry_at = CASE
+            WHEN status IN ('pending', 'posting_unknown', 'awaiting_reply', 'awaiting_dingtalk_ack', 'delivering') THEN 0
+            ELSE next_retry_at
+          END
+      WHERE claim_token != '' OR status = 'delivering';
+
+      UPDATE dingtalk_pending_prompts
+      SET claim_token = '', claimed_at = 0
+      WHERE claim_token != '';
     `);
   }
 
@@ -341,7 +626,10 @@ export class DingTalkHubStore {
           .prepare(`UPDATE dingtalk_sessions SET host_id = ? WHERE host_id = ''`)
           .run(target).changes,
       );
-      // Merge topics carefully in case a row for target already exists
+      this.db
+        .prepare(`UPDATE dingtalk_speaker_sessions SET host_id = ? WHERE host_id = ''`)
+        .run(target);
+
       const legacyTopics = this.db
         .prepare(`SELECT * FROM dingtalk_topics WHERE host_id = ''`)
         .all();
@@ -378,44 +666,121 @@ export class DingTalkHubStore {
     }
   }
 
+  // --- Main-timeline unresolved-turn barrier (P0-R2-01) ---
+
+  getMainTimelineBarrier(hostId, botId) {
+    const row = this.db
+      .prepare(`SELECT * FROM dingtalk_main_timeline_barriers WHERE host_id = ? AND bot_id = ?`)
+      .get(String(hostId || '').trim().toLowerCase(), String(botId || ''));
+    if (!row) return null;
+    return {
+      hostId: String(row.host_id),
+      botId: String(row.bot_id),
+      blockingSentMsgId: String(row.blocking_sent_msg_id),
+      blockingDeliveryId: String(row.blocking_delivery_id || ''),
+      blockingThread: String(row.blocking_thread || ''),
+      recordedAt: Number(row.recorded_at || 0),
+    };
+  }
+
+  setMainTimelineBarrier(
+    { hostId, botId, blockingSentMsgId, blockingDeliveryId = '', blockingThread = '' },
+    nowMs = Date.now(),
+  ) {
+    if (!hostId || !botId || !blockingSentMsgId) return;
+    this.db
+      .prepare(
+        `INSERT INTO dingtalk_main_timeline_barriers
+          (host_id, bot_id, blocking_sent_msg_id, blocking_delivery_id, blocking_thread, recorded_at)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(host_id, bot_id) DO UPDATE SET
+           blocking_sent_msg_id = excluded.blocking_sent_msg_id,
+           blocking_delivery_id = excluded.blocking_delivery_id,
+           blocking_thread = excluded.blocking_thread,
+           recorded_at = excluded.recorded_at`,
+      )
+      .run(
+        String(hostId).trim().toLowerCase(),
+        String(botId),
+        String(blockingSentMsgId),
+        String(blockingDeliveryId || ''),
+        String(blockingThread || ''),
+        nowMs,
+      );
+  }
+
+  clearMainTimelineBarrier(hostId, botId, expectedBlockingSentMsgId = null) {
+    if (expectedBlockingSentMsgId) {
+      this.db
+        .prepare(
+          `DELETE FROM dingtalk_main_timeline_barriers
+           WHERE host_id = ? AND bot_id = ? AND blocking_sent_msg_id = ?`,
+        )
+        .run(
+          String(hostId || '').trim().toLowerCase(),
+          String(botId || ''),
+          String(expectedBlockingSentMsgId),
+        );
+      return;
+    }
+    this.db
+      .prepare(`DELETE FROM dingtalk_main_timeline_barriers WHERE host_id = ? AND bot_id = ?`)
+      .run(String(hostId || '').trim().toLowerCase(), String(botId || ''));
+  }
+
   /**
-   * Persist an incoming callback event BEFORE ACKing DingTalk Stream.
-   * Returns `{ duplicate: false, inboundSeq }` on first capture, or `{ duplicate: true, inboundSeq }` on replay.
+   * Persist an incoming callback event BEFORE ACKing DingTalk Stream, AND freeze
+   * `ask_horizon_sent_seq` at receipt time (P1-R2-06).
    */
   recordInboundEvent(msg, nowMs = Date.now()) {
     const cleanMsgId = String(msg?.msgId || '').trim() || `anon-${randomUUID()}`;
+    const channelKey = String(msg?.channelKey || '');
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const existingEvent = this.db
-        .prepare('SELECT inbound_seq, status FROM dingtalk_inbound_events WHERE msg_id = ?')
+        .prepare(
+          'SELECT inbound_seq, status, ask_horizon_sent_seq FROM dingtalk_inbound_events WHERE msg_id = ?',
+        )
         .get(cleanMsgId);
       if (existingEvent) {
         this.db.exec('COMMIT');
         return {
           duplicate: true,
           inboundSeq: Number(existingEvent.inbound_seq),
+          askHorizonSentSeq: Number(existingEvent.ask_horizon_sent_seq || 0),
           status: String(existingEvent.status),
         };
       }
-      // Also respect legacy dingtalk_dedup table for already-processed pre-upgrade messages
       const legacyDup = this.db
         .prepare('SELECT msg_id FROM dingtalk_dedup WHERE msg_id = ?')
         .get(cleanMsgId);
       if (legacyDup) {
         this.db.exec('COMMIT');
-        return { duplicate: true, inboundSeq: 0, status: 'processed' };
+        return { duplicate: true, inboundSeq: 0, askHorizonSentSeq: 0, status: 'processed' };
       }
+
+      // Freeze ask horizon at receipt time T1 so asks sent at T2 > T1 NEVER hijack T1! (P1-R2-06)
+      const horizonRow = this.db
+        .prepare(
+          `SELECT COALESCE(MAX(sent_seq), 0) AS max_seq
+           FROM dingtalk_outbound_asks
+           WHERE channel_key = ? AND sent_seq > 0`,
+        )
+        .get(channelKey);
+      const askHorizonSentSeq = Number(horizonRow?.max_seq ?? 0);
 
       const info = this.db
         .prepare(
-          `INSERT INTO dingtalk_inbound_events (msg_id, channel_key, sender_staff_id, msg_json, status, received_at)
-           VALUES (?, ?, ?, ?, 'received', ?)`,
+          `INSERT INTO dingtalk_inbound_events
+            (msg_id, channel_key, sender_staff_id, msg_json, ask_horizon_sent_seq, status, received_at)
+           VALUES (?, ?, ?, ?, ?, 'received', ?)`,
         )
         .run(
           cleanMsgId,
-          String(msg?.channelKey || ''),
+          channelKey,
           String(msg?.hmStaffId || ''),
           JSON.stringify(msg || {}),
+          askHorizonSentSeq,
           nowMs,
         );
       this.db
@@ -425,6 +790,7 @@ export class DingTalkHubStore {
       return {
         duplicate: false,
         inboundSeq: Number(info.lastInsertRowid),
+        askHorizonSentSeq,
         status: 'received',
       };
     } catch (err) {
@@ -433,6 +799,29 @@ export class DingTalkHubStore {
       } catch {}
       throw err;
     }
+  }
+
+  getInboundEvent(inboundSeq) {
+    if (!inboundSeq) return null;
+    const row = this.db
+      .prepare('SELECT * FROM dingtalk_inbound_events WHERE inbound_seq = ?')
+      .get(inboundSeq);
+    if (!row) return null;
+    let msg = {};
+    try {
+      msg = JSON.parse(String(row.msg_json || '{}'));
+    } catch {
+      msg = {};
+    }
+    return {
+      inboundSeq: Number(row.inbound_seq),
+      msgId: String(row.msg_id),
+      channelKey: String(row.channel_key),
+      askHorizonSentSeq: Number(row.ask_horizon_sent_seq || 0),
+      status: String(row.status),
+      msg,
+      receivedAt: Number(row.received_at),
+    };
   }
 
   markInboundEventProcessed(inboundSeq, status = 'processed', nowMs = Date.now()) {
@@ -460,6 +849,7 @@ export class DingTalkHubStore {
         return {
           inboundSeq: Number(row.inbound_seq),
           msgId: String(row.msg_id),
+          askHorizonSentSeq: Number(row.ask_horizon_sent_seq || 0),
           msg,
           receivedAt: Number(row.received_at),
         };
@@ -496,38 +886,52 @@ export class DingTalkHubStore {
       questions,
       topicRootId: String(row.topic_root_id || ''),
       sentAt: Number(row.sent_at),
+      sentSeq: Number(row.sent_seq || 0),
       status: String(row.status || 'open'),
     };
   }
 
   recordOutboundAsk(ask, nowMs = Date.now()) {
     const scene = normalizeStoredDingTalkScene(ask.scene, DEFAULT_DINGTALK_SCENE);
-    this.db
-      .prepare(
-        `INSERT INTO dingtalk_outbound_asks
-          (ask_id, host_id, hr_label, channel_key, target_type, target_id, job_title, scene, questions_json, topic_root_id, sent_at, status)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        ask.askId,
-        String(ask.hostId || '').trim().toLowerCase(),
-        String(ask.hrLabel || '').trim(),
-        ask.channelKey,
-        ask.targetType,
-        ask.targetId,
-        ask.jobTitle,
-        scene,
-        JSON.stringify(ask.questions || []),
-        ask.topicRootId || '',
-        nowMs,
-        ask.status || 'open',
-      );
+    const status = ask.status || 'open';
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const sentSeq = status === 'open' || status === 'replied' ? this._nextAskSentSeqInTx() : 0;
+      this.db
+        .prepare(
+          `INSERT INTO dingtalk_outbound_asks
+            (ask_id, host_id, hr_label, channel_key, target_type, target_id, job_title, scene, questions_json, topic_root_id, sent_at, sent_seq, status)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          ask.askId,
+          String(ask.hostId || '').trim().toLowerCase(),
+          String(ask.hrLabel || '').trim(),
+          ask.channelKey,
+          ask.targetType,
+          ask.targetId,
+          ask.jobTitle,
+          scene,
+          JSON.stringify(ask.questions || []),
+          ask.topicRootId || '',
+          nowMs,
+          sentSeq,
+          status,
+        );
+      this.db.exec('COMMIT');
+      return sentSeq;
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {}
+      throw err;
+    }
   }
 
   /**
    * Atomically verify per-recipient cooldown across ALL deduplicated targets AND reserve
-   * `status='sending'` rows inside a single `BEGIN IMMEDIATE` transaction.
-   * Prevents multi-recipient cooldown bypass (`[u1, u2]`), concurrent double-sends, and legacy empty-host bypass.
+   * `status='sending', sent_seq=0` rows inside a single `BEGIN IMMEDIATE` transaction.
+   * `sent_seq` is NOT assigned until `finalizeOutboundAskReservation` succeeds (P1-R2-07).
    */
   reserveOutboundAskBatch({
     askId,
@@ -588,8 +992,8 @@ export class DingTalkHubStore {
 
       const insertStmt = this.db.prepare(
         `INSERT INTO dingtalk_outbound_asks
-          (ask_id, host_id, hr_label, channel_key, target_type, target_id, job_title, scene, questions_json, topic_root_id, sent_at, status)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'sending')`,
+          (ask_id, host_id, hr_label, channel_key, target_type, target_id, job_title, scene, questions_json, topic_root_id, sent_at, sent_seq, status)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'sending')`,
       );
       const questionsJson = JSON.stringify(questions || []);
       for (const entry of entries) {
@@ -621,17 +1025,24 @@ export class DingTalkHubStore {
     }
   }
 
+  /**
+   * Promote `'sending'` -> `'open'` and allocate fresh monotonic `sent_seq` at actual send completion (P1-R2-07).
+   */
   finalizeOutboundAskReservation(reservedAskIds) {
-    if (!Array.isArray(reservedAskIds) || reservedAskIds.length === 0) return;
+    if (!Array.isArray(reservedAskIds) || reservedAskIds.length === 0) return [];
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const stmt = this.db.prepare(
-        `UPDATE dingtalk_outbound_asks SET status = 'open' WHERE ask_id = ? AND status = 'sending'`,
+        `UPDATE dingtalk_outbound_asks SET status = 'open', sent_seq = ? WHERE ask_id = ? AND status = 'sending'`,
       );
+      const assigned = [];
       for (const id of reservedAskIds) {
-        stmt.run(id);
+        const sentSeq = this._nextAskSentSeqInTx();
+        const res = stmt.run(sentSeq, id);
+        if (Number(res.changes) > 0) assigned.push({ askId: id, sentSeq });
       }
       this.db.exec('COMMIT');
+      return assigned;
     } catch (err) {
       try {
         this.db.exec('ROLLBACK');
@@ -657,6 +1068,15 @@ export class DingTalkHubStore {
       } catch {}
       throw err;
     }
+  }
+
+  getAskById(askId) {
+    const clean = String(askId || '').trim();
+    if (!clean) return null;
+    const row = this.db
+      .prepare('SELECT rowid, * FROM dingtalk_outbound_asks WHERE ask_id = ?')
+      .get(clean);
+    return this._mapAskRow(row);
   }
 
   getRecentAskForCooldown(hostId, channelKey, scene, jobTitle, cooldownMs, nowMs = Date.now()) {
@@ -694,7 +1114,7 @@ export class DingTalkHubStore {
       .prepare(
         `SELECT rowid, * FROM dingtalk_outbound_asks
          WHERE channel_key = ? AND (LOWER(ask_id) = ? OR LOWER(ask_id) LIKE ?)
-         ORDER BY rowid DESC`,
+         ORDER BY sent_seq DESC, rowid DESC`,
       )
       .all(channelKey, normalizedAskId, `${normalizedAskId}-%`);
     return rows.map((r) => this._mapAskRow(r)).filter(Boolean);
@@ -704,24 +1124,33 @@ export class DingTalkHubStore {
     return this.findAsksByCodeForChannel(channelKey, rawCode)[0] ?? null;
   }
 
-  listOpenAsksByChannel(channelKey, minRowIdExclusive = 0) {
-    const rows = this.db
-      .prepare(
-        `SELECT rowid, * FROM dingtalk_outbound_asks
-         WHERE channel_key = ? AND status = 'open' AND rowid > ?
-         ORDER BY rowid DESC`,
-      )
-      .all(channelKey, Number(minRowIdExclusive) || 0);
+  /**
+   * List open asks strictly ordered by `sent_seq DESC`, bounded by:
+   * - `minSentSeqExclusive`: excludes historical backlog already shown/confirmed (`sent_seq > min`)
+   * - `maxSentSeqInclusive`: freezes ask horizon at inbound receipt time T1 (`sent_seq <= max`, P1-R2-06)
+   */
+  listOpenAsksByChannel(channelKey, minSentSeqExclusive = 0, maxSentSeqInclusive = null) {
+    const minVal = Number(minSentSeqExclusive) || 0;
+    const hasMax =
+      maxSentSeqInclusive !== null &&
+      maxSentSeqInclusive !== undefined &&
+      Number.isFinite(Number(maxSentSeqInclusive));
+    const rows = hasMax
+      ? this.db
+          .prepare(
+            `SELECT rowid, * FROM dingtalk_outbound_asks
+             WHERE channel_key = ? AND status = 'open' AND sent_seq > ? AND sent_seq <= ?
+             ORDER BY sent_seq DESC, rowid DESC`,
+          )
+          .all(channelKey, minVal, Number(maxSentSeqInclusive))
+      : this.db
+          .prepare(
+            `SELECT rowid, * FROM dingtalk_outbound_asks
+             WHERE channel_key = ? AND status = 'open' AND sent_seq > ?
+             ORDER BY sent_seq DESC, rowid DESC`,
+          )
+          .all(channelKey, minVal);
     return rows.map((r) => this._mapAskRow(r)).filter(Boolean);
-  }
-
-  getMaxAskRowIdForChannel(channelKey) {
-    const row = this.db
-      .prepare(
-        `SELECT COALESCE(MAX(rowid), 0) AS max_id FROM dingtalk_outbound_asks WHERE channel_key = ?`,
-      )
-      .get(channelKey);
-    return Number(row?.max_id ?? 0);
   }
 
   markAskReplied(askId, nowMs = Date.now()) {
@@ -765,7 +1194,10 @@ export class DingTalkHubStore {
     };
   }
 
-  upsertScopedTopic({ hostId, channelKey, scene, jobTitle = '', topicRootId, zpBotId = '' }, nowMs = Date.now()) {
+  upsertScopedTopic(
+    { hostId, channelKey, scene, jobTitle = '', topicRootId, zpBotId = '' },
+    nowMs = Date.now(),
+  ) {
     if (!topicRootId) return;
     this.db
       .prepare(
@@ -805,6 +1237,36 @@ export class DingTalkHubStore {
       hostId: String(row.host_id || '').toLowerCase(),
       activeAskId: String(row.active_ask_id || ''),
       confirmedAskRowId: Number(row.confirmed_ask_rowid || 0),
+      confirmedSentSeq: Number(row.confirmed_sent_seq || 0),
+      lastConfirmedAt: Number(row.last_confirmed_at || 0),
+      lastInboundSeq: Number(row.last_inbound_seq || 0),
+      status: String(row.status || 'active'),
+      updatedAt: Number(row.updated_at || 0),
+    };
+  }
+
+  getSpeakerSession(channelKey, senderStaffId) {
+    const senderKey = String(senderStaffId || 'unknown').trim() || 'unknown';
+    const row = this.db
+      .prepare(
+        'SELECT * FROM dingtalk_speaker_sessions WHERE channel_key = ? AND sender_staff_id = ?',
+      )
+      .get(channelKey, senderKey);
+    if (!row) return null;
+    return {
+      channelKey: String(row.channel_key),
+      senderStaffId: String(row.sender_staff_id),
+      conversationType: String(row.conversation_type),
+      conversationId: String(row.conversation_id),
+      hmStaffId: String(row.sender_staff_id),
+      hmName: String(row.hm_name || ''),
+      zpBotId: String(row.zp_bot_id || ''),
+      topicRootId: String(row.topic_root_id || ''),
+      jobTitle: String(row.job_title || ''),
+      scene: normalizeStoredDingTalkScene(row.scene),
+      hostId: String(row.host_id || '').toLowerCase(),
+      activeAskId: String(row.active_ask_id || ''),
+      confirmedSentSeq: Number(row.confirmed_sent_seq || 0),
       lastConfirmedAt: Number(row.last_confirmed_at || 0),
       lastInboundSeq: Number(row.last_inbound_seq || 0),
       status: String(row.status || 'active'),
@@ -813,13 +1275,14 @@ export class DingTalkHubStore {
   }
 
   /**
-   * Monotonic session update: if `session.inboundSeq` is provided and is strictly older than
-   * `prev.lastInboundSeq`, preserves the newer active session intact (P1-08).
+   * Strict monotonic session update (P1-08 & P1-R2-11):
+   * When `prev.lastInboundSeq > 0`, ONLY updates if `incomingSeq > 0 && incomingSeq >= prev.lastInboundSeq`!
+   * Legacy migrated deliveries with `inbound_seq = 0` NEVER overwrite newer sessions!
    */
-  upsertSession(session, nowMs = Date.now()) {
+  _upsertSessionInTx(session, nowMs = Date.now()) {
     const prev = this.getSession(session.channelKey);
     const incomingSeq = Number(session.inboundSeq ?? 0);
-    if (prev && incomingSeq > 0 && prev.lastInboundSeq > 0 && incomingSeq < prev.lastInboundSeq) {
+    if (prev && prev.lastInboundSeq > 0 && (incomingSeq <= 0 || incomingSeq < prev.lastInboundSeq)) {
       return prev;
     }
 
@@ -828,9 +1291,9 @@ export class DingTalkHubStore {
       DEFAULT_DINGTALK_SCENE,
     );
     const resolvedHostId = String(session.hostId ?? prev?.hostId ?? '').trim().toLowerCase();
-    const resolvedConfirmedRowId = Math.max(
-      Number(prev?.confirmedAskRowId || 0),
-      Number(session.confirmedAskRowId || 0),
+    const resolvedConfirmedSentSeq = Math.max(
+      Number(prev?.confirmedSentSeq || 0),
+      Number(session.confirmedSentSeq || 0),
     );
     const resolvedLastConfirmedAt = Math.max(
       Number(prev?.lastConfirmedAt || 0),
@@ -849,8 +1312,8 @@ export class DingTalkHubStore {
     this.db
       .prepare(
         `INSERT INTO dingtalk_sessions
-          (channel_key, conversation_type, conversation_id, hm_staff_id, hm_name, zp_bot_id, topic_root_id, job_title, scene, host_id, active_ask_id, confirmed_ask_rowid, last_confirmed_at, last_inbound_seq, status, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          (channel_key, conversation_type, conversation_id, hm_staff_id, hm_name, zp_bot_id, topic_root_id, job_title, scene, host_id, active_ask_id, confirmed_ask_rowid, confirmed_sent_seq, last_confirmed_at, last_inbound_seq, status, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(channel_key) DO UPDATE SET
           conversation_type = excluded.conversation_type,
           conversation_id = excluded.conversation_id,
@@ -862,7 +1325,7 @@ export class DingTalkHubStore {
           scene = excluded.scene,
           host_id = CASE WHEN excluded.host_id != '' THEN excluded.host_id ELSE dingtalk_sessions.host_id END,
           active_ask_id = excluded.active_ask_id,
-          confirmed_ask_rowid = excluded.confirmed_ask_rowid,
+          confirmed_sent_seq = excluded.confirmed_sent_seq,
           last_confirmed_at = excluded.last_confirmed_at,
           last_inbound_seq = excluded.last_inbound_seq,
           status = excluded.status,
@@ -880,13 +1343,104 @@ export class DingTalkHubStore {
         resolvedScene,
         resolvedHostId,
         resolvedActiveAskId,
-        resolvedConfirmedRowId,
+        Number(prev?.confirmedAskRowId || 0),
+        resolvedConfirmedSentSeq,
         resolvedLastConfirmedAt,
         resolvedLastInboundSeq,
         session.status ?? prev?.status ?? 'active',
         nowMs,
       );
     return this.getSession(session.channelKey);
+  }
+
+  _upsertSpeakerSessionInTx(session, nowMs = Date.now()) {
+    const senderKey = String(session.senderStaffId || session.hmStaffId || 'unknown').trim() || 'unknown';
+    const prev = this.getSpeakerSession(session.channelKey, senderKey);
+    const incomingSeq = Number(session.inboundSeq ?? 0);
+    if (prev && prev.lastInboundSeq > 0 && (incomingSeq <= 0 || incomingSeq < prev.lastInboundSeq)) {
+      return prev;
+    }
+
+    const resolvedScene = normalizeStoredDingTalkScene(
+      session.scene ?? prev?.scene,
+      DEFAULT_DINGTALK_SCENE,
+    );
+    const resolvedHostId = String(session.hostId ?? prev?.hostId ?? '').trim().toLowerCase();
+    const resolvedConfirmedSentSeq = Math.max(
+      Number(prev?.confirmedSentSeq || 0),
+      Number(session.confirmedSentSeq || 0),
+    );
+    const resolvedLastConfirmedAt = Math.max(
+      Number(prev?.lastConfirmedAt || 0),
+      Number(session.lastConfirmedAt || 0),
+    );
+    const resolvedLastInboundSeq = Math.max(Number(prev?.lastInboundSeq || 0), incomingSeq);
+    const resolvedActiveAskId =
+      session.activeAskId !== undefined ? String(session.activeAskId || '') : prev?.activeAskId || '';
+    const resolvedJobTitle =
+      session.jobTitle !== undefined ? String(session.jobTitle || '') : prev?.jobTitle || '';
+    const resolvedTopicRootId =
+      session.topicRootId !== undefined
+        ? String(session.topicRootId || '')
+        : prev?.topicRootId || '';
+
+    this.db
+      .prepare(
+        `INSERT INTO dingtalk_speaker_sessions
+          (channel_key, sender_staff_id, conversation_type, conversation_id, hm_name, zp_bot_id, topic_root_id, job_title, scene, host_id, active_ask_id, confirmed_sent_seq, last_confirmed_at, last_inbound_seq, status, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(channel_key, sender_staff_id) DO UPDATE SET
+          conversation_type = excluded.conversation_type,
+          conversation_id = excluded.conversation_id,
+          hm_name = CASE WHEN excluded.hm_name != '' THEN excluded.hm_name ELSE dingtalk_speaker_sessions.hm_name END,
+          zp_bot_id = CASE WHEN excluded.zp_bot_id != '' THEN excluded.zp_bot_id ELSE dingtalk_speaker_sessions.zp_bot_id END,
+          topic_root_id = excluded.topic_root_id,
+          job_title = excluded.job_title,
+          scene = excluded.scene,
+          host_id = CASE WHEN excluded.host_id != '' THEN excluded.host_id ELSE dingtalk_speaker_sessions.host_id END,
+          active_ask_id = excluded.active_ask_id,
+          confirmed_sent_seq = excluded.confirmed_sent_seq,
+          last_confirmed_at = excluded.last_confirmed_at,
+          last_inbound_seq = excluded.last_inbound_seq,
+          status = excluded.status,
+          updated_at = excluded.updated_at`,
+      )
+      .run(
+        session.channelKey,
+        senderKey,
+        session.conversationType || prev?.conversationType || 'dm',
+        session.conversationId || prev?.conversationId || '',
+        session.hmName ?? prev?.hmName ?? '',
+        session.zpBotId ?? prev?.zpBotId ?? '',
+        resolvedTopicRootId,
+        resolvedJobTitle,
+        resolvedScene,
+        resolvedHostId,
+        resolvedActiveAskId,
+        resolvedConfirmedSentSeq,
+        resolvedLastConfirmedAt,
+        resolvedLastInboundSeq,
+        session.status ?? prev?.status ?? 'active',
+        nowMs,
+      );
+    return this.getSpeakerSession(session.channelKey, senderKey);
+  }
+
+  upsertSession(session, nowMs = Date.now()) {
+    const out = this._upsertSessionInTx(session, nowMs);
+    if (session.hmStaffId || session.senderStaffId) {
+      this._upsertSpeakerSessionInTx(session, nowMs);
+    }
+    return out;
+  }
+
+  upsertSpeakerSession(session, nowMs = Date.now()) {
+    const out = this._upsertSpeakerSessionInTx(session, nowMs);
+    // Keep channel-level dingtalk_sessions synced for DMs (and legacy compatibility)
+    if (session.conversationType !== 'group') {
+      this._upsertSessionInTx(session, nowMs);
+    }
+    return out;
   }
 
   saveDisambiguation(
@@ -897,17 +1451,23 @@ export class DingTalkHubStore {
     options,
     ttlMs = DEFAULT_DISAMBIGUATION_TTL_MS,
     nowMs = Date.now(),
+    displayedMaxSentSeq = 0,
   ) {
     const senderKey = String(senderStaffId || 'unknown').trim() || 'unknown';
+    const computedMax = Math.max(
+      Number(displayedMaxSentSeq || 0),
+      ...(Array.isArray(options) ? options.map((o) => Number(o?.sentSeq || 0)) : [0]),
+    );
     this.db
       .prepare(
         `INSERT INTO dingtalk_disambiguation_pending
-          (channel_key, sender_staff_id, sender_name, messages_json, options_json, created_at, expires_at, status)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 'pending')
+          (channel_key, sender_staff_id, sender_name, messages_json, options_json, displayed_max_sent_seq, created_at, expires_at, status)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending')
          ON CONFLICT(channel_key, sender_staff_id) DO UPDATE SET
            sender_name = CASE WHEN excluded.sender_name != '' THEN excluded.sender_name ELSE dingtalk_disambiguation_pending.sender_name END,
            messages_json = excluded.messages_json,
            options_json = excluded.options_json,
+           displayed_max_sent_seq = excluded.displayed_max_sent_seq,
            created_at = excluded.created_at,
            expires_at = excluded.expires_at,
            status = 'pending'`,
@@ -918,6 +1478,7 @@ export class DingTalkHubStore {
         String(senderName || ''),
         JSON.stringify(messages),
         JSON.stringify(options),
+        computedMax,
         nowMs,
         nowMs + ttlMs,
       );
@@ -945,6 +1506,10 @@ export class DingTalkHubStore {
     try {
       const messages = JSON.parse(String(row.messages_json || '[]'));
       const options = JSON.parse(String(row.options_json || '[]'));
+      const computedMax = Math.max(
+        Number(row.displayed_max_sent_seq || 0),
+        ...(Array.isArray(options) ? options.map((o) => Number(o?.sentSeq || 0)) : [0]),
+      );
       return {
         state: 'active',
         record: {
@@ -953,6 +1518,7 @@ export class DingTalkHubStore {
           senderName: String(row.sender_name || ''),
           messages: Array.isArray(messages) ? messages : [],
           options: Array.isArray(options) ? options : [],
+          displayedMaxSentSeq: computedMax,
           createdAt: Number(row.created_at),
           expiresAt: Number(row.expires_at),
         },
@@ -990,6 +1556,229 @@ export class DingTalkHubStore {
       .run(channelKey);
   }
 
+  // --- Durable Control-Plane Prompts (P1-R2-13) ---
+
+  _mapPromptRow(row) {
+    if (!row) return null;
+    let msg = {};
+    try {
+      msg = JSON.parse(String(row.msg_json || '{}'));
+    } catch {
+      msg = {};
+    }
+    return {
+      promptId: String(row.prompt_id),
+      inboundSeq: Number(row.inbound_seq || 0),
+      channelKey: String(row.channel_key),
+      msg,
+      title: String(row.title || 'AI寻聘bot'),
+      markdown: String(row.markdown || ''),
+      promptKind: String(row.prompt_kind || 'control_prompt'),
+      terminalEventStatus: String(row.terminal_event_status || 'processed'),
+      claimToken: String(row.claim_token || ''),
+      claimedAt: Number(row.claimed_at || 0),
+      createdAt: Number(row.created_at || 0),
+      nextRetryAt: Number(row.next_retry_at || 0),
+      attempts: Number(row.attempts || 0),
+      maxAttempts: Number(row.max_attempts || DEFAULT_MAX_DELIVERY_ATTEMPTS),
+      lastError: String(row.last_error || ''),
+      status: String(row.status || 'awaiting_prompt_ack'),
+    };
+  }
+
+  /**
+   * Atomically persist a control-plane prompt (plus optional disambiguation snapshot) and mark
+   * `dingtalk_inbound_events.status = 'awaiting_prompt_ack'` in ONE transaction (P1-R2-13).
+   */
+  enqueueControlPromptAtomic({
+    inboundSeq = 0,
+    msg,
+    title = 'AI寻聘bot',
+    markdown,
+    promptKind = 'control_prompt',
+    terminalEventStatus = 'processed',
+    disambiguationSave = null,
+    clearDisambiguation = null,
+    maxAttempts = DEFAULT_MAX_DELIVERY_ATTEMPTS,
+    nowMs = Date.now(),
+  }) {
+    const promptId = `prm-${randomUUID().slice(0, 12)}`;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      if (inboundSeq > 0) {
+        const existing = this.db
+          .prepare(`SELECT prompt_id FROM dingtalk_pending_prompts WHERE inbound_seq = ? LIMIT 1`)
+          .get(inboundSeq);
+        if (existing) {
+          this.db.exec('COMMIT');
+          return { alreadyQueued: true, promptId: String(existing.prompt_id) };
+        }
+      }
+
+      if (disambiguationSave) {
+        this.saveDisambiguation(
+          disambiguationSave.channelKey,
+          disambiguationSave.senderStaffId,
+          disambiguationSave.senderName,
+          disambiguationSave.messages,
+          disambiguationSave.options,
+          disambiguationSave.ttlMs,
+          nowMs,
+          disambiguationSave.displayedMaxSentSeq,
+        );
+      }
+      if (clearDisambiguation) {
+        this.clearDisambiguation(clearDisambiguation.channelKey, clearDisambiguation.senderStaffId);
+      }
+
+      this.db
+        .prepare(
+          `INSERT INTO dingtalk_pending_prompts
+            (prompt_id, inbound_seq, channel_key, msg_json, title, markdown, prompt_kind, terminal_event_status, created_at, next_retry_at, attempts, max_attempts, last_error, status)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, '', 'awaiting_prompt_ack')`,
+        )
+        .run(
+          promptId,
+          Number(inboundSeq || 0),
+          String(msg?.channelKey || ''),
+          JSON.stringify(msg || {}),
+          String(title || 'AI寻聘bot'),
+          String(markdown || ''),
+          String(promptKind || 'control_prompt'),
+          String(terminalEventStatus || 'processed'),
+          nowMs,
+          Number(maxAttempts || DEFAULT_MAX_DELIVERY_ATTEMPTS),
+        );
+
+      if (inboundSeq > 0) {
+        this.db
+          .prepare(
+            `UPDATE dingtalk_inbound_events SET status = 'awaiting_prompt_ack', processed_at = ? WHERE inbound_seq = ?`,
+          )
+          .run(nowMs, inboundSeq);
+      }
+      this.db.exec('COMMIT');
+      return { alreadyQueued: false, promptId };
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {}
+      throw err;
+    }
+  }
+
+  tryClaimPrompt(promptId, claimToken, nowMs = Date.now(), { ignoreBackoff = false, leaseMs = DEFAULT_CLAIM_LEASE_MS } = {}) {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const row = this.db
+        .prepare(
+          `SELECT * FROM dingtalk_pending_prompts WHERE prompt_id = ? AND status = 'awaiting_prompt_ack'`,
+        )
+        .get(promptId);
+      if (!row) {
+        this.db.exec('COMMIT');
+        return null;
+      }
+      if (row.claim_token && Number(row.claimed_at || 0) + leaseMs > nowMs) {
+        this.db.exec('COMMIT');
+        return null;
+      }
+      if (!ignoreBackoff && Number(row.next_retry_at || 0) > nowMs) {
+        this.db.exec('COMMIT');
+        return null;
+      }
+      this.db
+        .prepare(
+          `UPDATE dingtalk_pending_prompts SET claim_token = ?, claimed_at = ? WHERE prompt_id = ?`,
+        )
+        .run(claimToken, nowMs, promptId);
+      this.db.exec('COMMIT');
+      return this._mapPromptRow({ ...row, claim_token: claimToken, claimed_at: nowMs });
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {}
+      throw err;
+    }
+  }
+
+  releasePromptClaim(promptId, claimToken) {
+    this.db
+      .prepare(
+        `UPDATE dingtalk_pending_prompts SET claim_token = '', claimed_at = 0
+         WHERE prompt_id = ? AND claim_token = ?`,
+      )
+      .run(promptId, claimToken);
+  }
+
+  listPendingPrompts() {
+    return this.db
+      .prepare(
+        `SELECT * FROM dingtalk_pending_prompts
+         WHERE status = 'awaiting_prompt_ack'
+         ORDER BY created_at ASC`,
+      )
+      .all()
+      .map((r) => this._mapPromptRow(r))
+      .filter(Boolean);
+  }
+
+  markPromptCompleted(promptId, nowMs = Date.now()) {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const row = this.db
+        .prepare('SELECT inbound_seq, terminal_event_status FROM dingtalk_pending_prompts WHERE prompt_id = ?')
+        .get(promptId);
+      this.db
+        .prepare(
+          `UPDATE dingtalk_pending_prompts
+           SET status = 'completed', delivered_at = ?, last_error = '', attempts = attempts + 1, claim_token = '', claimed_at = 0
+           WHERE prompt_id = ?`,
+        )
+        .run(nowMs, promptId);
+      if (row && Number(row.inbound_seq) > 0) {
+        this.db
+          .prepare(
+            `UPDATE dingtalk_inbound_events SET status = ?, processed_at = ? WHERE inbound_seq = ?`,
+          )
+          .run(String(row.terminal_event_status || 'processed'), nowMs, Number(row.inbound_seq));
+      }
+      this.db.exec('COMMIT');
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {}
+      throw err;
+    }
+  }
+
+  recordPromptAttemptError(promptId, errMsg, { nextRetryAt = 0, maxAttempts = DEFAULT_MAX_DELIVERY_ATTEMPTS } = {}) {
+    const row = this.db
+      .prepare('SELECT attempts, max_attempts, inbound_seq FROM dingtalk_pending_prompts WHERE prompt_id = ?')
+      .get(promptId);
+    const nextAttempts = Number(row?.attempts || 0) + 1;
+    const limit = Number(row?.max_attempts || maxAttempts);
+    const exhausted = nextAttempts >= limit;
+    const nextStatus = exhausted ? 'failed_prompt_retry_exhausted' : 'awaiting_prompt_ack';
+    this.db
+      .prepare(
+        `UPDATE dingtalk_pending_prompts
+         SET attempts = ?, last_error = ?, next_retry_at = ?, status = ?, claim_token = '', claimed_at = 0
+         WHERE prompt_id = ?`,
+      )
+      .run(nextAttempts, String(errMsg || '').slice(0, 300), Number(nextRetryAt || 0), nextStatus, promptId);
+    return { attempts: nextAttempts, status: nextStatus };
+  }
+
+  countPendingPrompts() {
+    const row = this.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM dingtalk_pending_prompts WHERE status = 'awaiting_prompt_ack'`)
+      .get();
+    return Number(row?.cnt ?? 0);
+  }
+
+  // --- Durable Delivery Queue (P1-R2-02, P1-R2-03, P1-R2-04, P1-R2-09) ---
+
   _mapDeliveryRow(row) {
     if (!row) return null;
     let msg = {};
@@ -1014,9 +1803,12 @@ export class DingTalkHubStore {
       sentMsgId: String(row.sent_msg_id || ''),
       sentThread: String(row.sent_thread || ''),
       usingExistingTopic: Number(row.using_existing_topic || 0) === 1,
+      requireExplicitReplyTo: Number(row.require_explicit_reply_to || 0) === 1,
       replyMsgId: String(row.reply_msg_id || ''),
       replyText: String(row.reply_text || ''),
       offlineNotified: Number(row.offline_notified || 0) === 1,
+      claimToken: String(row.claim_token || ''),
+      claimedAt: Number(row.claimed_at || 0),
       createdAt: Number(row.created_at),
       nextRetryAt: Number(row.next_retry_at || 0),
       attempts: Number(row.attempts || 0),
@@ -1053,6 +1845,96 @@ export class DingTalkHubStore {
     return deliveryId;
   }
 
+  /**
+   * P1-R2-02 & P1-R2-09: Atomically claim `dingtalk_inbound_events` + upsert speaker/channel session
+   * + optionally clear disambiguation + insert unique `dingtalk_pending_deliveries` + mark inbound event `'queued'`
+   * in ONE `BEGIN IMMEDIATE` transaction!
+   */
+  enqueueDeliveryFromInboundEvent({
+    inboundSeq,
+    deliveryRecord,
+    speakerSession,
+    clearDisambiguationFor = null,
+    nowMs = Date.now(),
+  }) {
+    const seq = Number(inboundSeq || 0);
+    const deliveryId = deliveryRecord.deliveryId || `dlv-${randomUUID().slice(0, 12)}`;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      if (seq > 0) {
+        const existingDelivery = this.db
+          .prepare(`SELECT delivery_id FROM dingtalk_pending_deliveries WHERE inbound_seq = ? LIMIT 1`)
+          .get(seq);
+        if (existingDelivery) {
+          this.db
+            .prepare(
+              `UPDATE dingtalk_inbound_events SET status = 'queued', processed_at = ? WHERE inbound_seq = ? AND status = 'received'`,
+            )
+            .run(nowMs, seq);
+          this.db.exec('COMMIT');
+          return { alreadyQueued: true, deliveryId: String(existingDelivery.delivery_id) };
+        }
+        const ev = this.db
+          .prepare('SELECT status FROM dingtalk_inbound_events WHERE inbound_seq = ?')
+          .get(seq);
+        if (ev && String(ev.status) !== 'received') {
+          this.db.exec('COMMIT');
+          return { alreadyQueued: true, deliveryId: '' };
+        }
+      }
+
+      if (speakerSession) {
+        this._upsertSpeakerSessionInTx(speakerSession, nowMs);
+        if (speakerSession.conversationType !== 'group') {
+          this._upsertSessionInTx(speakerSession, nowMs);
+        }
+      }
+      if (clearDisambiguationFor) {
+        this.clearDisambiguation(
+          clearDisambiguationFor.channelKey,
+          clearDisambiguationFor.senderStaffId,
+        );
+      }
+
+      this.db
+        .prepare(
+          `INSERT INTO dingtalk_pending_deliveries
+            (delivery_id, inbound_seq, host_id, channel_key, msg_id, payload_json, envelope_text, scene, job_title, topic_root_id, ask_id, created_at, next_retry_at, attempts, max_attempts, last_error, status)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, '', 'pending')`,
+        )
+        .run(
+          deliveryId,
+          seq,
+          String(deliveryRecord.hostId || '').trim().toLowerCase(),
+          deliveryRecord.channelKey,
+          deliveryRecord.msgId || '',
+          JSON.stringify(deliveryRecord.msg || {}),
+          deliveryRecord.envelopeText,
+          normalizeStoredDingTalkScene(deliveryRecord.scene, 'general_notice'),
+          deliveryRecord.jobTitle || '',
+          deliveryRecord.topicRootId || '',
+          deliveryRecord.askId || '',
+          nowMs,
+          Number(deliveryRecord.maxAttempts || DEFAULT_MAX_DELIVERY_ATTEMPTS),
+        );
+
+      if (seq > 0) {
+        this.db
+          .prepare(
+            `UPDATE dingtalk_inbound_events SET status = 'queued', processed_at = ? WHERE inbound_seq = ?`,
+          )
+          .run(nowMs, seq);
+      }
+      this.db.exec('COMMIT');
+      return { alreadyQueued: false, deliveryId };
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {}
+      throw err;
+    }
+  }
+
   getDelivery(deliveryId) {
     const row = this.db
       .prepare('SELECT * FROM dingtalk_pending_deliveries WHERE delivery_id = ?')
@@ -1065,7 +1947,7 @@ export class DingTalkHubStore {
       .prepare(
         `SELECT * FROM dingtalk_pending_deliveries
          WHERE host_id = ? AND channel_key = ?
-           AND status IN ('pending', 'awaiting_reply', 'awaiting_dingtalk_ack')
+           AND status IN ('pending', 'posting_unknown', 'awaiting_reply', 'awaiting_dingtalk_ack')
          ORDER BY inbound_seq ASC, created_at ASC, rowid ASC
          LIMIT 1`,
       )
@@ -1073,12 +1955,73 @@ export class DingTalkHubStore {
     return this._mapDeliveryRow(row);
   }
 
+  /**
+   * P1-R2-02: Atomically claim ONLY the FIFO head of `(hostId, channelKey)` with a live lease.
+   */
+  tryClaimHeadDelivery(
+    hostId,
+    channelKey,
+    claimToken,
+    nowMs = Date.now(),
+    { ignoreBackoff = false, leaseMs = DEFAULT_CLAIM_LEASE_MS } = {},
+  ) {
+    const normHost = String(hostId || '').trim().toLowerCase();
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const row = this.db
+        .prepare(
+          `SELECT * FROM dingtalk_pending_deliveries
+           WHERE host_id = ? AND channel_key = ?
+             AND status IN ('pending', 'posting_unknown', 'awaiting_reply', 'awaiting_dingtalk_ack')
+           ORDER BY inbound_seq ASC, created_at ASC, rowid ASC
+           LIMIT 1`,
+        )
+        .get(normHost, channelKey);
+      if (!row) {
+        this.db.exec('COMMIT');
+        return { state: 'empty', delivery: null };
+      }
+      if (row.claim_token && Number(row.claimed_at || 0) + leaseMs > nowMs) {
+        this.db.exec('COMMIT');
+        return { state: 'busy', delivery: this._mapDeliveryRow(row) };
+      }
+      if (!ignoreBackoff && Number(row.next_retry_at || 0) > nowMs) {
+        this.db.exec('COMMIT');
+        return { state: 'backoff', delivery: this._mapDeliveryRow(row) };
+      }
+      this.db
+        .prepare(
+          `UPDATE dingtalk_pending_deliveries SET claim_token = ?, claimed_at = ? WHERE delivery_id = ?`,
+        )
+        .run(claimToken, nowMs, row.delivery_id);
+      this.db.exec('COMMIT');
+      return {
+        state: 'claimed',
+        delivery: this._mapDeliveryRow({ ...row, claim_token: claimToken, claimed_at: nowMs }),
+      };
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {}
+      throw err;
+    }
+  }
+
+  releaseDeliveryClaim(deliveryId, claimToken) {
+    this.db
+      .prepare(
+        `UPDATE dingtalk_pending_deliveries SET claim_token = '', claimed_at = 0
+         WHERE delivery_id = ? AND claim_token = ?`,
+      )
+      .run(deliveryId, claimToken);
+  }
+
   listPendingDeliveriesForHost(hostId) {
     return this.db
       .prepare(
         `SELECT * FROM dingtalk_pending_deliveries
          WHERE host_id = ?
-           AND status IN ('pending', 'awaiting_reply', 'awaiting_dingtalk_ack')
+           AND status IN ('pending', 'posting_unknown', 'awaiting_reply', 'awaiting_dingtalk_ack')
          ORDER BY inbound_seq ASC, created_at ASC, rowid ASC`,
       )
       .all(String(hostId || '').trim().toLowerCase())
@@ -1092,13 +2035,13 @@ export class DingTalkHubStore {
           .prepare(
             `SELECT DISTINCT host_id, channel_key FROM dingtalk_pending_deliveries
              WHERE host_id = ?
-               AND status IN ('pending', 'awaiting_reply', 'awaiting_dingtalk_ack')`,
+               AND status IN ('pending', 'posting_unknown', 'awaiting_reply', 'awaiting_dingtalk_ack')`,
           )
           .all(String(hostId).trim().toLowerCase())
       : this.db
           .prepare(
             `SELECT DISTINCT host_id, channel_key FROM dingtalk_pending_deliveries
-             WHERE status IN ('pending', 'awaiting_reply', 'awaiting_dingtalk_ack')`,
+             WHERE status IN ('pending', 'posting_unknown', 'awaiting_reply', 'awaiting_dingtalk_ack')`,
           )
           .all();
     return rows.map((r) => ({ hostId: String(r.host_id), channelKey: String(r.channel_key) }));
@@ -1109,9 +2052,22 @@ export class DingTalkHubStore {
       .prepare(
         `UPDATE dingtalk_pending_deliveries
          SET next_retry_at = 0
-         WHERE host_id = ? AND status IN ('pending', 'awaiting_reply', 'awaiting_dingtalk_ack')`,
+         WHERE host_id = ? AND status IN ('pending', 'posting_unknown', 'awaiting_reply', 'awaiting_dingtalk_ack')`,
       )
       .run(String(hostId || '').trim().toLowerCase());
+  }
+
+  requeueExpiredDeliveries(hostId) {
+    const res = this.db
+      .prepare(
+        `UPDATE dingtalk_pending_deliveries
+         SET status = CASE WHEN sent_msg_id != '' THEN 'awaiting_reply' ELSE 'pending' END,
+             next_retry_at = 0,
+             last_error = ''
+         WHERE host_id = ? AND status = 'expired_offline'`,
+      )
+      .run(String(hostId || '').trim().toLowerCase());
+    return Number(res.changes || 0);
   }
 
   markDeliveryOfflineNotified(deliveryId) {
@@ -1120,9 +2076,40 @@ export class DingTalkHubStore {
       .run(deliveryId);
   }
 
+  markDeliveryPostingUnknown(deliveryId, { botId = '', topicRootId = '', usingExistingTopic = false }) {
+    this.db
+      .prepare(
+        `UPDATE dingtalk_pending_deliveries
+         SET status = 'posting_unknown',
+             bot_id = CASE WHEN ? != '' THEN ? ELSE bot_id END,
+             topic_root_id = CASE WHEN ? != '' THEN ? ELSE topic_root_id END,
+             using_existing_topic = ?,
+             last_error = ''
+         WHERE delivery_id = ?`,
+      )
+      .run(
+        String(botId || ''),
+        String(botId || ''),
+        String(topicRootId || ''),
+        String(topicRootId || ''),
+        usingExistingTopic ? 1 : 0,
+        deliveryId,
+      );
+  }
+
+  revertDeliveryToPending(deliveryId) {
+    this.db
+      .prepare(
+        `UPDATE dingtalk_pending_deliveries
+         SET status = 'pending', last_error = ''
+         WHERE delivery_id = ? AND status = 'posting_unknown'`,
+      )
+      .run(deliveryId);
+  }
+
   markDeliverySentToBot(
     deliveryId,
-    { botId, sentMsgId, sentThread = '', topicRootId, usingExistingTopic },
+    { botId, sentMsgId, sentThread = '', topicRootId, usingExistingTopic, requireExplicitReplyTo = false },
   ) {
     this.db
       .prepare(
@@ -1133,6 +2120,7 @@ export class DingTalkHubStore {
              sent_thread = ?,
              topic_root_id = ?,
              using_existing_topic = ?,
+             require_explicit_reply_to = CASE WHEN ? = 1 THEN 1 ELSE require_explicit_reply_to END,
              last_error = '',
              next_retry_at = 0
          WHERE delivery_id = ?`,
@@ -1143,6 +2131,7 @@ export class DingTalkHubStore {
         String(sentThread || ''),
         String(topicRootId || ''),
         usingExistingTopic ? 1 : 0,
+        requireExplicitReplyTo ? 1 : 0,
         deliveryId,
       );
   }
@@ -1165,7 +2154,7 @@ export class DingTalkHubStore {
     this.db
       .prepare(
         `UPDATE dingtalk_pending_deliveries
-         SET status = 'completed', delivered_at = ?, last_error = '', attempts = attempts + 1
+         SET status = 'completed', delivered_at = ?, last_error = '', attempts = attempts + 1, claim_token = '', claimed_at = 0
          WHERE delivery_id = ?`,
       )
       .run(nowMs, deliveryId);
@@ -1173,6 +2162,31 @@ export class DingTalkHubStore {
 
   markDeliveryDelivered(deliveryId, nowMs = Date.now()) {
     this.markDeliveryCompleted(deliveryId, nowMs);
+  }
+
+  /**
+   * P1-R2-03: Environment waits (offline host, old agent, DSH 503, timeline barrier) NEVER increment `attempts`!
+   * Transitions to `expired_offline` ONLY after `offlineMaxAgeMs` (default 24h).
+   */
+  recordDeliveryWait(
+    deliveryId,
+    errCode,
+    { nextRetryAt = 0, nowMs = Date.now(), offlineMaxAgeMs = DEFAULT_OFFLINE_MAX_AGE_MS } = {},
+  ) {
+    const current = this.getDelivery(deliveryId);
+    const expired =
+      Boolean(current) &&
+      offlineMaxAgeMs > 0 &&
+      nowMs - Number(current.createdAt || nowMs) >= offlineMaxAgeMs;
+    const nextStatus = expired ? 'expired_offline' : current?.status || 'pending';
+    this.db
+      .prepare(
+        `UPDATE dingtalk_pending_deliveries
+         SET last_error = ?, next_retry_at = ?, status = ?
+         WHERE delivery_id = ?`,
+      )
+      .run(String(errCode || '').slice(0, 300), Number(nextRetryAt || 0), nextStatus, deliveryId);
+    return { attempts: current?.attempts || 0, status: nextStatus };
   }
 
   recordDeliveryAttemptError(
@@ -1205,13 +2219,13 @@ export class DingTalkHubStore {
       ? this.db
           .prepare(
             `SELECT COUNT(*) AS cnt FROM dingtalk_pending_deliveries
-             WHERE status IN ('pending', 'awaiting_reply', 'awaiting_dingtalk_ack') AND host_id = ?`,
+             WHERE status IN ('pending', 'posting_unknown', 'awaiting_reply', 'awaiting_dingtalk_ack') AND host_id = ?`,
           )
           .get(String(hostId).toLowerCase())
       : this.db
           .prepare(
             `SELECT COUNT(*) AS cnt FROM dingtalk_pending_deliveries
-             WHERE status IN ('pending', 'awaiting_reply', 'awaiting_dingtalk_ack')`,
+             WHERE status IN ('pending', 'posting_unknown', 'awaiting_reply', 'awaiting_dingtalk_ack')`,
           )
           .get();
     return Number(row?.cnt ?? 0);
@@ -1226,13 +2240,11 @@ export class DingTalkHubStore {
  * Drives a target HR Mac's local `@zp` strictly through the gateway's authenticated
  * `internal_dsh_req` WSS frame (zero mobile pairing tokens needed on gateway).
  *
- * Concurrency & Attribution Invariants (P0-01 & P1-07):
- * - Serializes Turn-1 (main-timeline, no `topicRootId`) calls per `(hostId, botId)` so two
- *   concurrent Turn-1 DMs on the same HR NEVER interleave on `@zp`'s main timeline.
- * - Splits `postMessage` and `waitForReply` so mid-poll reconnects resume polling using persisted
- *   `sentMsgId` & `topicRootId` with ZERO duplicate `POST /__dsh_bots/send`.
- * - Applies fail-closed attribution (`selectAttributableBotReplies`) so unrelated replies,
- *   scheduled tasks, or other threads NEVER leak into streaming cards or final responses.
+ * Concurrency & Attribution Invariants (P0-01, P0-R2-01, P1-07, P1-R2-04):
+ * - Serializes Turn-1 (main-timeline) calls per `(hostId, botId)`.
+ * - Enforces `sentMsg.pending` pre-start exclusion + persistent unresolved-turn barrier
+ *   (`requireExplicitReplyTo`) so a late reply from a timed-out turn NEVER leaks into the next turn!
+ * - Supports `findPostedDeliveryMessage` to reconcile `posting_unknown` with ZERO duplicate POST!
  */
 export class TunnelDshBotsClient {
   constructor({
@@ -1323,6 +2335,63 @@ export class TunnelDshBotsClient {
     }
   }
 
+  /**
+   * P0-R2-01: Check whether a previously timed-out Turn-1 main-timeline message has now settled
+   * (its late reply already landed AND bot is idle), so the barrier can be safely cleared!
+   */
+  async probeMainTimelineBarrier({ hostId, botId, blockingSentMsgId, blockingThread = '' }) {
+    const [view, running] = await Promise.all([
+      this.apiCall(hostId, 'GET', `messages?bot=${encodeURIComponent(botId)}&limit=50`),
+      this.isBotRunning(hostId, botId),
+    ]);
+    const items = Array.isArray(view.items) ? view.items : [];
+    const attribution = selectAttributableBotReplies({
+      items,
+      resolvedBotId: botId,
+      sentMsgId: blockingSentMsgId,
+      sentThread: blockingThread,
+      effectiveRootId: blockingSentMsgId,
+      usingExistingTopic: false,
+    });
+    const settled =
+      !running &&
+      !attribution.sentPending &&
+      (attribution.replies.length > 0 || !attribution.sentFound);
+    return { settled, running, hasLateReply: attribution.replies.length > 0 };
+  }
+
+  /**
+   * P1-R2-04: Reconcile `posting_unknown` by inspecting `/__dsh_bots/messages` for `[DINGTALK_DELIVERY_ID:<deliveryId>]`
+   * BEFORE ever allowing a retry POST!
+   */
+  async findPostedDeliveryMessage({ hostId, botId, topicRootId = '', usingExistingTopic = false, deliveryId }) {
+    const needle = `[DINGTALK_DELIVERY_ID:${deliveryId}]`;
+    const matchIn = (items) =>
+      (Array.isArray(items) ? items : []).find(
+        (m) =>
+          m &&
+          (m.from === 'user' || m.kind === 'user') &&
+          typeof m.text === 'string' &&
+          m.text.includes(needle),
+      ) || null;
+
+    if (usingExistingTopic && topicRootId) {
+      const topicView = await this.apiCall(
+        hostId,
+        'GET',
+        `messages?bot=${encodeURIComponent(botId)}&topic=${encodeURIComponent(topicRootId)}&limit=100`,
+      );
+      const found = matchIn(topicView.items);
+      if (found) return found;
+    }
+    const mainView = await this.apiCall(
+      hostId,
+      'GET',
+      `messages?bot=${encodeURIComponent(botId)}&limit=100`,
+    );
+    return matchIn(mainView.items);
+  }
+
   async postMessage({ hostId, text, topicRootId = '', botId = '' }) {
     const resolvedBotId = botId || (await this.resolveTargetBotId(hostId));
     const usingExistingTopic = Boolean(topicRootId);
@@ -1355,6 +2424,7 @@ export class TunnelDshBotsClient {
     sentThread = '',
     topicRootId = '',
     usingExistingTopic = false,
+    requireExplicitReplyTo = false,
     timeoutMs,
     onProgress,
   }) {
@@ -1364,6 +2434,7 @@ export class TunnelDshBotsClient {
     let latestBotMessage = null;
     let lastStreamedText = '';
     let idleStableChecks = 0;
+    const ignoredReplyIds = new Set();
 
     while (Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, this.pollIntervalMs));
@@ -1396,7 +2467,14 @@ export class TunnelDshBotsClient {
         effectiveRootId,
         usingExistingTopic,
         fellBackToMainTimeline,
+        ignoredReplyIds,
+        requireExplicitReplyTo,
       });
+
+      // Permanently exclude any unlinked reply observed while `sentMsg.pending === true`! (P0-R2-01)
+      for (const preId of attribution.preStartReplyIds) {
+        ignoredReplyIds.add(preId);
+      }
 
       if (attribution.replies.length > 0) {
         latestBotMessage = attribution.replies[attribution.replies.length - 1];
@@ -1409,9 +2487,11 @@ export class TunnelDshBotsClient {
 
       const threadInfo =
         usingExistingTopic && effectiveRootId ? view.threads?.[effectiveRootId] : null;
-      const stillAnswering = threadInfo
-        ? Boolean(threadInfo.answering || threadInfo.running)
-        : await this.isBotRunning(hostId, resolvedBotId);
+      const stillAnswering =
+        attribution.sentPending ||
+        (threadInfo
+          ? Boolean(threadInfo.answering || threadInfo.running)
+          : await this.isBotRunning(hostId, resolvedBotId));
 
       if (latestBotMessage && !stillAnswering) {
         idleStableChecks += 1;
@@ -1426,8 +2506,6 @@ export class TunnelDshBotsClient {
           };
         }
       } else if (!latestBotMessage && attribution.interruptedByNextUser && !stillAnswering) {
-        // Another user message took the main timeline before any attributable reply appeared:
-        // fail closed immediately rather than ever misattributing another turn's answer!
         const err = new Error(
           `DSH_BOT_REPLY_UNATTRIBUTABLE: host=${hostId} 无法安全归属 @${this.targetHandle} 回复（主时间线已被其他消息打断），已拦截以防串投`,
         );
@@ -1510,6 +2588,8 @@ export function createDingTalkHub({
   retryBaseDelayMs = DEFAULT_RETRY_BASE_DELAY_MS,
   retryMaxDelayMs = DEFAULT_RETRY_MAX_DELAY_MS,
   maxDeliveryAttempts = DEFAULT_MAX_DELIVERY_ATTEMPTS,
+  offlineMaxAgeMs = DEFAULT_OFFLINE_MAX_AGE_MS,
+  claimLeaseMs = DEFAULT_CLAIM_LEASE_MS,
   oneidDirectory = null,
   oneidDirectoryConfig = null,
   dingtalkApi: injectedApi = null,
@@ -1527,7 +2607,7 @@ export function createDingTalkHub({
   const normalizedCardTemplateId = String(aiCardTemplateId || '').trim();
   const normalizedCardKey = String(aiCardKey || 'msgContent').trim();
 
-  // P1-10: Explicit atomic backfill of legacy empty `host_id` rows when `DINGTALK_HUB_LEGACY_HOST_ID` is configured & allowed
+  // P1-10 & P1-R2-12: Explicit atomic backfill of legacy empty `host_id` rows after schema migration
   if (normalizedLegacyHostId) {
     if (allowedHostSet.has(normalizedLegacyHostId)) {
       const migrated = store.migrateLegacyHostId(normalizedLegacyHostId);
@@ -1599,6 +2679,8 @@ export function createDingTalkHub({
   const channelQueues = new Map();
   /** @type {Map<string, Promise<void>>} */
   const deliveryQueueLocks = new Map();
+  /** @type {Set<number>} */
+  const inFlightInboundSeqs = new Set();
 
   function isDingTalkConfigured() {
     return Boolean(dingtalkApi.clientId && dingtalkApi.clientSecret);
@@ -1675,16 +2757,101 @@ export function createDingTalkHub({
   }
 
   function computeNextRetryAt(attemptsAfterError) {
-    const exp = Math.min(attemptsAfterError - 1, 6);
+    const exp = Math.min(Math.max(0, attemptsAfterError - 1), 6);
     const delay = Math.min(retryMaxDelayMs, Math.max(0, retryBaseDelayMs) * Math.pow(2, exp));
     return now() + delay;
   }
 
-  function resolveScopedTopicFor(hostId, channelKey, scene, jobTitle, explicitTopicRootId = '') {
+  /**
+   * P1-R2-13: Persist control-plane prompt atomically FIRST, then attempt delivery.
+   * On DingTalk failure, stays in `awaiting_prompt_ack` for bounded retry (NEVER marks inbound event `error`).
+   */
+  async function deliverControlPromptDurable({
+    inboundSeq,
+    msg,
+    title = 'AI寻聘bot',
+    markdown,
+    promptKind = 'control_prompt',
+    terminalEventStatus = 'processed',
+    disambiguationSave = null,
+    clearDisambiguation = null,
+    successResult,
+  }) {
+    const enq = store.enqueueControlPromptAtomic({
+      inboundSeq,
+      msg,
+      title,
+      markdown,
+      promptKind,
+      terminalEventStatus,
+      disambiguationSave,
+      clearDisambiguation,
+      maxAttempts: maxDeliveryAttempts,
+      nowMs: now(),
+    });
+    const delivered = await attemptPromptDelivery(enq.promptId, { ignoreBackoff: true });
+    if (delivered.delivered) {
+      return successResult;
+    }
+    return {
+      ...successResult,
+      promptPendingAck: true,
+      promptId: enq.promptId,
+    };
+  }
+
+  async function attemptPromptDelivery(promptId, { ignoreBackoff = false } = {}) {
+    if (stopped) return { delivered: false, status: 'stopped' };
+    const claimToken = `pclaim-${randomUUID().slice(0, 8)}`;
+    const prompt = store.tryClaimPrompt(promptId, claimToken, now(), {
+      ignoreBackoff,
+      leaseMs: claimLeaseMs,
+    });
+    if (!prompt) return { delivered: false, status: 'skipped' };
+
+    try {
+      await sendReplyToDingTalk(prompt.msg, prompt.title, prompt.markdown);
+      store.markPromptCompleted(prompt.promptId, now());
+      return { delivered: true, status: 'completed' };
+    } catch (err) {
+      stats.errorCount += 1;
+      const res = store.recordPromptAttemptError(
+        prompt.promptId,
+        err?.message || String(err),
+        {
+          nextRetryAt: computeNextRetryAt(prompt.attempts + 1),
+          maxAttempts: maxDeliveryAttempts,
+        },
+      );
+      return { delivered: false, status: res.status };
+    } finally {
+      store.releasePromptClaim(prompt.promptId, claimToken);
+    }
+  }
+
+  async function drainPendingPrompts({ ignoreBackoff = false } = {}) {
+    if (stopped) return { delivered: 0 };
+    const prompts = store.listPendingPrompts();
+    let delivered = 0;
+    for (const p of prompts) {
+      const res = await attemptPromptDelivery(p.promptId, { ignoreBackoff });
+      if (res.delivered) delivered += 1;
+    }
+    return { delivered };
+  }
+
+  function resolveScopedTopicFor(
+    hostId,
+    channelKey,
+    scene,
+    jobTitle,
+    explicitTopicRootId = '',
+    speakerSession = null,
+  ) {
     if (explicitTopicRootId) return explicitTopicRootId;
     const scoped = store.getScopedTopic(hostId, channelKey, scene, jobTitle);
     if (scoped?.topicRootId) return scoped.topicRootId;
-    const sess = store.getSession(channelKey);
+    const sess = speakerSession || store.getSession(channelKey);
     if (
       sess &&
       sess.hostId === hostId &&
@@ -1697,17 +2864,22 @@ export function createDingTalkHub({
     return '';
   }
 
-  /**
-   * Process a single head item of a `(hostId, channelKey)` FIFO queue through the durable
-   * 4-stage state machine: `pending` -> `awaiting_reply` -> `awaiting_dingtalk_ack` -> `completed`.
-   */
-  async function processSingleDeliveryHead(item, { isLiveAttempt = false, ignoreBackoff = false } = {}) {
-    if (stopped) return { ok: false, status: 'stopped', advance: false };
-    const ts = now();
-    if (!ignoreBackoff && !isLiveAttempt && item.nextRetryAt > ts) {
-      return { ok: false, status: 'backoff_waiting', advance: false };
+  function getRoutingSessionForSpeaker(msg, senderKey) {
+    const speaker = store.getSpeakerSession(msg.channelKey, senderKey);
+    if (speaker) return speaker;
+    // In DM, fall back to legacy channel-level session (migrated DBs); in groups, NEVER cross-read another speaker! (P1-R2-08)
+    if (msg.conversationType === 'dm') {
+      return store.getSession(msg.channelKey);
     }
+    return null;
+  }
 
+  /**
+   * Process a claimed head item of a `(hostId, channelKey)` FIFO queue through the durable
+   * 5-stage state machine: `pending` -> `posting_unknown` -> `awaiting_reply` -> `awaiting_dingtalk_ack` -> `completed`.
+   */
+  async function processClaimedDeliveryHead(item, { isLiveAttempt = false } = {}) {
+    if (stopped) return { ok: false, status: 'stopped', advance: false };
     const hostId = item.hostId;
     const msg = item.msg || {};
     const thinkingEmotion = '🤔思考中';
@@ -1717,19 +2889,25 @@ export function createDingTalkHub({
     let cardEnteredInputing = false;
     let lastCardStreamAt = 0;
 
-    // Stage 1 & 2 require host online + internal_dsh_req capability
-    if (item.status === 'pending' || item.status === 'awaiting_reply') {
+    // Stages needing host tunnel connectivity
+    if (
+      item.status === 'pending' ||
+      item.status === 'posting_unknown' ||
+      item.status === 'awaiting_reply'
+    ) {
       const hostRec = hostStore.get(hostId);
       const online = Boolean(hostRec && !hostRec.disabled && isHostOnline(hostId));
       const capable = online && Boolean(checkHostSupportsInternalDsh(hostId));
 
       if (!online || !capable) {
+        // P1-R2-03: Environment waits NEVER consume actual delivery attempt budget!
         const errCode = !online ? 'HOST_OFFLINE' : 'AGENT_CAPABILITY_UNSUPPORTED';
-        store.recordDeliveryAttemptError(item.deliveryId, errCode, {
-          nextRetryAt: computeNextRetryAt(item.attempts + 1),
-          maxAttempts: maxDeliveryAttempts,
+        const waitInfo = store.recordDeliveryWait(item.deliveryId, errCode, {
+          nextRetryAt: now() + Math.min(retryMaxDelayMs, Math.max(retryBaseDelayMs, 1000)),
+          nowMs: now(),
+          offlineMaxAgeMs,
         });
-        if (!item.offlineNotified && item.status === 'pending') {
+        if (!item.offlineNotified && item.status === 'pending' && waitInfo.status !== 'expired_offline') {
           store.markDeliveryOfflineNotified(item.deliveryId);
           stats.queuedOfflineCount += 1;
           const notice = !online
@@ -1739,10 +2917,15 @@ export function createDingTalkHub({
         }
         return {
           ok: true,
-          status: !online ? 'queued_offline' : 'queued_agent_upgrade',
+          status:
+            waitInfo.status === 'expired_offline'
+              ? 'expired_offline'
+              : !online
+                ? 'queued_offline'
+                : 'queued_agent_upgrade',
           hostId,
           deliveryId: item.deliveryId,
-          advance: false,
+          advance: waitInfo.status === 'expired_offline',
         };
       }
     }
@@ -1838,38 +3021,27 @@ export function createDingTalkHub({
         .catch(() => undefined);
     };
 
-    // Stage 1 -> Stage 2: POST /__dsh_bots/send (ONLY in `pending`) + waitForReply (in `awaiting_reply`)
+    // Stages `posting_unknown` -> `pending` -> `awaiting_reply`
     let current = item;
-    if (current.status === 'pending' || current.status === 'awaiting_reply') {
-      const executeBotPhase = async (resolvedBotId, effectiveTopicRoot) => {
-        if (current.status === 'pending') {
-          const posted = await tunnelBots.postMessage({
-            hostId,
-            text: current.envelopeText,
-            topicRootId: effectiveTopicRoot,
-            botId: resolvedBotId,
-          });
-          // Checkpoint IMMEDIATELY after POST succeeds so retries NEVER re-POST! (P1-07)
-          store.markDeliverySentToBot(current.deliveryId, posted);
-          current = store.getDelivery(current.deliveryId);
-        }
-
-        const botRes = await tunnelBots.waitForReply({
-          hostId,
-          botId: current.botId || resolvedBotId,
-          sentMsgId: current.sentMsgId,
-          sentThread: current.sentThread,
-          topicRootId: current.topicRootId,
-          usingExistingTopic: current.usingExistingTopic,
-          onProgress,
-        });
-        return botRes;
-      };
+    if (
+      current.status === 'pending' ||
+      current.status === 'posting_unknown' ||
+      current.status === 'awaiting_reply'
+    ) {
+      let resolvedBotId = current.botId || '';
+      let postedOnMainTimeline = false;
+      let postedSentMsgId = current.sentMsgId || '';
+      let postedSentThread = current.sentThread || '';
 
       try {
-        const resolvedBotId = current.botId || (await tunnelBots.resolveTargetBotId(hostId));
+        resolvedBotId = resolvedBotId || (await tunnelBots.resolveTargetBotId(hostId));
+        const senderKey = String(msg.hmStaffId || 'unknown').trim() || 'unknown';
+        const speakerSess = getRoutingSessionForSpeaker(
+          { channelKey: current.channelKey, conversationType: msg.conversationType || 'dm' },
+          senderKey,
+        );
         const effectiveTopicRoot =
-          current.status === 'awaiting_reply'
+          current.status === 'awaiting_reply' || current.status === 'posting_unknown'
             ? current.topicRootId
             : resolveScopedTopicFor(
                 hostId,
@@ -1877,15 +3049,127 @@ export function createDingTalkHub({
                 current.scene,
                 current.jobTitle,
                 current.topicRootId,
+                speakerSess,
               );
         const needsMainLock =
           current.status === 'pending' ? !effectiveTopicRoot : !current.usingExistingTopic;
 
+        const executeBotPhase = async () => {
+          // P1-R2-04: Reconcile `posting_unknown` by checking `/__dsh_bots/messages` BEFORE ever re-POSTing!
+          if (current.status === 'posting_unknown') {
+            const found = await tunnelBots.findPostedDeliveryMessage({
+              hostId,
+              botId: resolvedBotId,
+              topicRootId: current.topicRootId,
+              usingExistingTopic: current.usingExistingTopic,
+              deliveryId: current.deliveryId,
+            });
+            if (found && found.id) {
+              const recoveredRoot = current.usingExistingTopic
+                ? current.topicRootId || String(found.id)
+                : String(found.id);
+              store.markDeliverySentToBot(current.deliveryId, {
+                botId: resolvedBotId,
+                sentMsgId: String(found.id),
+                sentThread: String(found.thread || ''),
+                topicRootId: recoveredRoot,
+                usingExistingTopic: current.usingExistingTopic,
+              });
+              current = store.getDelivery(current.deliveryId);
+            } else {
+              // Confirmed NOT persisted in DSH -> safe to transition back to `pending`
+              store.revertDeliveryToPending(current.deliveryId);
+              current = store.getDelivery(current.deliveryId);
+            }
+          }
+
+          // P0-R2-01: Check persistent main-timeline unresolved-turn barrier BEFORE posting or attributing Turn 1!
+          let requireExplicitReplyTo = Boolean(current.requireExplicitReplyTo);
+          if (needsMainLock) {
+            const barrier = store.getMainTimelineBarrier(hostId, resolvedBotId);
+            if (barrier && barrier.blockingDeliveryId !== current.deliveryId) {
+              const probe = await tunnelBots.probeMainTimelineBarrier({
+                hostId,
+                botId: resolvedBotId,
+                blockingSentMsgId: barrier.blockingSentMsgId,
+                blockingThread: barrier.blockingThread,
+              });
+              if (probe.settled) {
+                store.clearMainTimelineBarrier(hostId, resolvedBotId, barrier.blockingSentMsgId);
+              } else if (probe.running && current.status === 'pending') {
+                const waitErr = new Error(
+                  `TIMELINE_BARRIER_ACTIVE: host=${hostId} 上一主时间线超时轮次仍在执行，暂缓发送以防串投`,
+                );
+                waitErr.code = 'TIMELINE_BARRIER_ACTIVE';
+                throw waitErr;
+              } else {
+                // Previous timed-out turn has NOT yet produced its late reply:
+                // NEVER attribute any unlinked (`!replyTo`) reply on this shared main timeline!
+                requireExplicitReplyTo = true;
+              }
+            }
+          }
+
+          if (current.status === 'pending') {
+            // Mark `posting_unknown` BEFORE sending POST so mid-POST tunnel drop reconciles cleanly (P1-R2-04)
+            store.markDeliveryPostingUnknown(current.deliveryId, {
+              botId: resolvedBotId,
+              topicRootId: effectiveTopicRoot,
+              usingExistingTopic: Boolean(effectiveTopicRoot),
+            });
+            current = store.getDelivery(current.deliveryId);
+
+            let posted;
+            try {
+              posted = await tunnelBots.postMessage({
+                hostId,
+                text: current.envelopeText,
+                topicRootId: effectiveTopicRoot,
+                botId: resolvedBotId,
+              });
+            } catch (postErr) {
+              // Only revert `posting_unknown` -> `pending` when DSH explicitly rejected before persisting!
+              const definitePrePersistReject =
+                postErr?.status === 503 ||
+                (Number(postErr?.status) >= 400 && Number(postErr?.status) < 500);
+              if (definitePrePersistReject) {
+                store.revertDeliveryToPending(current.deliveryId);
+                current = store.getDelivery(current.deliveryId);
+              }
+              throw postErr;
+            }
+            store.markDeliverySentToBot(current.deliveryId, {
+              ...posted,
+              requireExplicitReplyTo,
+            });
+            current = store.getDelivery(current.deliveryId);
+          }
+
+          postedOnMainTimeline = !current.usingExistingTopic;
+          postedSentMsgId = current.sentMsgId;
+          postedSentThread = current.sentThread;
+
+          const botRes = await tunnelBots.waitForReply({
+            hostId,
+            botId: current.botId || resolvedBotId,
+            sentMsgId: current.sentMsgId,
+            sentThread: current.sentThread,
+            topicRootId: current.topicRootId,
+            usingExistingTopic: current.usingExistingTopic,
+            requireExplicitReplyTo,
+            onProgress,
+          });
+          return botRes;
+        };
+
         const botRes = needsMainLock
-          ? await tunnelBots.withMainTimelineLock(hostId, resolvedBotId, () =>
-              executeBotPhase(resolvedBotId, effectiveTopicRoot),
-            )
-          : await executeBotPhase(resolvedBotId, effectiveTopicRoot);
+          ? await tunnelBots.withMainTimelineLock(hostId, resolvedBotId, executeBotPhase)
+          : await executeBotPhase();
+
+        // If this Turn 1 had a barrier of its own (e.g. retried after timeout and now got its reply), clear it!
+        if (postedOnMainTimeline && postedSentMsgId) {
+          store.clearMainTimelineBarrier(hostId, resolvedBotId, postedSentMsgId);
+        }
 
         // Checkpoint reply immediately before DingTalk delivery (P1-07)
         store.markDeliveryAwaitingDingTalkAck(current.deliveryId, {
@@ -1903,10 +3187,11 @@ export function createDingTalkHub({
           },
           now(),
         );
-        // Monotonic session update: older flushed deliveries NEVER overwrite newer sessions! (P1-08)
-        store.upsertSession(
+        // Monotonic speaker & DM session update (P1-08, P1-R2-08, P1-R2-11)
+        store.upsertSpeakerSession(
           {
             channelKey: current.channelKey,
+            senderStaffId: msg.hmStaffId || 'unknown',
             conversationType: msg.conversationType || 'dm',
             conversationId: msg.conversationId || '',
             hmStaffId: msg.hmStaffId || '',
@@ -1927,11 +3212,73 @@ export function createDingTalkHub({
         current = store.getDelivery(current.deliveryId);
       } catch (err) {
         const isUnattributable = err?.code === 'DSH_BOT_REPLY_UNATTRIBUTABLE';
-        const isHostUnavailable =
+        const isTimeout = err?.code === 'DSH_BOT_REPLY_TIMEOUT';
+        const isTimelineBarrierWait = err?.code === 'TIMELINE_BARRIER_ACTIVE';
+        const isEnvironmentWait =
+          isTimelineBarrierWait ||
           err?.code === 'HOST_OFFLINE' ||
           err?.code === 'AGENT_CAPABILITY_UNSUPPORTED' ||
           err?.status === 503;
-        await cleanupLiveFailureUx(!isHostUnavailable);
+
+        // P0-R2-01: Record persistent unresolved-turn barrier whenever a main-timeline Turn 1 times out
+        // (preserve existing earlier barrier if already active so its blocking delivery isn't masked!)
+        if (isTimeout && postedOnMainTimeline && resolvedBotId && postedSentMsgId) {
+          const existingBarrier = store.getMainTimelineBarrier(hostId, resolvedBotId);
+          if (!existingBarrier) {
+            store.setMainTimelineBarrier(
+              {
+                hostId,
+                botId: resolvedBotId,
+                blockingSentMsgId: postedSentMsgId,
+                blockingDeliveryId: current.deliveryId,
+                blockingThread: postedSentThread,
+              },
+              now(),
+            );
+          }
+        }
+
+        await cleanupLiveFailureUx(!isEnvironmentWait);
+
+        if (isEnvironmentWait) {
+          // P1-R2-03: Environment waits (503 / HOST_OFFLINE / barrier) NEVER consume attempt budget!
+          const waitInfo = store.recordDeliveryWait(
+            current.deliveryId,
+            err?.code || err?.message || 'HOST_OFFLINE',
+            {
+              nextRetryAt: now() + Math.min(retryMaxDelayMs, Math.max(retryBaseDelayMs, 1000)),
+              nowMs: now(),
+              offlineMaxAgeMs,
+            },
+          );
+          if (
+            !current.offlineNotified &&
+            !isTimelineBarrierWait &&
+            current.status === 'pending' &&
+            waitInfo.status !== 'expired_offline'
+          ) {
+            store.markDeliveryOfflineNotified(current.deliveryId);
+            stats.queuedOfflineCount += 1;
+            await sendReplyToDingTalk(
+              msg,
+              'AI寻聘bot',
+              '已收到您的回复，招聘负责人电脑当前暂不在线或 DSH 尚未启动，就绪后将第一时间自动同步给对方处理。',
+            ).catch(() => undefined);
+          }
+          return {
+            ok: true,
+            status:
+              waitInfo.status === 'expired_offline'
+                ? 'expired_offline'
+                : isTimelineBarrierWait
+                  ? 'queued_timeline_barrier'
+                  : 'queued_offline',
+            hostId,
+            deliveryId: current.deliveryId,
+            advance: waitInfo.status === 'expired_offline',
+          };
+        }
+
         const attemptInfo = store.recordDeliveryAttemptError(
           current.deliveryId,
           err?.message || String(err),
@@ -1942,22 +3289,6 @@ export function createDingTalkHub({
             maxAttempts: isUnattributable ? 1 : maxDeliveryAttempts,
           },
         );
-        if (!current.offlineNotified && isHostUnavailable && current.status === 'pending') {
-          store.markDeliveryOfflineNotified(current.deliveryId);
-          stats.queuedOfflineCount += 1;
-          await sendReplyToDingTalk(
-            msg,
-            'AI寻聘bot',
-            '已收到您的回复，招聘负责人电脑当前暂不在线或 DSH 尚未启动，就绪后将第一时间自动同步给对方处理。',
-          ).catch(() => undefined);
-          return {
-            ok: true,
-            status: 'queued_offline',
-            hostId,
-            deliveryId: current.deliveryId,
-            advance: false,
-          };
-        }
         if (isUnattributable) {
           stats.errorCount += 1;
           return {
@@ -1972,6 +3303,7 @@ export function createDingTalkHub({
         return {
           ok: false,
           status: attemptInfo.status === 'failed_permanent' ? 'failed_permanent' : 'queued_retry',
+          code: err?.code,
           error: err?.message || String(err),
           hostId,
           deliveryId: current.deliveryId,
@@ -1980,7 +3312,7 @@ export function createDingTalkHub({
       }
     }
 
-    // Stage 3: `awaiting_dingtalk_ack` -> MUST confirm DingTalk delivery BEFORE marking completed! (P1-07)
+    // Stage 3: `awaiting_dingtalk_ack` -> MUST confirm DingTalk delivery (HTTP 2xx + errcode===0) BEFORE completed!
     if (current.status === 'awaiting_dingtalk_ack') {
       const replyText = current.replyText;
       try {
@@ -2075,8 +3407,7 @@ export function createDingTalkHub({
   }
 
   /**
-   * Drain a `(hostId, channelKey)` queue in strict FIFO order (P1-08).
-   * Head-of-line blocking guarantees message #2 NEVER bypasses an uncompleted message #1!
+   * Drain a `(hostId, channelKey)` queue in strict FIFO order with atomic DB head-claim leasing (P1-08 & P1-R2-02).
    */
   async function drainHostChannelQueue(
     rawHostId,
@@ -2093,13 +3424,26 @@ export function createDingTalkHub({
       .catch(() => undefined)
       .then(async () => {
         while (!stopped) {
-          const head = store.getHeadActiveDelivery(hostId, channelKey);
-          if (!head) break;
-          const isLive = Boolean(liveDeliveryId && head.deliveryId === liveDeliveryId);
-          const outcome = await processSingleDeliveryHead(head, {
-            isLiveAttempt: isLive,
-            ignoreBackoff,
+          const claimToken = `dclaim-${randomUUID().slice(0, 8)}`;
+          const headPeek = store.getHeadActiveDelivery(hostId, channelKey);
+          const isLiveHead = Boolean(liveDeliveryId && headPeek?.deliveryId === liveDeliveryId);
+          const claimed = store.tryClaimHeadDelivery(hostId, channelKey, claimToken, now(), {
+            ignoreBackoff: ignoreBackoff || isLiveHead,
+            leaseMs: claimLeaseMs,
           });
+          if (claimed.state !== 'claimed' || !claimed.delivery) {
+            break;
+          }
+
+          const head = claimed.delivery;
+          const isLive = Boolean(liveDeliveryId && head.deliveryId === liveDeliveryId);
+          let outcome;
+          try {
+            outcome = await processClaimedDeliveryHead(head, { isLiveAttempt: isLive });
+          } finally {
+            store.releaseDeliveryClaim(head.deliveryId, claimToken);
+          }
+
           if (isLive) {
             liveOutcome = outcome;
           }
@@ -2107,7 +3451,6 @@ export function createDingTalkHub({
             flushedCount += 1;
           }
           if (!outcome.advance) {
-            // Strict head-of-line preservation: STOP draining so tail items NEVER overtake head!
             break;
           }
         }
@@ -2129,7 +3472,9 @@ export function createDingTalkHub({
         flushed: flushedCount,
       };
     }
-    return liveOutcome ? { ...liveOutcome, flushed: flushedCount } : { ok: true, flushed: flushedCount };
+    return liveOutcome
+      ? { ...liveOutcome, flushed: flushedCount }
+      : { ok: true, flushed: flushedCount };
   }
 
   function formatDisambiguationPrompt(options, prefix = '') {
@@ -2149,6 +3494,7 @@ export function createDingTalkHub({
     if (!msg || !msg.text) return { ok: true, skipped: 'empty_text' };
 
     let inboundSeq = Number(existingInboundSeq || 0);
+    let askHorizonSentSeq = null;
     if (!inboundSeq) {
       const recorded = store.recordInboundEvent(msg, now());
       if (recorded.duplicate) {
@@ -2156,23 +3502,36 @@ export function createDingTalkHub({
         return { ok: true, skipped: 'duplicate' };
       }
       inboundSeq = recorded.inboundSeq;
+      askHorizonSentSeq = recorded.askHorizonSentSeq;
+    } else {
+      const ev = store.getInboundEvent(inboundSeq);
+      if (!ev || ev.status !== 'received') {
+        return { ok: true, skipped: 'already_processed' };
+      }
+      askHorizonSentSeq = ev.askHorizonSentSeq;
     }
+
+    if (inFlightInboundSeqs.has(inboundSeq)) {
+      return { ok: true, skipped: 'in_flight' };
+    }
+    inFlightInboundSeqs.add(inboundSeq);
     stats.receivedCount += 1;
 
     try {
       if (!isChannelAllowed(msg)) {
         stats.blockedByAllowlistCount += 1;
-        await sendReplyToDingTalk(
+        return await deliverControlPromptDurable({
+          inboundSeq,
           msg,
-          'AI寻聘bot',
-          '当前仅对已授权的招聘试点部门开放，请联系 HR 开启权限。',
-        );
-        store.markInboundEventProcessed(inboundSeq, 'blocked_allowlist', now());
-        return { ok: false, blocked: 'allowlist' };
+          markdown: '当前仅对已授权的招聘试点部门开放，请联系 HR 开启权限。',
+          promptKind: 'allowlist_blocked',
+          terminalEventStatus: 'blocked_allowlist',
+          successResult: { ok: false, blocked: 'allowlist' },
+        });
       }
 
-      const existingSession = store.getSession(msg.channelKey);
       const senderKey = String(msg.hmStaffId || 'unknown').trim() || 'unknown';
+      const existingSession = getRoutingSessionForSpeaker(msg, senderKey);
       const trimmedText = msg.text.trim();
       let targetHostId = '';
       let effectiveScene = DEFAULT_DINGTALK_SCENE;
@@ -2180,81 +3539,111 @@ export function createDingTalkHub({
       let selectedAsk = null;
       let effectiveUserText = msg.text;
       let effectiveMsg = msg;
-      let confirmedAskRowId = Number(existingSession?.confirmedAskRowId || 0);
+      let confirmedSentSeq = Number(existingSession?.confirmedSentSeq || 0);
       let confirmedNow = false;
+      let clearDisambiguationFor = null;
 
-      // 1. Explicit ask-<hex> / #<hex> codes in reply text (STRICT: NEVER fall back on explicit code! P1-03)
+      // 1. Explicit ask-<hex> / #<hex> codes (P1-03 + P1-R2-09: merge buffered disambiguation & clear atomically on enqueue!)
       const explicitCodes = extractExplicitAskCodes(msg.text);
       if (explicitCodes.length >= 1) {
         if (explicitCodes.length > 1) {
-          await sendReplyToDingTalk(
+          return await deliverControlPromptDurable({
+            inboundSeq,
             msg,
-            'AI寻聘bot',
-            `检测到消息中同时包含多个追踪编号（${explicitCodes.join('、')}），为避免同步给错误的对象，请每次仅回复一个编号或分条发送。`,
-          );
-          store.markInboundEventProcessed(inboundSeq, 'explicit_code_ambiguous', now());
-          return { ok: true, status: 'explicit_code_ambiguous', codes: explicitCodes };
+            markdown: `检测到消息中同时包含多个追踪编号（${explicitCodes.join('、')}），为避免同步给错误的对象，请每次仅回复一个编号或分条发送。`,
+            promptKind: 'explicit_code_ambiguous',
+            terminalEventStatus: 'explicit_code_ambiguous',
+            successResult: { ok: true, status: 'explicit_code_ambiguous', codes: explicitCodes },
+          });
         }
 
         const code = explicitCodes[0];
         const matchedAsks = store.findAsksByCodeForChannel(msg.channelKey, code);
         if (matchedAsks.length === 0) {
-          await sendReplyToDingTalk(
+          return await deliverControlPromptDurable({
+            inboundSeq,
             msg,
-            'AI寻聘bot',
-            `未在当前会话中找到待回复的追踪编号（${code}），已暂停投递以免同步错对象；请核对编号后重试。`,
-          );
-          store.markInboundEventProcessed(inboundSeq, 'explicit_code_not_found', now());
-          return { ok: true, status: 'explicit_code_not_found', code };
+            markdown: `未在当前会话中找到待回复的追踪编号（${code}），已暂停投递以免同步错对象；请核对编号后重试。`,
+            promptKind: 'explicit_code_not_found',
+            terminalEventStatus: 'explicit_code_not_found',
+            successResult: { ok: true, status: 'explicit_code_not_found', code },
+          });
         }
         if (matchedAsks.length > 1) {
-          await sendReplyToDingTalk(
+          return await deliverControlPromptDurable({
+            inboundSeq,
             msg,
-            'AI寻聘bot',
-            `追踪编号 ${code} 匹配到多条记录，请使用完整编号后重试。`,
-          );
-          store.markInboundEventProcessed(inboundSeq, 'explicit_code_ambiguous', now());
-          return { ok: true, status: 'explicit_code_ambiguous', codes: [code] };
+            markdown: `追踪编号 ${code} 匹配到多条记录，请使用完整编号后重试。`,
+            promptKind: 'explicit_code_ambiguous',
+            terminalEventStatus: 'explicit_code_ambiguous',
+            successResult: { ok: true, status: 'explicit_code_ambiguous', codes: [code] },
+          });
         }
 
         const matchedAsk = matchedAsks[0];
         if (matchedAsk.status !== 'open') {
-          await sendReplyToDingTalk(
+          return await deliverControlPromptDurable({
+            inboundSeq,
             msg,
-            'AI寻聘bot',
-            `追踪编号 ${matchedAsk.askId} 已完成回复或已关闭，已暂停投递；如需补充请直接发送正文（无需附带旧编号）或联系对应 HR 重新发起。`,
-          );
-          store.markInboundEventProcessed(inboundSeq, 'explicit_code_closed', now());
-          return { ok: true, status: 'explicit_code_closed', askId: matchedAsk.askId };
+            markdown: `追踪编号 ${matchedAsk.askId} 已完成回复或已关闭，已暂停投递；如需补充请直接发送正文（无需附带旧编号）或联系对应 HR 重新发起。`,
+            promptKind: 'explicit_code_closed',
+            terminalEventStatus: 'explicit_code_closed',
+            successResult: { ok: true, status: 'explicit_code_closed', askId: matchedAsk.askId },
+          });
         }
         if (!matchedAsk.hostId) {
-          await sendReplyToDingTalk(
+          return await deliverControlPromptDurable({
+            inboundSeq,
             msg,
-            'AI寻聘bot',
-            `历史追踪编号 ${matchedAsk.askId} 尚未绑定归属招聘负责人，已暂停自动转交，请联系管理员完成历史数据迁移或由 HR 重新发起。`,
-          );
-          store.markInboundEventProcessed(inboundSeq, 'legacy_host_unbound', now());
-          return { ok: true, status: 'legacy_host_unbound', askId: matchedAsk.askId };
+            markdown: `历史追踪编号 ${matchedAsk.askId} 尚未绑定归属招聘负责人，已暂停自动转交，请联系管理员完成历史数据迁移或由 HR 重新发起。`,
+            promptKind: 'legacy_host_unbound',
+            terminalEventStatus: 'legacy_host_unbound',
+            successResult: { ok: true, status: 'legacy_host_unbound', askId: matchedAsk.askId },
+          });
         }
         if (!allowedHostSet.has(matchedAsk.hostId)) {
-          await sendReplyToDingTalk(
+          return await deliverControlPromptDurable({
+            inboundSeq,
             msg,
-            'AI寻聘bot',
-            `追踪编号 ${matchedAsk.askId} 对应的接收主机当前不可用，请联系对应 HR。`,
-          );
-          store.markInboundEventProcessed(inboundSeq, 'explicit_code_forbidden_host', now());
-          return { ok: true, status: 'explicit_code_forbidden_host', askId: matchedAsk.askId };
+            markdown: `追踪编号 ${matchedAsk.askId} 对应的接收主机当前不可用，请联系对应 HR。`,
+            promptKind: 'explicit_code_forbidden_host',
+            terminalEventStatus: 'explicit_code_forbidden_host',
+            successResult: { ok: true, status: 'explicit_code_forbidden_host', askId: matchedAsk.askId },
+          });
         }
 
-        store.clearDisambiguation(msg.channelKey, senderKey);
+        // P1-R2-09: If sender has buffered disambiguation messages, merge them with this explicit-code message
+        // and defer clearing disambiguation into the atomic delivery enqueue transaction!
+        const activeDisambig = store.getDisambiguationState(msg.channelKey, senderKey, now());
+        if (activeDisambig.state === 'active' && activeDisambig.record) {
+          const pending = activeDisambig.record;
+          const bufferedTexts = pending.messages
+            .map((entry) => String(entry?.text || '').trim())
+            .filter(Boolean);
+          bufferedTexts.push(trimmedText);
+          effectiveUserText = bufferedTexts.join('\n').trim();
+          effectiveMsg = {
+            ...msg,
+            hmStaffId: pending.senderStaffId || msg.hmStaffId,
+            hmName: pending.senderName || msg.hmName,
+          };
+          confirmedSentSeq = Math.max(
+            confirmedSentSeq,
+            Number(pending.displayedMaxSentSeq || 0),
+            Number(matchedAsk.sentSeq || 0),
+          );
+          clearDisambiguationFor = { channelKey: msg.channelKey, senderStaffId: senderKey };
+        } else {
+          confirmedSentSeq = Math.max(confirmedSentSeq, Number(matchedAsk.sentSeq || 0));
+        }
+
         selectedAsk = matchedAsk;
         targetHostId = matchedAsk.hostId;
         effectiveScene = matchedAsk.scene;
-        confirmedAskRowId = Math.max(confirmedAskRowId, store.getMaxAskRowIdForChannel(msg.channelKey));
         confirmedNow = true;
       }
 
-      // 2. Per-sender pending disambiguation choice / supplemental buffering / expiry guard (P1-05)
+      // 2. Per-sender pending disambiguation choice / supplemental buffering / expiry guard (P1-05, P1-R2-07, P1-R2-08)
       if (!targetHostId) {
         const disambigState = store.getDisambiguationState(msg.channelKey, senderKey, now());
         if (disambigState.state === 'active' && disambigState.record) {
@@ -2263,106 +3652,128 @@ export function createDingTalkHub({
           const idx = m ? Number(m[1]) : NaN;
           if (Number.isInteger(idx) && idx >= 1 && idx <= pending.options.length) {
             const chosen = pending.options[idx - 1];
-            store.clearDisambiguation(msg.channelKey, senderKey);
-            if (chosen?.hostId && allowedHostSet.has(chosen.hostId)) {
-              targetHostId = chosen.hostId;
-              effectiveScene = normalizeStoredDingTalkScene(chosen.scene, 'general_notice');
-              selectedAsk = chosen;
+            // P1-R2-08: Re-verify from SQLite that the selected ask is STILL `status === 'open'`!
+            const freshAsk = chosen?.askId ? store.getAskById(chosen.askId) : null;
+            if (!freshAsk || freshAsk.status !== 'open') {
+              return await deliverControlPromptDurable({
+                inboundSeq,
+                msg,
+                markdown: `您选择的事项（${chosen?.jobTitle || chosen?.askId || '该项'}）已完成回复或已关闭，已暂停投递以免重复；如需继续请重新说明您的回复内容。`,
+                promptKind: 'disambiguation_option_closed',
+                terminalEventStatus: 'disambiguation_option_closed',
+                clearDisambiguation: { channelKey: msg.channelKey, senderStaffId: senderKey },
+                successResult: {
+                  ok: true,
+                  status: 'disambiguation_option_closed',
+                  askId: chosen?.askId || '',
+                },
+              });
+            }
+            if (freshAsk.hostId && allowedHostSet.has(freshAsk.hostId)) {
+              targetHostId = freshAsk.hostId;
+              effectiveScene = freshAsk.scene;
+              selectedAsk = freshAsk;
               const bufferedTexts = pending.messages
                 .map((entry) => String(entry?.text || '').trim())
                 .filter(Boolean);
               const trailingNote = String(m[2] || '').trim();
               if (trailingNote) bufferedTexts.push(`（补充说明：${trailingNote}）`);
               effectiveUserText = bufferedTexts.join('\n').trim() || msg.text;
-              // Preserve ORIGINAL speaker identity from the disambiguation initiator (P1-05)
               effectiveMsg = {
                 ...msg,
                 hmStaffId: pending.senderStaffId || msg.hmStaffId,
                 hmName: pending.senderName || msg.hmName,
               };
-              confirmedAskRowId = Math.max(
-                confirmedAskRowId,
-                Number(chosen.watermarkRowId || 0),
-                store.getMaxAskRowIdForChannel(msg.channelKey),
+              // P1-R2-07: ONLY mark options ACTUALLY DISPLAYED to the user as confirmed (NEVER swallow unseen ask C!)
+              confirmedSentSeq = Math.max(
+                confirmedSentSeq,
+                Number(pending.displayedMaxSentSeq || 0),
+                Number(freshAsk.sentSeq || 0),
               );
               confirmedNow = true;
+              clearDisambiguationFor = { channelKey: msg.channelKey, senderStaffId: senderKey };
             }
           } else {
-            // Same sender sent supplemental content while waiting for choice -> append & preserve! (P1-05)
+            // Same sender sent supplemental content while waiting for choice -> append & persist prompt durably!
             const updatedMessages = [
               ...pending.messages,
               { text: msg.text, msgId: msg.msgId, receivedAt: now() },
             ];
-            store.saveDisambiguation(
-              msg.channelKey,
-              senderKey,
-              pending.senderName || msg.hmName,
-              updatedMessages,
-              pending.options,
-              disambiguationTtlMs,
-              now(),
-            );
-            await sendReplyToDingTalk(
+            return await deliverControlPromptDurable({
+              inboundSeq,
               msg,
-              'AI寻聘bot',
-              formatDisambiguationPrompt(
+              markdown: formatDisambiguationPrompt(
                 pending.options,
                 '已为您暂存补充内容，请回复对应序号（如 `1`）将上述内容一并同步给对应负责人：',
               ),
-            );
-            store.markInboundEventProcessed(inboundSeq, 'disambiguation_buffered', now());
-            return {
-              ok: true,
-              status: 'disambiguation_buffered',
-              messageCount: updatedMessages.length,
-              optionCount: pending.options.length,
-            };
+              promptKind: 'disambiguation_buffered',
+              terminalEventStatus: 'disambiguation_buffered',
+              disambiguationSave: {
+                channelKey: msg.channelKey,
+                senderStaffId: senderKey,
+                senderName: pending.senderName || msg.hmName,
+                messages: updatedMessages,
+                options: pending.options,
+                ttlMs: disambiguationTtlMs,
+                displayedMaxSentSeq: pending.displayedMaxSentSeq,
+              },
+              successResult: {
+                ok: true,
+                status: 'disambiguation_buffered',
+                messageCount: updatedMessages.length,
+                optionCount: pending.options.length,
+              },
+            });
           }
         } else if (BARE_CHOICE_REPLY_RE.test(trimmedText)) {
-          // Guard bare numeric replies (`1`, `2`, ...) when disambiguation expired OR belongs to another group member! (P1-05)
           if (disambigState.state === 'expired') {
-            await sendReplyToDingTalk(
+            return await deliverControlPromptDurable({
+              inboundSeq,
               msg,
-              'AI寻聘bot',
-              '上次选择已超时，请重新说明您的回复内容。',
-            );
-            store.markInboundEventProcessed(inboundSeq, 'disambiguation_expired', now());
-            return { ok: true, status: 'disambiguation_expired' };
+              markdown: '上次选择已超时，请重新说明您的回复内容。',
+              promptKind: 'disambiguation_expired',
+              terminalEventStatus: 'disambiguation_expired',
+              successResult: { ok: true, status: 'disambiguation_expired' },
+            });
           }
           if (
             msg.conversationType === 'group' &&
             store.hasOtherSenderDisambiguation(msg.channelKey, senderKey, now())
           ) {
-            await sendReplyToDingTalk(
+            return await deliverControlPromptDurable({
+              inboundSeq,
               msg,
-              'AI寻聘bot',
-              '当前待确认的序号选择属于其他发言人，请等待原发言人确认，或直接发送您的完整回复内容。',
-            );
-            store.markInboundEventProcessed(inboundSeq, 'disambiguation_other_sender', now());
-            return { ok: true, status: 'disambiguation_other_sender' };
+              markdown: '当前待确认的序号选择属于其他发言人，请等待原发言人确认，或直接发送您的完整回复内容。',
+              promptKind: 'disambiguation_other_sender',
+              terminalEventStatus: 'disambiguation_other_sender',
+              successResult: { ok: true, status: 'disambiguation_other_sender' },
+            });
           }
         }
       }
 
-      // 3. New open asks after `existingSession.confirmedAskRowId` (distinguishes backlog vs fresh conflicts! P1-04 & P1-10)
+      // 3. New open asks strictly inside `(confirmedSentSeq, askHorizonSentSeq]` (P1-04, P1-R2-06, P1-R2-07, P1-10)
       if (!targetHostId) {
-        const minRowId = Number(existingSession?.confirmedAskRowId || 0);
-        const newOpenAsks = store.listOpenAsksByChannel(msg.channelKey, minRowId);
+        const newOpenAsks = store.listOpenAsksByChannel(
+          msg.channelKey,
+          confirmedSentSeq,
+          askHorizonSentSeq,
+        );
 
-        // P1-10: Fail closed if an unmigrated legacy open ask with empty `host_id` is encountered
         const legacyUnownedAsk = newOpenAsks.find((a) => !a.hostId);
         if (legacyUnownedAsk) {
-          await sendReplyToDingTalk(
+          return await deliverControlPromptDurable({
+            inboundSeq,
             msg,
-            'AI寻聘bot',
-            '存在未绑定归属招聘负责人的历史待回复记录，已暂停自动转交，请联系管理员完成迁移或由 HR 重新发起。',
-          );
-          store.markInboundEventProcessed(inboundSeq, 'legacy_host_unbound', now());
-          return { ok: true, status: 'legacy_host_unbound', askId: legacyUnownedAsk.askId };
+            markdown:
+              '存在未绑定归属招聘负责人的历史待回复记录，已暂停自动转交，请联系管理员完成迁移或由 HR 重新发起。',
+            promptKind: 'legacy_host_unbound',
+            terminalEventStatus: 'legacy_host_unbound',
+            successResult: { ok: true, status: 'legacy_host_unbound', askId: legacyUnownedAsk.askId },
+          });
         }
 
         const allowedNewAsks = newOpenAsks.filter((a) => allowedHostSet.has(a.hostId));
-        // Deduplicate by `(hostId, scene, jobTitle)` so BOTH multi-HR AND single-HR multi-scene conflicts are detected! (P1-04)
         const latestByScope = new Map();
         for (const ask of allowedNewAsks) {
           const scopeKey = `${ask.hostId}::${ask.scene}::${ask.jobTitle}`;
@@ -2376,14 +3787,12 @@ export function createDingTalkHub({
           selectedAsk = onlyAsk;
           targetHostId = onlyAsk.hostId;
           effectiveScene = onlyAsk.scene;
-          confirmedAskRowId = Math.max(
-            confirmedAskRowId,
-            store.getMaxAskRowIdForChannel(msg.channelKey),
-          );
+          confirmedSentSeq = Math.max(confirmedSentSeq, Number(onlyAsk.sentSeq || 0));
           confirmedNow = true;
         } else if (latestByScope.size >= 2) {
-          const watermarkRowId = store.getMaxAskRowIdForChannel(msg.channelKey);
-          const options = [...latestByScope.values()].map((ask, i) => ({
+          const optionList = [...latestByScope.values()];
+          const displayedMaxSentSeq = Math.max(...optionList.map((a) => Number(a.sentSeq || 0)));
+          const options = optionList.map((ask, i) => ({
             index: i + 1,
             hostId: ask.hostId,
             hrLabel: ask.hrLabel || ask.hostId,
@@ -2392,38 +3801,45 @@ export function createDingTalkHub({
             scene: ask.scene,
             topicRootId: ask.topicRootId,
             questions: ask.questions,
-            watermarkRowId,
+            sentSeq: ask.sentSeq,
           }));
-          store.saveDisambiguation(
-            msg.channelKey,
-            senderKey,
-            msg.hmName,
-            [{ text: msg.text, msgId: msg.msgId, receivedAt: now() }],
-            options,
-            disambiguationTtlMs,
-            now(),
-          );
           stats.disambiguationPromptedCount += 1;
-          await sendReplyToDingTalk(msg, 'AI寻聘bot', formatDisambiguationPrompt(options));
-          store.markInboundEventProcessed(inboundSeq, 'disambiguation_prompted', now());
-          return {
-            ok: true,
-            status: 'disambiguation_prompted',
-            optionCount: options.length,
-          };
+          return await deliverControlPromptDurable({
+            inboundSeq,
+            msg,
+            markdown: formatDisambiguationPrompt(options),
+            promptKind: 'disambiguation_prompted',
+            terminalEventStatus: 'disambiguation_prompted',
+            disambiguationSave: {
+              channelKey: msg.channelKey,
+              senderStaffId: senderKey,
+              senderName: msg.hmName,
+              messages: [{ text: msg.text, msgId: msg.msgId, receivedAt: now() }],
+              options,
+              ttlMs: disambiguationTtlMs,
+              displayedMaxSentSeq,
+            },
+            successResult: {
+              ok: true,
+              status: 'disambiguation_prompted',
+              optionCount: options.length,
+            },
+          });
         }
       }
 
-      // 4. Existing sticky confirmed session on this channelKey (P1-04 & P1-10)
+      // 4. Existing sticky confirmed speaker session (P1-04, P1-R2-08, P1-10)
       if (!targetHostId && existingSession) {
         if (!existingSession.hostId) {
-          await sendReplyToDingTalk(
+          return await deliverControlPromptDurable({
+            inboundSeq,
             msg,
-            'AI寻聘bot',
-            '历史会话尚未绑定归属招聘负责人，已暂停自动转交，请联系管理员完成迁移或由 HR 重新发起。',
-          );
-          store.markInboundEventProcessed(inboundSeq, 'legacy_host_unbound', now());
-          return { ok: true, status: 'legacy_host_unbound' };
+            markdown:
+              '历史会话尚未绑定归属招聘负责人，已暂停自动转交，请联系管理员完成迁移或由 HR 重新发起。',
+            promptKind: 'legacy_host_unbound',
+            terminalEventStatus: 'legacy_host_unbound',
+            successResult: { ok: true, status: 'legacy_host_unbound' },
+          });
         }
         if (allowedHostSet.has(existingSession.hostId)) {
           targetHostId = existingSession.hostId;
@@ -2437,13 +3853,14 @@ export function createDingTalkHub({
           targetHostId = normalizedDefaultHostId;
           effectiveScene = 'general_notice';
         } else {
-          await sendReplyToDingTalk(
+          return await deliverControlPromptDurable({
+            inboundSeq,
             msg,
-            'AI寻聘bot',
-            '暂未找到关联的招聘负责人或待回复事项，请说明岗位名称或联系对应 HR 发起协作。',
-          );
-          store.markInboundEventProcessed(inboundSeq, 'unrouted', now());
-          return { ok: true, status: 'unrouted' };
+            markdown: '暂未找到关联的招聘负责人或待回复事项，请说明岗位名称或联系对应 HR 发起协作。',
+            promptKind: 'unrouted',
+            terminalEventStatus: 'unrouted',
+            successResult: { ok: true, status: 'unrouted' },
+          });
         }
       }
 
@@ -2459,28 +3876,11 @@ export function createDingTalkHub({
         effectiveScene,
         jobTitle,
         selectedAsk?.topicRootId || '',
+        existingSession,
       );
 
-      // Persist confirmed active context monotonically BEFORE delivery so Turn 2+ stays locked (P1-04 & P1-08)
-      store.upsertSession(
-        {
-          channelKey: msg.channelKey,
-          conversationType: effectiveMsg.conversationType,
-          conversationId: effectiveMsg.conversationId,
-          hmStaffId: effectiveMsg.hmStaffId,
-          hmName: effectiveMsg.hmName,
-          topicRootId: effectiveTopicRoot,
-          jobTitle,
-          scene: effectiveScene,
-          hostId: targetHostId,
-          activeAskId: selectedAsk?.askId || existingSession?.activeAskId || '',
-          confirmedAskRowId,
-          lastConfirmedAt: confirmedNow ? now() : existingSession?.lastConfirmedAt || 0,
-          inboundSeq,
-        },
-        now(),
-      );
-
+      // Generate stable `deliveryId` BEFORE building envelope so `[DINGTALK_DELIVERY_ID:...]` reconciles mid-POST drops! (P1-R2-04)
+      const deliveryId = `dlv-${randomUUID().slice(0, 12)}`;
       const envelopeText = buildHmSecurityEnvelope({
         conversationType: effectiveMsg.conversationType,
         conversationId: effectiveMsg.conversationId,
@@ -2490,10 +3890,14 @@ export function createDingTalkHub({
         userText: effectiveUserText,
         openAsk: selectedAsk,
         scene: effectiveScene,
+        deliveryId,
       });
 
-      const deliveryId = store.enqueuePendingDelivery(
-        {
+      // P1-R2-02 & P1-R2-09: Atomic single-transaction session update + disambiguation clear + delivery enqueue + event transition!
+      const enqueued = store.enqueueDeliveryFromInboundEvent({
+        inboundSeq,
+        deliveryRecord: {
+          deliveryId,
           inboundSeq,
           hostId: targetHostId,
           channelKey: msg.channelKey,
@@ -2506,20 +3910,53 @@ export function createDingTalkHub({
           askId: selectedAsk?.askId || '',
           maxAttempts: maxDeliveryAttempts,
         },
-        now(),
-      );
-      store.markInboundEventProcessed(inboundSeq, 'queued', now());
+        speakerSession: {
+          channelKey: msg.channelKey,
+          senderStaffId: senderKey,
+          conversationType: effectiveMsg.conversationType,
+          conversationId: effectiveMsg.conversationId,
+          hmStaffId: effectiveMsg.hmStaffId,
+          hmName: effectiveMsg.hmName,
+          topicRootId: effectiveTopicRoot,
+          jobTitle,
+          scene: effectiveScene,
+          hostId: targetHostId,
+          activeAskId: selectedAsk?.askId || existingSession?.activeAskId || '',
+          confirmedSentSeq,
+          lastConfirmedAt: confirmedNow ? now() : existingSession?.lastConfirmedAt || 0,
+          inboundSeq,
+        },
+        clearDisambiguationFor,
+        nowMs: now(),
+      });
+
+      if (!enqueued.deliveryId) {
+        return { ok: true, skipped: 'already_processed' };
+      }
 
       return await drainHostChannelQueue(targetHostId, msg.channelKey, {
-        liveDeliveryId: deliveryId,
+        liveDeliveryId: enqueued.deliveryId,
       });
-    } catch (err) {
-      store.markInboundEventProcessed(inboundSeq, 'error', now());
-      throw err;
+    } finally {
+      inFlightInboundSeqs.delete(inboundSeq);
     }
   }
 
-  function enqueueIncomingMessage(msg, inboundSeq = 0) {
+  /**
+   * P1-R2-06: Persist inbound event & freeze `ask_horizon_sent_seq` synchronously at receipt time
+   * BEFORE waiting behind an in-flight turn in `channelQueues`!
+   */
+  function enqueueIncomingMessage(msg, existingInboundSeq = 0) {
+    let inboundSeq = Number(existingInboundSeq || 0);
+    if (msg && msg.text && !inboundSeq) {
+      const recorded = store.recordInboundEvent(msg, now());
+      if (recorded.duplicate) {
+        stats.dedupDroppedCount += 1;
+        return Promise.resolve({ ok: true, skipped: 'duplicate' });
+      }
+      inboundSeq = recorded.inboundSeq;
+    }
+
     const prev = channelQueues.get(msg.channelKey) ?? Promise.resolve();
     const next = prev
       .catch(() => undefined)
@@ -2534,13 +3971,16 @@ export function createDingTalkHub({
   }
 
   async function processPendingDeliveries({ hostId = null, ignoreBackoff = false } = {}) {
-    if (stopped) return { flushed: 0 };
-    // Recover any inbound events saved before crash prior to routing
+    if (stopped) return { flushed: 0, promptsDelivered: 0 };
+    // Recover any inbound events saved before crash prior to routing, skipping those actively queued/in-flight! (P1-R2-02)
     const unroutedEvents = store.listUnprocessedInboundEvents();
     for (const ev of unroutedEvents) {
+      if (inFlightInboundSeqs.has(ev.inboundSeq)) continue;
+      if (channelQueues.has(ev.msg?.channelKey)) continue;
       await enqueueIncomingMessage(ev.msg, ev.inboundSeq).catch(() => undefined);
     }
 
+    const promptRes = await drainPendingPrompts({ ignoreBackoff });
     const pairs = store.listActiveHostChannelPairs(hostId);
     let flushed = 0;
     for (const pair of pairs) {
@@ -2548,17 +3988,17 @@ export function createDingTalkHub({
       const out = await drainHostChannelQueue(pair.hostId, pair.channelKey, { ignoreBackoff });
       flushed += Number(out?.flushed || 0);
     }
-    return { flushed };
+    return { flushed, promptsDelivered: promptRes.delivered };
   }
 
   async function flushPendingForHost(rawHostId) {
     const hostId = String(rawHostId || '').trim().toLowerCase();
-    if (!hostId || !allowedHostSet.has(hostId)) return { flushed: 0 };
+    if (!hostId || !allowedHostSet.has(hostId)) return { flushed: 0, promptsDelivered: 0 };
     store.resetRetryTimestampsForHost(hostId);
     return await processPendingDeliveries({ hostId, ignoreBackoff: true });
   }
 
-  // Bounded periodic retry scheduler so DSH starting after 503 auto-flushes without WSS reconnect (P1-06)
+  // Bounded periodic retry scheduler (deliveries + durable control prompts)
   if (retryIntervalMs > 0) {
     retryTimer = setInterval(() => {
       if (stopped || retryTickActive) return;
@@ -2609,8 +4049,10 @@ export function createDingTalkHub({
     if (type === 'CALLBACK' && topic === DINGTALK_BOT_CALLBACK_TOPIC) {
       const payload = typeof frame.data === 'string' ? JSON.parse(frame.data) : frame.data;
       const msg = extractDingTalkCallbackMessage(payload);
-      // P1-06: Persist inbound event to SQLite BEFORE sending DingTalk Stream ACK!
-      const recorded = msg.text ? store.recordInboundEvent(msg, now()) : { duplicate: false, inboundSeq: 0 };
+      // P1-06 & P1-R2-06: Persist inbound event & freeze ask_horizon_sent_seq BEFORE sending Stream ACK!
+      const recorded = msg.text
+        ? store.recordInboundEvent(msg, now())
+        : { duplicate: false, inboundSeq: 0 };
       sendStreamAck(socket, messageId, { response: null });
       if (!msg.text) return;
       if (recorded.duplicate) {
@@ -2723,6 +4165,7 @@ export function createDingTalkHub({
         hostId: verified.hostId,
         openAskCount: store.countOpenAsks(verified.hostId),
         pendingDeliveryCount: store.countPendingDeliveries(verified.hostId),
+        pendingPromptCount: store.countPendingPrompts(),
       });
     }
 
@@ -2840,7 +4283,6 @@ export function createDingTalkHub({
         });
       }
 
-      // P1-11: Normalize & deduplicate targetIds preserving order (`[u1, u1]` -> `[u1]`)
       let targetIds =
         targetType === 'dm'
           ? dedupeStringsPreserveOrder(Array.isArray(body.staffIds) ? body.staffIds : [])
@@ -2895,7 +4337,6 @@ export function createDingTalkHub({
           });
         }
 
-        // P1-02: Fail closed on exact match without DingTalk binding (NEVER fall back to fuzzy matches!)
         if (detailed.status === 'exact_unbound') {
           const unboundDesc = (detailed.exactUnbound || [])
             .map((u) => `${u.name}${u.department ? `（${u.department}）` : ''}`)
@@ -2926,7 +4367,10 @@ export function createDingTalkHub({
           });
         }
 
-        if (detailed.status === 'not_found' || (!detailed.autoSendAllowed && detailed.matches.length === 0)) {
+        if (
+          detailed.status === 'not_found' ||
+          (!detailed.autoSendAllowed && detailed.matches.length === 0)
+        ) {
           return sendJson(res, 404, {
             ok: false,
             mode: 'recipient_not_found',
@@ -3076,7 +4520,6 @@ export function createDingTalkHub({
         });
       }
 
-      // P1-11: Atomic per-recipient cooldown check & reservation BEFORE DingTalk API call!
       const nowMs = now();
       const topicRootId = String(body.topicRootId ?? '').trim();
       const hrLabel = String(body.hrLabel || verified.label || verified.hostId).trim().slice(0, 60);
@@ -3128,7 +4571,6 @@ export function createDingTalkHub({
                 markdown,
               });
       } catch (err) {
-        // Release cooldown reservation ONLY when the error proves the message was definitely NOT sent
         if (err?.definitelyNotSent === true) {
           store.releaseOutboundAskReservation(reservation.reservedAskIds);
         }
@@ -3174,6 +4616,7 @@ export function createDingTalkHub({
     processIncomingMessage,
     enqueueIncomingMessage,
     processPendingDeliveries,
+    drainPendingPrompts,
     onHostConnected(hostId) {
       return flushPendingForHost(hostId);
     },
@@ -3186,6 +4629,7 @@ export function createDingTalkHub({
         oneidDirectoryConfigured: Boolean(directoryClient?.isConfigured()),
         openAskCount: store.countOpenAsks(),
         pendingDeliveryCount: store.countPendingDeliveries(),
+        pendingPromptCount: store.countPendingPrompts(),
         stats: { ...stats },
       };
     },

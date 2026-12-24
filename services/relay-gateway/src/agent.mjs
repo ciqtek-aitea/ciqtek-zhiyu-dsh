@@ -181,6 +181,8 @@ export function createTunnelAgent({
   const active = new Map();
   /** @type {Map<string, import('node:http').ClientRequest>} */
   const activeInternal = new Map();
+  /** @type {Map<string, { expiresAt: number, frame: Record<string, unknown> }>} */
+  const internalSendIdempotency = new Map();
   /** @type {Map<string, { chunks: Buffer[], totalBytes: number }>} */
   const claimBodies = new Map();
   /** @type {Map<string, number>} */
@@ -646,6 +648,20 @@ export function createTunnelAgent({
       return;
     }
 
+    // P1-R2-04 defense-in-depth: short TTL idempotency cache for `[DINGTALK_DELIVERY_ID:...]` POST /__dsh_bots/send
+    let sendDeliveryKey = '';
+    if (method === 'POST' && reqPath === '/__dsh_bots/send' && typeof msg.body === 'string') {
+      const m = /\[DINGTALK_DELIVERY_ID:([a-zA-Z0-9_-]{4,64})\]/.exec(msg.body);
+      if (m) {
+        sendDeliveryKey = m[1];
+        const cached = internalSendIdempotency.get(sendDeliveryKey);
+        if (cached && cached.expiresAt > Date.now()) {
+          sendFrame({ t: 'internal_dsh_res', id, ...cached.frame });
+          return;
+        }
+      }
+    }
+
     const headers = {
       accept: 'application/json',
       host: targetHostHeader,
@@ -663,6 +679,16 @@ export function createTunnelAgent({
       if (finished) return;
       finished = true;
       activeInternal.delete(id);
+      if (sendDeliveryKey && frame.status >= 200 && frame.status < 300) {
+        if (internalSendIdempotency.size >= 200) {
+          const oldest = internalSendIdempotency.keys().next().value;
+          if (oldest !== undefined) internalSendIdempotency.delete(oldest);
+        }
+        internalSendIdempotency.set(sendDeliveryKey, {
+          expiresAt: Date.now() + 5 * 60_000,
+          frame,
+        });
+      }
       sendFrame({ t: 'internal_dsh_res', id, ...frame });
     };
 
