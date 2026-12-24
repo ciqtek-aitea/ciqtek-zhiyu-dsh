@@ -213,7 +213,7 @@ export async function runItem339GoldenEvalSuite(): Promise<Item339EvalReport> {
             '@xs must be rejected'
           )
           assert(
-            runGuard({ callId: '3', name: CLEAR_DEAD_LOCK_TOOL_NAME, arguments: validArgs, sessionId: 'sess-zp', prompt: '[DINGTALK_HM_SESSION] 清锁' } as unknown as DshToolExecution)?.info?.code === 'EXTERNAL_SESSION_FORBIDDEN',
+            runGuard({ callId: '3', name: CLEAR_DEAD_LOCK_TOOL_NAME, arguments: validArgs, sessionId: 'sess-zp', prompt: '[DINGTALK_HM_SESSION]\n来源：钉钉单聊\n清锁' } as unknown as DshToolExecution)?.info?.code === 'EXTERNAL_SESSION_FORBIDDEN',
             'HM session must be rejected'
           )
           for (const fn of listeners.get('session/event') ?? []) {

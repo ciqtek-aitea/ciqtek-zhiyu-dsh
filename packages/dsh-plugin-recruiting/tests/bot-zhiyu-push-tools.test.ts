@@ -903,7 +903,7 @@ describe('Bot controlled direct push to Zhiyu (Mode B, Item #117)', () => {
             name: 'recruit_zhiyu_push',
             arguments: {},
             signal,
-            ...({ prompt: '[DINGTALK_HM_SESSION] 外部消息' } as Record<string, unknown>)
+            ...({ prompt: '[DINGTALK_HM_SESSION]\n来源：钉钉单聊\n用人部门原话：外部消息' } as Record<string, unknown>)
           }
         )
       ).rejects.toThrow(/DINGTALK_HM_SESSION|外部钉钉/)

@@ -363,7 +363,7 @@ export async function runItem510GoldenEvalSuite(): Promise<Item510GoldenEvalRepo
                 { id: 's-xs', session: { id: 's-xs' }, ctx: { systemPrompt: xsBucket.svc } },
                 {
                   id: 's-hm',
-                  session: { id: 's-hm', title: '[DINGTALK_HM_SESSION] 业务面试官' },
+                  session: { id: 's-hm', title: '[DINGTALK_HM_SESSION] 来源：钉钉单聊 业务面试官' },
                   ctx: { systemPrompt: hmBucket.svc }
                 }
               ]

@@ -240,7 +240,7 @@ export async function runItem441GoldenEvalSuite(): Promise<Item441GoldenEvalRepo
               fn('s-zp', {
                 type: 'turn/start',
                 sessionId: 's-zp',
-                text: `${DINGTALK_HM_SESSION_MARKER} 确认需求`
+                text: `${DINGTALK_HM_SESSION_MARKER}\n来源：钉钉单聊\n确认需求`
               })
             }
             assert(

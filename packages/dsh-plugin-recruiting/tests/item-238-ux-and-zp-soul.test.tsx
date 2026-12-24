@@ -733,7 +733,7 @@ describe('Item #238-4: @zp product-capability runtime prompt & soul isolation', 
         fn('sess-zp', {
           type: 'turn/start',
           sessionId: 'sess-zp',
-          text: `${DINGTALK_HM_SESSION_MARKER} 帮我确认一下高级算法岗位需求`
+          text: `${DINGTALK_HM_SESSION_MARKER}\n来源：钉钉单聊\n帮我确认一下高级算法岗位需求`
         })
       }
       expect(zpPromptStore.latestActive('recruiting:policy')?.text).not.toContain(

@@ -266,7 +266,7 @@ describe('Item #441 Part 1 — Engine Dynamic Scheduled-Round SOP V3 Injection',
         fn('sess-zp', {
           type: 'turn/start',
           sessionId: 'sess-zp',
-          text: `${DINGTALK_HM_SESSION_MARKER} 请帮我确认岗位 JD`
+          text: `${DINGTALK_HM_SESSION_MARKER}\n来源：钉钉单聊\n请帮我确认岗位 JD`
         })
       }
       expect(zpStore.byName(RECRUITING_SCHEDULED_SOP_SECTION_NAME)).toBeUndefined()

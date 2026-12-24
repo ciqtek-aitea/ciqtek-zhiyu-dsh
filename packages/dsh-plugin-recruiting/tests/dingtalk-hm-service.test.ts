@@ -447,7 +447,7 @@ describe('DingTalkHmService & Calibration Studio Sync (D03 / D04)', () => {
       isDingTalkHmSession: false,
       scene: null
     })
-    expect(extractDingTalkHmSessionInfo(`${DINGTALK_HM_SESSION_MARKER}\n旧版消息`)).toEqual({
+    expect(extractDingTalkHmSessionInfo(`${DINGTALK_HM_SESSION_MARKER}\n来源：钉钉单聊\n旧版消息`)).toEqual({
       isDingTalkHmSession: true,
       scene: 'jd_clarify'
     })

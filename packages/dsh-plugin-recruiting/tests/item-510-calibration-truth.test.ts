@@ -631,7 +631,7 @@ describe('Item #510 — Calibration Studio Single Source of Truth (P0)', () => {
       { id: 'sess-xs', session: { id: 'sess-xs' }, ctx: { systemPrompt: xsStore.svc } },
       {
         id: 'sess-hm',
-        session: { id: 'sess-hm', title: '[DINGTALK_HM_SESSION] 面试官会话' },
+        session: { id: 'sess-hm', title: '[DINGTALK_HM_SESSION] 来源：钉钉单聊 面试官会话' },
         ctx: { systemPrompt: hmStore.svc }
       }
     ]

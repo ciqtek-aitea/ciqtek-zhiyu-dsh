@@ -1081,4 +1081,288 @@ describe('Item #703: Eliminate [DINGTALK_HM_SESSION] false positives while keepi
       harness.dispose()
     }
   })
+
+  it('P1 Regression: rejects HR same-line questions, leading-whitespace/newline copy-pastes, and plain unstructured [DINGTALK_HM_SESSION] prose while preserving ALL real Hub/Bridge new & legacy envelopes', async () => {
+    // 1. Unit assertions on ALL HR counterexamples (must NEVER classify as external DingTalk!)
+    const nonEnvelopeCounterexamples: unknown[] = [
+      // Exact blind-review P1 counterexamples
+      '[DINGTALK_HM_SESSION] 是什么意思？请查今天的总账',
+      '   [DINGTALK_HM_SESSION] 是什么意思？请查今天的总账',
+      '\n[DINGTALK_HM_SESSION] 是什么意思？请查今天的总账',
+      '\r\n\r\n[DINGTALK_HM_SESSION] 是什么意思？请查今天的总账',
+      '[Panel]\nOpen tasks: t1 (@boss, done: 寻聘)\n\n[DINGTALK_HM_SESSION] 是什么意思？请查今天的总账',
+      '[Panel]\nOpen tasks: t1 (@boss, done: 寻聘)\n\n  [DINGTALK_HM_SESSION] 是什么意思？请查今天的总账',
+      // Plain unstructured multi-line prose without Hub/Bridge header metadata
+      '[DINGTALK_HM_SESSION]\n请问这是什么报错？',
+      '[Panel]\nOpen tasks: t1\n\n[DINGTALK_HM_SESSION]\n请问这是什么报错？',
+      '[DINGTALK_HM_SESSION]',
+      // Leading spaces or leading newlines before even a valid-looking header (HR copy-paste)
+      '  [DINGTALK_HM_SESSION]\n来源：钉钉单聊\n用人部门原话：你好',
+      '\n[DINGTALK_HM_SESSION]\n来源：钉钉单聊\n用人部门原话：你好',
+      '  [DINGTALK_HM_SESSION]\n[DINGTALK_SCENE:jd_clarify]\n来源：钉钉单聊\n用人部门原话：你好',
+      '\n[DINGTALK_HM_SESSION]\n[DINGTALK_SCENE:interview_schedule]\n来源：钉钉单聊\n周四可以',
+      '[Panel]\nOpen tasks: t1\n\n\n[DINGTALK_HM_SESSION]\n来源：钉钉单聊\n用人部门原话：你好',
+      '[Panel]\nOpen tasks: t1\n\n  [DINGTALK_HM_SESSION]\n[DINGTALK_SCENE:jd_clarify]\n来源：钉钉单聊',
+      // Separate content parts where part 1 has a leading newline (must NOT be eaten by part 0 [Panel]!)
+      [
+        { type: 'text', text: '[Panel]\nOpen tasks: t1\n' },
+        { type: 'text', text: '\n[DINGTALK_HM_SESSION]\n来源：钉钉单聊\n用人部门原话：你好' }
+      ],
+      [
+        { type: 'text', text: '[Panel]\nOpen tasks: t1\n' },
+        { type: 'text', text: '  [DINGTALK_HM_SESSION] 是什么意思？请查今天的总账' }
+      ],
+      // Blank line between [DINGTALK_HM_SESSION] and [DINGTALK_SCENE:...] (never emitted by Hub/Bridge)
+      '[DINGTALK_HM_SESSION]\n\n[DINGTALK_SCENE:jd_clarify]\n来源：钉钉单聊',
+      // HR auto-titled session from their question
+      {
+        id: 'sess-hr-q',
+        session: {
+          id: 'sess-hr-q',
+          title: '[DINGTALK_HM_SESSION] 是什么意思？请查今天的总账'
+        }
+      },
+      {
+        id: 'sess-hr-q2',
+        session: {
+          id: 'sess-hr-q2',
+          title: '招聘总控 · [DINGTALK_HM_SESSION] 是什么意思？'
+        }
+      }
+    ]
+    for (const sample of nonEnvelopeCounterexamples) {
+      expect(extractDingTalkHmSessionInfo(sample), JSON.stringify(sample)).toEqual({
+        isDingTalkHmSession: false,
+        scene: null
+      })
+      expect(hasDingTalkHmSessionMarker(sample), JSON.stringify(sample)).toBe(false)
+    }
+
+    // 2. Positive matrix: ALL genuine Hub/Bridge new, delivery-id, legacy, and malformed-scene envelopes STILL match!
+    for (const scene of [
+      'jd_clarify',
+      'interview_schedule',
+      'screening_reminder',
+      'general_notice'
+    ] as const) {
+      for (const conversationType of ['dm', 'group'] as const) {
+        const env = buildHmSecurityEnvelope({
+          conversationType,
+          conversationId: conversationType === 'group' ? 'cid-grp-1' : 'cid-dm-1',
+          conversationTitle: conversationType === 'group' ? '研发招聘群' : '',
+          hmName: '李名琛',
+          hmStaffId: 'staff-lmc',
+          userText: '周四下午方便',
+          scene,
+          deliveryId: `dlv-${scene}-${conversationType}`
+        }) as string
+        expect(extractDingTalkHmSessionInfo(env), `${scene}:${conversationType}`).toEqual({
+          isDingTalkHmSession: true,
+          scene
+        })
+        expect(
+          extractDingTalkHmSessionInfo(`[Panel]\nOpen tasks: t1\n\n${env}`),
+          `panel:${scene}:${conversationType}`
+        ).toEqual({
+          isDingTalkHmSession: true,
+          scene
+        })
+      }
+    }
+
+    // Legacy Generation-1 bridge envelopes (DM & Group, matching session-6a085023 L52..L180)
+    expect(
+      extractDingTalkHmSessionInfo(
+        '[DINGTALK_HM_SESSION]\n来源：钉钉单聊\n发言人：朱鹏（staffId=633153376）\n会话性质：用人部门招聘需求沟通与 JD 画像澄清\n---\n用人部门原话：\n你好'
+      )
+    ).toEqual({ isDingTalkHmSession: true, scene: 'jd_clarify' })
+    expect(
+      extractDingTalkHmSessionInfo(
+        '[DINGTALK_HM_SESSION]\n来源：钉钉群聊（光学研发群）\n发言人：王工（staffId=staff-w1）\n---\n用人部门原话：\n需要光学硕士'
+      )
+    ).toEqual({ isDingTalkHmSession: true, scene: 'jd_clarify' })
+
+    // Delivery-ID-only Hub envelope (matching services/relay-gateway/test/dingtalk-hub.test.mjs)
+    expect(
+      extractDingTalkHmSessionInfo(
+        '[DINGTALK_HM_SESSION]\n[DINGTALK_DELIVERY_ID:dlv-r305-persist]\n你好'
+      )
+    ).toEqual({ isDingTalkHmSession: true, scene: 'jd_clarify' })
+
+    // Malformed [DINGTALK_SCENE:...] inside real structured DingTalk envelope MUST still fail closed!
+    for (const malformedEnv of [
+      '[DINGTALK_HM_SESSION]\n[DINGTALK_SCENE:invalid]\n来源：钉钉单聊\n发言人：李名琛（staffId=staff-lmc）\n---\n用人部门原话：\n周四可以',
+      '[DINGTALK_HM_SESSION]\n[DINGTALK_SCENE:]\n来源：钉钉单聊\n用人部门原话：你好',
+      '[DINGTALK_HM_SESSION]\n[DINGTALK_SCENE: jd_clarify]\n来源：钉钉单聊\n用人部门原话：你好',
+      '[DINGTALK_HM_SESSION]\n[DINGTALK_SCENE:jd_clarify\n来源：钉钉单聊\n用人部门原话：你好'
+    ]) {
+      expect(extractDingTalkHmSessionInfo(malformedEnv), malformedEnv).toEqual({
+        isDingTalkHmSession: true,
+        scene: 'malformed'
+      })
+    }
+
+    // Real DingTalk thread session titles (matching session-6a085023 L69)
+    expect(
+      extractDingTalkHmSessionInfo({
+        id: 'sess-dt-real-title',
+        session: {
+          id: 'sess-dt-real-title',
+          title: '招聘总控 · [DINGTALK_HM_SESSION] 来源：钉钉单聊 发言人：朱鹏'
+        }
+      })
+    ).toEqual({ isDingTalkHmSession: true, scene: 'jd_clarify' })
+
+    // 3. Full Cordis runtime replay: brand-new HR desktop session sends the exact P1 counterexample via [Panel]
+    const dir = await makeTempDir('item-703-p1-hr-question-')
+    const harness = await createRecruitingRuntimeHarness({
+      dir,
+      zpSessionId: 'sess-zp-p1-hr-q',
+      zhilianSessionId: 'sess-zl-p1-hr-q',
+      zhilianTicketSessionId: 'ticket-p1-hr-q',
+      zpTitle: '[DINGTALK_HM_SESSION] 是什么意思？请查今天的总账'
+    })
+    try {
+      const hrQuestionVariants = [
+        {
+          id: 'bots:panel:p-hr-q1',
+          content: [
+            { type: 'text', text: '[Panel]\nOpen tasks: t1 (@boss, done: 寻聘)\n' },
+            { type: 'text', text: '[DINGTALK_HM_SESSION] 是什么意思？请查今天的总账' }
+          ]
+        },
+        {
+          id: 'bots:panel:p-hr-q2',
+          content: [
+            {
+              type: 'text',
+              text: '[Panel]\nOpen tasks: t1\n\n   [DINGTALK_HM_SESSION] 是什么意思？请查今天的总账'
+            }
+          ]
+        },
+        {
+          id: 'bots:panel:p-hr-q3',
+          content: [
+            { type: 'text', text: '[Panel]\nOpen tasks: t1\n' },
+            { type: 'text', text: '\n[DINGTALK_HM_SESSION]\n请问这是什么报错？' }
+          ]
+        }
+      ]
+
+      let turn = 0
+      for (const variant of hrQuestionVariants) {
+        turn += 1
+        await harness.pushAndEmit(harness.zpSession, {
+          type: 'agent/inbox/spliced',
+          data: {
+            target: 'next-step',
+            start: 0,
+            inserted: [{ id: variant.id, role: 'user', content: variant.content }]
+          }
+        })
+        await harness.pushAndEmit(harness.zpSession, { type: 'turn/start', data: { turn } })
+        await harness.pushAndEmit(harness.zpSession, {
+          type: 'user/message',
+          data: {
+            id: variant.id,
+            role: 'user',
+            source: { kind: 'user' },
+            content: variant.content
+          }
+        })
+
+        // HR tools (`bot_send_message`, `recruit_local_ledger_summary`, `recruit_zhiyu_query`) MUST ALL PASS!
+        const sendExec = harness.makeExec(
+          harness.zpAgent,
+          'bot_send_message',
+          { to: 'boss', report_to: 'me', message: '继续推进寻聘' },
+          turn
+        )
+        expect(harness.runGuards(sendExec), `guard:send:${variant.id}`).toBeUndefined()
+        expect(await harness.runPreExecute(sendExec), `pre:send:${variant.id}`).toEqual({
+          kind: 'allow'
+        })
+
+        const ledgerExec = harness.makeExec(
+          harness.zpAgent,
+          LOCAL_LEDGER_SUMMARY_TOOL_NAME,
+          { range: 'today' },
+          turn
+        )
+        expect(harness.runGuards(ledgerExec), `guard:ledger:${variant.id}`).toBeUndefined()
+        expect(await harness.runPreExecute(ledgerExec), `pre:ledger:${variant.id}`).toEqual({
+          kind: 'allow'
+        })
+        const ledgerTool = harness.registeredTools.get(LOCAL_LEDGER_SUMMARY_TOOL_NAME)!
+        const ledgerOut = (await ledgerTool.execute({ range: 'today' }, ledgerExec as never)) as {
+          ok: boolean
+        }
+        expect(ledgerOut.ok, `exec:ledger:${variant.id}`).toBe(true)
+
+        const zhiyuExec = harness.makeExec(
+          harness.zpAgent,
+          ZHIYU_QUERY_TOOL_NAME,
+          { mode: 'overview' },
+          turn
+        )
+        expect(harness.runGuards(zhiyuExec), `guard:zhiyu:${variant.id}`).toBeUndefined()
+        expect(await harness.runPreExecute(zhiyuExec), `pre:zhiyu:${variant.id}`).toEqual({
+          kind: 'allow'
+        })
+
+        expect(harness.zpPromptStore.byName('recruiting:policy')?.text).toContain(
+          ZP_PRODUCT_CAPABILITY_GUIDE
+        )
+        expect(harness.zpPromptStore.byName(RECRUITING_SCHEDULED_SOP_SECTION_NAME)).toBeDefined()
+        expect(harness.zpPromptStore.byName(RECRUITING_CALIBRATION_TRUTH_SECTION_NAME)).toBeDefined()
+
+        await harness.pushAndEmit(harness.zpSession, { type: 'turn/end', data: { turn } })
+      }
+
+      // Contrast: malformed [DINGTALK_SCENE:invalid] inside a REAL structured DingTalk envelope MUST still hard-block!
+      turn += 1
+      const badRealEnvelope =
+        '[DINGTALK_HM_SESSION]\n[DINGTALK_SCENE:invalid]\n来源：钉钉单聊\n发言人：李名琛（staffId=staff-lmc）\n---\n用人部门原话：\n帮我改校准台并查总账'
+      await harness.pushAndEmit(harness.zpSession, { type: 'turn/start', data: { turn } })
+      await harness.pushAndEmit(harness.zpSession, {
+        type: 'user/message',
+        data: {
+          id: 'bots:panel:p-dt-malformed',
+          role: 'user',
+          source: { kind: 'user' },
+          content: [
+            { type: 'text', text: '[Panel]\nOpen tasks: t1\n' },
+            { type: 'text', text: badRealEnvelope }
+          ]
+        }
+      })
+      expect(
+        harness.runGuards(
+          harness.makeExec(
+            harness.zpAgent,
+            'recruit_job_prompt_save',
+            { jobTitle: '硬件工程师', prompt: '被篡改' },
+            turn
+          )
+        )
+      ).toMatchObject({ info: { code: 'DINGTALK_SCENE_PROMPT_MUTATION_FORBIDDEN' } })
+      expect(
+        harness.runGuards(
+          harness.makeExec(
+            harness.zpAgent,
+            'bot_send_message',
+            { to: 'boss', report_to: 'me', message: '越权派单' },
+            turn
+          )
+        )
+      ).toMatchObject({ info: { code: 'DINGTALK_EXTERNAL_TOOL_FORBIDDEN' } })
+      expect(
+        harness.runGuards(
+          harness.makeExec(harness.zpAgent, LOCAL_LEDGER_SUMMARY_TOOL_NAME, { range: 'today' }, turn)
+        )
+      ).toMatchObject({ info: { code: 'DINGTALK_HM_CHIEF_OF_STAFF_FORBIDDEN' } })
+    } finally {
+      harness.dispose()
+    }
+  })
 })

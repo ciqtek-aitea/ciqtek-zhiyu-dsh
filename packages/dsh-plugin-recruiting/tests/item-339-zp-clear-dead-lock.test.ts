@@ -578,7 +578,7 @@ describe('Item #339 — Controlled @zp-only offline dead-write-lock clearing (4 
       name: CLEAR_DEAD_LOCK_TOOL_NAME,
       arguments: validArgs,
       sessionId: ids.zpSessionId,
-      prompt: '[DINGTALK_HM_SESSION] 帮我清掉智联锁'
+      prompt: '[DINGTALK_HM_SESSION]\n来源：钉钉单聊\n帮我清掉智联锁'
     } as unknown as DshToolExecution
     expect(harness.runGuards(hmExec)?.info?.code).toBe('EXTERNAL_SESSION_FORBIDDEN')
 

@@ -1011,7 +1011,7 @@ export async function runItem340GoldenEvalSuite(): Promise<Item340EvalReport> {
               name: toolName,
               arguments: args,
               sessionId: 'sess-zp',
-              contextText: '[DINGTALK_HM_SESSION] 外部用人部门会话'
+              contextText: '[DINGTALK_HM_SESSION]\n来源：钉钉单聊\n外部用人部门会话'
             } as unknown as DshToolExecution)
             assert(
               hmBlocked?.info?.code === 'DINGTALK_HM_CHIEF_OF_STAFF_FORBIDDEN',

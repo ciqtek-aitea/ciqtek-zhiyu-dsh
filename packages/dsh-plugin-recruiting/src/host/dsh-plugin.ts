@@ -62,8 +62,7 @@ import {
   hasAuthoritativeHumanCurrentTurnInExec,
   isDshScheduleChangeNotice,
   isInternalHarnessContextMessage,
-  isSessionEventArray,
-  stripBotsSystemContextPrefix
+  isSessionEventArray
 } from './guard-policy.js'
 import { isWriteChannelTool, resolveChannelAccount } from './services/account-resolver.js'
 import { buildAccountScopePersonaBlock } from './services/account-bot-service.js'
@@ -1078,9 +1077,20 @@ export function mergeDingTalkSessionScene(
   return 'jd_clarify'
 }
 
-const DINGTALK_ENVELOPE_ANCHOR_RE = /^\[DINGTALK_HM_SESSION\](?:$|\r?\n|[ \t])/
+const DINGTALK_STRUCTURED_SECOND_LINE_RE =
+  /^(?:\[DINGTALK_SCENE:|\[DINGTALK_DELIVERY_ID:|来源：钉钉)/
 const DINGTALK_SESSION_TITLE_ANCHOR_RE =
-  /^(?:\[DINGTALK_HM_SESSION\](?:$|\s)|[^·\r\n]{1,64}·\s*\[DINGTALK_HM_SESSION\]\s*(?:\[DINGTALK_SCENE:[^\]]*\]\s*)?来源：钉钉)/
+  /^(?:[^·\r\n]{1,64}·\s*)?\[DINGTALK_HM_SESSION\]\s+(?:\[DINGTALK_SCENE:|\[DINGTALK_DELIVERY_ID:|来源：钉钉)/
+const DINGTALK_BOTS_THREADS_HEADER_RE =
+  /^\[Threads\] Since your last message here, the user replied to messages of this chat in threads[^\n]*$/
+const DINGTALK_BOTS_THREADS_CONT_RE = /^(?:- On [^\n]*| {2}[^\n]*)$/
+const DINGTALK_BOTS_THREAD_HEADER_RE = /^\[Thread\] From here on this is a thread:[^\n]*$/
+const DINGTALK_BOTS_THREAD_CONT_RE =
+  /^What the main conversation said after that message is not visible here\.$/
+const DINGTALK_BOTS_PANEL_HEADER_RE = /^\[Panel\](?: \(thread [^\n]+\))?$/
+const DINGTALK_BOTS_PANEL_META_RE =
+  /^(?:In reply to |Open tasks: |Open needs: |Cards named: )[^\n]*$/
+const DINGTALK_BOTS_STANDALONE_NEEDS_RE = /^(?:Open needs|Cards named): [^\n]*$/
 const INTERNAL_NON_DINGTALK_MESSAGE_ID_RE =
   /^(?:bots:(?:assign|remind|report):|schedule:|cron:|watchdog:)/i
 const ALLOWED_DINGTALK_MESSAGE_SOURCE_KINDS = new Set(['user', 'user-question-reply'])
@@ -1137,20 +1147,101 @@ function resolveDingTalkSceneList(scenes: readonly DingTalkGuardScene[]): DingTa
 }
 
 /**
- * Parses a single inbound text block for an anchored external DingTalk HM envelope.
  * Strips ONLY leading `@kadaliao/dsh-bots` framework headers (`[Panel]`/`[Threads]`/`[Thread]`)
- * and requires `[DINGTALK_HM_SESSION]` to anchor at the very start of the remaining message body.
+ * and at most one blank separator line immediately following each stripped header.
+ * Deliberately preserves leading whitespace and leading blank lines on the user message itself
+ * so HR copy-paste questions like `"  [DINGTALK_HM_SESSION] ..."` or `"\n[DINGTALK_HM_SESSION]..."`
+ * are never misclassified as genuine external DingTalk envelopes.
+ */
+function stripLeadingBotsHeaderPreservingIndent(raw: string): string {
+  const normalized = raw.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n')
+  if (!normalized) return ''
+  const lines = normalized.split('\n')
+  let idx = 0
+
+  const skipSingleSeparatorBlankLine = () => {
+    if (idx < lines.length && lines[idx] === '') {
+      idx += 1
+    }
+  }
+
+  let strippedAny = true
+  while (strippedAny && idx < lines.length) {
+    strippedAny = false
+    const line = lines[idx]!
+
+    if (DINGTALK_BOTS_THREADS_HEADER_RE.test(line)) {
+      idx += 1
+      while (idx < lines.length && DINGTALK_BOTS_THREADS_CONT_RE.test(lines[idx]!)) {
+        idx += 1
+      }
+      skipSingleSeparatorBlankLine()
+      strippedAny = true
+      continue
+    }
+
+    if (DINGTALK_BOTS_THREAD_HEADER_RE.test(line)) {
+      idx += 1
+      while (idx < lines.length && DINGTALK_BOTS_THREAD_CONT_RE.test(lines[idx]!)) {
+        idx += 1
+      }
+      skipSingleSeparatorBlankLine()
+      strippedAny = true
+      continue
+    }
+
+    if (DINGTALK_BOTS_PANEL_HEADER_RE.test(line)) {
+      idx += 1
+      while (idx < lines.length && DINGTALK_BOTS_PANEL_META_RE.test(lines[idx]!)) {
+        idx += 1
+      }
+      skipSingleSeparatorBlankLine()
+      strippedAny = true
+      continue
+    }
+
+    if (DINGTALK_BOTS_STANDALONE_NEEDS_RE.test(line)) {
+      idx += 1
+      while (idx < lines.length && DINGTALK_BOTS_STANDALONE_NEEDS_RE.test(lines[idx]!)) {
+        idx += 1
+      }
+      skipSingleSeparatorBlankLine()
+      strippedAny = true
+    }
+  }
+
+  return lines.slice(idx).join('\n')
+}
+
+/**
+ * Parses a single inbound text block for a genuine structured external DingTalk HM envelope.
+ * - Strips ONLY leading `@kadaliao/dsh-bots` framework headers (`[Panel]`/`[Threads]`/`[Thread]`)
+ *   without trimming arbitrary leading spaces or leading newlines on the user body.
+ * - Requires Line 1 to be EXACTLY `[DINGTALK_HM_SESSION]` (no same-line prose).
+ * - Requires Line 2 to be a genuine Hub/Bridge envelope header line:
+ *   `[DINGTALK_SCENE:...` (new 4-scene & fail-closed malformed tags),
+ *   `[DINGTALK_DELIVERY_ID:...` (delivery-tracked Hub envelopes), or
+ *   `来源：钉钉...` (legacy DingTalk bridge envelopes).
  * System prompts, `AGENTS.md`/`SKILL.md` manuals, tool errors, assistant reasoning, and HR prose
- * merely mentioning `[DINGTALK_HM_SESSION]` or `[DINGTALK_SCENE:<scene>]` NEVER match.
+ * (`[DINGTALK_HM_SESSION] 是什么意思？...`, `[DINGTALK_HM_SESSION]\n请问这是什么报错？`, etc.) NEVER match.
  */
 function parseAnchoredDingTalkHmEnvelopeString(raw: string): ExtractedDingTalkHmSessionInfo {
-  const cleaned = raw.replace(/^\uFEFF/, '')
-  const stripped = stripBotsSystemContextPrefix(cleaned)
-  if (!stripped || !DINGTALK_ENVELOPE_ANCHOR_RE.test(stripped)) {
+  const body = stripLeadingBotsHeaderPreservingIndent(raw)
+  if (!body) {
+    return { isDingTalkHmSession: false, scene: null }
+  }
+  const lines = body.split('\n')
+  if (lines.length < 2) {
+    return { isDingTalkHmSession: false, scene: null }
+  }
+  if (lines[0] !== DINGTALK_HM_SESSION_MARKER) {
+    return { isDingTalkHmSession: false, scene: null }
+  }
+  if (!DINGTALK_STRUCTURED_SECOND_LINE_RE.test(lines[1]!)) {
     return { isDingTalkHmSession: false, scene: null }
   }
   const scenes: DingTalkGuardScene[] = []
-  scanDingTalkSceneTagsInString(stripped, scenes)
+  scanDingTalkSceneTagsInString(body, scenes)
   return { isDingTalkHmSession: true, scene: resolveDingTalkSceneList(scenes) }
 }
 
@@ -1183,11 +1274,9 @@ function extractDingTalkHmFromContentValue(content: unknown): ExtractedDingTalkH
   if (!Array.isArray(content)) {
     return { isDingTalkHmSession: false, scene: null }
   }
-  const textParts: string[] = []
   let combined: ExtractedDingTalkHmSessionInfo = { isDingTalkHmSession: false, scene: null }
   for (const item of content) {
     if (typeof item === 'string') {
-      textParts.push(item)
       combined = mergeExtractedDingTalkInfo(combined, parseAnchoredDingTalkHmEnvelopeString(item))
       continue
     }
@@ -1197,17 +1286,10 @@ function extractDingTalkHmFromContentValue(content: unknown): ExtractedDingTalkH
       if (typ && typ !== 'text' && typ !== 'input_text') continue
       const text = typeof rec.text === 'string' ? rec.text : ''
       if (!text) continue
-      textParts.push(text)
       combined = mergeExtractedDingTalkInfo(combined, parseAnchoredDingTalkHmEnvelopeString(text))
     }
   }
-  if (combined.isDingTalkHmSession) {
-    return combined
-  }
-  if (textParts.length >= 2) {
-    return parseAnchoredDingTalkHmEnvelopeString(textParts.join('\n'))
-  }
-  return { isDingTalkHmSession: false, scene: null }
+  return combined
 }
 
 function readDingTalkMessageMeta(obj: Record<string, unknown>): {

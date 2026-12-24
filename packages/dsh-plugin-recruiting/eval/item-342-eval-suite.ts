@@ -354,7 +354,7 @@ export async function runItem342GoldenEvalSuite(): Promise<Item342EvalReport> {
               name: toolName,
               arguments: {},
               sessionId: 'sess-beisen',
-              contextText: '[DINGTALK_HM_SESSION] 外部用人部门面试官消息'
+              contextText: '[DINGTALK_HM_SESSION]\n来源：钉钉单聊\n外部用人部门面试官消息'
             } as unknown as DshToolExecution
             const g = cordis.runGuards(exec)
             assert(
