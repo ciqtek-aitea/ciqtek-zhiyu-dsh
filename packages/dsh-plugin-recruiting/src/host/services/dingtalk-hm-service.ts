@@ -8,6 +8,44 @@ import { redactSecrets } from './secret-store.js'
 
 const DEFAULT_DINGTALK_API_BASE = 'https://api.dingtalk.com'
 const DEFAULT_COOLDOWN_MS = 10 * 60 * 1000
+const MAX_CUSTOM_TITLE_CHARS = 80
+
+export const DINGTALK_SCENES = [
+  'jd_clarify',
+  'interview_schedule',
+  'screening_reminder',
+  'general_notice'
+] as const
+
+export type DingTalkScene = (typeof DINGTALK_SCENES)[number]
+
+export const DEFAULT_DINGTALK_SCENE: DingTalkScene = 'jd_clarify'
+
+export function isDingTalkScene(value: unknown): value is DingTalkScene {
+  return typeof value === 'string' && (DINGTALK_SCENES as readonly string[]).includes(value)
+}
+
+function getSceneDisplayLabel(scene: DingTalkScene): string {
+  switch (scene) {
+    case 'jd_clarify':
+      return '招聘需求确认'
+    case 'interview_schedule':
+      return '面试时间协调'
+    case 'screening_reminder':
+      return '简历筛选进度提醒'
+    case 'general_notice':
+      return '招聘协作通知'
+  }
+}
+
+function sanitizeCustomTitle(raw?: string): string {
+  const collapsed = String(raw ?? '')
+    .replace(/[\r\n]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (!collapsed) return ''
+  return collapsed.slice(0, MAX_CUSTOM_TITLE_CHARS).trim()
+}
 
 export interface DingTalkHmServiceOptions {
   configStore: ConfigStore
@@ -35,7 +73,10 @@ export interface DingTalkAskHmInput {
   staffIds?: string[]
   openConversationId?: string
   jobTitle: string
-  questions: string[]
+  scene?: DingTalkScene
+  questions?: string[]
+  message?: string
+  customTitle?: string
   contextSummary?: string
   topicRootId?: string
   execute?: boolean
@@ -45,6 +86,7 @@ export interface DingTalkAskHmInput {
 export interface DingTalkAskHmResult {
   ok: boolean
   mode: 'preview' | 'sent' | 'cooldown_blocked' | 'allowlist_blocked'
+  scene: DingTalkScene
   askId: string
   channelKey: string
   targetType: 'dm' | 'group'
@@ -85,27 +127,84 @@ function parseCsvSet(raw?: string): Set<string> {
   )
 }
 
+export function formatDingTalkSceneMarkdown(params: {
+  scene?: DingTalkScene
+  jobTitle: string
+  questions?: string[]
+  message?: string
+  customTitle?: string
+  contextSummary?: string
+  askId: string
+}): { title: string; markdown: string } {
+  const scene: DingTalkScene = params.scene ?? DEFAULT_DINGTALK_SCENE
+  const jobTitle = params.jobTitle.trim()
+  const contextSummary = params.contextSummary?.trim() ?? ''
+  const message = params.message?.trim() ?? ''
+  const questions = (params.questions ?? []).map((q) => q.trim()).filter(Boolean)
+  const customTitle = sanitizeCustomTitle(params.customTitle)
+
+  if (scene === 'jd_clarify') {
+    const title = `招聘需求确认：${jobTitle}`
+    const lines = [
+      `### 招聘需求确认｜${jobTitle}`,
+      '',
+      ...(contextSummary ? [`> ${contextSummary}`, ''] : []),
+      ...(message ? [message, ''] : []),
+      ...(questions.length > 0
+        ? [
+            '为帮助招聘团队更精准寻访，请确认以下关键问题：',
+            ...questions.map((q, idx) => `${idx + 1}. ${q}`),
+            ''
+          ]
+        : []),
+      '直接回复本消息（群内请 `@AI寻聘bot`）即可，确认后将自动同步至岗位画像校准台。',
+      '',
+      `<sub>追踪编号：${params.askId}</sub>`
+    ]
+    return { title, markdown: lines.join('\n') }
+  }
+
+  let defaultPrefix: string
+  let footer: string
+  if (scene === 'interview_schedule') {
+    defaultPrefix = '面试时间协调'
+    footer = '方便时请直接回复可用时间段，我会同步给招聘负责人安排。'
+  } else if (scene === 'screening_reminder') {
+    defaultPrefix = '简历筛选进度提醒'
+    footer = '方便时请回复当前筛选进展或需要补充的信息，我会同步给招聘负责人。'
+  } else {
+    defaultPrefix = '招聘协作通知'
+    footer = '如需反馈，直接回复本消息即可。'
+  }
+
+  const heading = customTitle || `${defaultPrefix}｜${jobTitle}`
+  const title = customTitle || `${defaultPrefix}：${jobTitle}`
+  const lines = [
+    `### ${heading}`,
+    '',
+    ...(contextSummary ? [`> ${contextSummary}`, ''] : []),
+    ...(message ? [message, ''] : []),
+    ...(questions.length > 0 ? [...questions.map((q, idx) => `${idx + 1}. ${q}`), ''] : []),
+    footer,
+    '',
+    `<sub>追踪编号：${params.askId}</sub>`
+  ]
+  return { title, markdown: lines.join('\n') }
+}
+
 export function formatHmClarificationMarkdown(params: {
   jobTitle: string
   questions: string[]
   contextSummary?: string
   askId: string
 }): { title: string; markdown: string } {
-  const title = `招聘需求确认：${params.jobTitle}`
-  const lines = [
-    `### 招聘需求确认｜${params.jobTitle}`,
-    '',
-    ...(params.contextSummary?.trim()
-      ? [`> ${params.contextSummary.trim()}`, '']
-      : []),
-    '为帮助招聘团队更精准寻访，请确认以下关键问题：',
-    ...params.questions.map((q, idx) => `${idx + 1}. ${q.trim()}`),
-    '',
-    '直接回复本消息（群内请 `@AI寻聘bot`）即可，确认后将自动同步至岗位画像校准台。',
-    '',
-    `<sub>追踪编号：${params.askId}</sub>`
-  ]
-  return { title, markdown: lines.join('\n') }
+  return formatDingTalkSceneMarkdown({
+    scene: 'jd_clarify',
+    jobTitle: params.jobTitle,
+    questions: params.questions,
+    contextSummary: params.contextSummary,
+    askId: params.askId
+  })
 }
 
 export class DingTalkHmService {
@@ -167,6 +266,7 @@ export class DingTalkHmService {
           target_type TEXT NOT NULL,
           target_id TEXT NOT NULL,
           job_title TEXT NOT NULL,
+          scene TEXT NOT NULL DEFAULT 'jd_clarify',
           questions_json TEXT NOT NULL,
           topic_root_id TEXT NOT NULL DEFAULT '',
           sent_at INTEGER NOT NULL,
@@ -175,6 +275,17 @@ export class DingTalkHmService {
         );
         CREATE INDEX IF NOT EXISTS idx_asks_channel ON dingtalk_outbound_asks(channel_key, status, sent_at DESC);
       `)
+      const cols = db.prepare('PRAGMA table_info(dingtalk_outbound_asks)').all() as Array<{
+        name?: string
+      }>
+      if (!cols.some((c) => c.name === 'scene')) {
+        db.exec(
+          "ALTER TABLE dingtalk_outbound_asks ADD COLUMN scene TEXT NOT NULL DEFAULT 'jd_clarify';"
+        )
+      }
+      db.exec(
+        'CREATE INDEX IF NOT EXISTS idx_asks_channel_scene ON dingtalk_outbound_asks(channel_key, scene, job_title, sent_at DESC);'
+      )
       return fn(db)
     } finally {
       db.close()
@@ -263,13 +374,24 @@ export class DingTalkHmService {
 
   async askHiringManager(input: DingTalkAskHmInput): Promise<DingTalkAskHmResult> {
     const checkedAt = new Date().toISOString()
+    if (input.scene !== undefined && !isDingTalkScene(input.scene)) {
+      throw new Error(
+        `DINGTALK_ASK_SCENE_INVALID: scene 必须为 ${DINGTALK_SCENES.join(' | ')} 之一`
+      )
+    }
+    const scene: DingTalkScene = input.scene ?? DEFAULT_DINGTALK_SCENE
     const jobTitle = input.jobTitle.trim()
     if (!jobTitle) {
       throw new Error('DINGTALK_ASK_JOB_REQUIRED: jobTitle 不能为空')
     }
     const questions = (input.questions ?? []).map((q) => q.trim()).filter(Boolean)
-    if (questions.length === 0) {
-      throw new Error('DINGTALK_ASK_QUESTIONS_REQUIRED: 至少提供 1 条需要确认的问题')
+    const message = (input.message ?? '').trim()
+    const contextSummary = (input.contextSummary ?? '').trim()
+    const customTitle = sanitizeCustomTitle(input.customTitle)
+    if (questions.length === 0 && !message && !contextSummary) {
+      throw new Error(
+        'DINGTALK_ASK_CONTENT_REQUIRED: 至少提供 questions、message 或 contextSummary 中的一项内容'
+      )
     }
 
     const targetIds =
@@ -279,8 +401,8 @@ export class DingTalkHmService {
     if (targetIds.length === 0) {
       throw new Error(
         input.targetType === 'dm'
-          ? 'DINGTALK_ASK_STAFF_REQUIRED: 单聊追问必须提供至少一个 staffId'
-          : 'DINGTALK_ASK_CONVERSATION_REQUIRED: 群聊追问必须提供 openConversationId'
+          ? 'DINGTALK_ASK_STAFF_REQUIRED: 单聊发送必须提供至少一个 staffId'
+          : 'DINGTALK_ASK_CONVERSATION_REQUIRED: 群聊发送必须提供 openConversationId'
       )
     }
 
@@ -288,10 +410,13 @@ export class DingTalkHmService {
     const channelKey =
       input.targetType === 'group' ? `group:${primaryTarget}` : `dm:${primaryTarget}`
     const askId = `ask-${randomUUID().slice(0, 8)}`
-    const { title, markdown } = formatHmClarificationMarkdown({
+    const { title, markdown } = formatDingTalkSceneMarkdown({
+      scene,
       jobTitle,
       questions,
-      contextSummary: input.contextSummary,
+      message: message || undefined,
+      customTitle: customTitle || undefined,
+      contextSummary: contextSummary || undefined,
       askId
     })
 
@@ -306,6 +431,7 @@ export class DingTalkHmService {
         return {
           ok: false,
           mode: 'allowlist_blocked',
+          scene,
           askId,
           channelKey,
           targetType: input.targetType,
@@ -322,6 +448,7 @@ export class DingTalkHmService {
       return {
         ok: false,
         mode: 'allowlist_blocked',
+        scene,
         askId,
         channelKey,
         targetType: input.targetType,
@@ -339,6 +466,7 @@ export class DingTalkHmService {
       return {
         ok: true,
         mode: 'preview',
+        scene,
         askId,
         channelKey,
         targetType: input.targetType,
@@ -350,17 +478,17 @@ export class DingTalkHmService {
       }
     }
 
-    // 3. Anti-spam cooldown check (10m per channelKey + jobTitle unless force=true)
+    // 3. Anti-spam cooldown check (10m per channelKey + scene + jobTitle unless force=true)
     const nowMs = Date.now()
     if (input.force !== true && this.cooldownMs > 0) {
       const recent = this.withDb((db) => {
         const row = db
           .prepare(
             `SELECT ask_id, sent_at FROM dingtalk_outbound_asks
-             WHERE channel_key = ? AND job_title = ? AND sent_at >= ?
+             WHERE channel_key = ? AND scene = ? AND job_title = ? AND sent_at >= ?
              ORDER BY sent_at DESC LIMIT 1`
           )
-          .get(channelKey, jobTitle, nowMs - this.cooldownMs) as
+          .get(channelKey, scene, jobTitle, nowMs - this.cooldownMs) as
           | { ask_id?: string; sent_at?: number }
           | undefined
         return row
@@ -370,6 +498,7 @@ export class DingTalkHmService {
         return {
           ok: false,
           mode: 'cooldown_blocked',
+          scene,
           askId,
           channelKey,
           targetType: input.targetType,
@@ -378,7 +507,7 @@ export class DingTalkHmService {
           title,
           markdown,
           cooldownRemainingSec: remSec,
-          blockedReason: `距离上次向同一对象追问岗位「${jobTitle}」不足冷却窗口（剩余约 ${remSec} 秒，上次编号 ${recent.ask_id}）；如确需立即补发请传 force: true。`,
+          blockedReason: `距离上次向同一对象发送岗位「${jobTitle}」（${getSceneDisplayLabel(scene)}）不足冷却窗口（剩余约 ${remSec} 秒，上次编号 ${recent.ask_id}）；如确需立即补发请传 force: true。`,
           checkedAt
         }
       }
@@ -432,13 +561,15 @@ export class DingTalkHmService {
       )
     }
 
-    // 5. Persist outbound ask so HM replies re-attach to this job & @zp topic
+    // 5. Persist outbound ask so replies re-attach to this job, scene & @zp topic
     const topicRootId = (input.topicRootId ?? '').trim()
+    const trackedItems =
+      questions.length > 0 ? questions : [message || contextSummary].filter(Boolean)
     this.withDb((db) => {
       const stmt = db.prepare(
         `INSERT INTO dingtalk_outbound_asks
-          (ask_id, channel_key, target_type, target_id, job_title, questions_json, topic_root_id, sent_at, status)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'open')`
+          (ask_id, channel_key, target_type, target_id, job_title, scene, questions_json, topic_root_id, sent_at, status)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'open')`
       )
       for (const tid of targetIds) {
         const ck = input.targetType === 'group' ? `group:${tid}` : `dm:${tid}`
@@ -448,7 +579,8 @@ export class DingTalkHmService {
           input.targetType,
           tid,
           jobTitle,
-          JSON.stringify(questions),
+          scene,
+          JSON.stringify(trackedItems),
           topicRootId,
           nowMs
         )
@@ -459,6 +591,7 @@ export class DingTalkHmService {
     return {
       ok: true,
       mode: 'sent',
+      scene,
       askId,
       channelKey,
       targetType: input.targetType,

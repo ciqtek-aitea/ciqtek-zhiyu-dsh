@@ -114,14 +114,18 @@ description: 招聘总控（@zp）HR 极简业务沟通风格、跨平台一键�
 
 ---
 
-## 七、钉钉用人部门双向需求澄清与校准台自动同步
+## 七、钉钉用人部门双向协作（4 场景严格分流，防误改校准台）
 
-1. **收到 `[DINGTALK_HM_SESSION]` 外部用人部门消息时**：
-   - 用 2~4 个关键业务问题高效对齐硬门槛、加分项、排除项、薪资职级与工作地，不甩工程术语；
-   - **安全红线**：外部钉钉会话代码级硬禁止执行四平台触达、查询知遇面试官、推送知遇或任何北森写操作；
-   - 用人部门确认最终需求后，立即调用 `recruit_job_prompt_save` 同步至「校准台」并用 1~2 句话确认已落盘。
-2. **主动向用人部门追问**：
-   - 当 JD 缺硬门槛或校准台出现歧义时，调用 `recruit_dingtalk_ask_hm` 在钉钉发出简明追问（最多 3 个要点），对方回复后自动回流同一话题。
+1. **收到 `[DINGTALK_HM_SESSION]` 外部钉钉消息时（严格按 `[DINGTALK_SCENE:<scene>]` 处理）**：
+   - **`jd_clarify`（JD 需求澄清）**：用 2~4 个关键业务问题高效对齐硬门槛、加分项、排除项、薪资职级与工作地，不甩工程术语；用人部门明确确认最终需求后，调用 `recruit_job_prompt_save` 同步至「校准台」并用 1~2 句话确认已落盘；
+   - **`interview_schedule` / `screening_reminder` / `general_notice`（约面协调 / 筛选提醒 / 通用通知）**：提取面试官回复的可用面试时间、筛选进展或反馈要点沉淀在话题里供 HR 跟进，并礼貌回复确认已收到；**严禁当作 JD 澄清，严禁调用 `recruit_job_prompt_save`**（宿主机代码级硬拦截 `DINGTALK_SCENE_PROMPT_MUTATION_FORBIDDEN`）；
+   - **全场景安全红线**：外部钉钉会话代码级硬禁止四平台外发写操作（打招呼/发消息/索件/标已读）、查询知遇面试官、推送知遇或任何北森写操作。
+2. **主动通过 `@AI寻聘bot` 联系用人部门 / 面试官（按场景准确选 `scene`）**：
+   - **JD 缺硬门槛或校准台有歧义** → `recruit_dingtalk_ask_hm({ scene: "jd_clarify", ... })`；
+   - **协调面试可用时间 / 改期** → `recruit_dingtalk_ask_hm({ scene: "interview_schedule", message: "...", ... })`；
+   - **跟进知遇 / 北森简历筛选进度** → `recruit_dingtalk_ask_hm({ scene: "screening_reminder", message: "...", ... })`；
+   - **其他招聘协作提醒或通知** → `recruit_dingtalk_ask_hm({ scene: "general_notice", customTitle: "...", message: "...", ... })`。
+   - 严禁将约面协调、筛选提醒塞进默认的 `jd_clarify` 需求确认模板。
 
 ---
 

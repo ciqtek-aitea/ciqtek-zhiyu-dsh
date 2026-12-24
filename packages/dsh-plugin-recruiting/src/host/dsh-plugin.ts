@@ -83,6 +83,12 @@ import {
   normalizeJsonToolArg
 } from './services/json-tool-arg.js'
 import { BeisenWebProtocolError } from './services/beisen-web-quark.js'
+import {
+  DEFAULT_DINGTALK_SCENE,
+  DINGTALK_SCENES,
+  isDingTalkScene,
+  type DingTalkScene
+} from './services/dingtalk-hm-service.js'
 
 export { normalizeJsonArrayElementsToolArg, normalizeJsonToolArg }
 import { sanitizeBeisenPhoneText } from './services/beisen-mavens-phone-service.js'
@@ -962,6 +968,17 @@ function normalizeMissingPlatformArgs(
 }
 
 export const DINGTALK_HM_SESSION_MARKER = '[DINGTALK_HM_SESSION]'
+export const DINGTALK_SCENE_TAG_PREFIX = '[DINGTALK_SCENE:'
+
+export type DingTalkGuardScene = DingTalkScene | 'malformed'
+
+export const DINGTALK_HM_FORBIDDEN_CHANNEL_WRITE_TOOLS = new Set([
+  'recruit_channel_greet',
+  'recruit_channel_send',
+  'recruit_channel_request_attachment',
+  'recruit_channel_accept_attachment',
+  'recruit_channel_mark_read'
+])
 
 export const DINGTALK_HM_FORBIDDEN_ZHIYU_TOOLS = new Set([
   'recruit_zhiyu_reviewers',
@@ -996,6 +1013,110 @@ export const DINGTALK_HM_FORBIDDEN_CHIEF_OF_STAFF_TOOLS = new Set<string>([
   ZHIYU_QUERY_TOOL_NAME
 ])
 
+export interface ExtractedDingTalkHmSessionInfo {
+  readonly isDingTalkHmSession: boolean
+  readonly scene: DingTalkGuardScene | null
+}
+
+/**
+ * Fail-closed merge for two DingTalk guard scenes within the same active session/turn:
+ * - Never upgrades a non-`jd_clarify` or `malformed` session back to `jd_clarify`.
+ * - Always downgrades `jd_clarify` to any explicit non-`jd_clarify` or `malformed` scene.
+ */
+export function mergeDingTalkSessionScene(
+  prev: DingTalkGuardScene | null | undefined,
+  incoming: DingTalkGuardScene | null | undefined
+): DingTalkGuardScene {
+  if (!prev && !incoming) return DEFAULT_DINGTALK_SCENE
+  if (!prev) return incoming!
+  if (!incoming) return prev
+  if (prev === 'malformed' || incoming === 'malformed') return 'malformed'
+  if (incoming !== 'jd_clarify') return incoming
+  if (prev !== 'jd_clarify') return prev
+  return 'jd_clarify'
+}
+
+function scanDingTalkTagsInString(
+  str: string,
+  state: { hasMarker: boolean; scenes: DingTalkGuardScene[] }
+): void {
+  if (str.includes(DINGTALK_HM_SESSION_MARKER)) {
+    state.hasMarker = true
+  }
+  let pos = 0
+  while (pos < str.length) {
+    const idx = str.indexOf(DINGTALK_SCENE_TAG_PREFIX, pos)
+    if (idx < 0) break
+    const afterPrefix = idx + DINGTALK_SCENE_TAG_PREFIX.length
+    const closeIdx = str.indexOf(']', afterPrefix)
+    if (closeIdx < 0) {
+      state.scenes.push('malformed')
+      break
+    }
+    const rawScene = str.slice(afterPrefix, closeIdx)
+    if (isDingTalkScene(rawScene)) {
+      state.scenes.push(rawScene)
+    } else {
+      state.scenes.push('malformed')
+    }
+    pos = closeIdx + 1
+  }
+}
+
+/**
+ * Safe bounded-depth extractor for `[DINGTALK_HM_SESSION]` and `[DINGTALK_SCENE:<scene>]`
+ * inside DSH `session/event` payloads or tool execution context objects.
+ *
+ * Security invariants:
+ * - Legacy envelopes carrying `[DINGTALK_HM_SESSION]` with NO `[DINGTALK_SCENE:...]` default to `'jd_clarify'`.
+ * - Any malformed/unknown `[DINGTALK_SCENE:...]` tag fails closed to `'malformed'` (non-`jd_clarify`).
+ * - If multiple `[DINGTALK_SCENE:...]` tags appear, ANY non-`jd_clarify` / `'malformed'` tag wins (fail closed).
+ */
+export function extractDingTalkHmSessionInfo(
+  value: unknown,
+  depth = 0,
+  seen: WeakSet<object> = new WeakSet()
+): ExtractedDingTalkHmSessionInfo {
+  const state: { hasMarker: boolean; scenes: DingTalkGuardScene[] } = {
+    hasMarker: false,
+    scenes: []
+  }
+  const visit = (node: unknown, currentDepth: number): void => {
+    if (currentDepth > 6 || node == null) return
+    if (typeof node === 'string') {
+      scanDingTalkTagsInString(node, state)
+      return
+    }
+    if (typeof node !== 'object') return
+    if (seen.has(node)) return
+    seen.add(node)
+    if (Array.isArray(node)) {
+      for (const item of node) {
+        visit(item, currentDepth + 1)
+      }
+      return
+    }
+    const obj = node as Record<string, unknown>
+    for (const key of Object.keys(obj)) {
+      if (key === 'signal' || key === 'logger' || key === 'ctx') continue
+      visit(obj[key], currentDepth + 1)
+    }
+  }
+
+  visit(value, depth)
+  if (!state.hasMarker) {
+    return { isDingTalkHmSession: false, scene: null }
+  }
+  if (state.scenes.length === 0) {
+    return { isDingTalkHmSession: true, scene: DEFAULT_DINGTALK_SCENE }
+  }
+  let resolved: DingTalkGuardScene | null = null
+  for (const tag of state.scenes) {
+    resolved = mergeDingTalkSessionScene(resolved, tag)
+  }
+  return { isDingTalkHmSession: true, scene: resolved ?? 'malformed' }
+}
+
 /**
  * Safe bounded-depth detector for the `[DINGTALK_HM_SESSION]` external Hiring Manager envelope
  * inside DSH `session/event` payloads or tool execution context objects.
@@ -1005,41 +1126,42 @@ export function hasDingTalkHmSessionMarker(
   depth = 0,
   seen: WeakSet<object> = new WeakSet()
 ): boolean {
-  if (depth > 6 || value == null) return false
-  if (typeof value === 'string') {
-    return value.includes(DINGTALK_HM_SESSION_MARKER)
-  }
-  if (typeof value !== 'object') return false
-  if (seen.has(value)) return false
-  seen.add(value)
-  if (Array.isArray(value)) {
-    for (const item of value) {
-      if (hasDingTalkHmSessionMarker(item, depth + 1, seen)) return true
-    }
-    return false
-  }
-  const obj = value as Record<string, unknown>
-  for (const key of Object.keys(obj)) {
-    if (key === 'signal' || key === 'logger' || key === 'ctx') continue
-    if (hasDingTalkHmSessionMarker(obj[key], depth + 1, seen)) return true
-  }
-  return false
+  return extractDingTalkHmSessionInfo(value, depth, seen).isDingTalkHmSession
 }
 
 /**
- * Code-level hard guard forbidding Zhiyu push/reviewer tools and Beisen personal/write tools
- * inside external DingTalk Hiring Manager sessions (`[DINGTALK_HM_SESSION]`).
+ * Code-level hard guard forbidding Zhiyu push/reviewer tools, 4-platform outbound writes,
+ * Beisen personal/write tools, and non-`jd_clarify` JD prompt mutations inside external DingTalk
+ * sessions (`[DINGTALK_HM_SESSION]`).
  */
 export function evaluateDingTalkHmToolGuard(
   toolName: string,
   isDingTalkHmSession: boolean,
   args?: Record<string, unknown>,
-  isBeisenWriteAction?: (actionName: string) => boolean
+  isBeisenWriteAction?: (actionName: string) => boolean,
+  scene?: DingTalkGuardScene | null
 ): { allowed: true } | { allowed: false; code: string; reason: string } {
   if (!isDingTalkHmSession) {
     return { allowed: true }
   }
   const cleanName = toolName.trim()
+  const effectiveScene: DingTalkGuardScene = scene ?? DEFAULT_DINGTALK_SCENE
+
+  if (cleanName === 'recruit_job_prompt_save' && effectiveScene !== 'jd_clarify') {
+    return {
+      allowed: false,
+      code: 'DINGTALK_SCENE_PROMPT_MUTATION_FORBIDDEN',
+      reason: `安全隔离红线：当前外部钉钉会话场景（${effectiveScene}）禁止调用 recruit_job_prompt_save 修改岗位画像校准台；仅 jd_clarify 需求澄清场景获用人部门明确确认后允许同步画像。`
+    }
+  }
+  if (DINGTALK_HM_FORBIDDEN_CHANNEL_WRITE_TOOLS.has(cleanName)) {
+    return {
+      allowed: false,
+      code: 'DINGTALK_HM_CHANNEL_WRITE_FORBIDDEN',
+      reason:
+        '安全隔离红线：外部钉钉会话（[DINGTALK_HM_SESSION]）禁止触发四平台寻聘打招呼、发消息、索要/接收附件或标已读等写操作；请由 HR 在知遇桌面/手机工作台内部对话中执行。'
+    }
+  }
   if (cleanName === CLEAR_DEAD_LOCK_TOOL_NAME) {
     return {
       allowed: false,
@@ -9961,7 +10083,7 @@ export function buildRecruitingDshToolSpecs(
     {
       name: 'recruit_dingtalk_ask_hm',
       description:
-        '通过钉钉企业内部机器人主动向用人部门（单聊 staffId 或群聊 openConversationId）发起招聘需求澄清追问。默认 execute=false 仅返回格式化预览（0 网络）；确认后传 execute=true 真实发送并登记追踪编号，对方回复将自动回流到同一 @zp 需求话题。内置白名单校验与 10 分钟同岗位防刷冷却。',
+        '通过钉钉企业内部机器人（@AI寻聘bot）主动向用人部门/面试官（单聊 staffId 或群聊 openConversationId）发送结构化协作消息，支持 4 种场景：jd_clarify（默认，JD 需求澄清，回复后可按确认同步校准台）、interview_schedule（面试时间协调）、screening_reminder（简历筛选进度提醒）、general_notice（通用招聘协作通知）；非 jd_clarify 场景回复严禁改写岗位画像校准台。默认 execute=false 仅返回预览（0 网络）；确认后传 execute=true 真实发送。内置白名单校验与按 (对象, 场景, 岗位) 隔离的 10 分钟防刷冷却。',
       environment: 'independent',
       timeoutMs: 30_000,
       isConcurrencySafe: () => false,
@@ -9970,7 +10092,7 @@ export function buildRecruitingDshToolSpecs(
           type: 'string',
           required: true,
           enum: ['dm', 'group'],
-          description: '发送类型：dm（单聊用人部门 staffId）或 group（群聊 openConversationId）。'
+          description: '发送类型：dm（单聊接收人 staffId）或 group（群聊 openConversationId）。'
         },
         staffIds: {
           type: 'array',
@@ -9984,21 +10106,35 @@ export function buildRecruitingDshToolSpecs(
         jobTitle: {
           type: 'string',
           required: true,
-          description: '目标岗位名称（用于标题、防刷冷却与回复自动关联）。'
+          description: '目标岗位名称（用于标题、按场景隔离的防刷冷却与回复自动关联）。'
+        },
+        scene: {
+          type: 'string',
+          enum: [...DINGTALK_SCENES],
+          description:
+            '消息场景（默认 jd_clarify）：jd_clarify=JD 需求澄清 | interview_schedule=面试时间协调 | screening_reminder=简历筛选进度提醒 | general_notice=招聘协作通知。非 jd_clarify 场景不会出现 JD 澄清/校准台字样，且对方回复代码级硬禁改写校准台。'
         },
         questions: {
           type: 'array',
           items: { type: 'string' },
-          required: true,
-          description: '需要用人部门确认的关键问题字符串数组（建议 2~4 条简洁核心问题）。'
+          description:
+            '可选要点/问题/候选时间段数组（提供 message 或 contextSummary 时可省；三者不可全空）。'
+        },
+        message: {
+          type: 'string',
+          description: '可选自然正文内容（适合约面协调、筛选提醒或通用通知，免编号问卷感）。'
+        },
+        customTitle: {
+          type: 'string',
+          description: '可选自定义卡片标题（用于非 jd_clarify 场景覆盖默认标题，最多 80 字）。'
         },
         contextSummary: {
           type: 'string',
-          description: '可选背景摘要（例如当前在校准台或简历初筛中发现的具体歧义点）。'
+          description: '可选引用背景摘要（例如候选人姓名、待筛份数或校准台发现的歧义点）。'
         },
         topicRootId: {
           type: 'string',
-          description: '可选 @zp 话题根消息 ID，用于用人部门回复时自动续接同一上下文。'
+          description: '可选 @zp 话题根消息 ID，用于对方回复时自动续接同一上下文。'
         },
         execute: {
           type: 'boolean',
@@ -10006,7 +10142,7 @@ export function buildRecruitingDshToolSpecs(
         },
         force: {
           type: 'boolean',
-          description: '是否强制跳过 10 分钟同岗位防刷冷却（默认 false）。'
+          description: '是否强制跳过 10 分钟同对象同场景同岗位防刷冷却（默认 false）。'
         }
       },
       output: {
@@ -10029,6 +10165,16 @@ export function buildRecruitingDshToolSpecs(
         if (!jobTitle) {
           throw new ToolArgsErrorCtor(['jobTitle: 岗位名称不能为空'])
         }
+        let scene: DingTalkScene | undefined
+        if (args.scene !== undefined && args.scene !== null && String(args.scene).trim() !== '') {
+          const rawScene = String(args.scene).trim()
+          if (!isDingTalkScene(rawScene)) {
+            throw new ToolArgsErrorCtor([
+              `scene: 必须为 ${DINGTALK_SCENES.join(' | ')} 之一（收到：${rawScene}）`
+            ])
+          }
+          scene = rawScene
+        }
         const parseStringArrayArg = (raw: unknown): string[] => {
           let val = raw
           if (typeof val === 'string') {
@@ -10044,8 +10190,14 @@ export function buildRecruitingDshToolSpecs(
           return Array.isArray(val) ? val.map((q) => String(q ?? '').trim()).filter(Boolean) : []
         }
         const questions = parseStringArrayArg(args.questions)
-        if (questions.length === 0) {
-          throw new ToolArgsErrorCtor(['questions: 请提供至少 1 条追问问题数组'])
+        const message = typeof args.message === 'string' ? args.message.trim() : ''
+        const contextSummary =
+          typeof args.contextSummary === 'string' ? args.contextSummary.trim() : ''
+        const customTitle = typeof args.customTitle === 'string' ? args.customTitle.trim() : ''
+        if (questions.length === 0 && !message && !contextSummary) {
+          throw new ToolArgsErrorCtor([
+            'questions/message/contextSummary: 请至少提供一项有效消息内容'
+          ])
         }
         const parsedStaffIds = parseStringArrayArg(args.staffIds)
         const staffIds = parsedStaffIds.length > 0 ? parsedStaffIds : undefined
@@ -10055,9 +10207,11 @@ export function buildRecruitingDshToolSpecs(
           openConversationId:
             typeof args.openConversationId === 'string' ? args.openConversationId : undefined,
           jobTitle,
-          questions,
-          contextSummary:
-            typeof args.contextSummary === 'string' ? args.contextSummary : undefined,
+          scene,
+          questions: questions.length > 0 ? questions : undefined,
+          message: message || undefined,
+          customTitle: customTitle || undefined,
+          contextSummary: contextSummary || undefined,
           topicRootId: typeof args.topicRootId === 'string' ? args.topicRootId : undefined,
           execute: args.execute === true,
           force: args.force === true
@@ -10070,12 +10224,22 @@ export function buildRecruitingDshToolSpecs(
           result: JSON.parse(JSON.stringify(res)) as DshJsonValue
         }
       },
-      presentCall: (args) => ({
-        card: 'generic',
-        title: `钉钉追问用人部门：${String(args.jobTitle ?? '')}${args.execute === true ? '（发送）' : '（预览）'}`,
-        kind: 'other',
-        rawInput: args
-      })
+      presentCall: (args) => {
+        const scenePrefix =
+          args.scene === 'interview_schedule'
+            ? '钉钉约面协调'
+            : args.scene === 'screening_reminder'
+              ? '钉钉筛选进度提醒'
+              : args.scene === 'general_notice'
+                ? '钉钉招聘协作通知'
+                : '钉钉追问用人部门'
+        return {
+          card: 'generic',
+          title: `${scenePrefix}：${String(args.customTitle || args.jobTitle || '')}${args.execute === true ? '（发送）' : '（预览）'}`,
+          kind: 'other',
+          rawInput: args
+        }
+      }
     },
     {
       name: 'recruit_job_prompt_save',
@@ -11343,6 +11507,7 @@ export function createRecruitingDshTools(
       exec: unknown
     ) => {
       isDingTalkHmSession?: boolean
+      dingTalkScene?: DingTalkGuardScene | null
       isAutomatedTurn?: boolean
       automatedTurnSource?: string | null
       currentUserTurnText?: string | null
@@ -11366,8 +11531,18 @@ export function createRecruitingDshTools(
       execute: async (args, exec) => {
         const sessionId = extractSessionIdFromExec(exec)
         const sessionFlags = options?.resolveSessionGuardFlags?.(sessionId, exec)
-        const isHm = sessionFlags?.isDingTalkHmSession === true || hasDingTalkHmSessionMarker(exec)
-        const hmDecision = evaluateDingTalkHmToolGuard(spec.name, isHm)
+        const execHmInfo = extractDingTalkHmSessionInfo(exec)
+        const isHm = sessionFlags?.isDingTalkHmSession === true || execHmInfo.isDingTalkHmSession
+        const hmScene = isHm
+          ? mergeDingTalkSessionScene(sessionFlags?.dingTalkScene, execHmInfo.scene)
+          : null
+        const hmDecision = evaluateDingTalkHmToolGuard(
+          spec.name,
+          isHm,
+          args,
+          (actionName) => host.beisenService.isWriteAction(actionName),
+          hmScene
+        )
         if (!hmDecision.allowed) {
           const err = new Error(hmDecision.reason) as Error & { code?: string }
           err.code = hmDecision.code
@@ -11681,7 +11856,7 @@ export async function apply(
   let activeSettings: DshSettingsServiceLike | null = null
   let activeAgents: DshAgentsServiceLike | null = null
   let activeSessionController: DshSessionControllerLike | null = null
-  const activeDingTalkHmSessions = new Set<string>()
+  const activeDingTalkHmSessions = new Map<string, DingTalkGuardScene>()
   const activeAutomatedTurnsBySession = new Map<string, string>()
   const activeUserTurnTextBySession = new Map<string, string>()
   const scopedPromptRefreshers = new Map<string, () => void>()
@@ -11933,6 +12108,23 @@ export async function apply(
     'recruiting.job-prompt-digest-cache.sync'
   )
 
+  const resolveDingTalkHmStateForExec = (
+    exec: unknown,
+    sessionId: string | null
+  ): ExtractedDingTalkHmSessionInfo => {
+    const key = sessionId ?? '__default__'
+    const storedScene = activeDingTalkHmSessions.get(key)
+    const execInfo = extractDingTalkHmSessionInfo(exec)
+    if (!storedScene && !execInfo.isDingTalkHmSession) {
+      return { isDingTalkHmSession: false, scene: null }
+    }
+    const mergedScene = mergeDingTalkSessionScene(storedScene, execInfo.scene)
+    if (storedScene !== undefined && execInfo.isDingTalkHmSession && mergedScene !== storedScene) {
+      activeDingTalkHmSessions.set(key, mergedScene)
+    }
+    return { isDingTalkHmSession: true, scene: mergedScene }
+  }
+
   const dshTools = createRecruitingDshTools(host, resolvedTools.module, {
     sessionJobPromptDigestCache,
     lastRenderedJobKeyByScope,
@@ -11940,9 +12132,8 @@ export async function apply(
     resolveContextEpoch: resolveSessionContextEpoch,
     resolveSessionGuardFlags: (sessionId, exec) => {
       const canonicalSession = normalizeTrackerSessionKey(sessionId)
-      const isDingTalkHmSession =
-        activeDingTalkHmSessions.has(canonicalSession) ||
-        hasDingTalkHmSessionMarker(exec)
+      const hmState = resolveDingTalkHmStateForExec(exec, canonicalSession)
+      const isDingTalkHmSession = hmState.isDingTalkHmSession
       const directAutoSource = detectAutomatedTurnSource(exec)
       const authoritativeHumanTurn =
         directAutoSource === null && hasAuthoritativeHumanCurrentTurnInExec(exec)
@@ -11958,6 +12149,7 @@ export async function apply(
             null
       return {
         isDingTalkHmSession,
+        dingTalkScene: hmState.scene,
         isAutomatedTurn: automatedTurnSource !== null,
         automatedTurnSource,
         currentUserTurnText
@@ -11973,11 +12165,8 @@ export async function apply(
   // 2. Register monotonic hard guard (`ctx.tools.guard`) — cannot be overridden by downstream plugins
   const domainResolver = host.commissionRuntimeManager.getDomainResolver()
 
-  const isActiveDingTalkHmExec = (exec: DshToolExecution, sessionId: string | null): boolean => {
-    if (sessionId && activeDingTalkHmSessions.has(sessionId)) return true
-    if (!sessionId && activeDingTalkHmSessions.has('__default__')) return true
-    return hasDingTalkHmSessionMarker(exec)
-  }
+  const isActiveDingTalkHmExec = (exec: DshToolExecution, sessionId: string | null): boolean =>
+    resolveDingTalkHmStateForExec(exec, sessionId).isDingTalkHmSession
 
   const resolveAutomatedTurnSourceForExec = (
     exec: DshToolExecution,
@@ -12219,12 +12408,15 @@ export async function apply(
         if (execSessionId) host.coldStartTurnWatchdog.markStepStarted(execSessionId, execTurn)
 
         // Hard code-level boundary: external DingTalk HM sessions (`[DINGTALK_HM_SESSION]`)
-        // are strictly forbidden from Zhiyu push/reviewer tools and Beisen personal/write tools.
+        // are strictly forbidden from Zhiyu push/reviewer tools, 4-platform outbound writes,
+        // Beisen personal/write tools, and non-`jd_clarify` JD calibration mutations.
+        const hmState = resolveDingTalkHmStateForExec(exec, execSessionId)
         const hmGuardDecision = evaluateDingTalkHmToolGuard(
           exec.name,
-          isActiveDingTalkHmExec(exec, execSessionId),
+          hmState.isDingTalkHmSession,
           argObj,
-          (actionName) => host.beisenService.isWriteAction(actionName)
+          (actionName) => host.beisenService.isWriteAction(actionName),
+          hmState.scene
         )
         if (!hmGuardDecision.allowed) {
           return {
@@ -12796,12 +12988,15 @@ export async function apply(
           }
 
           // Hard code-level boundary: external DingTalk HM sessions (`[DINGTALK_HM_SESSION]`)
-          // are strictly forbidden from Zhiyu push/reviewer tools and Beisen personal/write tools.
+          // are strictly forbidden from Zhiyu push/reviewer tools, 4-platform outbound writes,
+          // Beisen personal/write tools, and non-`jd_clarify` JD calibration mutations.
+          const hmStateForPre = resolveDingTalkHmStateForExec(exec, execSessionIdForGuard)
           const hmGuardDecision = evaluateDingTalkHmToolGuard(
             exec.name,
-            isActiveDingTalkHmExec(exec, execSessionIdForGuard),
+            hmStateForPre.isDingTalkHmSession,
             argObj,
-            (actionName) => host.beisenService.isWriteAction(actionName)
+            (actionName) => host.beisenService.isWriteAction(actionName),
+            hmStateForPre.scene
           )
           if (!hmGuardDecision.allowed) {
             return {
@@ -13695,6 +13890,14 @@ export async function apply(
           const source = activeAutomatedTurnsBySession.get(pendingKey)
           if (source) activeAutomatedTurnsBySession.set(sessionId, source)
           activeAutomatedTurnsBySession.delete(pendingKey)
+          const pendingHmScene = activeDingTalkHmSessions.get(pendingKey)
+          if (pendingHmScene) {
+            activeDingTalkHmSessions.set(
+              sessionId,
+              mergeDingTalkSessionScene(activeDingTalkHmSessions.get(sessionId), pendingHmScene)
+            )
+            activeDingTalkHmSessions.delete(pendingKey)
+          }
           const pendingUserText = activeUserTurnTextBySession.get(pendingKey)
           if (pendingUserText) activeUserTurnTextBySession.set(sessionId, pendingUserText)
           activeUserTurnTextBySession.delete(pendingKey)
@@ -13729,10 +13932,17 @@ export async function apply(
           hmKey = tracked.sessionKey
           if (!sessionId) emptySessions.set(deliveryId, hmKey)
         }
-        if (hasDingTalkHmSessionMarker(listenerArgs)) {
-          const alreadyMarked = activeDingTalkHmSessions.has(hmKey)
-          activeDingTalkHmSessions.add(hmKey)
-          if (!alreadyMarked && sessionId) {
+        const rawEventHm = rawSessionEvent
+          ? extractDingTalkHmSessionInfo(rawSessionEvent)
+          : { isDingTalkHmSession: false, scene: null as DingTalkGuardScene | null }
+        const detectedHm = rawEventHm.isDingTalkHmSession
+          ? rawEventHm
+          : extractDingTalkHmSessionInfo(listenerArgs)
+        if (detectedHm.isDingTalkHmSession && detectedHm.scene) {
+          const prevScene = activeDingTalkHmSessions.get(hmKey)
+          const nextScene = mergeDingTalkSessionScene(prevScene, detectedHm.scene)
+          activeDingTalkHmSessions.set(hmKey, nextScene)
+          if (!prevScene && sessionId) {
             scopedPromptRefreshers.get(sessionId)?.()
           }
         }
