@@ -933,3 +933,175 @@ test('REG-P1-12: services/dingtalk-bridge/Dockerfile stages all relative relay-g
     fs.rmSync(tmpRoot, { recursive: true, force: true })
   }
 })
+
+test('REG-P1-R3-12 & REG-P1-R3-03 (local bridge): Isolates per-speaker sessions in groups AND drains Turn-1 lease cleanly on DSH 0.24.2 replies without replyTo', async () => {
+  // 1. P1-R3-12: Group chat with Speaker 甲 (interview_schedule) & Speaker 乙 (jd_clarify)
+  const store = new DingTalkBridgeStore({ dbPath: ':memory:' })
+  const sent = []
+  let topicSeq = 0
+  const bridge = new DingTalkHmBridge({
+    dingtalkApi: {
+      getSecretsForRedaction: () => [],
+      async sendGroupMarkdown() {}
+    },
+    dshBotsClient: {
+      async sendAndWaitForReply({ text, topicRootId }) {
+        topicSeq += 1
+        sent.push({ text, topicRootId })
+        return {
+          ok: true,
+          botId: 'bot-zp',
+          topicRootId: topicRootId || `grp-topic-${topicSeq}`,
+          sentMessageId: `gu-${topicSeq}`,
+          replyMessageId: `gb-${topicSeq}`,
+          replyText: '收到'
+        }
+      }
+    },
+    store,
+    logger: { info() {}, warn() {}, error() {} }
+  })
+
+  store.recordOutboundAsk({
+    askId: 'grp-ask-jd',
+    channelKey: 'group:cid-g-r312',
+    targetType: 'group',
+    targetId: 'cid-g-r312',
+    jobTitle: '光学工程师',
+    scene: 'jd_clarify',
+    questions: ['确认JD要求']
+  })
+  store.recordOutboundAsk({
+    askId: 'grp-ask-iv',
+    channelKey: 'group:cid-g-r312',
+    targetType: 'group',
+    targetId: 'cid-g-r312',
+    jobTitle: '光学工程师',
+    scene: 'interview_schedule',
+    questions: ['确认面试时间']
+  })
+
+  // 甲 speaks -> prompted with [interview_schedule (1), jd_clarify (2)], picks 1 (interview_schedule)
+  const dJia = await bridge.processIncomingMessage(
+    extractDingTalkCallbackMessage({
+      msgId: 'g-jia-1',
+      conversationType: '2',
+      conversationId: 'cid-g-r312',
+      senderStaffId: 'staff-jia',
+      senderNick: '甲',
+      msgtype: 'text',
+      text: { content: '周四上午可以面试' }
+    })
+  )
+  assert.equal(dJia.status, 'disambiguation_prompted')
+  await bridge.processIncomingMessage(
+    extractDingTalkCallbackMessage({
+      msgId: 'g-jia-2',
+      conversationType: '2',
+      conversationId: 'cid-g-r312',
+      senderStaffId: 'staff-jia',
+      senderNick: '甲',
+      msgtype: 'text',
+      text: { content: '1' }
+    })
+  )
+  assert.equal(sent.length, 1)
+  assert.ok(sent[0].text.includes('[DINGTALK_SCENE:interview_schedule]'))
+  const jiaTopic = store.getSpeakerSession('group:cid-g-r312', 'staff-jia')?.topicRootId
+  assert.equal(jiaTopic, 'grp-topic-1')
+
+  // 乙 speaks -> remaining open ask is jd_clarify -> gets its own topic grp-topic-2
+  await bridge.processIncomingMessage(
+    extractDingTalkCallbackMessage({
+      msgId: 'g-yi-1',
+      conversationType: '2',
+      conversationId: 'cid-g-r312',
+      senderStaffId: 'staff-yi',
+      senderNick: '乙',
+      msgtype: 'text',
+      text: { content: '本科以上，熟悉 Zemax' }
+    })
+  )
+  assert.equal(sent.length, 2)
+  assert.ok(sent[1].text.includes('[DINGTALK_SCENE:jd_clarify]'))
+  assert.equal(store.getSpeakerSession('group:cid-g-r312', 'staff-yi')?.topicRootId, 'grp-topic-2')
+
+  // 甲 follows up with "改期" -> MUST stay on 甲's interview_schedule topic (grp-topic-1), NEVER enter 乙's jd_clarify!
+  await bridge.processIncomingMessage(
+    extractDingTalkCallbackMessage({
+      msgId: 'g-jia-3',
+      conversationType: '2',
+      conversationId: 'cid-g-r312',
+      senderStaffId: 'staff-jia',
+      senderNick: '甲',
+      msgtype: 'text',
+      text: { content: '改期到周五下午' }
+    })
+  )
+  assert.equal(sent.length, 3)
+  assert.equal(sent[2].topicRootId, 'grp-topic-1')
+  assert.ok(sent[2].text.includes('[DINGTALK_SCENE:interview_schedule]'))
+  assert.ok(!sent[2].text.includes('[DINGTALK_SCENE:jd_clarify]'))
+  store.close()
+
+  // 2. P1-R3-03 on local DshBotsBridgeClient: draining lease blocks while running, then releases on idle & succeeds on normal 0.24.2 reply (NO replyTo!)
+  const timeline = []
+  let botStatus = 'running'
+  let postCount = 0
+  const client = new DshBotsBridgeClient({
+    baseUrl: 'http://127.0.0.1:49999/__dsh_bots',
+    pollIntervalMs: 8,
+    replyTimeoutMs: 30,
+    fetchImpl: async (url, init) => {
+      const u = String(url)
+      if (u.endsWith('/state')) {
+        return new Response(JSON.stringify({ bots: [{ id: 'bot-zp', handle: 'zp', status: botStatus }] }), {
+          status: 200
+        })
+      }
+      if (u.endsWith('/send')) {
+        const body = JSON.parse(init.body || '{}')
+        postCount += 1
+        const id = postCount === 1 ? 'loc-a-1' : 'loc-b-1'
+        timeline.push({ id, from: 'user', kind: 'user', thread: 'panel:s1', text: body.text })
+        if (postCount === 2) {
+          // Normal DSH 0.24.2 reply with NO replyTo field!
+          setTimeout(() => {
+            timeline.push({
+              id: 'loc-b-reply-0242',
+              from: 'bot-zp',
+              to: 'user',
+              kind: 'reply',
+              thread: 'panel:s1',
+              text: '乙的正常0.24.2答复'
+            })
+          }, 12)
+        }
+        return new Response(JSON.stringify({ ok: true, message: { id, thread: 'panel:s1' } }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ items: timeline.map((x) => ({ ...x })), threads: {} }), { status: 200 })
+    }
+  })
+
+  // A times out -> lease enters draining while bot is still running
+  await assert.rejects(() => client.sendAndWaitForReply({ text: '甲问' }), /DSH_BOT_REPLY_TIMEOUT/)
+  assert.equal(postCount, 1)
+
+  // While bot is running, B is blocked with TIMELINE_LEASE_BUSY (ZERO POST!)
+  await assert.rejects(() => client.sendAndWaitForReply({ text: '乙问' }), /TIMELINE_LEASE_BUSY/)
+  assert.equal(postCount, 1)
+
+  // Bot finishes A's late reply and becomes idle -> B drains lease, excludes loc-a-late, and gets its own normal 0.24.2 reply!
+  timeline.push({
+    id: 'loc-a-late',
+    from: 'bot-zp',
+    to: 'user',
+    kind: 'reply',
+    thread: 'panel:s1',
+    text: '甲的迟到机密回复'
+  })
+  botStatus = 'idle'
+  const resB = await client.sendAndWaitForReply({ text: '乙问' })
+  assert.equal(postCount, 2)
+  assert.equal(resB.replyText, '乙的正常0.24.2答复')
+})

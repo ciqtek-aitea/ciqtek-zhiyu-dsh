@@ -352,6 +352,12 @@ export class DingTalkHmService {
       db.exec('PRAGMA journal_mode = WAL;')
       db.exec('PRAGMA busy_timeout = 5000;')
       db.exec(`
+        CREATE TABLE IF NOT EXISTS dingtalk_counters (
+          name TEXT PRIMARY KEY,
+          value INTEGER NOT NULL
+        );
+        INSERT OR IGNORE INTO dingtalk_counters (name, value) VALUES ('outbound_ask_sent_seq', 0);
+
         CREATE TABLE IF NOT EXISTS dingtalk_outbound_asks (
           ask_id TEXT PRIMARY KEY,
           channel_key TEXT NOT NULL,
@@ -362,6 +368,7 @@ export class DingTalkHmService {
           questions_json TEXT NOT NULL,
           topic_root_id TEXT NOT NULL DEFAULT '',
           sent_at INTEGER NOT NULL,
+          sent_seq INTEGER NOT NULL DEFAULT 0,
           replied_at INTEGER,
           status TEXT NOT NULL DEFAULT 'open'
         );
@@ -374,6 +381,48 @@ export class DingTalkHmService {
         db.exec(
           "ALTER TABLE dingtalk_outbound_asks ADD COLUMN scene TEXT NOT NULL DEFAULT 'jd_clarify';"
         )
+      }
+      if (!cols.some((c) => c.name === 'sent_seq')) {
+        db.exec(
+          'ALTER TABLE dingtalk_outbound_asks ADD COLUMN sent_seq INTEGER NOT NULL DEFAULT 0;'
+        )
+      }
+      // Backfill monotonic sent_seq for any existing open/replied rows missing it (P1-R3-11)
+      const missingSeq = db
+        .prepare(
+          `SELECT ask_id FROM dingtalk_outbound_asks
+           WHERE status IN ('open', 'replied') AND sent_seq = 0
+           ORDER BY sent_at ASC, rowid ASC`
+        )
+        .all() as Array<{ ask_id?: string }>
+      if (missingSeq.length > 0) {
+        db.exec('BEGIN IMMEDIATE')
+        try {
+          const maxRow = db
+            .prepare('SELECT COALESCE(MAX(sent_seq), 0) AS m FROM dingtalk_outbound_asks')
+            .get() as { m?: number } | undefined
+          const curRow = db
+            .prepare(`SELECT value FROM dingtalk_counters WHERE name = 'outbound_ask_sent_seq'`)
+            .get() as { value?: number } | undefined
+          let seq = Math.max(Number(maxRow?.m ?? 0), Number(curRow?.value ?? 0))
+          const upd = db.prepare('UPDATE dingtalk_outbound_asks SET sent_seq = ? WHERE ask_id = ?')
+          for (const r of missingSeq) {
+            if (!r.ask_id) continue
+            seq += 1
+            upd.run(seq, r.ask_id)
+          }
+          db.prepare(
+            `UPDATE dingtalk_counters SET value = ? WHERE name = 'outbound_ask_sent_seq'`
+          ).run(seq)
+          db.exec('COMMIT')
+        } catch (err) {
+          try {
+            db.exec('ROLLBACK')
+          } catch {
+            // ignore
+          }
+          throw err
+        }
       }
       db.exec(
         'CREATE INDEX IF NOT EXISTS idx_asks_channel_scene ON dingtalk_outbound_asks(channel_key, scene, job_title, sent_at DESC);'
@@ -795,8 +844,8 @@ export class DingTalkHmService {
         }
         const insertStmt = db.prepare(
           `INSERT INTO dingtalk_outbound_asks
-            (ask_id, channel_key, target_type, target_id, job_title, scene, questions_json, topic_root_id, sent_at, status)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'sending')`
+            (ask_id, channel_key, target_type, target_id, job_title, scene, questions_json, topic_root_id, sent_at, sent_seq, status)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'sending')`
         )
         const questionsJson = JSON.stringify(trackedItems)
         for (const entry of reservationEntries) {
@@ -930,15 +979,24 @@ export class DingTalkHmService {
       )
     }
 
-    // 5. Promote reserved outbound asks to `'open'` so replies re-attach to this job, scene & @zp topic
+    // 5. Promote reserved outbound asks to `'open'` and atomically allocate monotonic `sent_seq` (P1-R3-11)
     this.withDb((db) => {
       db.exec('BEGIN IMMEDIATE')
       try {
+        const incCounter = db.prepare(
+          `UPDATE dingtalk_counters SET value = value + 1 WHERE name = 'outbound_ask_sent_seq'`
+        )
+        const getCounter = db.prepare(
+          `SELECT value FROM dingtalk_counters WHERE name = 'outbound_ask_sent_seq'`
+        )
         const stmt = db.prepare(
-          `UPDATE dingtalk_outbound_asks SET status = 'open' WHERE ask_id = ? AND status = 'sending'`
+          `UPDATE dingtalk_outbound_asks SET status = 'open', sent_seq = ? WHERE ask_id = ? AND status = 'sending'`
         )
         for (const id of reservation.reservedAskIds) {
-          stmt.run(id)
+          incCounter.run()
+          const cRow = getCounter.get() as { value?: number } | undefined
+          const nextSeq = Number(cRow?.value ?? 1)
+          stmt.run(nextSeq, id)
         }
         db.exec('COMMIT')
       } catch (err) {

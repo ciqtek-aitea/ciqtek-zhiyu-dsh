@@ -256,12 +256,13 @@ const SUBTHREAD_KEY_RE = /^panel:[^:]+:(.+)$/;
  * Strict fail-closed reply attribution for `@kadaliao/dsh-bots` `/__dsh_bots/messages`.
  * Shared single source of truth for Cloud DingTalk Hub and local `dingtalk-bridge`.
  *
- * P0-R2-01 guarantees:
- * - Never attributes any unlinked (`!replyTo`) reply while `sentMsg.pending === true` (and returns
- *   those reply IDs in `preStartReplyIds` so callers permanently ignore them even after `pending` clears).
- * - When `requireExplicitReplyTo === true` (active unresolved-turn barrier on shared main timeline),
- *   rejects ALL unlinked replies (`!replyTo`) so a late reply from a prior timed-out turn NEVER leaks
- *   into streaming cards or final DingTalk replies!
+ * P0-R3-01 / P0-R3-02 / P1-R3-03 guarantees:
+ * - Never attributes any unlinked (`!replyTo`) reply while `sentMsg.pending === true` and returns
+ *   ALL such pre-start bot reply IDs in `preStartReplyIds` so callers persist them into
+ *   `excluded_reply_ids_json` (surviving retries and restarts!).
+ * - Permanently skips any message ID present in persisted `ignoredReplyIds`.
+ * - Works natively on `@kadaliao/dsh-bots 0.24.2` (where replies have no `replyTo` field) without
+ *   deadlocking subsequent turns once a main-timeline lease drains to idle.
  */
 export function selectAttributableBotReplies({
   items,
@@ -272,7 +273,6 @@ export function selectAttributableBotReplies({
   usingExistingTopic = false,
   fellBackToMainTimeline = false,
   ignoredReplyIds = null,
-  requireExplicitReplyTo = false,
 }) {
   const list = Array.isArray(items) ? items : [];
   if (!sentMsgId) {
@@ -391,10 +391,6 @@ export function selectAttributableBotReplies({
     // If `sentMsg` is STILL pending in DSH queue, ANY unlinked reply landed BEFORE our turn even started!
     if (sentPending) {
       if (m.id) preStartReplyIds.push(String(m.id));
-      continue;
-    }
-    // Under an active unresolved-turn barrier, unlinked replies cannot be safely attributed!
-    if (requireExplicitReplyTo) {
       continue;
     }
 

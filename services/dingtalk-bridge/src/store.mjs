@@ -53,6 +53,23 @@ export class DingTalkBridgeStore {
         updated_at INTEGER NOT NULL
       );
 
+      CREATE TABLE IF NOT EXISTS dingtalk_speaker_sessions (
+        channel_key TEXT NOT NULL,
+        sender_staff_id TEXT NOT NULL,
+        conversation_type TEXT NOT NULL,
+        conversation_id TEXT NOT NULL,
+        hm_name TEXT NOT NULL DEFAULT '',
+        zp_bot_id TEXT NOT NULL DEFAULT '',
+        topic_root_id TEXT NOT NULL DEFAULT '',
+        job_title TEXT NOT NULL DEFAULT '',
+        scene TEXT NOT NULL DEFAULT 'jd_clarify',
+        active_ask_id TEXT NOT NULL DEFAULT '',
+        confirmed_sent_seq INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL DEFAULT 'active',
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (channel_key, sender_staff_id)
+      );
+
       CREATE TABLE IF NOT EXISTS dingtalk_topics (
         channel_key TEXT NOT NULL,
         scene TEXT NOT NULL,
@@ -105,9 +122,56 @@ export class DingTalkBridgeStore {
     this._ensureColumn('dingtalk_outbound_asks', 'sent_seq', 'INTEGER NOT NULL DEFAULT 0')
     this._ensureColumn('dingtalk_disambiguation_pending', 'displayed_max_sent_seq', 'INTEGER NOT NULL DEFAULT 0')
     this._backfillSentSeq()
+    this._backfillDisambiguationSentSeq()
     this.db.exec(
       'CREATE INDEX IF NOT EXISTS idx_asks_channel_scene ON dingtalk_outbound_asks(channel_key, scene, job_title, sent_at DESC);'
     )
+  }
+
+  _backfillDisambiguationSentSeq() {
+    const rows = this.db
+      .prepare(
+        `SELECT channel_key, sender_staff_id, options_json, displayed_max_sent_seq
+         FROM dingtalk_disambiguation_pending
+         WHERE status = 'pending' AND displayed_max_sent_seq = 0`
+      )
+      .all()
+    if (rows.length === 0) return
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      const getAskSeq = this.db.prepare('SELECT sent_seq FROM dingtalk_outbound_asks WHERE ask_id = ?')
+      const upd = this.db.prepare(
+        `UPDATE dingtalk_disambiguation_pending
+         SET options_json = ?, displayed_max_sent_seq = ?
+         WHERE channel_key = ? AND sender_staff_id = ?`
+      )
+      for (const row of rows) {
+        let options = []
+        try {
+          options = JSON.parse(String(row.options_json || '[]'))
+        } catch {
+          continue
+        }
+        if (!Array.isArray(options) || options.length === 0) continue
+        let maxSeq = 0
+        const enriched = options.map((opt) => {
+          const existing = Number(opt?.sentSeq || 0)
+          const dbRow = opt?.askId ? getAskSeq.get(String(opt.askId)) : null
+          const resolved = Math.max(existing, Number(dbRow?.sent_seq || 0))
+          if (resolved > maxSeq) maxSeq = resolved
+          return { ...opt, sentSeq: resolved }
+        })
+        if (maxSeq > 0) {
+          upd.run(JSON.stringify(enriched), maxSeq, row.channel_key, row.sender_staff_id)
+        }
+      }
+      this.db.exec('COMMIT')
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK')
+      } catch {}
+      throw err
+    }
   }
 
   _nextSentSeqInTx() {
@@ -208,6 +272,88 @@ export class DingTalkBridgeStore {
       status: String(row.status || 'active'),
       updatedAt: Number(row.updated_at || 0)
     }
+  }
+
+  getSpeakerSession(channelKey, senderStaffId) {
+    const senderKey = String(senderStaffId || 'unknown').trim() || 'unknown'
+    const row = this.db
+      .prepare(
+        `SELECT * FROM dingtalk_speaker_sessions WHERE channel_key = ? AND sender_staff_id = ?`
+      )
+      .get(channelKey, senderKey)
+    if (!row) return null
+    return {
+      channelKey: String(row.channel_key),
+      senderStaffId: String(row.sender_staff_id),
+      conversationType: String(row.conversation_type),
+      conversationId: String(row.conversation_id),
+      hmStaffId: String(row.sender_staff_id),
+      hmName: String(row.hm_name || ''),
+      zpBotId: String(row.zp_bot_id || ''),
+      topicRootId: String(row.topic_root_id || ''),
+      jobTitle: String(row.job_title || ''),
+      scene: normalizeStoredDingTalkScene(row.scene),
+      activeAskId: String(row.active_ask_id || ''),
+      confirmedSentSeq: Number(row.confirmed_sent_seq || 0),
+      status: String(row.status || 'active'),
+      updatedAt: Number(row.updated_at || 0)
+    }
+  }
+
+  upsertSpeakerSession(session, nowMs = Date.now()) {
+    const senderKey = String(session.senderStaffId || session.hmStaffId || 'unknown').trim() || 'unknown'
+    const prev = this.getSpeakerSession(session.channelKey, senderKey)
+    const resolvedScene = normalizeStoredDingTalkScene(
+      session.scene ?? prev?.scene,
+      DEFAULT_DINGTALK_SCENE
+    )
+    const resolvedConfirmedSentSeq = Math.max(
+      Number(prev?.confirmedSentSeq || 0),
+      Number(session.confirmedSentSeq || 0)
+    )
+    const resolvedActiveAskId =
+      session.activeAskId !== undefined ? String(session.activeAskId || '') : prev?.activeAskId || ''
+    const resolvedJobTitle =
+      session.jobTitle !== undefined ? String(session.jobTitle || '') : prev?.jobTitle || ''
+    const resolvedTopicRootId =
+      session.topicRootId !== undefined
+        ? String(session.topicRootId || '')
+        : prev?.topicRootId || ''
+
+    this.db
+      .prepare(
+        `INSERT INTO dingtalk_speaker_sessions
+          (channel_key, sender_staff_id, conversation_type, conversation_id, hm_name, zp_bot_id, topic_root_id, job_title, scene, active_ask_id, confirmed_sent_seq, status, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(channel_key, sender_staff_id) DO UPDATE SET
+          conversation_type = excluded.conversation_type,
+          conversation_id = excluded.conversation_id,
+          hm_name = CASE WHEN excluded.hm_name != '' THEN excluded.hm_name ELSE dingtalk_speaker_sessions.hm_name END,
+          zp_bot_id = CASE WHEN excluded.zp_bot_id != '' THEN excluded.zp_bot_id ELSE dingtalk_speaker_sessions.zp_bot_id END,
+          topic_root_id = excluded.topic_root_id,
+          job_title = excluded.job_title,
+          scene = excluded.scene,
+          active_ask_id = excluded.active_ask_id,
+          confirmed_sent_seq = excluded.confirmed_sent_seq,
+          status = excluded.status,
+          updated_at = excluded.updated_at`
+      )
+      .run(
+        session.channelKey,
+        senderKey,
+        session.conversationType || prev?.conversationType || 'dm',
+        session.conversationId || prev?.conversationId || '',
+        session.hmName ?? prev?.hmName ?? '',
+        session.zpBotId ?? prev?.zpBotId ?? '',
+        resolvedTopicRootId,
+        resolvedJobTitle,
+        resolvedScene,
+        resolvedActiveAskId,
+        resolvedConfirmedSentSeq,
+        session.status ?? prev?.status ?? 'active',
+        nowMs
+      )
+    return this.getSpeakerSession(session.channelKey, senderKey)
   }
 
   getScopedTopic(channelKey, scene, jobTitle = '') {

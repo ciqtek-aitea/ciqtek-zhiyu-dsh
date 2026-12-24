@@ -21,6 +21,8 @@ const DEFAULT_BACKPRESSURE_LOW_WATER = 1 * 1024 * 1024;
 const DEFAULT_BACKPRESSURE_POLL_MS = 25;
 const DEFAULT_DEVICE_VERIFY_TIMEOUT_MS = 1500;
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 25_000;
+const DEFAULT_IDEMPOTENCY_TTL_MS = 7 * 24 * 60 * 60_000;
+const DEFAULT_IDEMPOTENCY_MAX_ENTRIES = 2000;
 const CLAIM_MAX_BODY_BYTES = 64 * 1024;
 const PAIR_TTL_MS = 5 * 60_000;
 const MAX_DEVICES = 20;
@@ -145,6 +147,9 @@ export function createTunnelAgent({
   mobileDevicesFile = process.env.DSHBOTS_MOBILE_DEVICES_FILE || defaultWorkbenchPath('dshbots-mobile-devices.json'),
   pairFile = process.env.DSHBOTS_MOBILE_PAIR_FILE || defaultWorkbenchPath('dshbots-mobile-pair.json'),
   recruitingBridgeFile = process.env.RECRUITING_MOBILE_BRIDGE_FILE || defaultWorkbenchPath('recruiting-mobile.json'),
+  deliveryIdempotencyFile = process.env.DSHBOTS_RELAY_IDEMPOTENCY_FILE ?? (mobileDevicesFile ? defaultWorkbenchPath('relay-delivery-idempotency.json') : ''),
+  deliveryIdempotencyTtlMs = DEFAULT_IDEMPOTENCY_TTL_MS,
+  deliveryIdempotencyMaxEntries = DEFAULT_IDEMPOTENCY_MAX_ENTRIES,
   liveMobileMetaResolver = readLiveMobileMeta,
   heartbeatIntervalMs = DEFAULT_HEARTBEAT_INTERVAL_MS,
   deviceVerifyTimeoutMs = DEFAULT_DEVICE_VERIFY_TIMEOUT_MS,
@@ -181,12 +186,55 @@ export function createTunnelAgent({
   const active = new Map();
   /** @type {Map<string, import('node:http').ClientRequest>} */
   const activeInternal = new Map();
-  /** @type {Map<string, { expiresAt: number, frame: Record<string, unknown> }>} */
+  /** @type {Map<string, { createdAt: number, expiresAt: number, frame: Record<string, unknown> }>} */
   const internalSendIdempotency = new Map();
   /** @type {Map<string, { chunks: Buffer[], totalBytes: number }>} */
   const claimBodies = new Map();
   /** @type {Map<string, number>} */
   const lastSeenWriteAt = new Map();
+
+  function loadDeliveryIdempotencyStore() {
+    if (!deliveryIdempotencyFile || !existsSync(deliveryIdempotencyFile)) return;
+    const doc = readJsonSafe(deliveryIdempotencyFile);
+    const entries = doc && typeof doc === 'object' && doc.entries && typeof doc.entries === 'object' ? doc.entries : null;
+    if (!entries) return;
+    const ts = Date.now();
+    for (const [key, val] of Object.entries(entries)) {
+      if (!val || typeof val !== 'object' || !val.frame) continue;
+      const expiresAt = Number(val.expiresAt || 0);
+      if (expiresAt > ts) {
+        internalSendIdempotency.set(key, {
+          createdAt: Number(val.createdAt || ts),
+          expiresAt,
+          frame: val.frame,
+        });
+      }
+    }
+  }
+
+  function persistDeliveryIdempotencyStore() {
+    if (!deliveryIdempotencyFile) return;
+    const ts = Date.now();
+    for (const [k, v] of internalSendIdempotency.entries()) {
+      if (v.expiresAt <= ts) internalSendIdempotency.delete(k);
+    }
+    while (internalSendIdempotency.size > deliveryIdempotencyMaxEntries) {
+      const oldest = internalSendIdempotency.keys().next().value;
+      if (oldest === undefined) break;
+      internalSendIdempotency.delete(oldest);
+    }
+    const entries = {};
+    for (const [k, v] of internalSendIdempotency.entries()) {
+      entries[k] = v;
+    }
+    try {
+      writePrivateJson(deliveryIdempotencyFile, { version: 1, entries });
+    } catch (err) {
+      logger?.warn?.(`[agent] failed to persist delivery idempotency store: ${err?.message || err}`);
+    }
+  }
+
+  loadDeliveryIdempotencyStore();
 
   function sendFrame(obj) {
     if (ws && ws.readyState === WebSocket.OPEN) {
@@ -648,7 +696,7 @@ export function createTunnelAgent({
       return;
     }
 
-    // P1-R2-04 defense-in-depth: short TTL idempotency cache for `[DINGTALK_DELIVERY_ID:...]` POST /__dsh_bots/send
+    // P1-R2-04 & P1-R3-05: persistent delivery idempotency for `[DINGTALK_DELIVERY_ID:...]` POST /__dsh_bots/send
     let sendDeliveryKey = '';
     if (method === 'POST' && reqPath === '/__dsh_bots/send' && typeof msg.body === 'string') {
       const m = /\[DINGTALK_DELIVERY_ID:([a-zA-Z0-9_-]{4,64})\]/.exec(msg.body);
@@ -680,14 +728,18 @@ export function createTunnelAgent({
       finished = true;
       activeInternal.delete(id);
       if (sendDeliveryKey && frame.status >= 200 && frame.status < 300) {
-        if (internalSendIdempotency.size >= 200) {
-          const oldest = internalSendIdempotency.keys().next().value;
-          if (oldest !== undefined) internalSendIdempotency.delete(oldest);
-        }
+        const ts = Date.now();
         internalSendIdempotency.set(sendDeliveryKey, {
-          expiresAt: Date.now() + 5 * 60_000,
+          createdAt: ts,
+          expiresAt: ts + deliveryIdempotencyTtlMs,
           frame,
         });
+        while (internalSendIdempotency.size > deliveryIdempotencyMaxEntries) {
+          const oldest = internalSendIdempotency.keys().next().value;
+          if (oldest === undefined) break;
+          internalSendIdempotency.delete(oldest);
+        }
+        persistDeliveryIdempotencyStore();
       }
       sendFrame({ t: 'internal_dsh_res', id, ...frame });
     };

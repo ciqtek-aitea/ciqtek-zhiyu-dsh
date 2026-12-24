@@ -1283,4 +1283,89 @@ describe('DingTalkHmService & Calibration Studio Sync (D03 / D04)', () => {
     })
     expect(retryAfter500.mode).toBe('cooldown_blocked')
   })
+
+  it('REG-P1-R3-11: Local plugin allocates monotonic sent_seq atomically so standalone DingTalk bridge matches interview_schedule instead of falling back to jd_clarify', async () => {
+    const tmpDir = await makeTempDir()
+    const envPath = path.join(tmpDir, 'dingtalk-bridge.env')
+    const dbPath = path.join(tmpDir, 'dingtalk-bridge.sqlite')
+    await fs.writeFile(
+      envPath,
+      [
+        'DINGTALK_CLIENT_ID=ding-r311',
+        'DINGTALK_CLIENT_SECRET=secret-r311',
+        'DINGTALK_ROBOT_CODE=robot-r311',
+        'DINGTALK_FORCE_LOCAL=1'
+      ].join('\n'),
+      'utf8'
+    )
+
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url.endsWith('/v1.0/oauth2/accessToken')) {
+        return new Response(JSON.stringify({ accessToken: 'tok-r311', expireIn: 7200 }), {
+          status: 200
+        })
+      }
+      if (url.endsWith('/v1.0/robot/oToMessages/batchSend')) {
+        return new Response(JSON.stringify({ processQueryKey: 'pqk-r311' }), { status: 200 })
+      }
+      throw new Error(`unexpected url: ${url}`)
+    })
+
+    const configStore = new ConfigStore({ hrWorkspace: tmpDir })
+    const service = new DingTalkHmService({
+      configStore,
+      envFilePath: envPath,
+      dbPath,
+      envOverride: {},
+      fetchImpl: fetchMock as unknown as typeof globalThis.fetch,
+      cooldownMs: 600_000
+    })
+
+    const sent = await service.askHiringManager({
+      targetType: 'dm',
+      staffIds: ['staff-r311'],
+      jobTitle: 'FPGA工程师',
+      scene: 'interview_schedule',
+      message: '请确认本周五上午 10 点是否可以面试',
+      execute: true
+    })
+    expect(sent.ok).toBe(true)
+    expect(sent.mode).toBe('sent')
+
+    // Verify sent_seq > 0 and dingtalk_counters were atomically updated in shared SQLite DB
+    const verifyDb = new DatabaseSync(dbPath)
+    const row = verifyDb
+      .prepare('SELECT ask_id, scene, status, sent_seq FROM dingtalk_outbound_asks WHERE ask_id = ?')
+      .get(sent.askId) as
+      | { ask_id: string; scene: string; status: string; sent_seq: number }
+      | undefined
+    const counter = verifyDb
+      .prepare("SELECT value FROM dingtalk_counters WHERE name = 'outbound_ask_sent_seq'")
+      .get() as { value: number } | undefined
+    verifyDb.close()
+
+    expect(row?.status).toBe('open')
+    expect(row?.scene).toBe('interview_schedule')
+    expect(Number(row?.sent_seq)).toBeGreaterThanOrEqual(1)
+    expect(Number(counter?.value)).toBeGreaterThanOrEqual(1)
+
+    // Verify standalone bridge's exact query (`status = 'open' AND sent_seq > 0`) immediately resolves interview_schedule!
+    // @ts-expect-error untyped standalone bridge ESM module outside package tsconfig
+    const bridgeStoreMod = (await import('../../../services/dingtalk-bridge/src/store.mjs')) as unknown as {
+      DingTalkBridgeStore: new (opts: { dbPath: string }) => {
+        listOpenAsksByChannel: (ck: string, minSeq?: number) => Array<{ askId: string; scene: string; sentSeq: number }>
+        close: () => void
+      }
+    }
+    const bridgeStore = new bridgeStoreMod.DingTalkBridgeStore({ dbPath })
+    try {
+      const openAsks = bridgeStore.listOpenAsksByChannel('dm:staff-r311', 0)
+      expect(openAsks).toHaveLength(1)
+      expect(openAsks[0]?.askId).toBe(sent.askId)
+      expect(openAsks[0]?.scene).toBe('interview_schedule')
+      expect(openAsks[0]?.sentSeq).toBe(row?.sent_seq)
+    } finally {
+      bridgeStore.close()
+    }
+  })
 })

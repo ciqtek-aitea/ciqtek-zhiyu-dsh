@@ -267,9 +267,19 @@ export class DingTalkHmBridge {
       }
     }
 
-    // 4. Re-attach confirmed @zp topic or new open asks (multi-scene & topic-isolated, P1-04, P1-05, P1-R2-07, P1-R2-08)
-    const existingSession = this.store.getSession(msg.channelKey)
+    // 4. Re-attach confirmed @zp topic or new open asks (per-speaker isolated in groups, P1-04, P1-05, P1-R2-07, P1-R2-08, P1-R3-12)
     const senderKey = String(msg.hmStaffId || 'unknown').trim() || 'unknown'
+    const speakerSession =
+      typeof this.store.getSpeakerSession === 'function'
+        ? this.store.getSpeakerSession(msg.channelKey, senderKey)
+        : null
+    const legacyChannelSession = this.store.getSession(msg.channelKey)
+    const existingSession =
+      speakerSession ??
+      (msg.conversationType === 'dm' ||
+      (legacyChannelSession && legacyChannelSession.hmStaffId === senderKey)
+        ? legacyChannelSession
+        : null)
     const trimmedText = msg.text.trim()
     let openAsk = null
     let effectiveScene = existingSession?.scene || DEFAULT_DINGTALK_SCENE
@@ -516,7 +526,7 @@ export class DingTalkHmBridge {
       throw err
     }
 
-    // 6. Persist session mapping (including sticky scene & isolated topic) + mark open ask replied
+    // 6. Persist per-speaker session mapping (P1-R3-12) + channel session + isolated topic + mark open ask replied
     this.store.upsertScopedTopic({
       channelKey: msg.channelKey,
       scene: effectiveScene,
@@ -524,6 +534,21 @@ export class DingTalkHmBridge {
       topicRootId: botRes.topicRootId,
       zpBotId: botRes.botId
     })
+    if (typeof this.store.upsertSpeakerSession === 'function') {
+      this.store.upsertSpeakerSession({
+        channelKey: msg.channelKey,
+        senderStaffId: effectiveMsg.hmStaffId || senderKey,
+        conversationType: effectiveMsg.conversationType,
+        conversationId: effectiveMsg.conversationId,
+        hmName: effectiveMsg.hmName,
+        zpBotId: botRes.botId,
+        topicRootId: botRes.topicRootId,
+        jobTitle,
+        scene: effectiveScene,
+        activeAskId: openAsk?.askId || existingSession?.activeAskId || '',
+        confirmedSentSeq
+      })
+    }
     this.store.upsertSession({
       channelKey: msg.channelKey,
       conversationType: effectiveMsg.conversationType,
