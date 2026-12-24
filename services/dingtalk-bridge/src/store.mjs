@@ -9,7 +9,19 @@ export const DINGTALK_SCENES = [
   'general_notice'
 ]
 export const DEFAULT_DINGTALK_SCENE = 'jd_clarify'
+export const MAIN_TIMELINE_SCOPE_KEY = '__main__'
+export const EMPTY_TIMELINE_ANCHOR = '__empty__'
 const VALID_DINGTALK_SCENES = new Set(DINGTALK_SCENES)
+
+export function scopeKeyForTopic(topicRootId) {
+  const clean = String(topicRootId || '').trim()
+  return clean ? `topic:${clean}` : MAIN_TIMELINE_SCOPE_KEY
+}
+
+export function topicRootIdFromScopeKey(scopeKey) {
+  const clean = String(scopeKey || '').trim()
+  return clean.startsWith('topic:') ? clean.slice(6) : ''
+}
 
 export function normalizeStoredDingTalkScene(raw, fallback = DEFAULT_DINGTALK_SCENE) {
   const clean = String(raw ?? '').trim()
@@ -35,6 +47,7 @@ export class DingTalkBridgeStore {
         value INTEGER NOT NULL
       );
       INSERT OR IGNORE INTO dingtalk_counters (name, value) VALUES ('outbound_ask_sent_seq', 0);
+      INSERT OR IGNORE INTO dingtalk_counters (name, value) VALUES ('disambiguation_version', 0);
 
       CREATE TABLE IF NOT EXISTS dingtalk_sessions (
         channel_key TEXT PRIMARY KEY,
@@ -87,6 +100,11 @@ export class DingTalkBridgeStore {
         messages_json TEXT NOT NULL,
         options_json TEXT NOT NULL,
         displayed_max_sent_seq INTEGER NOT NULL DEFAULT 0,
+        version INTEGER NOT NULL DEFAULT 0,
+        numeric_choice_blocked INTEGER NOT NULL DEFAULT 0,
+        numeric_block_after_rowid INTEGER NOT NULL DEFAULT 0,
+        prompt_confirmed_inbound_seq INTEGER NOT NULL DEFAULT 0,
+        prompt_confirmed_at INTEGER NOT NULL DEFAULT 0,
         created_at INTEGER NOT NULL,
         expires_at INTEGER NOT NULL,
         status TEXT NOT NULL DEFAULT 'pending',
@@ -104,6 +122,9 @@ export class DingTalkBridgeStore {
         channel_key TEXT NOT NULL,
         sender_staff_id TEXT NOT NULL DEFAULT '',
         msg_json TEXT NOT NULL,
+        ask_horizon_sent_seq INTEGER NOT NULL DEFAULT 0,
+        received_numeric_blocked INTEGER NOT NULL DEFAULT 0,
+        received_disambiguation_version INTEGER NOT NULL DEFAULT 0,
         delivery_id TEXT NOT NULL DEFAULT '',
         merged_text TEXT NOT NULL DEFAULT '',
         effective_sender_staff_id TEXT NOT NULL DEFAULT '',
@@ -120,6 +141,7 @@ export class DingTalkBridgeStore {
         sent_msg_id TEXT NOT NULL DEFAULT '',
         sent_thread TEXT NOT NULL DEFAULT '',
         sent_pending_on_post INTEGER NOT NULL DEFAULT 0,
+        saw_unattributable_reply INTEGER NOT NULL DEFAULT 0,
         excluded_reply_ids_json TEXT NOT NULL DEFAULT '[]',
         reply_msg_id TEXT NOT NULL DEFAULT '',
         reply_text TEXT NOT NULL DEFAULT '',
@@ -138,10 +160,14 @@ export class DingTalkBridgeStore {
         inbound_seq INTEGER NOT NULL DEFAULT 0,
         channel_key TEXT NOT NULL,
         sender_staff_id TEXT NOT NULL DEFAULT '',
+        disambiguation_version INTEGER NOT NULL DEFAULT 0,
         msg_json TEXT NOT NULL,
         title TEXT NOT NULL DEFAULT 'AI寻聘bot',
         markdown TEXT NOT NULL,
+        prompt_kind TEXT NOT NULL DEFAULT 'control_prompt',
         terminal_event_status TEXT NOT NULL DEFAULT 'processed',
+        claim_token TEXT NOT NULL DEFAULT '',
+        claimed_at INTEGER NOT NULL DEFAULT 0,
         created_at INTEGER NOT NULL,
         next_retry_at INTEGER NOT NULL DEFAULT 0,
         attempts INTEGER NOT NULL DEFAULT 0,
@@ -153,13 +179,15 @@ export class DingTalkBridgeStore {
       CREATE INDEX IF NOT EXISTS idx_bridge_prompts_status ON dingtalk_bridge_pending_prompts(status, next_retry_at ASC, created_at ASC);
 
       CREATE TABLE IF NOT EXISTS dingtalk_bridge_main_timeline_leases (
-        bot_id TEXT PRIMARY KEY,
+        bot_id TEXT NOT NULL,
+        scope_key TEXT NOT NULL DEFAULT '__main__',
         owner_delivery_id TEXT NOT NULL,
         state TEXT NOT NULL DEFAULT 'active',
         sent_msg_id TEXT NOT NULL DEFAULT '',
         sent_thread TEXT NOT NULL DEFAULT '',
         acquired_at INTEGER NOT NULL,
-        updated_at INTEGER NOT NULL
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (bot_id, scope_key)
       );
 
       CREATE TABLE IF NOT EXISTS dingtalk_outbound_asks (
@@ -185,6 +213,22 @@ export class DingTalkBridgeStore {
     this._ensureColumn('dingtalk_outbound_asks', 'scene', "TEXT NOT NULL DEFAULT 'jd_clarify'")
     this._ensureColumn('dingtalk_outbound_asks', 'sent_seq', 'INTEGER NOT NULL DEFAULT 0')
     this._ensureColumn('dingtalk_disambiguation_pending', 'displayed_max_sent_seq', 'INTEGER NOT NULL DEFAULT 0')
+    this._ensureColumn('dingtalk_disambiguation_pending', 'version', 'INTEGER NOT NULL DEFAULT 0')
+    this._ensureColumn('dingtalk_disambiguation_pending', 'numeric_choice_blocked', 'INTEGER NOT NULL DEFAULT 0')
+    this._ensureColumn('dingtalk_disambiguation_pending', 'numeric_block_after_rowid', 'INTEGER NOT NULL DEFAULT 0')
+    this._ensureColumn('dingtalk_disambiguation_pending', 'prompt_confirmed_inbound_seq', 'INTEGER NOT NULL DEFAULT 0')
+    this._ensureColumn('dingtalk_disambiguation_pending', 'prompt_confirmed_at', 'INTEGER NOT NULL DEFAULT 0')
+    this._ensureColumn('dingtalk_bridge_pending_prompts', 'disambiguation_version', 'INTEGER NOT NULL DEFAULT 0')
+    this._ensureColumn('dingtalk_bridge_pending_prompts', 'prompt_kind', "TEXT NOT NULL DEFAULT 'control_prompt'")
+    this._ensureColumn('dingtalk_bridge_pending_prompts', 'claim_token', "TEXT NOT NULL DEFAULT ''")
+    this._ensureColumn('dingtalk_bridge_pending_prompts', 'claimed_at', 'INTEGER NOT NULL DEFAULT 0')
+    const addedAskHorizonCol = this._ensureColumn(
+      'dingtalk_inbound_events',
+      'ask_horizon_sent_seq',
+      'INTEGER NOT NULL DEFAULT 0'
+    )
+    this._ensureColumn('dingtalk_inbound_events', 'received_numeric_blocked', 'INTEGER NOT NULL DEFAULT 0')
+    this._ensureColumn('dingtalk_inbound_events', 'received_disambiguation_version', 'INTEGER NOT NULL DEFAULT 0')
     this._ensureColumn('dingtalk_inbound_events', 'delivery_id', "TEXT NOT NULL DEFAULT ''")
     this._ensureColumn('dingtalk_inbound_events', 'merged_text', "TEXT NOT NULL DEFAULT ''")
     this._ensureColumn('dingtalk_inbound_events', 'effective_sender_staff_id', "TEXT NOT NULL DEFAULT ''")
@@ -201,15 +245,146 @@ export class DingTalkBridgeStore {
     this._ensureColumn('dingtalk_inbound_events', 'sent_msg_id', "TEXT NOT NULL DEFAULT ''")
     this._ensureColumn('dingtalk_inbound_events', 'sent_thread', "TEXT NOT NULL DEFAULT ''")
     this._ensureColumn('dingtalk_inbound_events', 'sent_pending_on_post', 'INTEGER NOT NULL DEFAULT 0')
+    this._ensureColumn('dingtalk_inbound_events', 'saw_unattributable_reply', 'INTEGER NOT NULL DEFAULT 0')
     this._ensureColumn('dingtalk_inbound_events', 'excluded_reply_ids_json', "TEXT NOT NULL DEFAULT '[]'")
     this._ensureColumn('dingtalk_inbound_events', 'reply_msg_id', "TEXT NOT NULL DEFAULT ''")
     this._ensureColumn('dingtalk_inbound_events', 'reply_text', "TEXT NOT NULL DEFAULT ''")
     this._ensureColumn('dingtalk_inbound_events', 'ai_card_track_id', "TEXT NOT NULL DEFAULT ''")
+    this._migrateBridgeLeasesTableIfNeeded()
     this._backfillSentSeq()
     this._backfillDisambiguationSentSeq()
+    this._backfillInboundHorizonIfNeeded(addedAskHorizonCol)
+    this.recoverInterruptedState()
     this.db.exec(
       'CREATE INDEX IF NOT EXISTS idx_asks_channel_scene ON dingtalk_outbound_asks(channel_key, scene, job_title, sent_at DESC);'
     )
+  }
+
+  _migrateBridgeLeasesTableIfNeeded() {
+    const cols = this.db.prepare('PRAGMA table_info(dingtalk_bridge_main_timeline_leases)').all()
+    const hasScopeKey = cols.some((c) => c.name === 'scope_key')
+    const pkCols = cols
+      .filter((c) => Number(c.pk) > 0)
+      .sort((a, b) => Number(a.pk) - Number(b.pk))
+      .map((c) => String(c.name))
+    const expectedPk = ['bot_id', 'scope_key']
+    const pkMatches =
+      pkCols.length === expectedPk.length && pkCols.every((name, idx) => name === expectedPk[idx])
+    if (hasScopeKey && pkMatches) return
+
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      const existingRows = this.db.prepare('SELECT * FROM dingtalk_bridge_main_timeline_leases').all()
+      this.db.exec(`
+        CREATE TABLE dingtalk_bridge_main_timeline_leases_v2 (
+          bot_id TEXT NOT NULL,
+          scope_key TEXT NOT NULL DEFAULT '__main__',
+          owner_delivery_id TEXT NOT NULL,
+          state TEXT NOT NULL DEFAULT 'active',
+          sent_msg_id TEXT NOT NULL DEFAULT '',
+          sent_thread TEXT NOT NULL DEFAULT '',
+          acquired_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL,
+          PRIMARY KEY (bot_id, scope_key)
+        );
+      `)
+      const ins = this.db.prepare(
+        `INSERT OR REPLACE INTO dingtalk_bridge_main_timeline_leases_v2
+          (bot_id, scope_key, owner_delivery_id, state, sent_msg_id, sent_thread, acquired_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      for (const r of existingRows) {
+        ins.run(
+          String(r.bot_id || ''),
+          String(r.scope_key || MAIN_TIMELINE_SCOPE_KEY),
+          String(r.owner_delivery_id || ''),
+          String(r.state || 'active'),
+          String(r.sent_msg_id || ''),
+          String(r.sent_thread || ''),
+          Number(r.acquired_at || Date.now()),
+          Number(r.updated_at || Date.now())
+        )
+      }
+      this.db.exec(`
+        DROP TABLE dingtalk_bridge_main_timeline_leases;
+        ALTER TABLE dingtalk_bridge_main_timeline_leases_v2 RENAME TO dingtalk_bridge_main_timeline_leases;
+      `)
+      this.db.exec('COMMIT')
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK')
+      } catch {}
+      throw err
+    }
+  }
+
+  _backfillInboundHorizonIfNeeded(addedAskHorizonCol) {
+    if (!addedAskHorizonCol) return
+    const candidates = this.db
+      .prepare(
+        `SELECT inbound_seq, channel_key, received_at
+         FROM dingtalk_inbound_events
+         WHERE status IN ('received', 'pending_retry') AND ask_horizon_sent_seq = 0`
+      )
+      .all()
+    if (candidates.length === 0) return
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      const findAsks = this.db.prepare(
+        `SELECT sent_seq, sent_at FROM dingtalk_outbound_asks WHERE channel_key = ? AND sent_seq > 0`
+      )
+      const upd = this.db.prepare(
+        `UPDATE dingtalk_inbound_events SET ask_horizon_sent_seq = ? WHERE inbound_seq = ?`
+      )
+      for (const ev of candidates) {
+        const recAt = Number(ev.received_at || 0)
+        const asks = findAsks.all(String(ev.channel_key))
+        if (asks.length === 0) continue
+        if (recAt <= 0 || asks.some((a) => Number(a.sent_at || 0) <= 0)) {
+          upd.run(-1, Number(ev.inbound_seq))
+          continue
+        }
+        let maxSeq = 0
+        for (const a of asks) {
+          if (Number(a.sent_at) <= recAt && Number(a.sent_seq) > maxSeq) {
+            maxSeq = Number(a.sent_seq)
+          }
+        }
+        upd.run(maxSeq, Number(ev.inbound_seq))
+      }
+      this.db.exec('COMMIT')
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK')
+      } catch {}
+      throw err
+    }
+  }
+
+  recoverInterruptedState() {
+    this.db.exec(`
+      UPDATE dingtalk_bridge_pending_prompts
+      SET claim_token = '', claimed_at = 0
+      WHERE claim_token != '';
+    `)
+    this.demoteOrphanActiveLeasesToDraining()
+  }
+
+  _nextCounterInTx(counterName) {
+    this.db
+      .prepare(`INSERT OR IGNORE INTO dingtalk_counters (name, value) VALUES (?, 0)`)
+      .run(counterName)
+    this.db
+      .prepare(`UPDATE dingtalk_counters SET value = value + 1 WHERE name = ?`)
+      .run(counterName)
+    const row = this.db
+      .prepare(`SELECT value FROM dingtalk_counters WHERE name = ?`)
+      .get(counterName)
+    return Number(row?.value ?? 1)
+  }
+
+  _nextDisambiguationVersionInTx() {
+    return this._nextCounterInTx('disambiguation_version')
   }
 
   _backfillDisambiguationSentSeq() {
@@ -308,50 +483,94 @@ export class DingTalkBridgeStore {
     const cols = this.db.prepare(`PRAGMA table_info(${tableName})`).all()
     if (!cols.some((c) => c.name === colName)) {
       this.db.exec(`ALTER TABLE ${tableName} ADD COLUMN ${colName} ${definition};`)
+      return true
     }
+    return false
   }
 
   /**
-   * P1-R4-10: Persist incoming DingTalk callback atomically BEFORE sending Stream ACK!
-   * Deduplicates against both `dingtalk_inbound_events` and legacy `dingtalk_dedup`.
+   * P1-R4-10, P1-R6-04 & P1-R6-05: Persist incoming DingTalk callback atomically BEFORE sending Stream ACK,
+   * freezing `ask_horizon_sent_seq`, `received_numeric_blocked`, and `received_disambiguation_version`!
    */
-  recordInboundEvent(msg, nowMs = Date.now()) {
+  recordInboundEvent(msg, nowMs = Date.now(), { hasOlderInFlight = false } = {}) {
     const cleanMsgId = String(msg?.msgId || '').trim() || `anon-${nowMs}-${Math.random().toString(16).slice(2, 10)}`
     const channelKey = String(msg?.channelKey || '')
+    const senderKey = String(msg?.hmStaffId || 'unknown').trim() || 'unknown'
     this.db.exec('BEGIN IMMEDIATE')
     try {
       const existing = this.db
-        .prepare('SELECT inbound_seq, status FROM dingtalk_inbound_events WHERE msg_id = ?')
+        .prepare('SELECT inbound_seq, status, ask_horizon_sent_seq FROM dingtalk_inbound_events WHERE msg_id = ?')
         .get(cleanMsgId)
       if (existing) {
         this.db.exec('COMMIT')
-        return { duplicate: true, inboundSeq: Number(existing.inbound_seq), status: String(existing.status) }
+        return {
+          duplicate: true,
+          inboundSeq: Number(existing.inbound_seq),
+          askHorizonSentSeq: Number(existing.ask_horizon_sent_seq || 0),
+          status: String(existing.status)
+        }
       }
       const legacyDup = this.db
         .prepare('SELECT msg_id FROM dingtalk_dedup WHERE msg_id = ?')
         .get(cleanMsgId)
       if (legacyDup) {
         this.db.exec('COMMIT')
-        return { duplicate: true, inboundSeq: 0, status: 'processed' }
+        return { duplicate: true, inboundSeq: 0, askHorizonSentSeq: 0, status: 'processed' }
       }
+
+      // P1-R6-05: Freeze max sent_seq visible at receipt time
+      const horizonRow = this.db
+        .prepare(
+          `SELECT COALESCE(MAX(sent_seq), 0) AS max_seq
+           FROM dingtalk_outbound_asks
+           WHERE channel_key = ? AND sent_seq > 0`
+        )
+        .get(channelKey)
+      const askHorizonSentSeq = Number(horizonRow?.max_seq ?? 0)
+
+      // P1-R6-02 / P1-R6-04: Freeze receipt-time disambiguation version & numeric-block status
+      const activeDis = this.db
+        .prepare(
+          `SELECT version, numeric_choice_blocked, expires_at FROM dingtalk_disambiguation_pending
+           WHERE channel_key = ? AND sender_staff_id = ? AND status = 'pending'`
+        )
+        .get(channelKey, senderKey)
+      const disActiveAtReceipt = Boolean(activeDis) && Number(activeDis.expires_at || 0) >= nowMs
+      const receivedDisambigVersion = disActiveAtReceipt ? Number(activeDis.version || 0) : 0
+      const receivedNumericBlocked =
+        disActiveAtReceipt &&
+        (Number(activeDis.numeric_choice_blocked || 0) === 1 || Boolean(hasOlderInFlight))
+          ? 1
+          : 0
+
       const info = this.db
         .prepare(
           `INSERT INTO dingtalk_inbound_events
-            (msg_id, channel_key, sender_staff_id, msg_json, received_at, next_retry_at, attempts, last_error, status)
-           VALUES (?, ?, ?, ?, ?, 0, 0, '', 'received')`
+            (msg_id, channel_key, sender_staff_id, msg_json, ask_horizon_sent_seq, received_numeric_blocked, received_disambiguation_version, received_at, next_retry_at, attempts, last_error, status)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, '', 'received')`
         )
         .run(
           cleanMsgId,
           channelKey,
           String(msg?.hmStaffId || ''),
           JSON.stringify(msg || {}),
+          askHorizonSentSeq,
+          receivedNumericBlocked,
+          receivedDisambigVersion,
           nowMs
         )
       this.db
         .prepare('INSERT OR IGNORE INTO dingtalk_dedup (msg_id, received_at) VALUES (?, ?)')
         .run(cleanMsgId, nowMs)
       this.db.exec('COMMIT')
-      return { duplicate: false, inboundSeq: Number(info.lastInsertRowid), status: 'received' }
+      return {
+        duplicate: false,
+        inboundSeq: Number(info.lastInsertRowid),
+        askHorizonSentSeq,
+        receivedNumericBlocked: receivedNumericBlocked === 1,
+        receivedDisambiguationVersion: receivedDisambigVersion,
+        status: 'received'
+      }
     } catch (err) {
       try {
         this.db.exec('ROLLBACK')
@@ -381,6 +600,9 @@ export class DingTalkBridgeStore {
       channelKey: String(row.channel_key),
       senderStaffId: String(row.sender_staff_id || ''),
       msg,
+      askHorizonSentSeq: Number(row.ask_horizon_sent_seq || 0),
+      receivedNumericBlocked: Number(row.received_numeric_blocked || 0) === 1,
+      receivedDisambiguationVersion: Number(row.received_disambiguation_version || 0),
       deliveryId: String(row.delivery_id || ''),
       mergedText: String(row.merged_text || ''),
       effectiveSenderStaffId: String(row.effective_sender_staff_id || ''),
@@ -397,6 +619,7 @@ export class DingTalkBridgeStore {
       sentMsgId: String(row.sent_msg_id || ''),
       sentThread: String(row.sent_thread || ''),
       sentPendingOnPost: Number(row.sent_pending_on_post || 0) === 1,
+      sawUnattributableReply: Number(row.saw_unattributable_reply || 0) === 1,
       excludedReplyIds,
       replyMsgId: String(row.reply_msg_id || ''),
       replyText: String(row.reply_text || ''),
@@ -449,6 +672,7 @@ export class DingTalkBridgeStore {
     if (!row) return null
     return {
       botId: String(row.bot_id),
+      scopeKey: String(row.scope_key || MAIN_TIMELINE_SCOPE_KEY),
       ownerDeliveryId: String(row.owner_delivery_id),
       state: String(row.state || 'active'),
       sentMsgId: String(row.sent_msg_id || ''),
@@ -458,39 +682,72 @@ export class DingTalkBridgeStore {
     }
   }
 
-  getMainTimelineLease(botId) {
+  getMainTimelineLease(botId, scopeKey = MAIN_TIMELINE_SCOPE_KEY) {
+    const sk = String(scopeKey || MAIN_TIMELINE_SCOPE_KEY)
     return this._mapMainTimelineLease(
-      this.db.prepare('SELECT * FROM dingtalk_bridge_main_timeline_leases WHERE bot_id = ?').get(String(botId || ''))
+      this.db
+        .prepare('SELECT * FROM dingtalk_bridge_main_timeline_leases WHERE bot_id = ? AND scope_key = ?')
+        .get(String(botId || ''), sk)
     )
   }
 
-  tryAcquireMainTimelineLease(botId, ownerDeliveryId, nowMs = Date.now()) {
-    const b = String(botId || '').trim()
-    const owner = String(ownerDeliveryId || '').trim()
-    if (!b || !owner) return { acquired: false, lease: null }
+  /**
+   * P1-R6-06: Demote any `state = 'active'` scope lease whose owner event is missing or terminal
+   * into `'draining'` (or delete if never POSTed) so idle reconciliation releases it cleanly!
+   */
+  demoteOrphanActiveLeasesToDraining(nowMs = Date.now()) {
     this.db.exec('BEGIN IMMEDIATE')
     try {
-      const existing = this.getMainTimelineLease(b)
-      if (existing) {
-        if (existing.ownerDeliveryId === owner) {
-          this.db
-            .prepare('UPDATE dingtalk_bridge_main_timeline_leases SET state = \'active\', updated_at = ? WHERE bot_id = ?')
-            .run(nowMs, b)
-          this.db.exec('COMMIT')
-          return { acquired: true, lease: this.getMainTimelineLease(b) }
+      const activeLeases = this.db
+        .prepare(`SELECT * FROM dingtalk_bridge_main_timeline_leases WHERE state = 'active'`)
+        .all()
+      const findOwner = this.db.prepare(
+        `SELECT inbound_seq, status, sent_msg_id, sent_thread, pre_post_tail_msg_id
+         FROM dingtalk_inbound_events
+         WHERE delivery_id = ? OR ('seq-' || inbound_seq) = ?
+         LIMIT 1`
+      )
+      const toDraining = this.db.prepare(
+        `UPDATE dingtalk_bridge_main_timeline_leases
+         SET state = 'draining',
+             sent_msg_id = CASE WHEN ? != '' THEN ? ELSE sent_msg_id END,
+             sent_thread = CASE WHEN ? != '' THEN ? ELSE sent_thread END,
+             updated_at = ?
+         WHERE bot_id = ? AND scope_key = ? AND owner_delivery_id = ?`
+      )
+      const delLease = this.db.prepare(
+        `DELETE FROM dingtalk_bridge_main_timeline_leases
+         WHERE bot_id = ? AND scope_key = ? AND owner_delivery_id = ?`
+      )
+      for (const l of activeLeases) {
+        const owner = findOwner.get(String(l.owner_delivery_id), String(l.owner_delivery_id))
+        const stillActive =
+          Boolean(owner) &&
+          ['pending_post', 'posting_unknown', 'awaiting_reply'].includes(String(owner.status))
+        if (stillActive) continue
+        const neverPosted =
+          Boolean(owner) &&
+          !String(l.sent_msg_id || '') &&
+          !String(owner.sent_msg_id || '') &&
+          !String(owner.pre_post_tail_msg_id || '')
+        if (neverPosted) {
+          delLease.run(l.bot_id, l.scope_key || MAIN_TIMELINE_SCOPE_KEY, l.owner_delivery_id)
+        } else {
+          const sm = String(owner?.sent_msg_id || l.sent_msg_id || '')
+          const st = String(owner?.sent_thread || l.sent_thread || '')
+          toDraining.run(
+            sm,
+            sm,
+            st,
+            st,
+            nowMs,
+            l.bot_id,
+            l.scope_key || MAIN_TIMELINE_SCOPE_KEY,
+            l.owner_delivery_id
+          )
         }
-        this.db.exec('COMMIT')
-        return { acquired: false, lease: existing }
       }
-      this.db
-        .prepare(
-          `INSERT INTO dingtalk_bridge_main_timeline_leases
-            (bot_id, owner_delivery_id, state, sent_msg_id, sent_thread, acquired_at, updated_at)
-           VALUES (?, ?, 'active', '', '', ?, ?)`
-        )
-        .run(b, owner, nowMs, nowMs)
       this.db.exec('COMMIT')
-      return { acquired: true, lease: this.getMainTimelineLease(b) }
     } catch (err) {
       try {
         this.db.exec('ROLLBACK')
@@ -499,8 +756,169 @@ export class DingTalkBridgeStore {
     }
   }
 
-  updateMainTimelineLeaseMeta(botId, ownerDeliveryId, { sentMsgId = '', sentThread = '' } = {}, nowMs = Date.now()) {
+  _drainOrReleaseLeasesForEventInTx(inboundSeq, ev, nowMs = Date.now()) {
+    const owners = []
+    if (ev?.delivery_id) owners.push(String(ev.delivery_id))
+    owners.push(`seq-${Number(inboundSeq)}`)
+    const neverPosted =
+      !String(ev?.sent_msg_id || '') && !String(ev?.pre_post_tail_msg_id || '')
+    for (const owner of owners) {
+      if (neverPosted) {
+        this.db
+          .prepare('DELETE FROM dingtalk_bridge_main_timeline_leases WHERE owner_delivery_id = ? AND sent_msg_id = \'\'')
+          .run(owner)
+      } else {
+        this.db
+          .prepare(
+            `UPDATE dingtalk_bridge_main_timeline_leases
+             SET state = 'draining',
+                 sent_msg_id = CASE WHEN ? != '' THEN ? ELSE sent_msg_id END,
+                 sent_thread = CASE WHEN ? != '' THEN ? ELSE sent_thread END,
+                 updated_at = ?
+             WHERE owner_delivery_id = ? AND state = 'active'`
+          )
+          .run(
+            String(ev?.sent_msg_id || ''),
+            String(ev?.sent_msg_id || ''),
+            String(ev?.sent_thread || ''),
+            String(ev?.sent_thread || ''),
+            nowMs,
+            owner
+          )
+      }
+    }
+  }
+
+  tryAcquireMainTimelineLease(
+    botId,
+    ownerDeliveryId,
+    nowMs = Date.now(),
+    scopeKey = MAIN_TIMELINE_SCOPE_KEY
+  ) {
     const b = String(botId || '').trim()
+    const owner = String(ownerDeliveryId || '').trim()
+    const sk = String(scopeKey || MAIN_TIMELINE_SCOPE_KEY)
+    if (!b || !owner) return { acquired: false, lease: null }
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      const existing = this.getMainTimelineLease(b, sk)
+      if (existing) {
+        if (existing.ownerDeliveryId === owner) {
+          this.db
+            .prepare(
+              `UPDATE dingtalk_bridge_main_timeline_leases SET state = 'active', updated_at = ? WHERE bot_id = ? AND scope_key = ?`
+            )
+            .run(nowMs, b, sk)
+          this.db.exec('COMMIT')
+          return { acquired: true, lease: this.getMainTimelineLease(b, sk) }
+        }
+        // Check if existing owner is still active vs terminal/draining (P1-R6-06)
+        const ownerRow = this.db
+          .prepare(
+            `SELECT status, sent_msg_id, sent_thread FROM dingtalk_inbound_events
+             WHERE delivery_id = ? OR ('seq-' || inbound_seq) = ? LIMIT 1`
+          )
+          .get(existing.ownerDeliveryId, existing.ownerDeliveryId)
+        const ownerStillActive =
+          existing.state === 'active' &&
+          Boolean(ownerRow) &&
+          ['pending_post', 'posting_unknown', 'awaiting_reply'].includes(String(ownerRow.status))
+        if (ownerStillActive) {
+          this.db.exec('COMMIT')
+          return { acquired: false, reason: 'active_owner', lease: existing }
+        }
+        if (existing.state !== 'draining') {
+          this.db
+            .prepare(
+              `UPDATE dingtalk_bridge_main_timeline_leases
+               SET state = 'draining',
+                   sent_msg_id = CASE WHEN ? != '' THEN ? ELSE sent_msg_id END,
+                   sent_thread = CASE WHEN ? != '' THEN ? ELSE sent_thread END,
+                   updated_at = ?
+               WHERE bot_id = ? AND scope_key = ?`
+            )
+            .run(
+              String(ownerRow?.sent_msg_id || ''),
+              String(ownerRow?.sent_msg_id || ''),
+              String(ownerRow?.sent_thread || ''),
+              String(ownerRow?.sent_thread || ''),
+              nowMs,
+              b,
+              sk
+            )
+        }
+        const updated = this.getMainTimelineLease(b, sk)
+        this.db.exec('COMMIT')
+        return { acquired: false, reason: 'draining', lease: updated }
+      }
+      this.db
+        .prepare(
+          `INSERT INTO dingtalk_bridge_main_timeline_leases
+            (bot_id, scope_key, owner_delivery_id, state, sent_msg_id, sent_thread, acquired_at, updated_at)
+           VALUES (?, ?, ?, 'active', '', '', ?, ?)`
+        )
+        .run(b, sk, owner, nowMs, nowMs)
+      this.db.exec('COMMIT')
+      return { acquired: true, lease: this.getMainTimelineLease(b, sk) }
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK')
+      } catch {}
+      throw err
+    }
+  }
+
+  releaseDrainingAndAcquireMainTimelineLease(
+    botId,
+    expectedDrainingOwnerId,
+    newOwnerId,
+    nowMs = Date.now(),
+    scopeKey = MAIN_TIMELINE_SCOPE_KEY
+  ) {
+    const b = String(botId || '').trim()
+    const sk = String(scopeKey || MAIN_TIMELINE_SCOPE_KEY)
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      const del = this.db
+        .prepare(
+          `DELETE FROM dingtalk_bridge_main_timeline_leases
+           WHERE bot_id = ? AND scope_key = ? AND owner_delivery_id = ? AND state = 'draining'`
+        )
+        .run(b, sk, String(expectedDrainingOwnerId))
+      if (Number(del.changes) === 0) {
+        const cur = this.getMainTimelineLease(b, sk)
+        if (cur && cur.ownerDeliveryId !== String(newOwnerId)) {
+          this.db.exec('COMMIT')
+          return { acquired: false, lease: cur }
+        }
+      }
+      this.db
+        .prepare(
+          `INSERT OR REPLACE INTO dingtalk_bridge_main_timeline_leases
+            (bot_id, scope_key, owner_delivery_id, state, sent_msg_id, sent_thread, acquired_at, updated_at)
+           VALUES (?, ?, ?, 'active', '', '', ?, ?)`
+        )
+        .run(b, sk, String(newOwnerId), nowMs, nowMs)
+      const created = this.getMainTimelineLease(b, sk)
+      this.db.exec('COMMIT')
+      return { acquired: true, lease: created }
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK')
+      } catch {}
+      throw err
+    }
+  }
+
+  updateMainTimelineLeaseMeta(
+    botId,
+    ownerDeliveryId,
+    { sentMsgId = '', sentThread = '' } = {},
+    nowMs = Date.now(),
+    scopeKey = MAIN_TIMELINE_SCOPE_KEY
+  ) {
+    const b = String(botId || '').trim()
+    const sk = String(scopeKey || MAIN_TIMELINE_SCOPE_KEY)
     if (!b) return
     this.db
       .prepare(
@@ -508,7 +926,7 @@ export class DingTalkBridgeStore {
          SET sent_msg_id = CASE WHEN ? != '' THEN ? ELSE sent_msg_id END,
              sent_thread = CASE WHEN ? != '' THEN ? ELSE sent_thread END,
              updated_at = ?
-         WHERE bot_id = ? AND (? = '' OR owner_delivery_id = ?)`
+         WHERE bot_id = ? AND scope_key = ? AND (? = '' OR owner_delivery_id = ?)`
       )
       .run(
         String(sentMsgId || ''),
@@ -517,25 +935,41 @@ export class DingTalkBridgeStore {
         String(sentThread || ''),
         nowMs,
         b,
+        sk,
         String(ownerDeliveryId || ''),
         String(ownerDeliveryId || '')
       )
   }
 
-  markMainTimelineLeaseDraining(botId, ownerDeliveryId = '', { sentMsgId = '', sentThread = '' } = {}, nowMs = Date.now()) {
+  markMainTimelineLeaseDraining(
+    botId,
+    ownerDeliveryId = '',
+    { sentMsgId = '', sentThread = '' } = {},
+    nowMs = Date.now(),
+    scopeKey = MAIN_TIMELINE_SCOPE_KEY
+  ) {
     const b = String(botId || '').trim()
+    const sk = String(scopeKey || MAIN_TIMELINE_SCOPE_KEY)
     if (!b) return
     this.db.exec('BEGIN IMMEDIATE')
     try {
-      const cur = this.getMainTimelineLease(b)
+      const cur = this.getMainTimelineLease(b, sk)
       if (!cur) {
         this.db
           .prepare(
             `INSERT INTO dingtalk_bridge_main_timeline_leases
-              (bot_id, owner_delivery_id, state, sent_msg_id, sent_thread, acquired_at, updated_at)
-             VALUES (?, ?, 'draining', ?, ?, ?, ?)`
+              (bot_id, scope_key, owner_delivery_id, state, sent_msg_id, sent_thread, acquired_at, updated_at)
+             VALUES (?, ?, ?, 'draining', ?, ?, ?, ?)`
           )
-          .run(b, String(ownerDeliveryId || 'unknown'), String(sentMsgId || ''), String(sentThread || ''), nowMs, nowMs)
+          .run(
+            b,
+            sk,
+            String(ownerDeliveryId || 'unknown'),
+            String(sentMsgId || ''),
+            String(sentThread || ''),
+            nowMs,
+            nowMs
+          )
       } else if (!ownerDeliveryId || cur.ownerDeliveryId === ownerDeliveryId) {
         this.db
           .prepare(
@@ -544,7 +978,7 @@ export class DingTalkBridgeStore {
                  sent_msg_id = CASE WHEN ? != '' THEN ? ELSE sent_msg_id END,
                  sent_thread = CASE WHEN ? != '' THEN ? ELSE sent_thread END,
                  updated_at = ?
-             WHERE bot_id = ?`
+             WHERE bot_id = ? AND scope_key = ?`
           )
           .run(
             String(sentMsgId || ''),
@@ -552,7 +986,8 @@ export class DingTalkBridgeStore {
             String(sentThread || ''),
             String(sentThread || ''),
             nowMs,
-            b
+            b,
+            sk
           )
       }
       this.db.exec('COMMIT')
@@ -564,17 +999,21 @@ export class DingTalkBridgeStore {
     }
   }
 
-  releaseMainTimelineLease(botId, ownerDeliveryId = '') {
+  releaseMainTimelineLease(botId, ownerDeliveryId = '', scopeKey = MAIN_TIMELINE_SCOPE_KEY) {
     const b = String(botId || '').trim()
+    const sk = String(scopeKey || MAIN_TIMELINE_SCOPE_KEY)
     if (!b) return
     this.db
-      .prepare('DELETE FROM dingtalk_bridge_main_timeline_leases WHERE bot_id = ? AND (? = \'\' OR owner_delivery_id = ?)')
-      .run(b, String(ownerDeliveryId || ''), String(ownerDeliveryId || ''))
+      .prepare(
+        `DELETE FROM dingtalk_bridge_main_timeline_leases
+         WHERE bot_id = ? AND scope_key = ? AND (? = '' OR owner_delivery_id = ?)`
+      )
+      .run(b, sk, String(ownerDeliveryId || ''), String(ownerDeliveryId || ''))
   }
 
   listDrainingMainTimelineLeases() {
     return this.db
-      .prepare('SELECT * FROM dingtalk_bridge_main_timeline_leases WHERE state = \'draining\'')
+      .prepare(`SELECT * FROM dingtalk_bridge_main_timeline_leases WHERE state = 'draining'`)
       .all()
       .map((r) => this._mapMainTimelineLease(r))
   }
@@ -593,25 +1032,43 @@ export class DingTalkBridgeStore {
       'awaiting_reply',
       'awaiting_dingtalk_ack'
     ])
-    this.db
-      .prepare(
-        `UPDATE dingtalk_inbound_events
-         SET status = ?,
-             last_error = ?,
-             next_retry_at = ?,
-             attempts = attempts + ?,
-             processed_at = CASE WHEN ? = 1 THEN processed_at ELSE ? END
-         WHERE inbound_seq = ?`
-      )
-      .run(
-        String(status),
-        String(lastError || '').slice(0, 300),
-        Number(nextRetryAt || 0),
-        incrementAttempts ? 1 : 0,
-        activeStatuses.has(String(status)) ? 1 : 0,
-        nowMs,
-        Number(inboundSeq)
-      )
+    const isActive = activeStatuses.has(String(status))
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      const ev = this.db
+        .prepare(
+          'SELECT delivery_id, sent_msg_id, sent_thread, pre_post_tail_msg_id FROM dingtalk_inbound_events WHERE inbound_seq = ?'
+        )
+        .get(Number(inboundSeq))
+      this.db
+        .prepare(
+          `UPDATE dingtalk_inbound_events
+           SET status = ?,
+               last_error = ?,
+               next_retry_at = ?,
+               attempts = attempts + ?,
+               processed_at = CASE WHEN ? = 1 THEN processed_at ELSE ? END
+           WHERE inbound_seq = ?`
+        )
+        .run(
+          String(status),
+          String(lastError || '').slice(0, 300),
+          Number(nextRetryAt || 0),
+          incrementAttempts ? 1 : 0,
+          isActive ? 1 : 0,
+          nowMs,
+          Number(inboundSeq)
+        )
+      if (!isActive && ev) {
+        this._drainOrReleaseLeasesForEventInTx(inboundSeq, ev, nowMs)
+      }
+      this.db.exec('COMMIT')
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK')
+      } catch {}
+      throw err
+    }
   }
 
   /**
@@ -679,6 +1136,7 @@ export class DingTalkBridgeStore {
             'DELETE FROM dingtalk_disambiguation_pending WHERE channel_key = ? AND sender_staff_id = ?'
           )
           .run(clearDisambiguationFor.channelKey, sk)
+        this._supersedeDisambiguationPromptsInTx(clearDisambiguationFor.channelKey, sk, 0, Date.now())
       }
       this.db.exec('COMMIT')
       return this.getInboundEvent(inboundSeq)
@@ -747,10 +1205,18 @@ export class DingTalkBridgeStore {
       .run(Number(inboundSeq))
   }
 
+  markInboundSawUnattributableReply(inboundSeq) {
+    if (!inboundSeq || inboundSeq <= 0) return
+    this.db
+      .prepare('UPDATE dingtalk_inbound_events SET saw_unattributable_reply = 1 WHERE inbound_seq = ?')
+      .run(Number(inboundSeq))
+  }
+
   markInboundSentToBot(
     inboundSeq,
     { botId = '', sentMsgId, sentThread = '', topicRootId = '', usingExistingTopic = false, sentPendingOnPost = false }
   ) {
+    // P0-R6-01: Persist `sent_pending_on_post = 1` symmetrically for BOTH main timeline AND shared `topicRootId`!
     this.db
       .prepare(
         `UPDATE dingtalk_inbound_events
@@ -773,7 +1239,7 @@ export class DingTalkBridgeStore {
         String(topicRootId || ''),
         String(topicRootId || ''),
         usingExistingTopic ? 1 : 0,
-        !usingExistingTopic && sentPendingOnPost ? 1 : 0,
+        sentPendingOnPost ? 1 : 0,
         Number(inboundSeq)
       )
   }
@@ -830,26 +1296,81 @@ export class DingTalkBridgeStore {
   }
 
   markInboundDelivered(inboundSeq, nowMs = Date.now()) {
-    this.db
-      .prepare(
-        `UPDATE dingtalk_inbound_events
-         SET status = 'delivered', processed_at = ?, next_retry_at = 0, last_error = ''
-         WHERE inbound_seq = ?`
-      )
-      .run(nowMs, Number(inboundSeq))
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      const ev = this.db
+        .prepare(
+          'SELECT delivery_id, sent_msg_id, sent_thread, pre_post_tail_msg_id FROM dingtalk_inbound_events WHERE inbound_seq = ?'
+        )
+        .get(Number(inboundSeq))
+      this.db
+        .prepare(
+          `UPDATE dingtalk_inbound_events
+           SET status = 'delivered', processed_at = ?, next_retry_at = 0, last_error = ''
+           WHERE inbound_seq = ?`
+        )
+        .run(nowMs, Number(inboundSeq))
+      if (ev) {
+        this._drainOrReleaseLeasesForEventInTx(inboundSeq, ev, nowMs)
+      }
+      this.db.exec('COMMIT')
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK')
+      } catch {}
+      throw err
+    }
+  }
+
+  _supersedeDisambiguationPromptsInTx(channelKey, senderKey, keepVersion = 0, nowMs = Date.now()) {
+    const oldPrompts = keepVersion > 0
+      ? this.db
+          .prepare(
+            `SELECT prompt_id, inbound_seq FROM dingtalk_bridge_pending_prompts
+             WHERE channel_key = ? AND sender_staff_id = ?
+               AND disambiguation_version > 0 AND disambiguation_version != ?
+               AND status = 'awaiting_prompt_ack'`
+          )
+          .all(channelKey, senderKey, keepVersion)
+      : this.db
+          .prepare(
+            `SELECT prompt_id, inbound_seq FROM dingtalk_bridge_pending_prompts
+             WHERE channel_key = ? AND sender_staff_id = ?
+               AND disambiguation_version > 0
+               AND status = 'awaiting_prompt_ack'`
+          )
+          .all(channelKey, senderKey)
+
+    const updPrompt = this.db.prepare(
+      `UPDATE dingtalk_bridge_pending_prompts
+       SET status = 'superseded', last_error = 'superseded_by_newer_disambiguation', claim_token = '', claimed_at = 0
+       WHERE prompt_id = ?`
+    )
+    const updEvent = this.db.prepare(
+      `UPDATE dingtalk_inbound_events SET status = 'superseded', processed_at = ? WHERE inbound_seq = ? AND status = 'awaiting_prompt_ack'`
+    )
+    for (const p of oldPrompts) {
+      updPrompt.run(String(p.prompt_id))
+      if (Number(p.inbound_seq) > 0) {
+        updEvent.run(nowMs, Number(p.inbound_seq))
+      }
+    }
   }
 
   /**
-   * P1-R5-07: Persist control/disambiguation prompt atomically alongside deduplicated disambiguation state!
+   * P1-R5-07 & P1-R6-04: Persist versioned control/disambiguation prompt atomically alongside
+   * deduplicated disambiguation state, superseding stale prompts in the same transaction!
    */
   enqueueControlPromptAtomic({
     inboundSeq = 0,
     msg,
     title = 'AI寻聘bot',
     markdown,
+    promptKind = 'control_prompt',
     terminalEventStatus = 'processed',
     disambiguationSave = null,
     clearDisambiguation = null,
+    explicitDisambiguationVersion = 0,
     maxAttempts = 20,
     nowMs = Date.now()
   }) {
@@ -859,17 +1380,22 @@ export class DingTalkBridgeStore {
     try {
       if (inboundSeq > 0) {
         const existing = this.db
-          .prepare('SELECT prompt_id FROM dingtalk_bridge_pending_prompts WHERE inbound_seq = ? LIMIT 1')
+          .prepare('SELECT prompt_id, disambiguation_version FROM dingtalk_bridge_pending_prompts WHERE inbound_seq = ? LIMIT 1')
           .get(Number(inboundSeq))
         if (existing) {
           this.db.exec('COMMIT')
-          return { alreadyQueued: true, promptId: String(existing.prompt_id) }
+          return {
+            alreadyQueued: true,
+            promptId: String(existing.prompt_id),
+            disambiguationVersion: Number(existing.disambiguation_version || 0)
+          }
         }
       }
 
+      let boundVersion = Number(explicitDisambiguationVersion || 0)
+
       if (disambiguationSave) {
         const sk = String(disambiguationSave.senderStaffId || senderKey).trim() || 'unknown'
-        // P1-R5-07: Deduplicate buffered messages by msgId so retries NEVER duplicate the same text!
         const seenMsgIds = new Set()
         const dedupedMessages = []
         for (const entry of disambiguationSave.messages || []) {
@@ -884,16 +1410,34 @@ export class DingTalkBridgeStore {
             ? disambiguationSave.options.map((o) => Number(o?.sentSeq || 0))
             : [0])
         )
+        let numericBlocked = 0
+        let numericBlockAfterRowid = 0
+        if (disambiguationSave.preserveNumericBlock) {
+          const prevRow = this.db
+            .prepare(
+              `SELECT numeric_choice_blocked, numeric_block_after_rowid FROM dingtalk_disambiguation_pending
+               WHERE channel_key = ? AND sender_staff_id = ? AND status = 'pending'`
+            )
+            .get(disambiguationSave.channelKey, sk)
+          numericBlocked = Number(prevRow?.numeric_choice_blocked || 0) ? 1 : 0
+          numericBlockAfterRowid = numericBlocked ? Number(prevRow?.numeric_block_after_rowid || 0) : 0
+        }
+        boundVersion = this._nextDisambiguationVersionInTx()
         this.db
           .prepare(
             `INSERT INTO dingtalk_disambiguation_pending
-              (channel_key, sender_staff_id, sender_name, messages_json, options_json, displayed_max_sent_seq, created_at, expires_at, status)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending')
+              (channel_key, sender_staff_id, sender_name, messages_json, options_json, displayed_max_sent_seq, version, numeric_choice_blocked, numeric_block_after_rowid, prompt_confirmed_inbound_seq, prompt_confirmed_at, created_at, expires_at, status)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, 'pending')
              ON CONFLICT(channel_key, sender_staff_id) DO UPDATE SET
                sender_name = CASE WHEN excluded.sender_name != '' THEN excluded.sender_name ELSE dingtalk_disambiguation_pending.sender_name END,
                messages_json = excluded.messages_json,
                options_json = excluded.options_json,
                displayed_max_sent_seq = excluded.displayed_max_sent_seq,
+               version = excluded.version,
+               numeric_choice_blocked = excluded.numeric_choice_blocked,
+               numeric_block_after_rowid = excluded.numeric_block_after_rowid,
+               prompt_confirmed_inbound_seq = 0,
+               prompt_confirmed_at = 0,
                created_at = excluded.created_at,
                expires_at = excluded.expires_at,
                status = 'pending'`
@@ -905,9 +1449,13 @@ export class DingTalkBridgeStore {
             JSON.stringify(dedupedMessages),
             JSON.stringify(disambiguationSave.options || []),
             computedMax,
+            boundVersion,
+            numericBlocked,
+            numericBlockAfterRowid,
             nowMs,
             nowMs + Number(disambiguationSave.ttlMs || 30 * 60_000)
           )
+        this._supersedeDisambiguationPromptsInTx(disambiguationSave.channelKey, sk, boundVersion, nowMs)
       }
       if (clearDisambiguation?.channelKey) {
         const sk = String(clearDisambiguation.senderStaffId || senderKey).trim() || 'unknown'
@@ -916,27 +1464,35 @@ export class DingTalkBridgeStore {
             'DELETE FROM dingtalk_disambiguation_pending WHERE channel_key = ? AND sender_staff_id = ?'
           )
           .run(clearDisambiguation.channelKey, sk)
+        this._supersedeDisambiguationPromptsInTx(clearDisambiguation.channelKey, sk, 0, nowMs)
       }
 
       this.db
         .prepare(
           `INSERT INTO dingtalk_bridge_pending_prompts
-            (prompt_id, inbound_seq, channel_key, sender_staff_id, msg_json, title, markdown, terminal_event_status, created_at, next_retry_at, attempts, max_attempts, last_error, status)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, '', 'awaiting_prompt_ack')`
+            (prompt_id, inbound_seq, channel_key, sender_staff_id, disambiguation_version, msg_json, title, markdown, prompt_kind, terminal_event_status, claim_token, claimed_at, created_at, next_retry_at, attempts, max_attempts, last_error, status)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 0, ?, 0, 0, ?, '', 'awaiting_prompt_ack')`
         )
         .run(
           promptId,
           Number(inboundSeq || 0),
           String(msg?.channelKey || ''),
           senderKey,
+          boundVersion,
           JSON.stringify(msg || {}),
           String(title || 'AI寻聘bot'),
           String(markdown || ''),
+          String(promptKind || terminalEventStatus || 'control_prompt'),
           String(terminalEventStatus || 'processed'),
           nowMs,
           Number(maxAttempts || 20)
         )
       if (inboundSeq > 0) {
+        const ev = this.db
+          .prepare(
+            'SELECT delivery_id, sent_msg_id, sent_thread, pre_post_tail_msg_id FROM dingtalk_inbound_events WHERE inbound_seq = ?'
+          )
+          .get(Number(inboundSeq))
         this.db
           .prepare(
             `UPDATE dingtalk_inbound_events
@@ -944,14 +1500,45 @@ export class DingTalkBridgeStore {
              WHERE inbound_seq = ?`
           )
           .run(nowMs, Number(inboundSeq))
+        if (ev) {
+          this._drainOrReleaseLeasesForEventInTx(inboundSeq, ev, nowMs)
+        }
       }
       this.db.exec('COMMIT')
-      return { alreadyQueued: false, promptId }
+      return { alreadyQueued: false, promptId, disambiguationVersion: boundVersion }
     } catch (err) {
       try {
         this.db.exec('ROLLBACK')
       } catch {}
       throw err
+    }
+  }
+
+  _mapPromptRow(r) {
+    if (!r) return null
+    let msg = {}
+    try {
+      msg = JSON.parse(String(r.msg_json || '{}'))
+    } catch {
+      msg = {}
+    }
+    return {
+      promptId: String(r.prompt_id),
+      inboundSeq: Number(r.inbound_seq || 0),
+      channelKey: String(r.channel_key),
+      senderStaffId: String(r.sender_staff_id || ''),
+      disambiguationVersion: Number(r.disambiguation_version || 0),
+      msg,
+      title: String(r.title || 'AI寻聘bot'),
+      markdown: String(r.markdown || ''),
+      promptKind: String(r.prompt_kind || 'control_prompt'),
+      terminalEventStatus: String(r.terminal_event_status || 'processed'),
+      claimToken: String(r.claim_token || ''),
+      claimedAt: Number(r.claimed_at || 0),
+      nextRetryAt: Number(r.next_retry_at || 0),
+      attempts: Number(r.attempts || 0),
+      maxAttempts: Number(r.max_attempts || 20),
+      status: String(r.status || 'awaiting_prompt_ack')
     }
   }
 
@@ -965,43 +1552,242 @@ export class DingTalkBridgeStore {
       .all()
     return rows
       .filter((r) => ignoreBackoff || Number(r.next_retry_at || 0) <= nowMs)
-      .map((r) => {
-        let msg = {}
-        try {
-          msg = JSON.parse(String(r.msg_json || '{}'))
-        } catch {
-          msg = {}
-        }
-        return {
-          promptId: String(r.prompt_id),
-          inboundSeq: Number(r.inbound_seq || 0),
-          channelKey: String(r.channel_key),
-          senderStaffId: String(r.sender_staff_id || ''),
-          msg,
-          title: String(r.title || 'AI寻聘bot'),
-          markdown: String(r.markdown || ''),
-          terminalEventStatus: String(r.terminal_event_status || 'processed'),
-          attempts: Number(r.attempts || 0),
-          maxAttempts: Number(r.max_attempts || 20),
-          status: String(r.status || 'awaiting_prompt_ack')
-        }
-      })
+      .map((r) => this._mapPromptRow(r))
+      .filter(Boolean)
   }
 
-  markPromptCompleted(promptId, nowMs = Date.now()) {
+  /**
+   * P1-R6-04: Atomic CAS claim for pending bridge prompt, auto-superseding stale versions before sending!
+   */
+  tryClaimPrompt(promptId, claimToken, nowMs = Date.now(), { ignoreBackoff = false, leaseMs = 5 * 60_000 } = {}) {
     this.db.exec('BEGIN IMMEDIATE')
     try {
       const row = this.db
-        .prepare('SELECT inbound_seq, terminal_event_status FROM dingtalk_bridge_pending_prompts WHERE prompt_id = ?')
+        .prepare('SELECT * FROM dingtalk_bridge_pending_prompts WHERE prompt_id = ?')
         .get(promptId)
+      if (!row || String(row.status) !== 'awaiting_prompt_ack') {
+        this.db.exec('COMMIT')
+        return null
+      }
+      if (!ignoreBackoff && Number(row.next_retry_at || 0) > nowMs) {
+        this.db.exec('COMMIT')
+        return null
+      }
+      const ver = Number(row.disambiguation_version || 0)
+      if (ver > 0) {
+        const curDis = this.db
+          .prepare(
+            `SELECT version, status, expires_at FROM dingtalk_disambiguation_pending
+             WHERE channel_key = ? AND sender_staff_id = ?`
+          )
+          .get(String(row.channel_key), String(row.sender_staff_id || 'unknown'))
+        const stale =
+          !curDis ||
+          String(curDis.status) !== 'pending' ||
+          Number(curDis.expires_at) < nowMs ||
+          Number(curDis.version || 0) !== ver
+        if (stale) {
+          this.db
+            .prepare(
+              `UPDATE dingtalk_bridge_pending_prompts
+               SET status = 'superseded', last_error = 'superseded_before_claim', claim_token = '', claimed_at = 0
+               WHERE prompt_id = ?`
+            )
+            .run(promptId)
+          if (Number(row.inbound_seq) > 0) {
+            this.db
+              .prepare(
+                `UPDATE dingtalk_inbound_events
+                 SET status = 'superseded', processed_at = ?
+                 WHERE inbound_seq = ? AND status = 'awaiting_prompt_ack'`
+              )
+              .run(nowMs, Number(row.inbound_seq))
+          }
+          this.db.exec('COMMIT')
+          return null
+        }
+      }
+      const existingToken = String(row.claim_token || '')
+      const existingClaimedAt = Number(row.claimed_at || 0)
+      if (existingToken && existingClaimedAt > 0 && nowMs - existingClaimedAt < leaseMs) {
+        this.db.exec('COMMIT')
+        return null
+      }
       this.db
         .prepare(
           `UPDATE dingtalk_bridge_pending_prompts
-           SET status = 'completed', delivered_at = ?, last_error = '', attempts = attempts + 1
+           SET claim_token = ?, claimed_at = ?
            WHERE prompt_id = ?`
         )
-        .run(nowMs, promptId)
-      if (row && Number(row.inbound_seq) > 0) {
+        .run(claimToken, nowMs, promptId)
+      const claimed = this.db
+        .prepare('SELECT * FROM dingtalk_bridge_pending_prompts WHERE prompt_id = ?')
+        .get(promptId)
+      this.db.exec('COMMIT')
+      return this._mapPromptRow(claimed)
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK')
+      } catch {}
+      throw err
+    }
+  }
+
+  releasePromptClaim(promptId, claimToken) {
+    this.db
+      .prepare(
+        `UPDATE dingtalk_bridge_pending_prompts
+         SET claim_token = '', claimed_at = 0
+         WHERE prompt_id = ? AND claim_token = ?`
+      )
+      .run(promptId, claimToken)
+  }
+
+  markPromptCompleted(promptId, nowOrOpts = Date.now()) {
+    const opts =
+      typeof nowOrOpts === 'object' && nowOrOpts !== null
+        ? nowOrOpts
+        : { nowMs: Number(nowOrOpts) || Date.now() }
+    const nowMs = Number(opts.nowMs || Date.now())
+    const claimToken = String(opts.claimToken || '')
+    const expectedDisambigVersion = Number(opts.expectedDisambigVersion || 0)
+
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      const row = this.db
+        .prepare(
+          `SELECT rowid AS _rowid, inbound_seq, terminal_event_status, status, claim_token, channel_key, sender_staff_id, disambiguation_version
+           FROM dingtalk_bridge_pending_prompts WHERE prompt_id = ?`
+        )
+        .get(promptId)
+      if (!row) {
+        this.db.exec('COMMIT')
+        return { completed: false, supersededInFlight: false, activeDisambiguation: null }
+      }
+
+      const loadCurrentActiveDis = () => {
+        const curDis = this.db
+          .prepare(
+            `SELECT * FROM dingtalk_disambiguation_pending WHERE channel_key = ? AND sender_staff_id = ?`
+          )
+          .get(String(row.channel_key), String(row.sender_staff_id || 'unknown'))
+        if (!curDis || String(curDis.status) !== 'pending' || Number(curDis.expires_at) < nowMs) {
+          return null
+        }
+        try {
+          return {
+            channelKey: String(curDis.channel_key),
+            senderStaffId: String(curDis.sender_staff_id),
+            senderName: String(curDis.sender_name || ''),
+            options: JSON.parse(String(curDis.options_json || '[]')),
+            version: Number(curDis.version || 0)
+          }
+        } catch {
+          return null
+        }
+      }
+
+      const effVer = expectedDisambigVersion || Number(row.disambiguation_version || 0)
+      const curActive = effVer > 0 ? loadCurrentActiveDis() : null
+      const versionStale = effVer > 0 && (!curActive || Number(curActive.version || 0) !== effVer)
+
+      if (
+        String(row.status) !== 'awaiting_prompt_ack' ||
+        (claimToken && String(row.claim_token || '') !== claimToken) ||
+        versionStale
+      ) {
+        if (String(row.status) === 'awaiting_prompt_ack' && versionStale) {
+          this.db
+            .prepare(
+              `UPDATE dingtalk_bridge_pending_prompts
+               SET status = 'superseded', last_error = 'superseded_in_flight', claim_token = '', claimed_at = 0
+               WHERE prompt_id = ? AND status = 'awaiting_prompt_ack'`
+            )
+            .run(promptId)
+          if (Number(row.inbound_seq) > 0) {
+            this.db
+              .prepare(
+                `UPDATE dingtalk_inbound_events
+                 SET status = 'superseded', processed_at = ?
+                 WHERE inbound_seq = ? AND status = 'awaiting_prompt_ack'`
+              )
+              .run(nowMs, Number(row.inbound_seq))
+          }
+        }
+        const newerActive = curActive && Number(curActive.version || 0) > effVer ? curActive : null
+        if (newerActive) {
+          const maxRowid = Number(
+            this.db.prepare('SELECT COALESCE(MAX(rowid), 0) AS mx FROM dingtalk_bridge_pending_prompts').get()?.mx || 0
+          )
+          this.db
+            .prepare(
+              `UPDATE dingtalk_disambiguation_pending
+               SET numeric_choice_blocked = 1,
+                   numeric_block_after_rowid = MAX(numeric_block_after_rowid, ?)
+               WHERE channel_key = ? AND sender_staff_id = ? AND status = 'pending' AND version = ?`
+            )
+            .run(maxRowid, String(row.channel_key), String(row.sender_staff_id || 'unknown'), Number(newerActive.version))
+        }
+        this.db.exec('COMMIT')
+        return { completed: false, supersededInFlight: true, activeDisambiguation: newerActive }
+      }
+
+      const upd = this.db
+        .prepare(
+          `UPDATE dingtalk_bridge_pending_prompts
+           SET status = 'completed', delivered_at = ?, last_error = '', attempts = attempts + 1, claim_token = '', claimed_at = 0
+           WHERE prompt_id = ?
+             AND status = 'awaiting_prompt_ack'
+             AND (? = '' OR claim_token = ?)
+             AND (? = 0 OR disambiguation_version = ?)`
+        )
+        .run(nowMs, promptId, claimToken, claimToken, effVer, effVer)
+
+      if (Number(upd.changes || 0) === 0) {
+        const newerActive = curActive && Number(curActive.version || 0) > effVer ? curActive : null
+        if (newerActive) {
+          const maxRowid = Number(
+            this.db.prepare('SELECT COALESCE(MAX(rowid), 0) AS mx FROM dingtalk_bridge_pending_prompts').get()?.mx || 0
+          )
+          this.db
+            .prepare(
+              `UPDATE dingtalk_disambiguation_pending
+               SET numeric_choice_blocked = 1,
+                   numeric_block_after_rowid = MAX(numeric_block_after_rowid, ?)
+               WHERE channel_key = ? AND sender_staff_id = ? AND status = 'pending' AND version = ?`
+            )
+            .run(maxRowid, String(row.channel_key), String(row.sender_staff_id || 'unknown'), Number(newerActive.version))
+        }
+        this.db.exec('COMMIT')
+        return { completed: false, supersededInFlight: true, activeDisambiguation: newerActive }
+      }
+
+      if (effVer > 0) {
+        const latestInboundSeq = Number(
+          this.db.prepare('SELECT COALESCE(MAX(inbound_seq), 0) AS mx FROM dingtalk_inbound_events').get()?.mx || 0
+        )
+        this.db
+          .prepare(
+            `UPDATE dingtalk_disambiguation_pending
+             SET prompt_confirmed_inbound_seq = MAX(prompt_confirmed_inbound_seq, ?),
+                 prompt_confirmed_at = CASE WHEN ? > prompt_confirmed_at THEN ? ELSE prompt_confirmed_at END,
+                 numeric_choice_blocked = CASE WHEN ? > numeric_block_after_rowid THEN 0 ELSE numeric_choice_blocked END,
+                 numeric_block_after_rowid = CASE WHEN ? > numeric_block_after_rowid THEN 0 ELSE numeric_block_after_rowid END
+             WHERE channel_key = ? AND sender_staff_id = ? AND status = 'pending' AND version = ?`
+          )
+          .run(
+            latestInboundSeq,
+            nowMs,
+            nowMs,
+            Number(row._rowid || 0),
+            Number(row._rowid || 0),
+            String(row.channel_key),
+            String(row.sender_staff_id || 'unknown'),
+            effVer
+          )
+      }
+
+      if (Number(row.inbound_seq) > 0) {
         this.db
           .prepare(
             `UPDATE dingtalk_inbound_events
@@ -1011,6 +1797,7 @@ export class DingTalkBridgeStore {
           .run(String(row.terminal_event_status || 'processed'), nowMs, Number(row.inbound_seq))
       }
       this.db.exec('COMMIT')
+      return { completed: true, supersededInFlight: false, activeDisambiguation: null }
     } catch (err) {
       try {
         this.db.exec('ROLLBACK')
@@ -1019,21 +1806,136 @@ export class DingTalkBridgeStore {
     }
   }
 
-  recordPromptError(promptId, errMsg, { nextRetryAt = 0, maxAttempts = 20 } = {}) {
-    const row = this.db
-      .prepare('SELECT attempts, max_attempts FROM dingtalk_bridge_pending_prompts WHERE prompt_id = ?')
-      .get(promptId)
-    const nextAttempts = Number(row?.attempts || 0) + 1
-    const limit = Number(row?.max_attempts || maxAttempts)
-    const nextStatus = nextAttempts >= limit ? 'failed_prompt_retry_exhausted' : 'awaiting_prompt_ack'
-    this.db
-      .prepare(
-        `UPDATE dingtalk_bridge_pending_prompts
-         SET attempts = ?, last_error = ?, next_retry_at = ?, status = ?
-         WHERE prompt_id = ?`
-      )
-      .run(nextAttempts, String(errMsg || '').slice(0, 300), Number(nextRetryAt || 0), nextStatus, promptId)
-    return { attempts: nextAttempts, status: nextStatus }
+  recordPromptError(
+    promptId,
+    errMsg,
+    {
+      claimToken = '',
+      expectedDisambigVersion = 0,
+      nextRetryAt = 0,
+      maxAttempts = 20,
+      nowMs = Date.now(),
+      definiteLocalPreSendFailure = false
+    } = {}
+  ) {
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      const row = this.db
+        .prepare(
+          `SELECT inbound_seq, attempts, max_attempts, status, claim_token, channel_key, sender_staff_id, disambiguation_version
+           FROM dingtalk_bridge_pending_prompts WHERE prompt_id = ?`
+        )
+        .get(promptId)
+      if (!row) {
+        this.db.exec('COMMIT')
+        return { attempts: 0, status: 'superseded', staleUnknownDelivery: false, activeDisambiguation: null }
+      }
+      const effVer = Number(expectedDisambigVersion || row.disambiguation_version || 0)
+      let newerActive = null
+      if (effVer > 0) {
+        const curDis = this.db
+          .prepare(
+            `SELECT * FROM dingtalk_disambiguation_pending
+             WHERE channel_key = ? AND sender_staff_id = ? AND status = 'pending'`
+          )
+          .get(String(row.channel_key), String(row.sender_staff_id || 'unknown'))
+        if (curDis && Number(curDis.expires_at || 0) >= nowMs && Number(curDis.version || 0) > effVer) {
+          try {
+            newerActive = {
+              channelKey: String(curDis.channel_key),
+              senderStaffId: String(curDis.sender_staff_id),
+              senderName: String(curDis.sender_name || ''),
+              options: JSON.parse(String(curDis.options_json || '[]')),
+              version: Number(curDis.version || 0)
+            }
+          } catch {
+            newerActive = null
+          }
+        }
+      }
+
+      if (newerActive) {
+        if (String(row.status) === 'awaiting_prompt_ack') {
+          this.db
+            .prepare(
+              `UPDATE dingtalk_bridge_pending_prompts
+               SET status = 'superseded', last_error = ?, claim_token = '', claimed_at = 0
+               WHERE prompt_id = ?`
+            )
+            .run(`superseded_in_flight_error: ${String(errMsg || '').slice(0, 200)}`, promptId)
+          if (Number(row.inbound_seq) > 0) {
+            this.db
+              .prepare(
+                `UPDATE dingtalk_inbound_events
+                 SET status = 'superseded', processed_at = ?
+                 WHERE inbound_seq = ? AND status = 'awaiting_prompt_ack'`
+              )
+              .run(nowMs, Number(row.inbound_seq))
+          }
+        }
+        if (!definiteLocalPreSendFailure) {
+          const maxRowid = Number(
+            this.db.prepare('SELECT COALESCE(MAX(rowid), 0) AS mx FROM dingtalk_bridge_pending_prompts').get()?.mx || 0
+          )
+          this.db
+            .prepare(
+              `UPDATE dingtalk_disambiguation_pending
+               SET numeric_choice_blocked = 1,
+                   numeric_block_after_rowid = MAX(numeric_block_after_rowid, ?)
+               WHERE channel_key = ? AND sender_staff_id = ? AND status = 'pending' AND version = ?`
+            )
+            .run(maxRowid, String(row.channel_key), String(row.sender_staff_id || 'unknown'), Number(newerActive.version))
+        }
+        this.db.exec('COMMIT')
+        return {
+          attempts: Number(row.attempts || 0),
+          status: 'superseded',
+          staleUnknownDelivery: !definiteLocalPreSendFailure,
+          activeDisambiguation: newerActive
+        }
+      }
+
+      if (String(row.status) !== 'awaiting_prompt_ack') {
+        this.db.exec('COMMIT')
+        return {
+          attempts: Number(row.attempts || 0),
+          status: String(row.status || 'superseded'),
+          staleUnknownDelivery: false,
+          activeDisambiguation: null
+        }
+      }
+
+      const nextAttempts = Number(row.attempts || 0) + 1
+      const limit = Number(row.max_attempts || maxAttempts)
+      const nextStatus = nextAttempts >= limit ? 'failed_prompt_retry_exhausted' : 'awaiting_prompt_ack'
+      this.db
+        .prepare(
+          `UPDATE dingtalk_bridge_pending_prompts
+           SET attempts = ?, last_error = ?, next_retry_at = ?, status = ?, claim_token = '', claimed_at = 0
+           WHERE prompt_id = ? AND status = 'awaiting_prompt_ack' AND (? = '' OR claim_token = ?)`
+        )
+        .run(
+          nextAttempts,
+          String(errMsg || '').slice(0, 300),
+          Number(nextRetryAt || 0),
+          nextStatus,
+          promptId,
+          claimToken,
+          claimToken
+        )
+      this.db.exec('COMMIT')
+      return {
+        attempts: nextAttempts,
+        status: nextStatus,
+        staleUnknownDelivery: false,
+        activeDisambiguation: null
+      }
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK')
+      } catch {}
+      throw err
+    }
   }
 
   countPendingPrompts() {
@@ -1394,16 +2296,29 @@ export class DingTalkBridgeStore {
   }
 
   /**
-   * Find open outbound asks for a channel strictly newer than `minSentSeqExclusive`.
+   * Find open outbound asks for a channel strictly newer than `minSentSeqExclusive`,
+   * optionally bounded above by receipt-time `maxSentSeqInclusive` (P1-R6-05)!
    */
-  listOpenAsksByChannel(channelKey, minSentSeqExclusive = 0) {
-    const rows = this.db
-      .prepare(
-        `SELECT rowid, * FROM dingtalk_outbound_asks
-         WHERE channel_key = ? AND status = 'open' AND sent_seq > ?
-         ORDER BY sent_seq DESC, rowid DESC`
-      )
-      .all(channelKey, Number(minSentSeqExclusive) || 0)
+  listOpenAsksByChannel(channelKey, minSentSeqExclusive = 0, maxSentSeqInclusive = null) {
+    if (maxSentSeqInclusive !== null && maxSentSeqInclusive !== undefined && Number(maxSentSeqInclusive) < 0) {
+      return []
+    }
+    const rows =
+      maxSentSeqInclusive !== null && maxSentSeqInclusive !== undefined
+        ? this.db
+            .prepare(
+              `SELECT rowid, * FROM dingtalk_outbound_asks
+               WHERE channel_key = ? AND status = 'open' AND sent_seq > ? AND sent_seq <= ?
+               ORDER BY sent_seq DESC, rowid DESC`
+            )
+            .all(channelKey, Number(minSentSeqExclusive) || 0, Number(maxSentSeqInclusive))
+        : this.db
+            .prepare(
+              `SELECT rowid, * FROM dingtalk_outbound_asks
+               WHERE channel_key = ? AND status = 'open' AND sent_seq > ?
+               ORDER BY sent_seq DESC, rowid DESC`
+            )
+            .all(channelKey, Number(minSentSeqExclusive) || 0)
     return rows.map((row) => {
       let questions = []
       try {
@@ -1443,30 +2358,48 @@ export class DingTalkBridgeStore {
       Number(displayedMaxSentSeq || 0),
       ...(Array.isArray(options) ? options.map((o) => Number(o?.sentSeq || 0)) : [0])
     )
-    this.db
-      .prepare(
-        `INSERT INTO dingtalk_disambiguation_pending
-          (channel_key, sender_staff_id, sender_name, messages_json, options_json, displayed_max_sent_seq, created_at, expires_at, status)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending')
-         ON CONFLICT(channel_key, sender_staff_id) DO UPDATE SET
-           sender_name = CASE WHEN excluded.sender_name != '' THEN excluded.sender_name ELSE dingtalk_disambiguation_pending.sender_name END,
-           messages_json = excluded.messages_json,
-           options_json = excluded.options_json,
-           displayed_max_sent_seq = excluded.displayed_max_sent_seq,
-           created_at = excluded.created_at,
-           expires_at = excluded.expires_at,
-           status = 'pending'`
-      )
-      .run(
-        channelKey,
-        senderKey,
-        String(senderName || ''),
-        JSON.stringify(messages),
-        JSON.stringify(options),
-        computedMax,
-        nowMs,
-        nowMs + ttlMs
-      )
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      const version = this._nextDisambiguationVersionInTx()
+      this.db
+        .prepare(
+          `INSERT INTO dingtalk_disambiguation_pending
+            (channel_key, sender_staff_id, sender_name, messages_json, options_json, displayed_max_sent_seq, version, numeric_choice_blocked, numeric_block_after_rowid, prompt_confirmed_inbound_seq, prompt_confirmed_at, created_at, expires_at, status)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, ?, ?, 'pending')
+           ON CONFLICT(channel_key, sender_staff_id) DO UPDATE SET
+             sender_name = CASE WHEN excluded.sender_name != '' THEN excluded.sender_name ELSE dingtalk_disambiguation_pending.sender_name END,
+             messages_json = excluded.messages_json,
+             options_json = excluded.options_json,
+             displayed_max_sent_seq = excluded.displayed_max_sent_seq,
+             version = excluded.version,
+             numeric_choice_blocked = 0,
+             numeric_block_after_rowid = 0,
+             prompt_confirmed_inbound_seq = 0,
+             prompt_confirmed_at = 0,
+             created_at = excluded.created_at,
+             expires_at = excluded.expires_at,
+             status = 'pending'`
+        )
+        .run(
+          channelKey,
+          senderKey,
+          String(senderName || ''),
+          JSON.stringify(messages),
+          JSON.stringify(options),
+          computedMax,
+          version,
+          nowMs,
+          nowMs + ttlMs
+        )
+      this._supersedeDisambiguationPromptsInTx(channelKey, senderKey, version, nowMs)
+      this.db.exec('COMMIT')
+      return version
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK')
+      } catch {}
+      throw err
+    }
   }
 
   getDisambiguationState(channelKey, senderStaffId, nowMs = Date.now()) {
@@ -1503,6 +2436,11 @@ export class DingTalkBridgeStore {
           messages: JSON.parse(String(row.messages_json || '[]')),
           options,
           displayedMaxSentSeq: computedMax,
+          version: Number(row.version || 0),
+          numericChoiceBlocked: Number(row.numeric_choice_blocked || 0) === 1,
+          numericBlockAfterRowid: Number(row.numeric_block_after_rowid || 0),
+          promptConfirmedInboundSeq: Number(row.prompt_confirmed_inbound_seq || 0),
+          promptConfirmedAt: Number(row.prompt_confirmed_at || 0),
           createdAt: Number(row.created_at),
           expiresAt: Number(row.expires_at)
         }
@@ -1515,11 +2453,21 @@ export class DingTalkBridgeStore {
 
   clearDisambiguation(channelKey, senderStaffId) {
     const senderKey = String(senderStaffId || 'unknown').trim() || 'unknown'
-    this.db
-      .prepare(
-        'DELETE FROM dingtalk_disambiguation_pending WHERE channel_key = ? AND sender_staff_id = ?'
-      )
-      .run(channelKey, senderKey)
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      this.db
+        .prepare(
+          'DELETE FROM dingtalk_disambiguation_pending WHERE channel_key = ? AND sender_staff_id = ?'
+        )
+        .run(channelKey, senderKey)
+      this._supersedeDisambiguationPromptsInTx(channelKey, senderKey, 0, Date.now())
+      this.db.exec('COMMIT')
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK')
+      } catch {}
+      throw err
+    }
   }
 
   /**

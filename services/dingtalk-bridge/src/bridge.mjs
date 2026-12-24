@@ -6,10 +6,54 @@ import {
   getDingTalkSceneLabel,
   sanitizeExternalUserText
 } from '../../relay-gateway/src/dingtalk-envelope.mjs'
-import { DEFAULT_DINGTALK_SCENE, normalizeStoredDingTalkScene } from './store.mjs'
+import {
+  DEFAULT_DINGTALK_SCENE,
+  MAIN_TIMELINE_SCOPE_KEY,
+  normalizeStoredDingTalkScene,
+  scopeKeyForTopic,
+  topicRootIdFromScopeKey
+} from './store.mjs'
 
 const BRIDGE_DISAMBIGUATION_CHOICE_RE = /^(?:回复|选择|选|#)?\s*(\d{1,2})(?:[.。、:\s]+(.*))?$/s
 const BRIDGE_BARE_CHOICE_RE = /^(?:回复|选择|选|#)?\s*\d{1,2}[.。、\s]*$/
+
+function isPermanentDingTalkDeliveryError(err) {
+  if (!err) return false
+  if (err.permanent === true) return true
+  const msg = String(err?.message || err || '')
+  const lower = msg.toLowerCase()
+  if (
+    lower.includes('rate limit') ||
+    lower.includes('throttl') ||
+    lower.includes('429') ||
+    lower.includes('408') ||
+    lower.includes('timeout') ||
+    lower.includes('econn') ||
+    lower.includes('etimedout') ||
+    lower.includes('enotfound') ||
+    lower.includes('fetch failed') ||
+    lower.includes('invalid access_token') ||
+    lower.includes('40014') ||
+    lower.includes('42001')
+  ) {
+    return false
+  }
+  const status = Number(err?.status ?? err?.httpStatus ?? err?.statusCode ?? 0)
+  if ([400, 403, 404, 422].includes(status)) return true
+  if (/(?:http\s*|status[=:\s]*|\(|_|-|\b)(?:400|403|404|422)\b/i.test(msg)) return true
+  if (/\b(?:invalidparam|paraminvalid|bad\s*request|unprocessable)\b/i.test(msg)) return true
+  return false
+}
+
+function isDefiniteLocalPreSendPromptError(err) {
+  const code = String(err?.code || '')
+  const msg = String(err?.message || '')
+  return (
+    code === 'DINGTALK_CREDENTIALS_MISSING' ||
+    code === 'DINGTALK_SESSION_WEBHOOK_MISSING' ||
+    msg.includes('DINGTALK_CREDENTIALS_MISSING')
+  )
+}
 
 export { buildHmSecurityEnvelope, extractDingTalkCallbackMessage, sanitizeExternalUserText }
 
@@ -51,6 +95,10 @@ export class DingTalkHmBridge {
       options.retryBaseDelayMs === undefined ? 500 : Number(options.retryBaseDelayMs)
     this.retryMaxDelayMs =
       options.retryMaxDelayMs === undefined ? 15_000 : Number(options.retryMaxDelayMs)
+    this.maxAckAttempts =
+      options.maxAckAttempts === undefined ? 10 : Math.max(1, Number(options.maxAckAttempts))
+    this.claimLeaseMs =
+      options.claimLeaseMs === undefined ? 5 * 60_000 : Number(options.claimLeaseMs)
     this.retryTimer = null
     this.retryTickActive = false
     this.stats = {
@@ -63,6 +111,10 @@ export class DingTalkHmBridge {
     }
     /** @type {Map<string, Promise<void>>} */
     this.channelQueues = new Map()
+    /** @type {Map<string, Promise<void>>} */
+    this.speakerPromptLocks = new Map()
+    /** @type {Map<string, Set<number>>} */
+    this.inFlightDisambigPrompts = new Map()
   }
 
   getHealth() {
@@ -237,9 +289,9 @@ export class DingTalkHmBridge {
     if (type === 'CALLBACK' && topic === DINGTALK_BOT_CALLBACK_TOPIC) {
       const payload = typeof frame.data === 'string' ? JSON.parse(frame.data) : frame.data
       const msg = extractDingTalkCallbackMessage(payload)
-      // P1-R4-10: Persist incoming callback into SQLite BEFORE sending DingTalk Stream ACK!
+      // P1-R4-10 & P1-R6-04/05: Persist incoming callback into SQLite BEFORE sending DingTalk Stream ACK!
       const recorded = msg.text
-        ? this.store.recordInboundEvent(msg)
+        ? this._recordInboundWithReceiptGuards(msg)
         : { duplicate: false, inboundSeq: 0 }
       this.sendStreamAck(ws, messageId, { response: null })
       if (!msg.text) return
@@ -288,11 +340,176 @@ export class DingTalkHmBridge {
     return next
   }
 
+  _withSpeakerPromptLock(channelKey, senderStaffId, fn) {
+    const key = `${String(channelKey || '')}::${String(senderStaffId || 'unknown')}`
+    const prev = this.speakerPromptLocks.get(key) ?? Promise.resolve()
+    let release
+    const gate = new Promise((resolve) => {
+      release = resolve
+    })
+    const chained = prev.catch(() => undefined).then(() => gate)
+    this.speakerPromptLocks.set(key, chained)
+    return prev
+      .catch(() => undefined)
+      .then(fn)
+      .finally(() => {
+        release()
+        if (this.speakerPromptLocks.get(key) === chained) {
+          this.speakerPromptLocks.delete(key)
+        }
+      })
+  }
+
+  _hasOlderInFlightDisambigPrompt(channelKey, senderStaffId, currentVersion) {
+    const key = `${String(channelKey || '')}::${String(senderStaffId || 'unknown')}`
+    const set = this.inFlightDisambigPrompts.get(key)
+    if (!set || set.size === 0) return false
+    for (const ver of set) {
+      if (ver > 0 && ver < Number(currentVersion || 0)) return true
+    }
+    return false
+  }
+
+  _formatDisambiguationPrompt(options, prefix = '') {
+    const header = prefix || '您当前有多个待回复事项，请直接回复对应序号（如 `1`）：'
+    return [
+      header,
+      ...(options || []).map((o) => `${o.index}. ${o.jobTitle}｜${getDingTalkSceneLabel(o.scene)}`)
+    ].join('\n')
+  }
+
+  _recordInboundWithReceiptGuards(msg) {
+    const senderKey = String(msg?.hmStaffId || 'unknown').trim() || 'unknown'
+    const curDis = this.store.getDisambiguationState(msg.channelKey, senderKey)
+    const hasOlderInFlight =
+      curDis.state === 'active' &&
+      Boolean(curDis.record) &&
+      this._hasOlderInFlightDisambigPrompt(msg.channelKey, senderKey, curDis.record.version)
+    return this.store.recordInboundEvent(msg, Date.now(), { hasOlderInFlight })
+  }
+
+  async _attemptPromptDelivery(
+    promptId,
+    { ignoreBackoff = false, reemitDepth = 0, serializeSpeaker = false } = {}
+  ) {
+    if (this.stopped) return { delivered: false, status: 'stopped' }
+    const runAttempt = async () => {
+      const claimToken = `bpclaim-${Date.now().toString(36)}-${Math.random().toString(16).slice(2, 8)}`
+      const prompt = this.store.tryClaimPrompt(promptId, claimToken, Date.now(), {
+        ignoreBackoff,
+        leaseMs: this.claimLeaseMs
+      })
+      if (!prompt) return { delivered: false, status: 'skipped' }
+
+      const spKey = `${String(prompt.channelKey || '')}::${String(prompt.senderStaffId || 'unknown')}`
+      const pVer = Number(prompt.disambiguationVersion || 0)
+      if (pVer > 0) {
+        if (!this.inFlightDisambigPrompts.has(spKey)) this.inFlightDisambigPrompts.set(spKey, new Set())
+        this.inFlightDisambigPrompts.get(spKey).add(pVer)
+      }
+
+      try {
+        await this.sendReply(prompt.msg, prompt.title, prompt.markdown)
+        const done = this.store.markPromptCompleted(prompt.promptId, {
+          claimToken,
+          expectedDisambigVersion: prompt.disambiguationVersion,
+          nowMs: Date.now()
+        })
+        if (!done.completed && done.supersededInFlight && done.activeDisambiguation && reemitDepth < 1) {
+          const latestDis = done.activeDisambiguation
+          const freshMarkdown = this._formatDisambiguationPrompt(
+            latestDis.options,
+            '提醒：您的待回复事项已更新，请以本条最新序号为准回复（如 `1`）：'
+          )
+          const reemitEnq = this.store.enqueueControlPromptAtomic({
+            inboundSeq: 0,
+            msg: prompt.msg,
+            title: prompt.title,
+            markdown: freshMarkdown,
+            promptKind: 'disambiguation_prompted',
+            terminalEventStatus: 'disambiguation_prompted',
+            explicitDisambiguationVersion: latestDis.version,
+            maxAttempts: 20,
+            nowMs: Date.now()
+          })
+          await this._attemptPromptDelivery(reemitEnq.promptId, {
+            ignoreBackoff: true,
+            reemitDepth: reemitDepth + 1,
+            serializeSpeaker: false
+          })
+          return { delivered: false, status: 'superseded_reemitted_latest' }
+        }
+        return {
+          delivered: Boolean(done.completed),
+          status: done.completed ? 'completed' : 'superseded'
+        }
+      } catch (err) {
+        this.stats.errorCount += 1
+        const expDelay = Math.min(
+          this.retryMaxDelayMs,
+          Math.max(this.retryBaseDelayMs, 50) * Math.pow(2, Math.min(prompt.attempts, 5))
+        )
+        const res = this.store.recordPromptError(prompt.promptId, err?.message || String(err), {
+          claimToken,
+          expectedDisambigVersion: prompt.disambiguationVersion,
+          nextRetryAt: Date.now() + expDelay,
+          maxAttempts: prompt.maxAttempts,
+          nowMs: Date.now(),
+          definiteLocalPreSendFailure: isDefiniteLocalPreSendPromptError(err)
+        })
+        if (res.staleUnknownDelivery && res.activeDisambiguation && reemitDepth < 1) {
+          const latestDis = res.activeDisambiguation
+          const freshMarkdown = this._formatDisambiguationPrompt(
+            latestDis.options,
+            '提醒：您的待回复事项已更新，请以本条最新序号为准回复（如 `1`）：'
+          )
+          const reemitEnq = this.store.enqueueControlPromptAtomic({
+            inboundSeq: 0,
+            msg: prompt.msg,
+            title: prompt.title,
+            markdown: freshMarkdown,
+            promptKind: 'disambiguation_prompted',
+            terminalEventStatus: 'disambiguation_prompted',
+            explicitDisambiguationVersion: latestDis.version,
+            maxAttempts: 20,
+            nowMs: Date.now()
+          })
+          await this._attemptPromptDelivery(reemitEnq.promptId, {
+            ignoreBackoff: true,
+            reemitDepth: reemitDepth + 1,
+            serializeSpeaker: false
+          })
+          return { delivered: false, status: 'superseded_error_reemitted_latest' }
+        }
+        return { delivered: false, status: res.status }
+      } finally {
+        if (pVer > 0) {
+          const set = this.inFlightDisambigPrompts.get(spKey)
+          if (set) {
+            set.delete(pVer)
+            if (set.size === 0) this.inFlightDisambigPrompts.delete(spKey)
+          }
+        }
+        this.store.releasePromptClaim(prompt.promptId, claimToken)
+      }
+    }
+
+    if (!serializeSpeaker || reemitDepth > 0) {
+      return await runAttempt()
+    }
+    const peek = this.store.db
+      .prepare('SELECT channel_key, sender_staff_id FROM dingtalk_bridge_pending_prompts WHERE prompt_id = ?')
+      .get(promptId)
+    if (!peek) return { delivered: false, status: 'skipped' }
+    return await this._withSpeakerPromptLock(peek.channel_key, peek.sender_staff_id, runAttempt)
+  }
+
   async _deliverControlPromptDurable({
     inboundSeq,
     msg,
     title = 'AI寻聘bot',
     markdown,
+    promptKind = 'control_prompt',
     terminalEventStatus = 'processed',
     disambiguationSave = null,
     clearDisambiguation = null,
@@ -303,29 +520,26 @@ export class DingTalkHmBridge {
       msg,
       title,
       markdown,
+      promptKind: promptKind || terminalEventStatus,
       terminalEventStatus,
       disambiguationSave,
       clearDisambiguation,
       maxAttempts: 20,
       nowMs: Date.now()
     })
-    try {
-      await this.sendReply(msg, title, markdown)
-      this.store.markPromptCompleted(enq.promptId, Date.now())
+    const res = await this._attemptPromptDelivery(enq.promptId, {
+      ignoreBackoff: true,
+      serializeSpeaker: false
+    })
+    if (res.delivered) {
       return successResult
-    } catch (err) {
-      this.stats.errorCount += 1
-      this.store.recordPromptError(enq.promptId, err?.message || String(err), {
-        nextRetryAt: Date.now() + Math.min(this.retryMaxDelayMs, Math.max(this.retryBaseDelayMs, 50)),
-        maxAttempts: 20
-      })
-      return { ...successResult, promptPendingAck: true, promptId: enq.promptId }
     }
+    return { ...successResult, promptPendingAck: true, promptId: enq.promptId }
   }
 
   /**
-   * P1-R4-10 & P1-R5-07: Periodic / manual recovery draining persisted prompts AND pending inbound events.
-   * Isolates every prompt & every channel with independent try/catch so one failing channel NEVER blocks others!
+   * P1-R4-10, P1-R5-07, P0-R6-01, P1-R6-04 & P1-R6-06: Periodic / manual recovery draining
+   * versioned prompts, orphan/draining scope leases, AND pending inbound events with per-channel isolation!
    */
   async processPendingInboundEvents({ ignoreBackoff = false } = {}) {
     if (this.stopped) return { delivered: 0, promptsDelivered: 0 }
@@ -333,29 +547,24 @@ export class DingTalkHmBridge {
     const prompts = this.store.listPendingPrompts(Date.now(), { ignoreBackoff })
     for (const p of prompts) {
       if (this.stopped) break
-      try {
-        await this.sendReply(p.msg, p.title, p.markdown)
-        this.store.markPromptCompleted(p.promptId, Date.now())
-        promptsDelivered += 1
-      } catch (err) {
-        this.stats.errorCount += 1
-        const expDelay = Math.min(
-          this.retryMaxDelayMs,
-          Math.max(this.retryBaseDelayMs, 50) * Math.pow(2, Math.min(p.attempts, 5))
-        )
-        this.store.recordPromptError(p.promptId, err?.message || String(err), {
-          nextRetryAt: Date.now() + expDelay,
-          maxAttempts: p.maxAttempts
-        })
-      }
+      const res = await this._attemptPromptDelivery(p.promptId, {
+        ignoreBackoff,
+        serializeSpeaker: true
+      })
+      if (res.delivered) promptsDelivered += 1
     }
 
+    if (typeof this.store.demoteOrphanActiveLeasesToDraining === 'function') {
+      this.store.demoteOrphanActiveLeasesToDraining(Date.now())
+    }
     if (typeof this.store.listDrainingMainTimelineLeases === 'function' && typeof this.dshBotsClient.probeMainTimelineIdle === 'function') {
       for (const lease of this.store.listDrainingMainTimelineLeases()) {
         try {
-          const probe = await this.dshBotsClient.probeMainTimelineIdle(lease.botId, lease)
+          const probe = await this.dshBotsClient.probeMainTimelineIdle(lease.botId, lease, {
+            topicRootId: topicRootIdFromScopeKey(lease.scopeKey)
+          })
           if (probe.idle) {
-            this.store.releaseMainTimelineLease(lease.botId, lease.ownerDeliveryId)
+            this.store.releaseMainTimelineLease(lease.botId, lease.ownerDeliveryId, lease.scopeKey)
           }
         } catch {}
       }
@@ -392,7 +601,7 @@ export class DingTalkHmBridge {
     if (!msg?.text) return Promise.resolve({ ok: true, skipped: 'empty_text' })
     let inboundSeq = Number(existingInboundSeq || 0)
     if (!inboundSeq) {
-      const recorded = this.store.recordInboundEvent(msg)
+      const recorded = this._recordInboundWithReceiptGuards(msg)
       if (recorded.duplicate) {
         this.stats.dedupDroppedCount += 1
         return Promise.resolve({ ok: true, skipped: 'duplicate' })
@@ -406,7 +615,7 @@ export class DingTalkHmBridge {
     if (!msg?.text) return { ok: true, skipped: 'empty_text' }
     let inboundSeq = Number(existingInboundSeq || 0)
     if (!inboundSeq) {
-      const recorded = this.store.recordInboundEvent(msg)
+      const recorded = this._recordInboundWithReceiptGuards(msg)
       if (recorded.duplicate) {
         this.stats.dedupDroppedCount += 1
         return { ok: true, skipped: 'duplicate' }
@@ -480,6 +689,67 @@ export class DingTalkHmBridge {
         const m = BRIDGE_DISAMBIGUATION_CHOICE_RE.exec(trimmedText)
         const idx = m ? Number(m[1]) : NaN
         if (Number.isInteger(idx) && idx >= 1 && idx <= pending.options.length) {
+          // P1-R6-02 & P1-R6-04: Block stale/pre-confirmation bare numeric choices!
+          const staleReceivedNumeric =
+            Boolean(ev.receivedNumericBlocked) ||
+            (Number(pending.promptConfirmedInboundSeq || 0) > 0 &&
+              inboundSeq <= Number(pending.promptConfirmedInboundSeq)) ||
+            (Number(ev.receivedDisambiguationVersion || 0) > 0 &&
+              Number(ev.receivedDisambiguationVersion) !== Number(pending.version || 0))
+          const activelyBlockedNumeric =
+            pending.numericChoiceBlocked ||
+            this._hasOlderInFlightDisambigPrompt(msg.channelKey, senderKey, pending.version)
+          if (activelyBlockedNumeric || staleReceivedNumeric) {
+            let promptPendingAck = Boolean(pending.numericChoiceBlocked)
+            if (activelyBlockedNumeric) {
+              const existingCorrective = this.store.db
+                .prepare(
+                  `SELECT prompt_id FROM dingtalk_bridge_pending_prompts
+                   WHERE channel_key = ? AND sender_staff_id = ? AND disambiguation_version = ?
+                     AND status = 'awaiting_prompt_ack'
+                     AND rowid > ?
+                   ORDER BY rowid DESC LIMIT 1`
+                )
+                .get(
+                  msg.channelKey,
+                  senderKey,
+                  Number(pending.version || 0),
+                  Number(pending.numericBlockAfterRowid || 0)
+                )
+              if (existingCorrective?.prompt_id) {
+                const retryOut = await this._attemptPromptDelivery(String(existingCorrective.prompt_id), {
+                  ignoreBackoff: true
+                })
+                promptPendingAck = !retryOut.delivered
+              } else {
+                const freshMarkdown = this._formatDisambiguationPrompt(
+                  pending.options,
+                  '提醒：由于此前选项顺序发生变更且最新选项卡尚未送达，已暂停本次数字选择以免投错；请以本条最新序号为准重新回复：'
+                )
+                const enq = this.store.enqueueControlPromptAtomic({
+                  inboundSeq: 0,
+                  msg,
+                  title: 'AI寻聘bot',
+                  markdown: freshMarkdown,
+                  promptKind: 'disambiguation_prompted',
+                  terminalEventStatus: 'disambiguation_prompted',
+                  explicitDisambiguationVersion: pending.version,
+                  maxAttempts: 20,
+                  nowMs: Date.now()
+                })
+                const sentFresh = await this._attemptPromptDelivery(enq.promptId, { ignoreBackoff: true })
+                promptPendingAck = !sentFresh.delivered
+              }
+            }
+            this.store.markInboundEventStatus(inboundSeq, 'disambiguation_numeric_blocked')
+            return {
+              ok: true,
+              status: 'disambiguation_numeric_blocked',
+              promptPendingAck,
+              version: pending.version
+            }
+          }
+
           const chosen = pending.options[idx - 1]
           const freshAsk = chosen?.askId ? this.store.getAskById(chosen.askId) : null
           if (!freshAsk || freshAsk.status !== 'open') {
@@ -531,7 +801,8 @@ export class DingTalkHmBridge {
               messages: updatedMessages,
               options: pending.options,
               ttlMs: 30 * 60_000,
-              displayedMaxSentSeq: pending.displayedMaxSentSeq
+              displayedMaxSentSeq: pending.displayedMaxSentSeq,
+              preserveNumericBlock: true
             },
             successResult: { ok: true, status: 'disambiguation_buffered', messageCount: updatedMessages.length }
           })
@@ -545,7 +816,13 @@ export class DingTalkHmBridge {
           successResult: { ok: true, status: 'disambiguation_expired' }
         })
       } else {
-        const newOpenAsks = this.store.listOpenAsksByChannel(msg.channelKey, confirmedSentSeq)
+        // P1-R6-05: Filter open asks strictly by receipt-time `ev.askHorizonSentSeq` so asks sent AFTER
+        // this message was queued NEVER hijack a queued follow-up!
+        const newOpenAsks = this.store.listOpenAsksByChannel(
+          msg.channelKey,
+          confirmedSentSeq,
+          ev.askHorizonSentSeq
+        )
         const latestByScope = new Map()
         for (const ask of newOpenAsks) {
           const scopeKey = `${ask.scene}::${ask.jobTitle}`
@@ -706,37 +983,51 @@ export class DingTalkHmBridge {
       current.status === 'awaiting_reply'
     ) {
       let resolvedBotId = current.botId || existingSession?.zpBotId || ''
-      let holdsMainLease = false
+      let holdsScopeLease = false
       const ownerId = current.deliveryId || `seq-${inboundSeq}`
-      const needsMainLease =
+      const usingTopicScope =
         current.status === 'pending_post'
-          ? !current.resolvedTopicRootId
-          : !current.usingExistingTopic
+          ? Boolean(current.resolvedTopicRootId)
+          : Boolean(current.usingExistingTopic)
+      const scopeTopicRootId = usingTopicScope ? current.resolvedTopicRootId : ''
+      const leaseScopeKey = scopeKeyForTopic(scopeTopicRootId)
 
       try {
         let botRes
         if (supportsStagedClient) {
           resolvedBotId = resolvedBotId || (await this.dshBotsClient.resolveTargetBotId())
           const runStagedBotPhase = async () => {
-            if (needsMainLease) {
-              // Acquire persistent SQLite main-timeline lease (survives restarts!)
-              let acq = this.store.tryAcquireMainTimelineLease(resolvedBotId, ownerId, Date.now())
-              if (!acq.acquired) {
-                if (acq.lease?.state === 'draining') {
-                  const probe = await this.dshBotsClient.probeMainTimelineIdle(resolvedBotId, acq.lease)
-                  if (probe.idle) {
-                    this.store.releaseMainTimelineLease(resolvedBotId, acq.lease.ownerDeliveryId)
-                    acq = this.store.tryAcquireMainTimelineLease(resolvedBotId, ownerId, Date.now())
-                  }
-                }
-                if (!acq.acquired) {
-                  const busyErr = new Error('TIMELINE_LEASE_BUSY')
-                  busyErr.code = 'TIMELINE_LEASE_BUSY'
-                  throw busyErr
+            // P0-R6-01 & P1-R6-06: Acquire persistent SQLite scope lease (`__main__` OR `topic:<root>`) BEFORE POST!
+            let acq = this.store.tryAcquireMainTimelineLease(
+              resolvedBotId,
+              ownerId,
+              Date.now(),
+              leaseScopeKey
+            )
+            if (!acq.acquired) {
+              if ((acq.reason === 'draining' || acq.lease?.state === 'draining') && acq.lease) {
+                const probe = await this.dshBotsClient.probeMainTimelineIdle(
+                  resolvedBotId,
+                  acq.lease,
+                  { topicRootId: scopeTopicRootId }
+                )
+                if (probe.idle) {
+                  acq = this.store.releaseDrainingAndAcquireMainTimelineLease(
+                    resolvedBotId,
+                    acq.lease.ownerDeliveryId,
+                    ownerId,
+                    Date.now(),
+                    leaseScopeKey
+                  )
                 }
               }
-              holdsMainLease = true
+              if (!acq.acquired) {
+                const busyErr = new Error('TIMELINE_LEASE_BUSY')
+                busyErr.code = 'TIMELINE_LEASE_BUSY'
+                throw busyErr
+              }
             }
+            holdsScopeLease = true
 
             // Reconcile `posting_unknown` before ever re-POSTing (0 duplicate POST!)
             if (current.status === 'posting_unknown') {
@@ -751,9 +1042,8 @@ export class DingTalkHmBridge {
                 const recoveredRoot = current.usingExistingTopic
                   ? current.resolvedTopicRootId || String(recon.message.id)
                   : String(recon.message.id)
-                const recoveredPending = !current.usingExistingTopic
-                  ? true
-                  : Boolean(recon.message.pending === true)
+                // P0-R6-01: Enforce `sentPendingOnPost = true` on ANY `posting_unknown` recovery (both main & shared topic)!
+                const recoveredPending = true
                 this.store.markInboundSentToBot(inboundSeq, {
                   botId: resolvedBotId,
                   sentMsgId: String(recon.message.id),
@@ -762,11 +1052,17 @@ export class DingTalkHmBridge {
                   usingExistingTopic: current.usingExistingTopic,
                   sentPendingOnPost: recoveredPending
                 })
-                if (holdsMainLease) {
-                  this.store.updateMainTimelineLeaseMeta(resolvedBotId, ownerId, {
-                    sentMsgId: String(recon.message.id),
-                    sentThread: String(recon.message.thread || '')
-                  })
+                if (holdsScopeLease) {
+                  this.store.updateMainTimelineLeaseMeta(
+                    resolvedBotId,
+                    ownerId,
+                    {
+                      sentMsgId: String(recon.message.id),
+                      sentThread: String(recon.message.thread || '')
+                    },
+                    Date.now(),
+                    leaseScopeKey
+                  )
                 }
                 current = this.store.getInboundEvent(inboundSeq)
               } else if (recon.outcome === 'not_found_proven') {
@@ -780,16 +1076,18 @@ export class DingTalkHmBridge {
             }
 
             if (current.status === 'pending_post') {
-              // Unconditionally probe main-timeline idle BEFORE EVERY main-timeline POST (fresh OR posting_unknown->pending_post)!
-              if (needsMainLease) {
-                const preIdle = await this.dshBotsClient.probeMainTimelineIdle(resolvedBotId, null)
-                if (!preIdle.idle) {
-                  this.store.releaseMainTimelineLease(resolvedBotId, ownerId)
-                  holdsMainLease = false
-                  const busyErr = new Error('BOT_MAIN_TIMELINE_BUSY')
-                  busyErr.code = 'BOT_MAIN_TIMELINE_BUSY'
-                  throw busyErr
-                }
+              // P0-R6-01: Unconditionally probe scope idle BEFORE EVERY POST (`__main__` AND shared `topicRootId`)!
+              const preIdle = await this.dshBotsClient.probeMainTimelineIdle(
+                resolvedBotId,
+                null,
+                { topicRootId: scopeTopicRootId }
+              )
+              if (!preIdle.idle) {
+                this.store.releaseMainTimelineLease(resolvedBotId, ownerId, leaseScopeKey)
+                holdsScopeLease = false
+                const busyErr = new Error('BOT_MAIN_TIMELINE_BUSY')
+                busyErr.code = 'BOT_MAIN_TIMELINE_BUSY'
+                throw busyErr
               }
 
               const snap = await this.dshBotsClient.snapshotTimelineBaseline(resolvedBotId, {
@@ -832,9 +1130,9 @@ export class DingTalkHmBridge {
                 const postMsg = String(postErr?.message || '')
                 if (/\(4\d\d\s/.test(postMsg)) {
                   this.store.revertInboundToPendingPost(inboundSeq)
-                  if (holdsMainLease) {
-                    this.store.releaseMainTimelineLease(resolvedBotId, ownerId)
-                    holdsMainLease = false
+                  if (holdsScopeLease) {
+                    this.store.releaseMainTimelineLease(resolvedBotId, ownerId, leaseScopeKey)
+                    holdsScopeLease = false
                   }
                 }
                 throw postErr
@@ -848,11 +1146,17 @@ export class DingTalkHmBridge {
                 )
               }
               this.store.markInboundSentToBot(inboundSeq, posted)
-              if (holdsMainLease) {
-                this.store.updateMainTimelineLeaseMeta(resolvedBotId, ownerId, {
-                  sentMsgId: posted.sentMsgId,
-                  sentThread: posted.sentThread
-                })
+              if (holdsScopeLease) {
+                this.store.updateMainTimelineLeaseMeta(
+                  resolvedBotId,
+                  ownerId,
+                  {
+                    sentMsgId: posted.sentMsgId,
+                    sentThread: posted.sentThread
+                  },
+                  Date.now(),
+                  leaseScopeKey
+                )
               }
               current = this.store.getInboundEvent(inboundSeq)
             }
@@ -864,27 +1168,35 @@ export class DingTalkHmBridge {
               topicRootId: current.resolvedTopicRootId,
               usingExistingTopic: current.usingExistingTopic,
               requireExplicitReplyTo: Boolean(current.sentPendingOnPost),
+              initialSawUnattributableReply: Boolean(current.sawUnattributableReply),
+              onSawUnattributableReply: () => this.store.markInboundSawUnattributableReply(inboundSeq),
               initialExcludedReplyIds: current.excludedReplyIds,
               onExcludeReplyIds: (ids) => this.store.mergeInboundExcludedReplyIds(inboundSeq, ids),
               onProgress
             })
-            if (holdsMainLease) {
+            if (holdsScopeLease) {
               if (res.timedOut && !res.botIdleConfirmed) {
-                this.store.markMainTimelineLeaseDraining(resolvedBotId, ownerId, {
-                  sentMsgId: current.sentMsgId,
-                  sentThread: current.sentThread
-                })
+                this.store.markMainTimelineLeaseDraining(
+                  resolvedBotId,
+                  ownerId,
+                  {
+                    sentMsgId: current.sentMsgId,
+                    sentThread: current.sentThread
+                  },
+                  Date.now(),
+                  leaseScopeKey
+                )
               } else {
-                this.store.releaseMainTimelineLease(resolvedBotId, ownerId)
+                this.store.releaseMainTimelineLease(resolvedBotId, ownerId, leaseScopeKey)
               }
-              holdsMainLease = false
+              holdsScopeLease = false
             }
             return res
           }
 
           botRes =
-            needsMainLease && typeof this.dshBotsClient.withMainTimelineLock === 'function'
-              ? await this.dshBotsClient.withMainTimelineLock(resolvedBotId, runStagedBotPhase)
+            typeof this.dshBotsClient.withMainTimelineLock === 'function'
+              ? await this.dshBotsClient.withMainTimelineLock(resolvedBotId, leaseScopeKey, runStagedBotPhase)
               : await runStagedBotPhase()
         } else {
           // Minimal mock dshBotsClient fallback (unit tests)
@@ -994,12 +1306,18 @@ export class DingTalkHmBridge {
             lastError: err?.message || err?.code || termStatus,
             incrementAttempts: true
           })
-          if (holdsMainLease) {
-            this.store.markMainTimelineLeaseDraining(resolvedBotId, ownerId, {
-              sentMsgId: current.sentMsgId,
-              sentThread: current.sentThread
-            })
-            holdsMainLease = false
+          if (holdsScopeLease) {
+            this.store.markMainTimelineLeaseDraining(
+              resolvedBotId,
+              ownerId,
+              {
+                sentMsgId: current.sentMsgId,
+                sentThread: current.sentThread
+              },
+              Date.now(),
+              leaseScopeKey
+            )
+            holdsScopeLease = false
           }
           return { ok: false, status: termStatus, code: err?.code, inboundSeq, advance: true }
         }
@@ -1019,18 +1337,24 @@ export class DingTalkHmBridge {
           nextRetryAt: reachedLimit ? 0 : Date.now() + expDelay,
           incrementAttempts: true
         })
-        if (holdsMainLease) {
+        if (holdsScopeLease) {
           if (current.status === 'pending_post') {
             // Never POSTed to DSH -> release lease cleanly so retry or another channel isn't blocked!
-            this.store.releaseMainTimelineLease(resolvedBotId, ownerId)
+            this.store.releaseMainTimelineLease(resolvedBotId, ownerId, leaseScopeKey)
           } else if (reachedLimit) {
             // Terminal failure after POST -> switch to `'draining'` for idle-reconcile release!
-            this.store.markMainTimelineLeaseDraining(resolvedBotId, ownerId, {
-              sentMsgId: current.sentMsgId,
-              sentThread: current.sentThread
-            })
+            this.store.markMainTimelineLeaseDraining(
+              resolvedBotId,
+              ownerId,
+              {
+                sentMsgId: current.sentMsgId,
+                sentThread: current.sentThread
+              },
+              Date.now(),
+              leaseScopeKey
+            )
           }
-          holdsMainLease = false
+          holdsScopeLease = false
         }
         return {
           ok: false,
@@ -1083,9 +1407,27 @@ export class DingTalkHmBridge {
         await this.sendReply(msg, 'AI寻聘bot', current.replyText)
       }
     } catch (dtErr) {
-      // P1-R5-06: DingTalk send failed -> KEEP `awaiting_dingtalk_ack` for retry, NEVER mark `delivered`!
+      // P1-R5-06 & P1-R6-07: Classify permanent 4xx (or bounded maxAckAttempts) -> terminal `ack_failed_permanent`
+      // so a permanently rejected reply NEVER blocks urgent follow-up messages on the same channel!
       this.stats.errorCount += 1
       const nextAttempts = Number(current.attempts || 0) + 1
+      const isPermanentAckErr =
+        isPermanentDingTalkDeliveryError(dtErr) || nextAttempts >= this.maxAckAttempts
+      if (isPermanentAckErr) {
+        this.store.markInboundEventStatus(inboundSeq, 'ack_failed_permanent', {
+          lastError: `DINGTALK_REPLY_FAILED_PERMANENT: ${dtErr?.message || String(dtErr)}`,
+          nextRetryAt: 0,
+          incrementAttempts: true
+        })
+        return {
+          ok: false,
+          status: 'ack_failed_permanent',
+          error: dtErr?.message || String(dtErr),
+          inboundSeq,
+          deferred: false,
+          advance: true
+        }
+      }
       const expDelay = Math.min(
         this.retryMaxDelayMs,
         Math.max(this.retryBaseDelayMs, 50) * Math.pow(2, Math.min(nextAttempts - 1, 5))

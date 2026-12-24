@@ -1,4 +1,5 @@
 import { selectAttributableBotReplies } from '../../relay-gateway/src/dingtalk-envelope.mjs'
+import { EMPTY_TIMELINE_ANCHOR, MAIN_TIMELINE_SCOPE_KEY, scopeKeyForTopic } from './store.mjs'
 
 /**
  * Zero-upstream-patch HTTP client for @kadaliao/dsh-bots (`/__dsh_bots/`).
@@ -41,8 +42,13 @@ export class DshBotsBridgeClient {
     this.excludedRepliesBySentMsg = new Map()
   }
 
-  async withMainTimelineLock(botId, fn) {
-    const lockKey = String(botId || this.targetHandle)
+  async withMainTimelineLock(botId, scopeKeyOrFn, maybeFn) {
+    const scopeKey =
+      typeof scopeKeyOrFn === 'function'
+        ? MAIN_TIMELINE_SCOPE_KEY
+        : String(scopeKeyOrFn || MAIN_TIMELINE_SCOPE_KEY)
+    const fn = typeof scopeKeyOrFn === 'function' ? scopeKeyOrFn : maybeFn
+    const lockKey = `${String(botId || this.targetHandle)}::${scopeKey}`
     const prev = this.mainTimelineLocks.get(lockKey) ?? Promise.resolve()
     let release
     const gate = new Promise((resolve) => {
@@ -192,20 +198,25 @@ export class DshBotsBridgeClient {
         id: String(m.id),
         isBot: String(m.from || '') === String(botId) || (m.from !== 'user' && m.kind !== 'user')
       }))
-    const tailMsgId = items.length > 0 ? String(items[items.length - 1]?.id || '') : ''
+    // P1-R6-09: Distinguish provably empty pre-POST timeline (`__empty__`) from missing/unknown anchor (`''`)!
+    const lastId = items.length > 0 ? String(items[items.length - 1]?.id || '') : ''
+    const tailMsgId = lastId || EMPTY_TIMELINE_ANCHOR
     return { tailMsgId, baselineItems }
   }
 
   /**
-   * P0-R4-01 & P0-R4-02: Strict fail-closed main-timeline idle probe!
-   * Returns `idle: true` ONLY when BOTH `/state` explicitly confirms target `botId` is NOT running
-   * AND `/messages` explicitly returns valid JSON with ZERO `pending: true` main-timeline user messages.
+   * P0-R4-01, P0-R4-02 & P0-R6-01: Strict fail-closed idle probe covering BOTH main timeline (`__main__`)
+   * AND shared `topicRootId` scopes!
    */
-  async probeMainTimelineIdle(botId, lease = null) {
+  async probeMainTimelineIdle(botId, lease = null, { topicRootId = '' } = {}) {
     try {
+      const cleanTopic = String(topicRootId || '').trim()
+      const qs = cleanTopic
+        ? `messages?bot=${encodeURIComponent(botId)}&topic=${encodeURIComponent(cleanTopic)}&limit=50`
+        : `messages?bot=${encodeURIComponent(botId)}&limit=50`
       const [stateProbe, view] = await Promise.all([
         this.probeBotStateStrict(botId),
-        this.apiGet(`messages?bot=${encodeURIComponent(botId)}&limit=50`)
+        this.apiGet(qs)
       ])
       if (stateProbe.running) {
         return { idle: false, running: true, sentPending: false }
@@ -213,12 +224,24 @@ export class DshBotsBridgeClient {
       if (!view || typeof view !== 'object' || !Array.isArray(view.items)) {
         return { idle: false, running: true, sentPending: false }
       }
-      const anyMainPending = view.items.some((m) => {
+      if (cleanTopic) {
+        const threadInfo = view.threads?.[cleanTopic]
+        if (threadInfo && (threadInfo.answering || threadInfo.running)) {
+          return { idle: false, running: true, sentPending: false }
+        }
+      }
+      const anyScopedPending = view.items.some((m) => {
         if (!m || typeof m !== 'object' || m.pending !== true) return false
         if (lease?.sentMsgId && String(m.id || '') === String(lease.sentMsgId)) return true
+        if (cleanTopic) {
+          return (
+            (m.from === 'user' || m.kind === 'user') &&
+            (!m.topic || String(m.topic) === cleanTopic)
+          )
+        }
         return !m.topic && (m.from === 'user' || m.kind === 'user')
       })
-      if (anyMainPending) {
+      if (anyScopedPending) {
         return { idle: false, running: false, sentPending: true }
       }
       return { idle: true, running: false, sentPending: false }
@@ -228,7 +251,7 @@ export class DshBotsBridgeClient {
   }
 
   /**
-   * P1-R5-06: Window-bounded fail-closed reconcile of `posting_unknown` by `[DINGTALK_DELIVERY_ID:...]`.
+   * P1-R5-06 & P1-R6-09: Window-bounded fail-closed reconcile of `posting_unknown` by `[DINGTALK_DELIVERY_ID:...]`.
    */
   async findPostedDeliveryMessage({
     botId,
@@ -249,10 +272,13 @@ export class DshBotsBridgeClient {
       ) || null
 
     const provesCoverage = (items) => {
+      if (prePostTailMsgId === EMPTY_TIMELINE_ANCHOR) {
+        return items.length < RECONCILE_LIMIT
+      }
       if (prePostTailMsgId) {
         return items.some((m) => String(m?.id || '') === prePostTailMsgId)
       }
-      return items.length < RECONCILE_LIMIT
+      return items.length === 0
     }
 
     if (usingExistingTopic && topicRootId) {
@@ -271,7 +297,7 @@ export class DshBotsBridgeClient {
       if (foundInMain) return { outcome: 'found', message: foundInMain }
       return topicCovered
         ? { outcome: 'not_found_proven', message: null }
-        : { outcome: 'window_truncated', message: null }
+        : { outcome: prePostTailMsgId ? 'window_truncated' : 'window_unprovable', message: null }
     }
 
     const mainView = await this.apiGet(
@@ -281,7 +307,7 @@ export class DshBotsBridgeClient {
     const foundInMain = matchIn(mainItems)
     if (foundInMain) return { outcome: 'found', message: foundInMain }
     if (provesCoverage(mainItems)) return { outcome: 'not_found_proven', message: null }
-    return { outcome: 'window_truncated', message: null }
+    return { outcome: prePostTailMsgId ? 'window_truncated' : 'window_unprovable', message: null }
   }
 
   /**
@@ -386,7 +412,8 @@ export class DshBotsBridgeClient {
       throw err
     }
     const sentThread = String(sendRes.message?.thread || '')
-    const sentPendingOnPost = !usingExistingTopic && Boolean(sendRes.message?.pending === true)
+    // P0-R6-01: Preserve `pending: true` symmetrically for BOTH main timeline AND shared `topicRootId`!
+    const sentPendingOnPost = Boolean(sendRes.message?.pending === true)
     const effectiveRootId = topicRootId || sentMsgId
     return {
       botId: resolvedBotId,
@@ -405,6 +432,8 @@ export class DshBotsBridgeClient {
     topicRootId = '',
     usingExistingTopic = false,
     requireExplicitReplyTo = false,
+    initialSawUnattributableReply = false,
+    onSawUnattributableReply = null,
     initialExcludedReplyIds = [],
     onExcludeReplyIds = null,
     timeoutMs,
@@ -416,6 +445,8 @@ export class DshBotsBridgeClient {
     let latestBotMessage = null
     let lastStreamedText = ''
     let idleStableChecks = 0
+    let idleNoReplyChecks = 0
+    let sawUnattributableReply = Boolean(initialSawUnattributableReply)
     const ignoredReplyIds = new Set([
       ...(initialExcludedReplyIds || []),
       ...(this.excludedRepliesBySentMsg.get(sentMsgId) || [])
@@ -451,6 +482,14 @@ export class DshBotsBridgeClient {
         ignoredReplyIds,
         requireExplicitReplyTo
       })
+
+      // P1-R6-10: Persist that an unlinked reply was seen under `requireExplicitReplyTo`
+      if (requireExplicitReplyTo && attribution.unlinkedRepliesBlocked && !sawUnattributableReply) {
+        sawUnattributableReply = true
+        if (typeof onSawUnattributableReply === 'function') {
+          await Promise.resolve(onSawUnattributableReply()).catch(() => undefined)
+        }
+      }
 
       const newlyExcluded = []
       for (const preId of attribution.preStartReplyIds) {
@@ -496,25 +535,47 @@ export class DshBotsBridgeClient {
             replyText: String(latestBotMessage.text || '').trim()
           }
         }
-      } else if (
-        !latestBotMessage &&
-        !stillAnswering &&
-        (attribution.interruptedByNextUser || (requireExplicitReplyTo && attribution.unlinkedRepliesBlocked))
-      ) {
-        const err = new Error(
-          `DSH_BOT_REPLY_UNATTRIBUTABLE: 无法安全归属 @${this.targetHandle} 回复（主时间线并发冲突或缺少显式 replyTo），已拦截以防串投`
-        )
-        err.code = 'DSH_BOT_REPLY_UNATTRIBUTABLE'
-        throw err
+      } else if (!latestBotMessage && !stillAnswering) {
+        if (attribution.interruptedByNextUser) {
+          const err = new Error(
+            `DSH_BOT_REPLY_UNATTRIBUTABLE: 无法安全归属 @${this.targetHandle} 回复（主时间线/话题并发冲突），已拦截以防串投`
+          )
+          err.code = 'DSH_BOT_REPLY_UNATTRIBUTABLE'
+          throw err
+        }
+        if (requireExplicitReplyTo) {
+          // P1-R6-10: Confirm bot & scope strictly idle -> terminate immediately as `unattributable_blocked`!
+          const strictIdle = await this.probeMainTimelineIdle(
+            resolvedBotId,
+            { sentMsgId },
+            { topicRootId: usingExistingTopic ? effectiveRootId : '' }
+          )
+          if (strictIdle.idle) {
+            idleNoReplyChecks += 1
+            if (sawUnattributableReply || attribution.unlinkedRepliesBlocked || idleNoReplyChecks >= 2) {
+              const err = new Error(
+                `DSH_BOT_REPLY_UNATTRIBUTABLE: @${this.targetHandle} 已转空闲但缺少显式 replyTo 归属回复，已立即终止隔离以放行后续会话`
+              )
+              err.code = 'DSH_BOT_REPLY_UNATTRIBUTABLE'
+              throw err
+            }
+          } else {
+            idleNoReplyChecks = 0
+          }
+        }
+        idleStableChecks = 0
       } else {
         idleStableChecks = 0
+        idleNoReplyChecks = 0
       }
     }
 
     if (latestBotMessage) {
-      const idleCheck = usingExistingTopic
-        ? { idle: true }
-        : await this.probeMainTimelineIdle(resolvedBotId, { sentMsgId })
+      const idleCheck = await this.probeMainTimelineIdle(
+        resolvedBotId,
+        { sentMsgId },
+        { topicRootId: usingExistingTopic ? effectiveRootId : '' }
+      )
       this.excludedRepliesBySentMsg.delete(sentMsgId)
       return {
         ok: true,
@@ -563,48 +624,54 @@ export class DshBotsBridgeClient {
   }) {
     const resolvedBotId = botId || (await this.resolveTargetBotId())
     const usingExistingTopic = Boolean(topicRootId)
+    const scopeKey = scopeKeyForTopic(topicRootId)
+    const leaseKey = usingExistingTopic ? `${resolvedBotId}::${scopeKey}` : resolvedBotId
 
     const executeTurn = async () => {
       let baselineItems = []
-      if (!usingExistingTopic) {
-        const existingLease = this.mainTimelineLeases.get(resolvedBotId)
-        if (existingLease) {
-          if (existingLease.state === 'active') {
-            const err = new Error(
-              `TIMELINE_LEASE_BUSY: @${this.targetHandle} 主时间线首轮尚在处理中，拒绝并发写入以防串答`
-            )
-            err.code = 'TIMELINE_LEASE_BUSY'
-            throw err
-          }
-          const probe = await this.probeMainTimelineIdle(resolvedBotId, existingLease)
-          if (!probe.idle) {
-            const err = new Error(
-              `TIMELINE_LEASE_BUSY: @${this.targetHandle} 主时间线前序超时轮次尚未空闲，拒绝并发写入以防串答`
-            )
-            err.code = 'TIMELINE_LEASE_BUSY'
-            throw err
-          }
-          this.mainTimelineLeases.delete(resolvedBotId)
-        } else {
-          // P0-R4-02 Layer 1: Before any Turn-1 main-timeline POST, strictly verify bot is idle & has no pending messages!
-          const prePostIdle = await this.probeMainTimelineIdle(resolvedBotId, null)
-          if (!prePostIdle.idle) {
-            const err = new Error(
-              `BOT_MAIN_TIMELINE_BUSY: @${this.targetHandle} 主会话当前忙碌或状态未知，暂缓写入以防串入 HR 内部对话`
-            )
-            err.code = 'BOT_MAIN_TIMELINE_BUSY'
-            throw err
-          }
+      const existingLease = this.mainTimelineLeases.get(leaseKey)
+      if (existingLease) {
+        if (existingLease.state === 'active') {
+          const err = new Error(
+            `TIMELINE_LEASE_BUSY: @${this.targetHandle} (${scopeKey}) 尚在处理中，拒绝并发写入以防串答`
+          )
+          err.code = 'TIMELINE_LEASE_BUSY'
+          throw err
         }
-        const baseline = await this.snapshotTimelineBaseline(resolvedBotId)
-        baselineItems = baseline.baselineItems
-        this.mainTimelineLeases.set(resolvedBotId, {
-          state: 'active',
-          sentMsgId: '',
-          sentThread: '',
-          updatedAt: Date.now()
+        const probe = await this.probeMainTimelineIdle(resolvedBotId, existingLease, {
+          topicRootId: usingExistingTopic ? topicRootId : ''
         })
+        if (!probe.idle) {
+          const err = new Error(
+            `TIMELINE_LEASE_BUSY: @${this.targetHandle} (${scopeKey}) 前序超时轮次尚未空闲，拒绝并发写入以防串答`
+          )
+          err.code = 'TIMELINE_LEASE_BUSY'
+          throw err
+        }
+        this.mainTimelineLeases.delete(leaseKey)
+      } else {
+        const prePostIdle = await this.probeMainTimelineIdle(resolvedBotId, null, {
+          topicRootId: usingExistingTopic ? topicRootId : ''
+        })
+        if (!prePostIdle.idle) {
+          const err = new Error(
+            `BOT_MAIN_TIMELINE_BUSY: @${this.targetHandle} (${scopeKey}) 当前忙碌或状态未知，暂缓写入以防串答`
+          )
+          err.code = 'BOT_MAIN_TIMELINE_BUSY'
+          throw err
+        }
       }
+      const baseline = await this.snapshotTimelineBaseline(resolvedBotId, {
+        topicRootId,
+        usingExistingTopic
+      })
+      baselineItems = baseline.baselineItems
+      this.mainTimelineLeases.set(leaseKey, {
+        state: 'active',
+        sentMsgId: '',
+        sentThread: '',
+        updatedAt: Date.now()
+      })
 
       let sendRes
       try {
@@ -614,20 +681,17 @@ export class DshBotsBridgeClient {
           ...(usingExistingTopic ? { replyTo: topicRootId } : {})
         })
       } catch (postErr) {
-        if (!usingExistingTopic) {
-          const cur = this.mainTimelineLeases.get(resolvedBotId)
-          if (cur && !cur.sentMsgId) {
-            // If request may have reached DSH (non-4xx / network error), switch to draining so next turn probes idle
-            const msg = String(postErr?.message || '')
-            if (/\(4\d\d\s/.test(msg)) {
-              this.mainTimelineLeases.delete(resolvedBotId)
-            } else {
-              this.mainTimelineLeases.set(resolvedBotId, {
-                ...cur,
-                state: 'draining',
-                updatedAt: Date.now()
-              })
-            }
+        const cur = this.mainTimelineLeases.get(leaseKey)
+        if (cur && !cur.sentMsgId) {
+          const msg = String(postErr?.message || '')
+          if (/\(4\d\d\s/.test(msg)) {
+            this.mainTimelineLeases.delete(leaseKey)
+          } else {
+            this.mainTimelineLeases.set(leaseKey, {
+              ...cur,
+              state: 'draining',
+              updatedAt: Date.now()
+            })
           }
         }
         throw postErr
@@ -635,30 +699,27 @@ export class DshBotsBridgeClient {
 
       const sentMsgId = String(sendRes.message?.id || '')
       if (!sentMsgId) {
-        if (!usingExistingTopic) {
-          this.mainTimelineLeases.set(resolvedBotId, {
-            state: 'draining',
-            sentMsgId: '',
-            sentThread: '',
-            updatedAt: Date.now()
-          })
-        }
+        this.mainTimelineLeases.set(leaseKey, {
+          state: 'draining',
+          sentMsgId: '',
+          sentThread: '',
+          updatedAt: Date.now()
+        })
         const err = new Error('DSH_BOT_SEND_MISSING_ID: /__dsh_bots/send 未返回消息 ID')
         err.code = 'DSH_BOT_SEND_MISSING_ID'
         throw err
       }
       const sentThread = String(sendRes.message?.thread || '')
-      const sentPendingOnPost = !usingExistingTopic && Boolean(sendRes.message?.pending === true)
+      // P0-R6-01: Preserve pending=true symmetrically for BOTH main timeline AND shared topicRootId!
+      const sentPendingOnPost = Boolean(sendRes.message?.pending === true)
       const effectiveRootId = topicRootId || sentMsgId
 
-      if (!usingExistingTopic) {
-        this.mainTimelineLeases.set(resolvedBotId, {
-          state: 'active',
-          sentMsgId,
-          sentThread,
-          updatedAt: Date.now()
-        })
-      }
+      this.mainTimelineLeases.set(leaseKey, {
+        state: 'active',
+        sentMsgId,
+        sentThread,
+        updatedAt: Date.now()
+      })
 
       const sentIdxInBaseline = baselineItems.findIndex((it) => it.id === sentMsgId)
       const preExistingBotReplyIds =
@@ -666,189 +727,52 @@ export class DshBotsBridgeClient {
           ? baselineItems.slice(0, sentIdxInBaseline).filter((it) => it.isBot).map((it) => it.id)
           : baselineItems.filter((it) => it.isBot).map((it) => it.id)
 
-      const deadline = Date.now() + (timeoutMs ?? this.replyTimeoutMs)
-      let latestBotMessage = null
-      let lastStreamedText = ''
-      let idleStableChecks = 0
-      const ignoredReplyIds = new Set([
+      const mergedInitialExcluded = [
         ...preExistingBotReplyIds,
-        ...(initialExcludedReplyIds || []),
-        ...(this.excludedRepliesBySentMsg.get(sentMsgId) || [])
-      ])
-      if (ignoredReplyIds.size > 0) {
-        this.excludedRepliesBySentMsg.set(sentMsgId, new Set(ignoredReplyIds))
-        if (typeof onExcludeReplyIds === 'function') {
-          await Promise.resolve(onExcludeReplyIds([...ignoredReplyIds])).catch(() => undefined)
-        }
+        ...(initialExcludedReplyIds || [])
+      ]
+      if (mergedInitialExcluded.length > 0 && typeof onExcludeReplyIds === 'function') {
+        await Promise.resolve(onExcludeReplyIds(mergedInitialExcluded)).catch(() => undefined)
       }
 
       try {
-        while (Date.now() < deadline) {
-          await new Promise((r) => setTimeout(r, this.pollIntervalMs))
-          const qs = usingExistingTopic
-            ? `messages?bot=${encodeURIComponent(resolvedBotId)}&topic=${encodeURIComponent(effectiveRootId)}&limit=100`
-            : `messages?bot=${encodeURIComponent(resolvedBotId)}&limit=50`
-          let view = await this.apiGet(qs)
-          let items = Array.isArray(view.items) ? view.items : []
-          let fellBackToMainTimeline = false
-
-          if (usingExistingTopic && !items.some((m) => String(m?.id || '') === sentMsgId)) {
-            const mainView = await this.apiGet(`messages?bot=${encodeURIComponent(resolvedBotId)}&limit=50`)
-            const mainItems = Array.isArray(mainView.items) ? mainView.items : []
-            if (mainItems.some((m) => String(m?.id || '') === sentMsgId)) {
-              view = mainView
-              items = mainItems
-              fellBackToMainTimeline = true
-            }
-          }
-
-          const attribution = selectAttributableBotReplies({
-            items,
-            resolvedBotId,
+        const res = await this.waitForReply({
+          botId: resolvedBotId,
+          sentMsgId,
+          sentThread,
+          topicRootId: effectiveRootId,
+          usingExistingTopic,
+          requireExplicitReplyTo: sentPendingOnPost,
+          initialExcludedReplyIds: mergedInitialExcluded,
+          onExcludeReplyIds,
+          timeoutMs,
+          onProgress
+        })
+        if (res.timedOut && !res.botIdleConfirmed) {
+          this.mainTimelineLeases.set(leaseKey, {
+            state: 'draining',
             sentMsgId,
             sentThread,
-            effectiveRootId,
-            usingExistingTopic,
-            fellBackToMainTimeline,
-            ignoredReplyIds,
-            requireExplicitReplyTo: sentPendingOnPost
+            updatedAt: Date.now()
           })
-
-          let excludedChanged = false
-          for (const preId of attribution.preStartReplyIds) {
-            if (!ignoredReplyIds.has(preId)) {
-              ignoredReplyIds.add(preId)
-              excludedChanged = true
-            }
-          }
-          if (excludedChanged) {
-            this.excludedRepliesBySentMsg.set(sentMsgId, new Set(ignoredReplyIds))
-            if (typeof onExcludeReplyIds === 'function') {
-              await Promise.resolve(onExcludeReplyIds([...ignoredReplyIds])).catch(() => undefined)
-            }
-          }
-
-          // Hard streaming bottom line: never stream while sentMsg.pending === true or unattributable
-          if (!attribution.sentPending && attribution.replies.length > 0) {
-            latestBotMessage = attribution.replies[attribution.replies.length - 1]
-            const currentText = String(latestBotMessage.text || '').trim()
-            if (typeof onProgress === 'function' && currentText && currentText !== lastStreamedText) {
-              lastStreamedText = currentText
-              await Promise.resolve(onProgress({ text: currentText })).catch(() => undefined)
-            }
-          }
-
-          const threadInfo = usingExistingTopic && effectiveRootId ? view.threads?.[effectiveRootId] : null
-          const stillAnswering =
-            attribution.sentPending ||
-            (threadInfo
-              ? Boolean(threadInfo.answering || threadInfo.running)
-              : await this.isBotRunning(resolvedBotId))
-
-          if (latestBotMessage && !stillAnswering) {
-            idleStableChecks += 1
-            if (idleStableChecks >= 1) {
-              if (!usingExistingTopic) {
-                const curLease = this.mainTimelineLeases.get(resolvedBotId)
-                if (curLease && curLease.sentMsgId === sentMsgId) {
-                  this.mainTimelineLeases.delete(resolvedBotId)
-                }
-              }
-              this.excludedRepliesBySentMsg.delete(sentMsgId)
-              return {
-                ok: true,
-                botId: resolvedBotId,
-                topicRootId: effectiveRootId,
-                sentMessageId: sentMsgId,
-                replyMessageId: String(latestBotMessage.id || ''),
-                replyText: String(latestBotMessage.text || '').trim()
-              }
-            }
-          } else if (
-            !latestBotMessage &&
-            !stillAnswering &&
-            (attribution.interruptedByNextUser || (sentPendingOnPost && attribution.unlinkedRepliesBlocked))
-          ) {
-            if (!usingExistingTopic) {
-              this.mainTimelineLeases.set(resolvedBotId, {
-                state: 'draining',
-                sentMsgId,
-                sentThread,
-                updatedAt: Date.now()
-              })
-            }
-            const err = new Error(
-              `DSH_BOT_REPLY_UNATTRIBUTABLE: 无法安全归属 @${this.targetHandle} 回复（主时间线并发冲突或缺少显式 replyTo），已拦截以防串投`
-            )
-            err.code = 'DSH_BOT_REPLY_UNATTRIBUTABLE'
-            throw err
-          } else {
-            idleStableChecks = 0
-          }
+        } else {
+          this.mainTimelineLeases.delete(leaseKey)
         }
+        return res
       } catch (pollErr) {
-        if (!usingExistingTopic) {
-          const curLease = this.mainTimelineLeases.get(resolvedBotId)
-          if (curLease && curLease.sentMsgId === sentMsgId) {
-            this.mainTimelineLeases.set(resolvedBotId, {
-              state: 'draining',
-              sentMsgId,
-              sentThread,
-              updatedAt: Date.now()
-            })
-          }
+        const curLease = this.mainTimelineLeases.get(leaseKey)
+        if (curLease && curLease.sentMsgId === sentMsgId) {
+          this.mainTimelineLeases.set(leaseKey, {
+            state: 'draining',
+            sentMsgId,
+            sentThread,
+            updatedAt: Date.now()
+          })
         }
         throw pollErr
       }
-
-      if (latestBotMessage) {
-        // P0-R4-01: On timeout with intermediate reply, verify bot is strictly idle before releasing lease!
-        let botIdleConfirmed = true
-        if (!usingExistingTopic) {
-          const idleCheck = await this.probeMainTimelineIdle(resolvedBotId, { sentMsgId })
-          botIdleConfirmed = Boolean(idleCheck.idle)
-          const curLease = this.mainTimelineLeases.get(resolvedBotId)
-          if (curLease && curLease.sentMsgId === sentMsgId) {
-            if (botIdleConfirmed) {
-              this.mainTimelineLeases.delete(resolvedBotId)
-            } else {
-              this.mainTimelineLeases.set(resolvedBotId, {
-                state: 'draining',
-                sentMsgId,
-                sentThread,
-                updatedAt: Date.now()
-              })
-            }
-          }
-        }
-        this.excludedRepliesBySentMsg.delete(sentMsgId)
-        return {
-          ok: true,
-          timedOut: true,
-          botIdleConfirmed,
-          botId: resolvedBotId,
-          topicRootId: effectiveRootId,
-          sentMessageId: sentMsgId,
-          replyMessageId: String(latestBotMessage.id || ''),
-          replyText: String(latestBotMessage.text || '').trim()
-        }
-      }
-      if (!usingExistingTopic) {
-        this.mainTimelineLeases.set(resolvedBotId, {
-          state: 'draining',
-          sentMsgId,
-          sentThread,
-          updatedAt: Date.now()
-        })
-      }
-      const err = new Error(`DSH_BOT_REPLY_TIMEOUT: 等待 @${this.targetHandle} 回复超时`)
-      err.code = 'DSH_BOT_REPLY_TIMEOUT'
-      throw err
     }
 
-    if (!usingExistingTopic) {
-      return await this.withMainTimelineLock(resolvedBotId, executeTurn)
-    }
-    return await executeTurn()
+    return await this.withMainTimelineLock(resolvedBotId, scopeKey, executeTurn)
   }
 }

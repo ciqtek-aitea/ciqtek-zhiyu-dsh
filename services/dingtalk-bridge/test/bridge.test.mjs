@@ -1620,3 +1620,399 @@ test('REG-P1-R5-06 & REG-P1-R5-07 (local bridge): Survives restart during awaiti
     fs.rmSync(tmpDir, { recursive: true, force: true })
   }
 })
+
+// =========================================================================
+// Round-6 Regression Tests (P0-R6-01, P1-R6-04..07, P1-R6-10)
+// =========================================================================
+
+test('REG-P0-R6-01 & REG-P1-R6-10 (local bridge): Shared topicRootId preserves pending=true, blocks leaked card stream, and terminates immediately on first confirmed idle to unblock B', async () => {
+  const store = new DingTalkBridgeStore({ dbPath: ':memory:' })
+  const streamedChunks = []
+  const sentDms = []
+  let botRunning = false
+  let pollCountA = 0
+  let postCount = 0
+  const topicItems = [{ id: 'u-prev', from: 'user', kind: 'user', topic: 'topic-br-601', text: '旧消息' }]
+
+  const client = new DshBotsBridgeClient({
+    baseUrl: 'http://127.0.0.1:49999/__dsh_bots',
+    pollIntervalMs: 8,
+    replyTimeoutMs: 5000,
+    fetchImpl: async (url, init) => {
+      const u = String(url)
+      if (u.endsWith('/state')) {
+        return new Response(
+          JSON.stringify({ bots: [{ id: 'bot-zp', handle: 'zp', status: botRunning ? 'running' : 'idle' }] }),
+          { status: 200 }
+        )
+      }
+      if (u.endsWith('/send')) {
+        postCount += 1
+        const body = JSON.parse(init.body || '{}')
+        if (postCount === 1) {
+          topicItems.push({
+            id: 'u-a-601',
+            from: 'user',
+            kind: 'user',
+            topic: 'topic-br-601',
+            thread: 'panel:s1:topic-br-601',
+            text: body.text,
+            pending: true
+          })
+          botRunning = true
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              message: {
+                id: 'u-a-601',
+                topic: 'topic-br-601',
+                thread: 'panel:s1:topic-br-601',
+                pending: true
+              }
+            }),
+            { status: 200 }
+          )
+        }
+        topicItems.push({
+          id: 'u-b-601',
+          from: 'user',
+          kind: 'user',
+          topic: 'topic-br-601',
+          thread: 'panel:s1:topic-br-601',
+          text: body.text
+        })
+        topicItems.push({
+          id: 'b-b-601',
+          from: 'bot-zp',
+          to: 'user',
+          kind: 'reply',
+          topic: 'topic-br-601',
+          thread: 'panel:s1:topic-br-601',
+          text: '给乙的正常话题答复'
+        })
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            message: { id: 'u-b-601', topic: 'topic-br-601', thread: 'panel:s1:topic-br-601' }
+          }),
+          { status: 200 }
+        )
+      }
+      if (postCount === 1) {
+        pollCountA += 1
+        if (pollCountA === 1) {
+          const uA = topicItems.find((m) => m.id === 'u-a-601')
+          uA.pending = false
+          topicItems.push({
+            id: 'b-leak-601',
+            from: 'bot-zp',
+            to: 'user',
+            kind: 'reply',
+            topic: 'topic-br-601',
+            thread: 'panel:s1:topic-br-601',
+            text: '他人机密回复-严禁流式输出'
+          })
+        } else if (pollCountA >= 2) {
+          botRunning = false
+        }
+      }
+      return new Response(
+        JSON.stringify({
+          items: topicItems.map((m) => ({ ...m })),
+          threads: { 'topic-br-601': { running: botRunning, answering: botRunning } }
+        }),
+        { status: 200 }
+      )
+    }
+  })
+
+  const bridge = new DingTalkHmBridge({
+    dingtalkApi: {
+      getSecretsForRedaction: () => [],
+      async createAndDeliverAiCard() {
+        return { outTrackId: `card-${postCount + 1}` }
+      },
+      async markAiCardInputing() {},
+      async streamAiCard(p) {
+        streamedChunks.push(p)
+      },
+      async finalizeAiCard() {},
+      async sendDirectMarkdown(p) {
+        sentDms.push(p)
+      }
+    },
+    dshBotsClient: client,
+    store,
+    aiCardTemplateId: 'tpl-br-601',
+    retryIntervalMs: 0,
+    retryBaseDelayMs: 0,
+    logger: { info() {}, warn() {}, error() {} }
+  })
+
+  store.recordOutboundAsk({
+    askId: 'ask-br-601-a',
+    channelKey: 'dm:staff-a',
+    targetType: 'dm',
+    targetId: 'staff-a',
+    jobTitle: '共享话题岗',
+    scene: 'interview_schedule',
+    questions: ['Q'],
+    topicRootId: 'topic-br-601'
+  })
+  store.recordOutboundAsk({
+    askId: 'ask-br-601-b',
+    channelKey: 'dm:staff-b',
+    targetType: 'dm',
+    targetId: 'staff-b',
+    jobTitle: '共享话题岗',
+    scene: 'interview_schedule',
+    questions: ['Q'],
+    topicRootId: 'topic-br-601'
+  })
+
+  const tStart = Date.now()
+  const resA = await bridge.processIncomingMessage(
+    extractDingTalkCallbackMessage({
+      msgId: 'br601-a1',
+      conversationType: '1',
+      conversationId: 'cid-a',
+      senderStaffId: 'staff-a',
+      senderNick: '甲',
+      msgtype: 'text',
+      text: { content: '甲在共享话题发消息' }
+    })
+  )
+  const elapsedMs = Date.now() - tStart
+  assert.equal(resA.status, 'unattributable_blocked')
+  assert.ok(elapsedMs < 2000, `Bridge MUST fast-fail on first idle instead of waiting timeout (${elapsedMs}ms)`)
+  const evA = store.getInboundEvent(resA.inboundSeq)
+  assert.equal(evA.sentPendingOnPost, true)
+  assert.equal(evA.sawUnattributableReply, true)
+  assert.equal(
+    streamedChunks.some((c) => String(c.content || '').includes('他人机密回复')),
+    false,
+    'MUST NOT stream leaked shared-topic reply into AI card!'
+  )
+
+  const resB = await bridge.processIncomingMessage(
+    extractDingTalkCallbackMessage({
+      msgId: 'br601-b1',
+      conversationType: '1',
+      conversationId: 'cid-b',
+      senderStaffId: 'staff-b',
+      senderNick: '乙',
+      msgtype: 'text',
+      text: { content: '乙在共享话题发消息' }
+    })
+  )
+  assert.equal(resB.ok, true)
+  assert.ok(streamedChunks.some((c) => String(c.content || '').includes('给乙的正常话题答复')))
+  bridge.stop()
+  store.close()
+})
+
+test('REG-P1-R6-04 & REG-P1-R6-05 (local bridge): Versioned CAS prompts never redeliver superseded B/A or duplicate slow prompts AND ask_horizon_sent_seq prevents late JD from hijacking queued interview follow-up', async () => {
+  const store = new DingTalkBridgeStore({ dbPath: ':memory:' })
+  const sentPrompts = []
+  let failInitialBa = true
+  let slowDcRelease = null
+  let slowDcStarted = null
+  const slowDcStartedPromise = new Promise((r) => {
+    slowDcStarted = r
+  })
+  const postedEnvelopes = []
+
+  const bridge = new DingTalkHmBridge({
+    dingtalkApi: {
+      getSecretsForRedaction: () => [],
+      async sendDirectMarkdown(p) {
+        if (p.markdown.includes('岗位B｜') && failInitialBa) {
+          failInitialBa = false
+          throw new Error('BA_PROMPT_500')
+        }
+        if (p.markdown.includes('岗位D｜') && !slowDcRelease) {
+          slowDcStarted()
+          await new Promise((r) => {
+            slowDcRelease = r
+          })
+        }
+        sentPrompts.push(p)
+      }
+    },
+    dshBotsClient: {
+      async sendAndWaitForReply({ text }) {
+        postedEnvelopes.push(text)
+        return { ok: true, botId: 'bot-zp', topicRootId: 'tp-604', replyMessageId: `rb-${postedEnvelopes.length}`, replyText: '收到' }
+      }
+    },
+    store,
+    retryIntervalMs: 0,
+    retryBaseDelayMs: 0,
+    logger: { info() {}, warn() {}, error() {} }
+  })
+
+  store.recordOutboundAsk({ askId: 'a-604-1', channelKey: 'dm:staff-604', targetType: 'dm', targetId: 'staff-604', jobTitle: '岗位A', scene: 'screening_reminder', questions: ['Q1'] })
+  store.recordOutboundAsk({ askId: 'a-604-2', channelKey: 'dm:staff-604', targetType: 'dm', targetId: 'staff-604', jobTitle: '岗位B', scene: 'interview_schedule', questions: ['Q2'] })
+
+  const r1 = await bridge.processIncomingMessage(
+    extractDingTalkCallbackMessage({ msgId: 'r604-m1', conversationType: '1', conversationId: 'c604', senderStaffId: 'staff-604', senderNick: '面试官', msgtype: 'text', text: { content: '周五下午' } })
+  )
+  assert.equal(r1.promptPendingAck, true)
+
+  await bridge.processIncomingMessage(
+    extractDingTalkCallbackMessage({ msgId: 'r604-m2', conversationType: '1', conversationId: 'c604', senderStaffId: 'staff-604', senderNick: '面试官', msgtype: 'text', text: { content: '1' } })
+  )
+
+  store.recordOutboundAsk({ askId: 'a-604-3', channelKey: 'dm:staff-604', targetType: 'dm', targetId: 'staff-604', jobTitle: '岗位C', scene: 'screening_reminder', questions: ['Q3'] })
+  store.recordOutboundAsk({ askId: 'a-604-4', channelKey: 'dm:staff-604', targetType: 'dm', targetId: 'staff-604', jobTitle: '岗位D', scene: 'interview_schedule', questions: ['Q4'] })
+  const slowDcPromise = bridge.processIncomingMessage(
+    extractDingTalkCallbackMessage({ msgId: 'r604-m3', conversationType: '1', conversationId: 'c604', senderStaffId: 'staff-604', senderNick: '面试官', msgtype: 'text', text: { content: '周六上午' } })
+  )
+  await slowDcStartedPromise
+
+  await bridge.processPendingInboundEvents({ ignoreBackoff: true })
+  slowDcRelease()
+  await slowDcPromise
+
+  assert.equal(
+    sentPrompts.some((p) => p.markdown.includes('岗位B｜')),
+    false,
+    'Superseded old B/A prompt MUST NEVER be redelivered!'
+  )
+  const dcCount = sentPrompts.filter((p) => p.markdown.includes('岗位D｜')).length
+  assert.equal(dcCount, 1, 'Slow D/C prompt + concurrent timer MUST deliver exactly 1 copy (CAS claim)!')
+
+  const ch605 = 'dm:staff-605'
+  store.recordOutboundAsk({ askId: 'ask-iv-605', channelKey: ch605, targetType: 'dm', targetId: 'staff-605', jobTitle: '约面岗605', scene: 'interview_schedule', questions: ['约面'] })
+  const recFollow1 = store.recordInboundEvent(
+    extractDingTalkCallbackMessage({ msgId: 'r605-m1', conversationType: '1', conversationId: 'c605', senderStaffId: 'staff-605', senderNick: '面试官', msgtype: 'text', text: { content: '周三上午' } })
+  )
+  const recFollow2 = store.recordInboundEvent(
+    extractDingTalkCallbackMessage({ msgId: 'r605-m2', conversationType: '1', conversationId: 'c605', senderStaffId: 'staff-605', senderNick: '面试官', msgtype: 'text', text: { content: '改周四下午' } })
+  )
+  assert.equal(recFollow1.askHorizonSentSeq, recFollow2.askHorizonSentSeq)
+
+  store.recordOutboundAsk({ askId: 'ask-jd-605', channelKey: ch605, targetType: 'dm', targetId: 'staff-605', jobTitle: '新JD岗605', scene: 'jd_clarify', questions: ['JD'] })
+
+  await bridge.processPendingInboundEvents({ ignoreBackoff: true })
+  const env605 = postedEnvelopes.filter((t) => t.includes('改周四下午'))
+  assert.equal(env605.length, 1)
+  assert.ok(env605[0].includes('[DINGTALK_SCENE:interview_schedule]'), 'Queued interview follow-up MUST keep interview_schedule!')
+  assert.ok(!env605[0].includes('[DINGTALK_SCENE:jd_clarify]'), 'Late JD ask MUST NOT hijack queued interview follow-up!')
+
+  bridge.stop()
+  store.close()
+})
+
+test('REG-P1-R6-06 & REG-P1-R6-07 (local bridge): Allowlist-removed lease owner after restart auto-drains so B proceeds AND permanent HTTP 400 ack marks ack_failed_permanent to unblock urgent follow-up', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dt-bridge-r606-'))
+  const dbPath = path.join(tmpDir, 'bridge.sqlite')
+  try {
+    let failPoll = true
+    let postSeq = 0
+    const tl = []
+    const makeFetch = () => async (url, init) => {
+      const u = String(url)
+      if (u.endsWith('/state')) {
+        return new Response(JSON.stringify({ bots: [{ id: 'bot-zp', handle: 'zp', status: 'idle' }] }), { status: 200 })
+      }
+      if (u.endsWith('/send')) {
+        postSeq += 1
+        const body = JSON.parse(init.body || '{}')
+        tl.push({ id: `u-606-${postSeq}`, from: 'user', kind: 'user', thread: 'panel:s1', text: body.text })
+        return new Response(JSON.stringify({ ok: true, message: { id: `u-606-${postSeq}`, thread: 'panel:s1' } }), { status: 200 })
+      }
+      if (postSeq === 1 && failPoll) {
+        return new Response('502', { status: 502 })
+      }
+      const rid = `b-606-${postSeq}`
+      if (postSeq > 0 && !tl.some((m) => m.id === rid)) {
+        tl.push({
+          id: rid,
+          from: 'bot-zp',
+          to: 'user',
+          kind: 'reply',
+          thread: 'panel:s1',
+          text: postSeq === 3 ? '首条400固定失败答复' : `正常答复-${postSeq}`
+        })
+      }
+      return new Response(JSON.stringify({ items: tl.map((x) => ({ ...x })), threads: {} }), { status: 200 })
+    }
+
+    const store1 = new DingTalkBridgeStore({ dbPath })
+    const bridge1 = new DingTalkHmBridge({
+      dingtalkApi: { getSecretsForRedaction: () => [], async sendDirectMarkdown() {} },
+      dshBotsClient: new DshBotsBridgeClient({
+        baseUrl: 'http://127.0.0.1:49999/__dsh_bots',
+        pollIntervalMs: 8,
+        replyTimeoutMs: 100,
+        fetchImpl: makeFetch()
+      }),
+      store: store1,
+      allowedStaffIds: ['staff-a', 'staff-b', 'staff-u'],
+      retryIntervalMs: 0,
+      retryBaseDelayMs: 0,
+      logger: { info() {}, warn() {}, error() {} }
+    })
+    const resA1 = await bridge1.processIncomingMessage(
+      extractDingTalkCallbackMessage({ msgId: 'r606-a1', conversationType: '1', conversationId: 'cid-a', senderStaffId: 'staff-a', senderNick: '甲', msgtype: 'text', text: { content: '甲的消息' } })
+    )
+    assert.equal(resA1.status, 'awaiting_reply')
+    assert.equal(store1.getMainTimelineLease('bot-zp')?.state, 'active')
+    bridge1.stop()
+    store1.close()
+
+    failPoll = false
+    const sentDms = []
+    const store2 = new DingTalkBridgeStore({ dbPath })
+    const bridge2 = new DingTalkHmBridge({
+      dingtalkApi: {
+        getSecretsForRedaction: () => [],
+        async sendDirectMarkdown(p) {
+          if (p.markdown === '首条400固定失败答复') {
+            const err = new Error('DingTalk API failed (400 Bad Request)')
+            err.status = 400
+            throw err
+          }
+          sentDms.push(p)
+        }
+      },
+      dshBotsClient: new DshBotsBridgeClient({
+        baseUrl: 'http://127.0.0.1:49999/__dsh_bots',
+        pollIntervalMs: 8,
+        replyTimeoutMs: 200,
+        fetchImpl: makeFetch()
+      }),
+      store: store2,
+      allowedStaffIds: ['staff-b', 'staff-u'],
+      retryIntervalMs: 0,
+      retryBaseDelayMs: 0,
+      logger: { info() {}, warn() {}, error() {} }
+    })
+
+    store2.recordInboundEvent(
+      extractDingTalkCallbackMessage({ msgId: 'r606-b1', conversationType: '1', conversationId: 'cid-b', senderStaffId: 'staff-b', senderNick: '乙', msgtype: 'text', text: { content: '乙的消息' } })
+    )
+    await bridge2.processPendingInboundEvents({ ignoreBackoff: true })
+    assert.equal(store2.getInboundEvent(1)?.status, 'blocked_allowlist')
+    assert.ok(sentDms.some((d) => d.userIds.includes('staff-b') && d.markdown === '正常答复-2'), 'B MUST deliver after removed owner lease drains!')
+
+    const u1 = store2.recordInboundEvent(
+      extractDingTalkCallbackMessage({ msgId: 'r607-u1', conversationType: '1', conversationId: 'cid-u', senderStaffId: 'staff-u', senderNick: '面试官', msgtype: 'text', text: { content: '首条消息' } })
+    )
+    const u2 = store2.recordInboundEvent(
+      extractDingTalkCallbackMessage({ msgId: 'r607-u2', conversationType: '1', conversationId: 'cid-u', senderStaffId: 'staff-u', senderNick: '面试官', msgtype: 'text', text: { content: '紧急改期' } })
+    )
+    await bridge2.processPendingInboundEvents({ ignoreBackoff: true })
+    const evU1 = store2.getInboundEvent(u1.inboundSeq)
+    const evU2 = store2.getInboundEvent(u2.inboundSeq)
+    assert.equal(evU1.status, 'ack_failed_permanent', 'Fixed HTTP 400 MUST become terminal ack_failed_permanent!')
+    assert.equal(evU1.replyText, '首条400固定失败答复')
+    assert.equal(evU2.status, 'delivered', 'Urgent follow-up Msg 2 MUST immediately deliver after Msg 1 hits ack_failed_permanent!')
+    assert.ok(sentDms.some((d) => d.userIds.includes('staff-u') && d.markdown === '正常答复-4'))
+    bridge2.stop()
+    store2.close()
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+})
