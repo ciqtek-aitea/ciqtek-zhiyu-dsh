@@ -12,10 +12,12 @@ import {
   DEFAULT_DINGTALK_SCENE,
   DINGTALK_SCENES,
   buildHmSecurityEnvelope,
+  buildScopedTopicChannelKey,
   extractDingTalkCallbackMessage,
   formatDingTalkSceneMarkdown,
   getDingTalkSceneLabel,
   isDingTalkScene,
+  isGroupChannel,
   normalizeStoredDingTalkScene,
   parseDisambiguationOptionPrefix,
   selectAttributableBotReplies,
@@ -1868,14 +1870,19 @@ export class DingTalkHubStore {
             if (sessionPayload.conversationType !== 'group') {
               this._upsertSessionInTx(sessionPayload, nowMs);
             }
-            if (resolvedTopicRootId) {
+            const importTopicKey = buildScopedTopicChannelKey(
+              String(ev.channel_key || ''),
+              effStaffId,
+              sessionPayload.conversationType,
+            );
+            if (resolvedTopicRootId && importTopicKey) {
               this.db
                 .prepare(
                   `INSERT OR IGNORE INTO dingtalk_topics (host_id, channel_key, scene, job_title, topic_root_id, zp_bot_id, updated_at)
                    VALUES ('', ?, ?, ?, ?, ?, ?)`,
                 )
                 .run(
-                  String(ev.channel_key || ''),
+                  importTopicKey,
                   resolvedScene,
                   resolvedJobTitle,
                   resolvedTopicRootId,
@@ -2208,6 +2215,24 @@ export class DingTalkHubStore {
         updated_at
       FROM dingtalk_sessions
       WHERE hm_staff_id != ''
+        AND (conversation_type = 'group' OR channel_key LIKE 'group:%');
+    `);
+    this.db.exec(`
+      INSERT OR IGNORE INTO dingtalk_topics
+        (host_id, channel_key, scene, job_title, topic_root_id, zp_bot_id, updated_at)
+      SELECT
+        host_id,
+        channel_key || '::speaker:' || hm_staff_id,
+        scene,
+        job_title,
+        topic_root_id,
+        zp_bot_id,
+        updated_at
+      FROM dingtalk_sessions
+      WHERE hm_staff_id != ''
+        AND hm_staff_id != 'unknown'
+        AND topic_root_id != ''
+        AND channel_key NOT LIKE '%::speaker:%'
         AND (conversation_type = 'group' OR channel_key LIKE 'group:%');
     `);
   }
@@ -5984,11 +6009,20 @@ export function createDingTalkHub({
     jobTitle,
     explicitTopicRootId = '',
     speakerSession = null,
+    senderStaffId = '',
+    conversationType = '',
   ) {
     if (explicitTopicRootId) return explicitTopicRootId;
-    const scoped = store.getScopedTopic(hostId, channelKey, scene, jobTitle);
-    if (scoped?.topicRootId) return scoped.topicRootId;
-    const sess = speakerSession || store.getSession(channelKey);
+    const isGroup = isGroupChannel(channelKey, conversationType);
+    const effectiveSender = String(
+      senderStaffId || speakerSession?.senderStaffId || speakerSession?.hmStaffId || '',
+    ).trim();
+    const topicChannelKey = buildScopedTopicChannelKey(channelKey, effectiveSender, conversationType);
+    if (topicChannelKey) {
+      const scoped = store.getScopedTopic(hostId, topicChannelKey, scene, jobTitle);
+      if (scoped?.topicRootId) return scoped.topicRootId;
+    }
+    const sess = isGroup ? speakerSession : speakerSession || store.getSession(channelKey);
     if (
       sess &&
       sess.hostId === hostId &&
@@ -6185,6 +6219,8 @@ export function createDingTalkHub({
                 current.jobTitle,
                 current.topicRootId,
                 speakerSess,
+                senderKey,
+                msg.conversationType || '',
               );
         const usingTopicScope =
           current.status === 'pending' ? Boolean(effectiveTopicRoot) : Boolean(current.usingExistingTopic);
@@ -6497,17 +6533,24 @@ export function createDingTalkHub({
           replyMsgId: botRes.replyMessageId,
           replyText: botRes.replyText,
         });
-        store.upsertScopedTopic(
-          {
-            hostId,
-            channelKey: current.channelKey,
-            scene: current.scene,
-            jobTitle: current.jobTitle,
-            topicRootId: botRes.topicRootId,
-            zpBotId: botRes.botId,
-          },
-          now(),
+        const speakerTopicKey = buildScopedTopicChannelKey(
+          current.channelKey,
+          msg.hmStaffId || '',
+          msg.conversationType || '',
         );
+        if (speakerTopicKey) {
+          store.upsertScopedTopic(
+            {
+              hostId,
+              channelKey: speakerTopicKey,
+              scene: current.scene,
+              jobTitle: current.jobTitle,
+              topicRootId: botRes.topicRootId,
+              zpBotId: botRes.botId,
+            },
+            now(),
+          );
+        }
         // P1-R3-10 & P1-R6-08: Preserve `confirmedSentSeq` when updating speaker session,
         // and do NOT overwrite speaker sticky session when an unrelated explicit `#C` completes
         // while an active A/B disambiguation is still open for this speaker!
@@ -7425,6 +7468,8 @@ export function createDingTalkHub({
       jobTitle,
       selectedAsk?.topicRootId || '',
       existingSession,
+      senderKey,
+      msg.conversationType || '',
     );
 
     const deliveryId = `dlv-${randomUUID().slice(0, 12)}`;

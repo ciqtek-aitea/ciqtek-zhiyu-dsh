@@ -464,6 +464,23 @@ export class DingTalkBridgeStore {
         WHERE hm_staff_id != ''
           AND (conversation_type = 'group' OR channel_key LIKE 'group:%');
       `)
+      this.db.exec(`
+        INSERT OR IGNORE INTO dingtalk_topics
+          (channel_key, scene, job_title, topic_root_id, zp_bot_id, updated_at)
+        SELECT
+          channel_key || '::speaker:' || hm_staff_id,
+          scene,
+          job_title,
+          topic_root_id,
+          zp_bot_id,
+          updated_at
+        FROM dingtalk_sessions
+        WHERE hm_staff_id != ''
+          AND hm_staff_id != 'unknown'
+          AND topic_root_id != ''
+          AND channel_key NOT LIKE '%::speaker:%'
+          AND (conversation_type = 'group' OR channel_key LIKE 'group:%');
+      `)
       this.db.exec('COMMIT')
     } catch (err) {
       try {

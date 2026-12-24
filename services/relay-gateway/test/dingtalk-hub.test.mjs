@@ -8,7 +8,10 @@ import test from 'node:test';
 import { WebSocket } from 'ws';
 import { createTunnelAgent } from '../src/agent.mjs';
 import { DINGTALK_BOT_CALLBACK_TOPIC } from '../src/dingtalk-api.mjs';
-import { extractDingTalkCallbackMessage } from '../src/dingtalk-envelope.mjs';
+import {
+  extractDingTalkCallbackMessage,
+  parseDisambiguationOptionPrefix,
+} from '../src/dingtalk-envelope.mjs';
 import { createGateway } from '../src/gateway.mjs';
 import { OneIdDirectoryClient } from '../src/oneid-directory.mjs';
 import { isAllowedInternalDshRoute } from '../src/protocol.mjs';
@@ -9370,6 +9373,377 @@ test('REG-P1-R9-02: Shared option-prefix parser intercepts full-width "2：给A�
       assert.equal(ok.status, 'delivered', `Normal text "${text}" MUST NOT be blocked!`);
     }
     assert.equal(sent.length, 5);
+  } finally {
+    await gw.close();
+  }
+});
+
+// =========================================================================
+// Round-10 Regression Tests (P1-R10-01, P1-R10-02)
+// =========================================================================
+
+test('REG-P1-R10-01: Group chat isolates same-job/same-scene topics per speaker so B explicit topic B NEVER overwrites or hijacks A upgraded topic A', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dt-r1001-grp-topic-'));
+  const dbPath = path.join(tmpDir, 'legacy-04ddb5e.sqlite');
+  const nowTs = Date.now();
+  try {
+    // 04ddb5e group session: speaker A has replied on 视觉算法 JD with topic tp-vis-a (ask already replied)
+    const raw = new DatabaseSync(dbPath);
+    raw.exec(`
+      CREATE TABLE dingtalk_sessions (
+        channel_key TEXT PRIMARY KEY,
+        conversation_type TEXT NOT NULL,
+        conversation_id TEXT NOT NULL,
+        hm_staff_id TEXT NOT NULL DEFAULT '',
+        hm_name TEXT NOT NULL DEFAULT '',
+        zp_bot_id TEXT NOT NULL DEFAULT '',
+        topic_root_id TEXT NOT NULL DEFAULT '',
+        job_title TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'active',
+        updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE dingtalk_outbound_asks (
+        ask_id TEXT PRIMARY KEY,
+        channel_key TEXT NOT NULL,
+        target_type TEXT NOT NULL,
+        target_id TEXT NOT NULL,
+        job_title TEXT NOT NULL,
+        questions_json TEXT NOT NULL,
+        topic_root_id TEXT NOT NULL DEFAULT '',
+        sent_at INTEGER NOT NULL,
+        replied_at INTEGER,
+        status TEXT NOT NULL DEFAULT 'open'
+      );
+    `);
+    raw
+      .prepare(
+        `INSERT INTO dingtalk_sessions (channel_key, conversation_type, conversation_id, hm_staff_id, hm_name, zp_bot_id, topic_root_id, job_title, status, updated_at)
+         VALUES ('group:cid-grp-1001', 'group', 'cid-grp-1001', 'staff-a', '甲', 'bot-hr-a', 'tp-vis-a', '视觉算法', 'active', ?)`,
+      )
+      .run(nowTs - 10_000);
+    raw
+      .prepare(
+        `INSERT INTO dingtalk_outbound_asks (ask_id, channel_key, target_type, target_id, job_title, questions_json, topic_root_id, sent_at, replied_at, status)
+         VALUES ('ask-1001-a', 'group:cid-grp-1001', 'group', 'cid-grp-1001', '视觉算法', '["JD确认"]', 'tp-vis-a', ?, ?, 'replied')`,
+      )
+      .run(nowTs - 20_000, nowTs - 10_000);
+    raw.close();
+
+    const fakeApi = createFakeDingTalkApi();
+    const sent = [];
+    let seq = 0;
+    const gw = createGateway({
+      dbPath: ':memory:',
+      heartbeatMs: 0,
+      logger: silent,
+      dingtalkHub: {
+        dbPath,
+        dingtalkApi: fakeApi,
+        allowedHosts: ['hr-a', 'hr-c'],
+        legacyHostId: 'hr-a',
+        defaultHostId: 'hr-c',
+        pollIntervalMs: 8,
+        retryIntervalMs: 0,
+        retryBaseDelayMs: 0,
+        isHostOnline: () => true,
+        hostSupportsInternalDsh: () => true,
+        dispatchInternalDshRequest: async (hostId, req) => {
+          if (req.path === '/__dsh_bots/state') {
+            return { status: 200, body: JSON.stringify({ bots: [{ id: `bot-${hostId}`, handle: 'zp', status: 'idle' }] }) };
+          }
+          if (req.path === '/__dsh_bots/send') {
+            seq += 1;
+            const body = JSON.parse(req.body || '{}');
+            sent.push({ hostId, replyTo: body.replyTo || '', text: body.text });
+            return { status: 200, body: JSON.stringify({ ok: true, message: { id: `u-1001-${seq}`, thread: 'panel:s1' } }) };
+          }
+          if (seq === 0) {
+            return { status: 200, body: JSON.stringify({ items: [], threads: {} }) };
+          }
+          const last = sent[seq - 1];
+          return {
+            status: 200,
+            body: JSON.stringify({
+              items: [
+                { id: `u-1001-${seq}`, from: 'user', kind: 'user', topic: last.replyTo || undefined, thread: 'panel:s1', text: 'q' },
+                { id: `b-1001-${seq}`, from: `bot-${hostId}`, to: 'user', kind: 'reply', topic: last.replyTo || undefined, thread: 'panel:s1', text: `ok-${seq}` },
+              ],
+              threads: last.replyTo ? { [last.replyTo]: { answering: false, running: false } } : {},
+            }),
+          };
+        },
+      },
+    });
+    gw.store.issue({ hostId: 'hr-a', label: 'HR-A' });
+    gw.store.issue({ hostId: 'hr-c', label: 'HR-C' });
+
+    try {
+      const store = gw.dingtalkHub.store;
+
+      // Step 1: New ask in the SAME group, SAME host hr-a, SAME job 视觉算法, SAME scene jd_clarify, explicit topic tp-vis-b!
+      store.recordOutboundAsk({
+        askId: 'ask-1001-b',
+        hostId: 'hr-a',
+        hrLabel: 'HR-A',
+        channelKey: 'group:cid-grp-1001',
+        targetType: 'group',
+        targetId: 'cid-grp-1001',
+        jobTitle: '视觉算法',
+        scene: 'jd_clarify',
+        questions: ['请补充另一条视觉算法需求'],
+        topicRootId: 'tp-vis-b',
+      });
+
+      // Step 2: Speaker B replies -> MUST use explicit topic tp-vis-b
+      const resB1 = await gw.dingtalkHub.processIncomingMessage(
+        extractDingTalkCallbackMessage({
+          msgId: 'r1001-b1',
+          conversationType: '2',
+          conversationId: 'cid-grp-1001',
+          conversationTitle: '算法招聘群',
+          senderStaffId: 'staff-b',
+          senderNick: '乙',
+          msgtype: 'text',
+          text: { content: '乙回复新话题B' },
+        }),
+      );
+      assert.equal(resB1.status, 'delivered');
+      assert.equal(sent[0].replyTo, 'tp-vis-b', 'Explicit ask topicRootId MUST keep top priority for speaker B!');
+
+      // Step 3: Speaker A follows up -> MUST STILL route to A exclusive topic tp-vis-a (NEVER tp-vis-b!)
+      const resA1 = await gw.dingtalkHub.processIncomingMessage(
+        extractDingTalkCallbackMessage({
+          msgId: 'r1001-a1',
+          conversationType: '2',
+          conversationId: 'cid-grp-1001',
+          conversationTitle: '算法招聘群',
+          senderStaffId: 'staff-a',
+          senderNick: '甲',
+          msgtype: 'text',
+          text: { content: '甲补充：需要熟悉 CUDA' },
+        }),
+      );
+      assert.equal(resA1.status, 'delivered');
+      assert.equal(sent[1].hostId, 'hr-a');
+      assert.equal(sent[1].replyTo, 'tp-vis-a', 'Speaker A follow-up MUST keep tp-vis-a and NEVER be hijacked by B tp-vis-b!');
+      assert.equal(store.getSpeakerSession('group:cid-grp-1001', 'staff-a')?.topicRootId, 'tp-vis-a');
+      assert.equal(store.getSpeakerSession('group:cid-grp-1001', 'staff-b')?.topicRootId, 'tp-vis-b');
+
+      // Step 4: Speaker B follows up -> MUST stay on tp-vis-b
+      const resB2 = await gw.dingtalkHub.processIncomingMessage(
+        extractDingTalkCallbackMessage({
+          msgId: 'r1001-b2',
+          conversationType: '2',
+          conversationId: 'cid-grp-1001',
+          conversationTitle: '算法招聘群',
+          senderStaffId: 'staff-b',
+          senderNick: '乙',
+          msgtype: 'text',
+          text: { content: '乙继续补充话题B' },
+        }),
+      );
+      assert.equal(resB2.status, 'delivered');
+      assert.equal(sent[2].replyTo, 'tp-vis-b', 'Speaker B follow-up MUST stay on tp-vis-b!');
+
+      // Step 5: Brand-new Speaker C replies to a same-job/same-scene ask with NO explicit topicRootId -> MUST NOT steal A or B topic!
+      store.recordOutboundAsk({
+        askId: 'ask-1001-c',
+        hostId: 'hr-a',
+        hrLabel: 'HR-A',
+        channelKey: 'group:cid-grp-1001',
+        targetType: 'group',
+        targetId: 'cid-grp-1001',
+        jobTitle: '视觉算法',
+        scene: 'jd_clarify',
+        questions: ['丙请确认'],
+        topicRootId: '',
+      });
+      const resC1 = await gw.dingtalkHub.processIncomingMessage(
+        extractDingTalkCallbackMessage({
+          msgId: 'r1001-c1',
+          conversationType: '2',
+          conversationId: 'cid-grp-1001',
+          conversationTitle: '算法招聘群',
+          senderStaffId: 'staff-c',
+          senderNick: '丙',
+          msgtype: 'text',
+          text: { content: '丙首次回复' },
+        }),
+      );
+      assert.equal(resC1.status, 'delivered');
+      assert.equal(sent[3].replyTo, '', 'New group member C MUST start a clean topic instead of reusing A or B topic!');
+    } finally {
+      await gw.close();
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('REG-P1-R10-02: Shared option-prefix parser excludes clock times ("2：30 可以面试"), ranges ("2-3点可以面试"), and decimals ("2.5年") in active & consumed menus while keeping real choices intact', async () => {
+  // 1. Direct canonical parser assertions
+  for (const excluded of [
+    '2：30 可以面试',
+    '2:30',
+    '14:00',
+    '2：00方便',
+    '2-3点可以面试',
+    '2-4点',
+    '1—2周',
+    '2/3号',
+    '2／3号',
+    '2~3点',
+    '2～3点',
+    '2.5年',
+    '1.5小时',
+    '选 2:30 可以',
+    '选 2-3点',
+  ]) {
+    assert.equal(
+      parseDisambiguationOptionPrefix(excluded, 5),
+      null,
+      `Ambiguous time/range/decimal "${excluded}" MUST return null!`,
+    );
+  }
+  for (const [input, expectedIdx, expectedTrailing, expectedBare] of [
+    ['2', 2, '', true],
+    ['2：给A的岗位要求', 2, '给A的岗位要求', false],
+    ['2，岗位要求是三年经验', 2, '岗位要求是三年经验', false],
+    ['2 改下午', 2, '改下午', false],
+    ['2、可以', 2, '可以', false],
+    ['2. 选这个', 2, '选这个', false],
+    ['2) 好的', 2, '好的', false],
+    ['2）好的', 2, '好的', false],
+    ['1，2：30可以面试', 1, '2：30可以面试', false],
+    ['1 2-3点可以面试', 1, '2-3点可以面试', false],
+  ]) {
+    const parsed = parseDisambiguationOptionPrefix(input, 5);
+    assert.ok(parsed, `Valid choice "${input}" MUST parse!`);
+    assert.equal(parsed.index, expectedIdx);
+    assert.equal(parsed.trailingText, expectedTrailing);
+    assert.equal(parsed.isBare, expectedBare);
+  }
+
+  // 2. End-to-end Hub counterexample: active menu (1=B约面, 2=A岗位), buffer "上午不行，要改下午",
+  // then send "2：30 可以面试", "2-3点可以面试", "2.5年" -> MUST buffer (NEVER select option 2 or truncate!),
+  // then reply "1" -> deliver intact to B约面; follow-up "2：30 可以面试" / "2-3点可以面试" pass to B约面;
+  // real "2：给A的岗位要求" / "2，岗位要求是三年经验" after consumption STILL intercepted!
+  const fakeApi = createFakeDingTalkApi();
+  const sent = [];
+  let seq = 0;
+  const gw = createGateway({
+    dbPath: ':memory:',
+    heartbeatMs: 0,
+    logger: silent,
+    dingtalkHub: {
+      dingtalkApi: fakeApi,
+      allowedHosts: ['hr-a', 'hr-b'],
+      pollIntervalMs: 8,
+      retryIntervalMs: 0,
+      retryBaseDelayMs: 0,
+      isHostOnline: () => true,
+      hostSupportsInternalDsh: () => true,
+      dispatchInternalDshRequest: async (hostId, req) => {
+        if (req.path === '/__dsh_bots/state') {
+          return { status: 200, body: JSON.stringify({ bots: [{ id: `bot-${hostId}`, handle: 'zp', status: 'idle' }] }) };
+        }
+        if (req.path === '/__dsh_bots/send') {
+          seq += 1;
+          const body = JSON.parse(req.body || '{}');
+          sent.push({ hostId, text: body.text });
+          return { status: 200, body: JSON.stringify({ ok: true, message: { id: `u-1002-${seq}`, thread: 'panel:s1' } }) };
+        }
+        return {
+          status: 200,
+          body: JSON.stringify({
+            items: [
+              { id: `u-1002-${seq}`, from: 'user', kind: 'user', thread: 'panel:s1', text: 'q' },
+              { id: `b-1002-${seq}`, from: `bot-${hostId}`, to: 'user', kind: 'reply', thread: 'panel:s1', text: `ok-${hostId}` },
+            ],
+            threads: {},
+          }),
+        };
+      },
+    },
+  });
+  gw.store.issue({ hostId: 'hr-a', label: 'HR-A' });
+  gw.store.issue({ hostId: 'hr-b', label: 'HR-B' });
+
+  try {
+    const store = gw.dingtalkHub.store;
+    // Record A first, then B so menu is 1=B约面, 2=A岗位
+    store.recordOutboundAsk({ askId: 'ask-1002-a', hostId: 'hr-a', hrLabel: 'HR-A', channelKey: 'dm:staff-1002', targetType: 'dm', targetId: 'staff-1002', jobTitle: 'A岗位', scene: 'jd_clarify', questions: ['QA'] });
+    store.recordOutboundAsk({ askId: 'ask-1002-b', hostId: 'hr-b', hrLabel: 'HR-B', channelKey: 'dm:staff-1002', targetType: 'dm', targetId: 'staff-1002', jobTitle: 'B约面', scene: 'interview_schedule', questions: ['QB'] });
+
+    const r0 = await gw.dingtalkHub.processIncomingMessage(
+      extractDingTalkCallbackMessage({ msgId: 'r1002-0', conversationType: '1', conversationId: 'c1002', senderStaffId: 'staff-1002', senderNick: '面试官', msgtype: 'text', text: { content: '上午不行，要改下午' } }),
+    );
+    assert.equal(r0.status, 'disambiguation_prompted');
+
+    // During active menu: time / range / decimal messages MUST be buffered, NEVER auto-select option 2!
+    for (const [idx, msgText] of ['2：30 可以面试', '2-3点可以面试', '2.5年'].entries()) {
+      const bufRes = await gw.dingtalkHub.processIncomingMessage(
+        extractDingTalkCallbackMessage({ msgId: `r1002-buf-${idx}`, conversationType: '1', conversationId: 'c1002', senderStaffId: 'staff-1002', senderNick: '面试官', msgtype: 'text', text: { content: msgText } }),
+      );
+      assert.equal(bufRes.status, 'disambiguation_buffered', `"${msgText}" MUST buffer instead of auto-selecting option 2!`);
+    }
+    assert.equal(sent.length, 0, 'ZERO messages may be sent to hr-a before explicit selection!');
+
+    // Select 1 (B约面) -> ALL buffered texts delivered intact to hr-b!
+    const pick1 = await gw.dingtalkHub.processIncomingMessage(
+      extractDingTalkCallbackMessage({ msgId: 'r1002-pick-1', conversationType: '1', conversationId: 'c1002', senderStaffId: 'staff-1002', senderNick: '面试官', msgtype: 'text', text: { content: '1' } }),
+    );
+    assert.equal(pick1.status, 'delivered');
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].hostId, 'hr-b');
+    assert.ok(sent[0].text.includes('上午不行，要改下午'));
+    assert.ok(sent[0].text.includes('2：30 可以面试'));
+    assert.ok(sent[0].text.includes('2-3点可以面试'));
+    assert.ok(sent[0].text.includes('2.5年'));
+
+    // Immediately after menu consumption: time / range / decimal follow-ups MUST NOT be intercepted!
+    for (const [idx, followText] of ['2：30 可以面试', '2-3点可以面试', '2.5年'].entries()) {
+      const followRes = await gw.dingtalkHub.processIncomingMessage(
+        extractDingTalkCallbackMessage({ msgId: `r1002-follow-${idx}`, conversationType: '1', conversationId: 'c1002', senderStaffId: 'staff-1002', senderNick: '面试官', msgtype: 'text', text: { content: followText } }),
+      );
+      assert.equal(followRes.status, 'delivered', `Post-selection follow-up "${followText}" MUST NOT be intercepted!`);
+      assert.equal(sent[sent.length - 1].hostId, 'hr-b');
+      assert.ok(sent[sent.length - 1].text.includes(followText));
+    }
+    assert.equal(sent.length, 4);
+
+    // Real numbered choice "2：给A的岗位要求" after consumption MUST STILL be intercepted!
+    const blockedColon = await gw.dingtalkHub.processIncomingMessage(
+      extractDingTalkCallbackMessage({ msgId: 'r1002-stale-colon', conversationType: '1', conversationId: 'c1002', senderStaffId: 'staff-1002', senderNick: '面试官', msgtype: 'text', text: { content: '2：给A的岗位要求' } }),
+    );
+    assert.equal(blockedColon.status, 'disambiguation_stale_reconfirm', 'Real choice "2：给A的岗位要求" MUST still be intercepted!');
+    assert.equal(sent.length, 4);
+
+    // Confirm option 1 (A岗位) to consume the reconfirm menu, then verify full-width comma "1，岗位要求是三年经验"
+    // is ALSO intercepted after consumption, AND on a fresh 2-option consumed menu "2，岗位要求是三年经验" is intercepted!
+    const confirmA = await gw.dingtalkHub.processIncomingMessage(
+      extractDingTalkCallbackMessage({ msgId: 'r1002-confirm-a', conversationType: '1', conversationId: 'c1002', senderStaffId: 'staff-1002', senderNick: '面试官', msgtype: 'text', text: { content: '1' } }),
+    );
+    assert.equal(confirmA.status, 'delivered');
+    assert.equal(sent.length, 5);
+    assert.equal(sent[4].hostId, 'hr-a');
+    assert.ok(sent[4].text.includes('给A的岗位要求'));
+
+    store.recordOutboundAsk({ askId: 'ask-1002-a2', hostId: 'hr-a', hrLabel: 'HR-A', channelKey: 'dm:staff-1002', targetType: 'dm', targetId: 'staff-1002', jobTitle: 'A岗位二轮', scene: 'jd_clarify', questions: ['QA2'] });
+    store.recordOutboundAsk({ askId: 'ask-1002-b2', hostId: 'hr-b', hrLabel: 'HR-B', channelKey: 'dm:staff-1002', targetType: 'dm', targetId: 'staff-1002', jobTitle: 'B约面二轮', scene: 'interview_schedule', questions: ['QB2'] });
+    await gw.dingtalkHub.processIncomingMessage(
+      extractDingTalkCallbackMessage({ msgId: 'r1002-m2-0', conversationType: '1', conversationId: 'c1002', senderStaffId: 'staff-1002', senderNick: '面试官', msgtype: 'text', text: { content: '二轮回复' } }),
+    );
+    const pick1b = await gw.dingtalkHub.processIncomingMessage(
+      extractDingTalkCallbackMessage({ msgId: 'r1002-m2-1', conversationType: '1', conversationId: 'c1002', senderStaffId: 'staff-1002', senderNick: '面试官', msgtype: 'text', text: { content: '1' } }),
+    );
+    assert.equal(pick1b.status, 'delivered');
+    assert.equal(sent.length, 6);
+    const blockedComma = await gw.dingtalkHub.processIncomingMessage(
+      extractDingTalkCallbackMessage({ msgId: 'r1002-stale-comma', conversationType: '1', conversationId: 'c1002', senderStaffId: 'staff-1002', senderNick: '面试官', msgtype: 'text', text: { content: '2，岗位要求是三年经验' } }),
+    );
+    assert.equal(blockedComma.status, 'disambiguation_stale_reconfirm', 'Real choice "2，岗位要求是三年经验" MUST still be intercepted!');
+    assert.equal(sent.length, 6);
   } finally {
     await gw.close();
   }

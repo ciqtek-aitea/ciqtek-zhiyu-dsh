@@ -2979,3 +2979,199 @@ test('REG-P1-R9-01 & REG-P1-R9-02 (local bridge): Legacy group speaker backfill 
     fs.rmSync(tmpDir, { recursive: true, force: true })
   }
 })
+
+// =========================================================================
+// Round-10 Regression Tests (P1-R10-01, P1-R10-02 — local bridge symmetry)
+// =========================================================================
+
+test('REG-P1-R10-01 & REG-P1-R10-02 (local bridge): Group topic isolation per speaker AND clock-time/range/decimal exclusion in active & consumed disambiguation', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dt-br10-'))
+  const dbPath = path.join(tmpDir, 'bridge-r10.sqlite')
+  const nowTs = Date.now()
+  try {
+    // Part A (P1-R10-01): 04ddb5e group session for speaker A (视觉算法 / tp-br10-a)
+    const raw = new DatabaseSync(dbPath)
+    raw.exec(`
+      CREATE TABLE dingtalk_sessions (
+        channel_key TEXT PRIMARY KEY,
+        conversation_type TEXT NOT NULL,
+        conversation_id TEXT NOT NULL,
+        hm_staff_id TEXT NOT NULL DEFAULT '',
+        hm_name TEXT NOT NULL DEFAULT '',
+        zp_bot_id TEXT NOT NULL DEFAULT '',
+        topic_root_id TEXT NOT NULL DEFAULT '',
+        job_title TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'active',
+        updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE dingtalk_outbound_asks (
+        ask_id TEXT PRIMARY KEY,
+        channel_key TEXT NOT NULL,
+        target_type TEXT NOT NULL,
+        target_id TEXT NOT NULL,
+        job_title TEXT NOT NULL,
+        questions_json TEXT NOT NULL,
+        topic_root_id TEXT NOT NULL DEFAULT '',
+        sent_at INTEGER NOT NULL,
+        replied_at INTEGER,
+        status TEXT NOT NULL DEFAULT 'open'
+      );
+    `)
+    raw
+      .prepare(
+        `INSERT INTO dingtalk_sessions (channel_key, conversation_type, conversation_id, hm_staff_id, hm_name, zp_bot_id, topic_root_id, job_title, status, updated_at)
+         VALUES ('group:cid-br1001', 'group', 'cid-br1001', 'staff-a', '甲', 'bot-zp', 'tp-br10-a', '视觉算法', 'active', ?)`
+      )
+      .run(nowTs - 10_000)
+    raw
+      .prepare(
+        `INSERT INTO dingtalk_outbound_asks (ask_id, channel_key, target_type, target_id, job_title, questions_json, topic_root_id, sent_at, replied_at, status)
+         VALUES ('br1001-a', 'group:cid-br1001', 'group', 'cid-br1001', '视觉算法', '["JD"]', 'tp-br10-a', ?, ?, 'replied')`
+      )
+      .run(nowTs - 20_000, nowTs - 10_000)
+    raw.close()
+
+    const store = new DingTalkBridgeStore({ dbPath })
+    const sent = []
+    const bridge = new DingTalkHmBridge({
+      dingtalkApi: {
+        getSecretsForRedaction: () => [],
+        async sendDirectMarkdown() {},
+        async sendGroupMarkdown() {}
+      },
+      dshBotsClient: {
+        async sendAndWaitForReply({ text, topicRootId }) {
+          sent.push({ text, topicRootId: topicRootId || '' })
+          return {
+            ok: true,
+            botId: 'bot-zp',
+            topicRootId: topicRootId || `tp-new-${sent.length}`,
+            replyMessageId: `r-br10-${sent.length}`,
+            replyText: '收到'
+          }
+        }
+      },
+      store,
+      retryIntervalMs: 0,
+      retryBaseDelayMs: 0,
+      logger: { info() {}, warn() {}, error() {} }
+    })
+
+    // Same group, same job 视觉算法, same scene jd_clarify, explicit topic tp-br10-b
+    store.recordOutboundAsk({
+      askId: 'br1001-b',
+      channelKey: 'group:cid-br1001',
+      targetType: 'group',
+      targetId: 'cid-br1001',
+      jobTitle: '视觉算法',
+      scene: 'jd_clarify',
+      questions: ['新视觉算法问题'],
+      topicRootId: 'tp-br10-b'
+    })
+
+    // Speaker B replies -> uses tp-br10-b
+    await bridge.processIncomingMessage(
+      extractDingTalkCallbackMessage({
+        msgId: 'br1001-b1',
+        conversationType: '2',
+        conversationId: 'cid-br1001',
+        conversationTitle: '算法群',
+        senderStaffId: 'staff-b',
+        senderNick: '乙',
+        msgtype: 'text',
+        text: { content: '乙回复话题B' }
+      })
+    )
+    assert.equal(sent[0].topicRootId, 'tp-br10-b')
+
+    // Speaker A follows up -> MUST STILL use tp-br10-a and NEVER be rewritten to tp-br10-b!
+    await bridge.processIncomingMessage(
+      extractDingTalkCallbackMessage({
+        msgId: 'br1001-a1',
+        conversationType: '2',
+        conversationId: 'cid-br1001',
+        conversationTitle: '算法群',
+        senderStaffId: 'staff-a',
+        senderNick: '甲',
+        msgtype: 'text',
+        text: { content: '甲补充要求' }
+      })
+    )
+    assert.equal(sent[1].topicRootId, 'tp-br10-a', 'Bridge group speaker A MUST keep tp-br10-a!')
+    assert.equal(store.getSpeakerSession('group:cid-br1001', 'staff-a')?.topicRootId, 'tp-br10-a')
+    assert.equal(store.getSpeakerSession('group:cid-br1001', 'staff-b')?.topicRootId, 'tp-br10-b')
+
+    // Part B (P1-R10-02): Active menu (1=B约面, 2=A岗位), time/range/decimal buffered cleanly,
+    // follow-ups pass intact, and real "2：给A的岗位要求" / "2，岗位要求是三年经验" still intercepted!
+    store.recordOutboundAsk({ askId: 'br1002-a', channelKey: 'dm:staff-1002', targetType: 'dm', targetId: 'staff-1002', jobTitle: 'A岗位', scene: 'jd_clarify', questions: ['QA'] })
+    store.recordOutboundAsk({ askId: 'br1002-b', channelKey: 'dm:staff-1002', targetType: 'dm', targetId: 'staff-1002', jobTitle: 'B约面', scene: 'interview_schedule', questions: ['QB'] })
+
+    const beforeMenu = sent.length
+    const r0 = await bridge.processIncomingMessage(
+      extractDingTalkCallbackMessage({ msgId: 'br1002-0', conversationType: '1', conversationId: 'c1002', senderStaffId: 'staff-1002', senderNick: '面试官', msgtype: 'text', text: { content: '上午不行，要改下午' } })
+    )
+    assert.equal(r0.status, 'disambiguation_prompted')
+
+    for (const [idx, t] of ['2：30 可以面试', '2-3点可以面试', '2.5年'].entries()) {
+      const rBuf = await bridge.processIncomingMessage(
+        extractDingTalkCallbackMessage({ msgId: `br1002-buf-${idx}`, conversationType: '1', conversationId: 'c1002', senderStaffId: 'staff-1002', senderNick: '面试官', msgtype: 'text', text: { content: t } })
+      )
+      assert.equal(rBuf.status, 'disambiguation_buffered', `Bridge MUST buffer "${t}" instead of selecting option 2!`)
+    }
+    assert.equal(sent.length, beforeMenu)
+
+    const rPick = await bridge.processIncomingMessage(
+      extractDingTalkCallbackMessage({ msgId: 'br1002-pick-1', conversationType: '1', conversationId: 'c1002', senderStaffId: 'staff-1002', senderNick: '面试官', msgtype: 'text', text: { content: '1' } })
+    )
+    assert.equal(rPick.ok, true)
+    assert.equal(sent.length, beforeMenu + 1)
+    assert.ok(sent[sent.length - 1].text.includes('B约面'))
+    assert.ok(sent[sent.length - 1].text.includes('2：30 可以面试'))
+    assert.ok(sent[sent.length - 1].text.includes('2-3点可以面试'))
+    assert.ok(sent[sent.length - 1].text.includes('2.5年'))
+
+    for (const [idx, follow] of ['2：30 可以面试', '2-3点可以面试', '2.5年'].entries()) {
+      const rFollow = await bridge.processIncomingMessage(
+        extractDingTalkCallbackMessage({ msgId: `br1002-follow-${idx}`, conversationType: '1', conversationId: 'c1002', senderStaffId: 'staff-1002', senderNick: '面试官', msgtype: 'text', text: { content: follow } })
+      )
+      assert.equal(rFollow.ok, true, `Bridge follow-up "${follow}" MUST NOT be intercepted!`)
+      assert.ok(sent[sent.length - 1].text.includes(follow))
+    }
+    assert.equal(sent.length, beforeMenu + 4)
+
+    const rBlockedColon = await bridge.processIncomingMessage(
+      extractDingTalkCallbackMessage({ msgId: 'br1002-stale-colon', conversationType: '1', conversationId: 'c1002', senderStaffId: 'staff-1002', senderNick: '面试官', msgtype: 'text', text: { content: '2：给A的岗位要求' } })
+    )
+    assert.equal(rBlockedColon.status, 'disambiguation_stale_reconfirm', 'Bridge MUST still intercept "2：给A的岗位要求"!')
+    assert.equal(sent.length, beforeMenu + 4)
+
+    // Confirm option 1, then open & consume a fresh 2-option menu and verify "2，岗位要求是三年经验" is ALSO intercepted!
+    const rConfA = await bridge.processIncomingMessage(
+      extractDingTalkCallbackMessage({ msgId: 'br1002-conf-a', conversationType: '1', conversationId: 'c1002', senderStaffId: 'staff-1002', senderNick: '面试官', msgtype: 'text', text: { content: '1' } })
+    )
+    assert.equal(rConfA.ok, true)
+    assert.equal(sent.length, beforeMenu + 5)
+
+    store.recordOutboundAsk({ askId: 'br1002-a2', channelKey: 'dm:staff-1002', targetType: 'dm', targetId: 'staff-1002', jobTitle: 'A岗位二轮', scene: 'jd_clarify', questions: ['QA2'] })
+    store.recordOutboundAsk({ askId: 'br1002-b2', channelKey: 'dm:staff-1002', targetType: 'dm', targetId: 'staff-1002', jobTitle: 'B约面二轮', scene: 'interview_schedule', questions: ['QB2'] })
+    await bridge.processIncomingMessage(
+      extractDingTalkCallbackMessage({ msgId: 'br1002-m2-0', conversationType: '1', conversationId: 'c1002', senderStaffId: 'staff-1002', senderNick: '面试官', msgtype: 'text', text: { content: '二轮回复' } })
+    )
+    const rPick2 = await bridge.processIncomingMessage(
+      extractDingTalkCallbackMessage({ msgId: 'br1002-m2-1', conversationType: '1', conversationId: 'c1002', senderStaffId: 'staff-1002', senderNick: '面试官', msgtype: 'text', text: { content: '1' } })
+    )
+    assert.equal(rPick2.ok, true)
+    assert.equal(sent.length, beforeMenu + 6)
+
+    const rBlockedComma = await bridge.processIncomingMessage(
+      extractDingTalkCallbackMessage({ msgId: 'br1002-stale-comma', conversationType: '1', conversationId: 'c1002', senderStaffId: 'staff-1002', senderNick: '面试官', msgtype: 'text', text: { content: '2，岗位要求是三年经验' } })
+    )
+    assert.equal(rBlockedComma.status, 'disambiguation_stale_reconfirm', 'Bridge MUST still intercept "2，岗位要求是三年经验"!')
+    assert.equal(sent.length, beforeMenu + 6)
+
+    bridge.stop()
+    store.close()
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+})

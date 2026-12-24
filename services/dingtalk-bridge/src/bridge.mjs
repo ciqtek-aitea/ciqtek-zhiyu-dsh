@@ -2,8 +2,10 @@ import WebSocket from 'ws'
 import { DINGTALK_BOT_CALLBACK_TOPIC, redactDingTalkSecrets } from './dingtalk-api.mjs'
 import {
   buildHmSecurityEnvelope,
+  buildScopedTopicChannelKey,
   extractDingTalkCallbackMessage,
   getDingTalkSceneLabel,
+  isGroupChannel,
   parseDisambiguationOptionPrefix,
   sanitizeExternalUserText
 } from '../../relay-gateway/src/dingtalk-envelope.mjs'
@@ -948,7 +950,14 @@ export class DingTalkHmBridge {
         : existingSession?.scene === effectiveScene
           ? existingSession.jobTitle || ''
           : ''
-      const scopedTopic = this.store.getScopedTopic(msg.channelKey, effectiveScene, jobTitle)
+      const topicChannelKey = buildScopedTopicChannelKey(
+        msg.channelKey,
+        senderKey,
+        msg.conversationType
+      )
+      const scopedTopic = topicChannelKey
+        ? this.store.getScopedTopic(topicChannelKey, effectiveScene, jobTitle)
+        : null
       const legacySameScopeTopic =
         existingSession &&
         existingSession.scene === effectiveScene &&
@@ -1300,13 +1309,20 @@ export class DingTalkHmBridge {
           replyMsgId: botRes.replyMessageId,
           replyText: botRes.replyText
         })
-        this.store.upsertScopedTopic({
-          channelKey: msg.channelKey,
-          scene: effectiveScene,
-          jobTitle,
-          topicRootId: botRes.topicRootId,
-          zpBotId: botRes.botId
-        })
+        const speakerTopicKey = buildScopedTopicChannelKey(
+          msg.channelKey,
+          effectiveMsg.hmStaffId || senderKey,
+          effectiveMsg.conversationType
+        )
+        if (speakerTopicKey) {
+          this.store.upsertScopedTopic({
+            channelKey: speakerTopicKey,
+            scene: effectiveScene,
+            jobTitle,
+            topicRootId: botRes.topicRootId,
+            zpBotId: botRes.botId
+          })
+        }
         if (typeof this.store.upsertSpeakerSession === 'function') {
           this.store.upsertSpeakerSession({
             channelKey: msg.channelKey,
@@ -1322,19 +1338,21 @@ export class DingTalkHmBridge {
             confirmedSentSeq: current.confirmedSentSeq
           })
         }
-        this.store.upsertSession({
-          channelKey: msg.channelKey,
-          conversationType: effectiveMsg.conversationType,
-          conversationId: effectiveMsg.conversationId,
-          hmStaffId: effectiveMsg.hmStaffId,
-          hmName: effectiveMsg.hmName,
-          zpBotId: botRes.botId,
-          topicRootId: botRes.topicRootId,
-          jobTitle,
-          scene: effectiveScene,
-          activeAskId: current.resolvedAskId || existingSession?.activeAskId || '',
-          confirmedSentSeq: current.confirmedSentSeq
-        })
+        if (!isGroupChannel(msg.channelKey, effectiveMsg.conversationType)) {
+          this.store.upsertSession({
+            channelKey: msg.channelKey,
+            conversationType: effectiveMsg.conversationType,
+            conversationId: effectiveMsg.conversationId,
+            hmStaffId: effectiveMsg.hmStaffId,
+            hmName: effectiveMsg.hmName,
+            zpBotId: botRes.botId,
+            topicRootId: botRes.topicRootId,
+            jobTitle,
+            scene: effectiveScene,
+            activeAskId: current.resolvedAskId || existingSession?.activeAskId || '',
+            confirmedSentSeq: current.confirmedSentSeq
+          })
+        }
         if (current.resolvedAskId) {
           this.store.markAskReplied(current.resolvedAskId)
         }

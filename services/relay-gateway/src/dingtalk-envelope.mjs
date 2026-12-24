@@ -18,16 +18,31 @@ export const DEFAULT_DINGTALK_SCENE = 'jd_clarify';
 const VALID_DINGTALK_SCENES = new Set(DINGTALK_SCENES);
 const MAX_CUSTOM_TITLE_CHARS = 80;
 
-// P1-R9-02: Single canonical disambiguation option-prefix parser shared across Cloud Hub & standalone bridge
-// (both receipt-time freezing and routing-time matching). Supports end-of-line, whitespace, `.`, `。`, `、`,
-// `)`, `）`, `:`, `：`, `,`, `，`, `;`, `；`, `-`, `—` while never matching normal text like "改到明天下午",
-// "2点半可以", "2026年毕业", or decimals like "1.5年经验".
+// P1-R9-02 & P1-R10-02: Single canonical disambiguation option-prefix parser shared across Cloud Hub &
+// standalone bridge (both receipt-time freezing and routing-time matching). Excludes clock times
+// ("2：30 可以面试", "14:00"), numeric ranges ("2-3点可以面试", "1—2周", "2/3号"), and decimals ("2.5年")
+// while matching real option choices ("2", "2：给A的岗位要求", "2，岗位要求是三年经验", "2 改下午",
+// "2、可以", "2. 选这个", "2) 好的", "2）好的").
+const DISAMBIGUATION_TIME_PREFIX_RE = /^\d{1,2}\s*[:：]\s*[0-5]\d(?!\d)/;
+const DISAMBIGUATION_NUMERIC_RANGE_PREFIX_RE = /^\d+\s*[-—–~～/／]\s*\d+/;
+const DISAMBIGUATION_DECIMAL_PREFIX_RE = /^\d+\.\d+/;
 const DISAMBIGUATION_OPTION_PREFIX_RE =
   /^(?:回复|选择|选|#)?\s*([1-9]\d*)(?:$|(?:[\s。、)）:：,，;；\-—]|\.(?!\d))[\s.。、)）:：,，;；\-—]*(.*))$/s;
+
+function isAmbiguousNumericContent(raw) {
+  return (
+    DISAMBIGUATION_TIME_PREFIX_RE.test(raw) ||
+    DISAMBIGUATION_NUMERIC_RANGE_PREFIX_RE.test(raw) ||
+    DISAMBIGUATION_DECIMAL_PREFIX_RE.test(raw)
+  );
+}
 
 export function parseDisambiguationOptionPrefix(text, maxOptions = null) {
   const trimmed = String(text ?? '').trim();
   if (!trimmed) return null;
+  if (isAmbiguousNumericContent(trimmed)) return null;
+  const afterVerb = trimmed.replace(/^(?:回复|选择|选)\s*/, '');
+  if (afterVerb !== trimmed && isAmbiguousNumericContent(afterVerb)) return null;
   const m = DISAMBIGUATION_OPTION_PREFIX_RE.exec(trimmed);
   if (!m) return null;
   const index = Number(m[1]);
@@ -42,6 +57,23 @@ export function parseDisambiguationOptionPrefix(text, maxOptions = null) {
     trailingText,
     isBare: trailingText.length === 0,
   };
+}
+
+export function isGroupChannel(channelKey, conversationType = '') {
+  const ck = String(channelKey || '').trim();
+  const ct = String(conversationType || '').trim().toLowerCase();
+  return ck.startsWith('group:') || ct === 'group' || ct === '2';
+}
+
+// P1-R10-01: In group chats, isolate scoped topic cache entries per speaker so member B's
+// reply on an explicit topic NEVER overwrites or hijacks member A's same-job/same-scene topic.
+export function buildScopedTopicChannelKey(channelKey, senderStaffId = '', conversationType = '') {
+  const ck = String(channelKey || '').trim();
+  if (!ck) return '';
+  if (!isGroupChannel(ck, conversationType)) return ck;
+  const sender = String(senderStaffId || '').trim();
+  if (!sender || sender === 'unknown') return '';
+  return `${ck}::speaker:${sender}`;
 }
 
 export function isDingTalkScene(value) {
