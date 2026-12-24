@@ -779,7 +779,12 @@ export class DingTalkHmBridge {
             Number(pending.displayedMaxSentSeq || 0),
             Number(freshAsk.sentSeq || 0)
           )
-          clearDisambiguationFor = { channelKey: msg.channelKey, senderStaffId: senderKey }
+          clearDisambiguationFor = {
+            channelKey: msg.channelKey,
+            senderStaffId: senderKey,
+            consume: true,
+            chosenIndex: idx
+          }
         } else {
           // P1-R5-07: Deduplicate buffered messages by msgId & persist failed prompt durably!
           const updatedMessages = [
@@ -818,7 +823,17 @@ export class DingTalkHmBridge {
         })
       } else if (
         Number(ev.receivedDisambiguationVersion || 0) > 0 ||
-        Boolean(ev.receivedNumericBlocked)
+        Boolean(ev.receivedNumericBlocked) ||
+        (() => {
+          if (!disambigState.consumedRecord) return false
+          const cm = BRIDGE_DISAMBIGUATION_CHOICE_RE.exec(trimmedText)
+          const cIdx = cm ? Number(cm[1]) : NaN
+          return (
+            Number.isInteger(cIdx) &&
+            cIdx >= 1 &&
+            cIdx <= disambigState.consumedRecord.options.length
+          )
+        })()
       ) {
         // P1-R7-02: Received while a disambiguation menu was active, which has since been consumed/cleared/expired ->
         // NEVER fall back to the just-selected speaker session!

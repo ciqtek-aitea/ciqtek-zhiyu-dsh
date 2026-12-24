@@ -152,11 +152,39 @@ export class DshBotsBridgeClient {
     return data
   }
 
+  /**
+   * P1-R7-07 & P1-R8-07: Strict payload + element-level validation of `GET /__dsh_bots/messages`.
+   * Rejects non-object/null elements, missing `id`/`msgId`, or missing string `text`/`content` on user/bot rows!
+   */
   _extractStrictMessagesItems(view, label) {
     if (!view || typeof view !== 'object' || view.ok === false || !Array.isArray(view.items)) {
       const err = new Error(`DSH_BOTS_INVALID_MESSAGES_PAYLOAD (${label}): 缺少合法 items 数组`)
       err.code = 'DSH_BOTS_INVALID_MESSAGES_PAYLOAD'
       throw err
+    }
+    for (let i = 0; i < view.items.length; i += 1) {
+      const item = view.items[i]
+      if (!item || typeof item !== 'object' || Array.isArray(item)) {
+        const err = new Error(`DSH_BOTS_INVALID_MESSAGES_ITEM (${label}[${i}]): 消息元素非合法对象`)
+        err.code = 'DSH_BOTS_INVALID_MESSAGES_PAYLOAD'
+        throw err
+      }
+      const itemId = String(item.id || item.msgId || '').trim()
+      if (!itemId) {
+        const err = new Error(`DSH_BOTS_INVALID_MESSAGES_ITEM (${label}[${i}]): 消息元素缺少合法 id`)
+        err.code = 'DSH_BOTS_INVALID_MESSAGES_PAYLOAD'
+        throw err
+      }
+      const isSystemOrTopic =
+        item.kind === 'system' || item.kind === 'topic' || item.from === 'system'
+      const isUserRow = item.from === 'user' || item.kind === 'user'
+      if (isUserRow || !isSystemOrTopic) {
+        if (typeof item.text !== 'string' && typeof item.content !== 'string') {
+          const err = new Error(`DSH_BOTS_INVALID_MESSAGES_ITEM (${label}[${i}]): 消息元素缺少合法文本字段`)
+          err.code = 'DSH_BOTS_INVALID_MESSAGES_PAYLOAD'
+          throw err
+        }
+      }
     }
     return view.items
   }
@@ -227,12 +255,7 @@ export class DshBotsBridgeClient {
         ? `messages?bot=${encodeURIComponent(botId)}&topic=${encodeURIComponent(topicRootId)}&limit=100`
         : `messages?bot=${encodeURIComponent(botId)}&limit=100`
     const view = await this.apiGet(qs)
-    if (!view || typeof view !== 'object' || !Array.isArray(view.items)) {
-      const err = new Error('BASELINE_SNAPSHOT_FAILED: /__dsh_bots/messages 返回非法结构')
-      err.code = 'BASELINE_SNAPSHOT_FAILED'
-      throw err
-    }
-    const items = view.items
+    const items = this._extractStrictMessagesItems(view, 'baseline')
     const baselineItems = items
       .filter((m) => m && m.id)
       .map((m) => ({
@@ -262,16 +285,14 @@ export class DshBotsBridgeClient {
       if (stateProbe.running) {
         return { idle: false, running: true, sentPending: false }
       }
-      if (!view || typeof view !== 'object' || !Array.isArray(view.items)) {
-        return { idle: false, running: true, sentPending: false }
-      }
+      const items = this._extractStrictMessagesItems(view, 'idle')
       if (cleanTopic) {
         const threadInfo = view.threads?.[cleanTopic]
         if (threadInfo && (threadInfo.answering || threadInfo.running)) {
           return { idle: false, running: true, sentPending: false }
         }
       }
-      const anyScopedPending = view.items.some((m) => {
+      const anyScopedPending = items.some((m) => {
         if (!m || typeof m !== 'object' || m.pending !== true) return false
         if (lease?.sentMsgId && String(m.id || '') === String(lease.sentMsgId)) return true
         if (cleanTopic) {
@@ -304,13 +325,12 @@ export class DshBotsBridgeClient {
     const RECONCILE_LIMIT = 100
     const needle = `[DINGTALK_DELIVERY_ID:${deliveryId}]`
     const matchIn = (items) =>
-      (Array.isArray(items) ? items : []).find(
-        (m) =>
-          m &&
-          (m.from === 'user' || m.kind === 'user') &&
-          typeof m.text === 'string' &&
-          m.text.includes(needle)
-      ) || null
+      (Array.isArray(items) ? items : []).find((m) => {
+        if (!m || (m.from !== 'user' && m.kind !== 'user')) return false
+        const body =
+          typeof m.text === 'string' ? m.text : typeof m.content === 'string' ? m.content : ''
+        return body.includes(needle)
+      }) || null
 
     const provesCoverage = (items) => {
       if (prePostTailMsgId === EMPTY_TIMELINE_ANCHOR) {

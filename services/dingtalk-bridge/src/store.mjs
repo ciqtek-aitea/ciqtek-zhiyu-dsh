@@ -13,6 +13,7 @@ export const DEFAULT_DINGTALK_SCENE = 'jd_clarify'
 export const MAIN_TIMELINE_SCOPE_KEY = '__main__'
 export const EMPTY_TIMELINE_ANCHOR = '__empty__'
 const VALID_DINGTALK_SCENES = new Set(DINGTALK_SCENES)
+const BRIDGE_DISAMBIGUATION_CHOICE_RE = /^(?:回复|选择|选|#)?\s*(\d{1,2})(?:[.。、:\s]+(.*))?$/s
 
 export function scopeKeyForTopic(topicRootId) {
   const clean = String(topicRootId || '').trim()
@@ -108,6 +109,8 @@ export class DingTalkBridgeStore {
         numeric_block_after_prompt_seq INTEGER NOT NULL DEFAULT 0,
         prompt_confirmed_inbound_seq INTEGER NOT NULL DEFAULT 0,
         prompt_confirmed_at INTEGER NOT NULL DEFAULT 0,
+        chosen_index INTEGER NOT NULL DEFAULT 0,
+        consumed_at INTEGER NOT NULL DEFAULT 0,
         created_at INTEGER NOT NULL,
         expires_at INTEGER NOT NULL,
         status TEXT NOT NULL DEFAULT 'pending',
@@ -140,6 +143,7 @@ export class DingTalkBridgeStore {
         envelope_text TEXT NOT NULL DEFAULT '',
         bot_id TEXT NOT NULL DEFAULT '',
         using_existing_topic INTEGER NOT NULL DEFAULT 0,
+        scope_lease_verified INTEGER NOT NULL DEFAULT 0,
         pre_post_tail_msg_id TEXT NOT NULL DEFAULT '',
         sent_msg_id TEXT NOT NULL DEFAULT '',
         sent_thread TEXT NOT NULL DEFAULT '',
@@ -228,6 +232,8 @@ export class DingTalkBridgeStore {
       'prompt_confirmed_at',
       'INTEGER NOT NULL DEFAULT 0'
     )
+    this._ensureColumn('dingtalk_disambiguation_pending', 'chosen_index', 'INTEGER NOT NULL DEFAULT 0')
+    this._ensureColumn('dingtalk_disambiguation_pending', 'consumed_at', 'INTEGER NOT NULL DEFAULT 0')
     this._ensureColumn('dingtalk_bridge_pending_prompts', 'prompt_seq', 'INTEGER NOT NULL DEFAULT 0')
     this._ensureColumn('dingtalk_bridge_pending_prompts', 'disambiguation_version', 'INTEGER NOT NULL DEFAULT 0')
     this._ensureColumn('dingtalk_bridge_pending_prompts', 'prompt_kind', "TEXT NOT NULL DEFAULT 'control_prompt'")
@@ -251,7 +257,12 @@ export class DingTalkBridgeStore {
     this._ensureColumn('dingtalk_inbound_events', 'confirmed_sent_seq', 'INTEGER NOT NULL DEFAULT 0')
     this._ensureColumn('dingtalk_inbound_events', 'envelope_text', "TEXT NOT NULL DEFAULT ''")
     this._ensureColumn('dingtalk_inbound_events', 'bot_id', "TEXT NOT NULL DEFAULT ''")
-    this._ensureColumn('dingtalk_inbound_events', 'using_existing_topic', 'INTEGER NOT NULL DEFAULT 0')
+    const addedUsingExistingTopicCol = this._ensureColumn(
+      'dingtalk_inbound_events',
+      'using_existing_topic',
+      'INTEGER NOT NULL DEFAULT 0'
+    )
+    this._ensureColumn('dingtalk_inbound_events', 'scope_lease_verified', 'INTEGER NOT NULL DEFAULT 0')
     this._ensureColumn('dingtalk_inbound_events', 'pre_post_tail_msg_id', "TEXT NOT NULL DEFAULT ''")
     this._ensureColumn('dingtalk_inbound_events', 'sent_msg_id', "TEXT NOT NULL DEFAULT ''")
     this._ensureColumn('dingtalk_inbound_events', 'sent_thread', "TEXT NOT NULL DEFAULT ''")
@@ -263,11 +274,15 @@ export class DingTalkBridgeStore {
     this._ensureColumn('dingtalk_inbound_events', 'ai_card_track_id', "TEXT NOT NULL DEFAULT ''")
     this._ensureColumn('dingtalk_inbound_events', 'processed_at', 'INTEGER')
     this._ensureColumn('dingtalk_inbound_events', 'ack_attempts', 'INTEGER NOT NULL DEFAULT 0')
-    this._migrateBridgeLeasesTableIfNeeded()
+    this._migrateBridgeLeasesTableIfNeeded(addedUsingExistingTopicCol)
     this._backfillSentSeq()
     this._backfillDisambiguationSentSeq()
-    this._backfillPromptSeqIfNeeded(addedPromptConfirmedAtCol)
+    // P1-R8-05: Strict migration order — (1) restore sender_staff_id from msg_json, (2) backfill prompt_seq,
+    // (3) audit/rebuild legacy pending prompts, (4) backfill prompt_confirmed_at ONLY when no pending prompt exists!
+    this._backfillPendingPromptSendersIfNeeded()
+    this._backfillPromptSeqIfNeeded()
     this._migrateLegacyPendingPromptsIfNeeded()
+    this._backfillDisambiguationPromptConfirmedAtIfNeeded(addedPromptConfirmedAtCol)
     this._backfillInboundHorizonIfNeeded(addedAskHorizonCol)
     this.recoverInterruptedState()
     this.db.exec(
@@ -275,7 +290,7 @@ export class DingTalkBridgeStore {
     )
   }
 
-  _migrateBridgeLeasesTableIfNeeded() {
+  _migrateBridgeLeasesTableIfNeeded(addedUsingExistingTopicCol = false) {
     const cols = this.db.prepare('PRAGMA table_info(dingtalk_bridge_main_timeline_leases)').all()
     const hasScopeKey = cols.some((c) => c.name === 'scope_key')
     const pkCols = cols
@@ -328,24 +343,48 @@ export class DingTalkBridgeStore {
         `)
       }
 
-      // P0-R7-01: Harden any legacy or concurrent shared-topic in-flight bridge events (`posting_unknown` / `awaiting_reply`
-      // with non-empty `resolved_topic_root_id`) by setting `sent_pending_on_post = 1` and inserting a `draining` topic lease!
-      const inFlightTopicRows = this.db
+      if (addedUsingExistingTopicCol) {
+        this.db.exec(`
+          UPDATE dingtalk_inbound_events
+          SET using_existing_topic = 1
+          WHERE using_existing_topic = 0
+            AND resolved_topic_root_id != ''
+            AND (sent_msg_id = '' OR resolved_topic_root_id != sent_msg_id);
+        `)
+      }
+
+      // P0-R7-01, P0-R8-01, P0-R8-02 & P1-R8-03: Unified deterministic invariant on ALL non-terminal bridge events!
+      // Single-user main timeline (`resolved_topic_root_id === sent_msg_id` with `using_existing_topic = 0`) is NEVER falsely blocked!
+      const unverifiedSharedTopicRows = this.db
         .prepare(
-          `SELECT inbound_seq, delivery_id, bot_id, resolved_topic_root_id, sent_msg_id, sent_thread
+          `SELECT inbound_seq, delivery_id, bot_id, resolved_topic_root_id, sent_msg_id, sent_thread,
+                  using_existing_topic, reply_text, status
            FROM dingtalk_inbound_events
-           WHERE status IN ('posting_unknown', 'awaiting_reply')
-             AND resolved_topic_root_id != ''`
+           WHERE scope_lease_verified = 0
+             AND status IN ('posting_unknown', 'awaiting_reply', 'awaiting_dingtalk_ack')
+             AND resolved_topic_root_id != ''
+             AND (
+               using_existing_topic = 1
+               OR sent_msg_id = ''
+               OR resolved_topic_root_id != sent_msg_id
+             )`
         )
         .all()
-      if (inFlightTopicRows.length > 0) {
-        const topicCounts = new Map()
-        for (const r of inFlightTopicRows) {
-          const tk = String(r.resolved_topic_root_id || '').trim()
-          if (tk) topicCounts.set(tk, (topicCounts.get(tk) || 0) + 1)
-        }
+      if (unverifiedSharedTopicRows.length > 0) {
         const markStrict = this.db.prepare(
-          `UPDATE dingtalk_inbound_events SET sent_pending_on_post = 1 WHERE inbound_seq = ?`
+          `UPDATE dingtalk_inbound_events
+           SET using_existing_topic = 1,
+               sent_pending_on_post = 1
+           WHERE inbound_seq = ?`
+        )
+        const markAckBlocked = this.db.prepare(
+          `UPDATE dingtalk_inbound_events
+           SET using_existing_topic = 1,
+               sent_pending_on_post = 1,
+               status = 'unattributable_blocked',
+               last_error = 'unverified_legacy_shared_topic_ack_blocked',
+               processed_at = ?
+           WHERE inbound_seq = ?`
         )
         const findBotByTopic = this.db.prepare(
           `SELECT zp_bot_id FROM dingtalk_topics WHERE topic_root_id = ? AND zp_bot_id != '' LIMIT 1`
@@ -358,15 +397,20 @@ export class DingTalkBridgeStore {
             (bot_id, scope_key, owner_delivery_id, state, sent_msg_id, sent_thread, acquired_at, updated_at)
            VALUES (?, ?, ?, 'draining', ?, ?, ?, ?)`
         )
-        for (const r of inFlightTopicRows) {
+        for (const r of unverifiedSharedTopicRows) {
           const tk = String(r.resolved_topic_root_id || '').trim()
-          if (!upgradedFromLegacyLeaseSchema && (topicCounts.get(tk) || 0) < 2) continue
-          markStrict.run(Number(r.inbound_seq))
+          const isUnverifiedAck =
+            String(r.status) === 'awaiting_dingtalk_ack' || String(r.reply_text || '').trim() !== ''
+          if (isUnverifiedAck) {
+            markAckBlocked.run(nowMs, Number(r.inbound_seq))
+          } else {
+            markStrict.run(Number(r.inbound_seq))
+          }
           const b =
             String(r.bot_id || '').trim() ||
             String(findBotByTopic.get(tk)?.zp_bot_id || '').trim() ||
             String(findBotBySess.get(tk)?.zp_bot_id || '').trim()
-          if (b) {
+          if (b && tk) {
             insTopicDrain.run(
               b,
               scopeKeyForTopic(tk),
@@ -483,11 +527,49 @@ export class DingTalkBridgeStore {
   }
 
   /**
-   * P1-R7-05 & P1-R7-03: Backfill monotonic `prompt_seq` onto `dingtalk_bridge_pending_prompts`,
-   * align legacy `numeric_block_after_rowid` -> `numeric_block_after_prompt_seq`,
-   * and backfill `prompt_confirmed_at` ONLY when upgrading from a pre-Round-6 schema!
+   * P1-R8-05 Step 1: Restore `sender_staff_id` on legacy `dingtalk_bridge_pending_prompts` rows
+   * from `msg_json` / `dm:` channelKey BEFORE prompt audit or `prompt_confirmed_at` backfill!
    */
-  _backfillPromptSeqIfNeeded(addedPromptConfirmedAtCol = false) {
+  _backfillPendingPromptSendersIfNeeded() {
+    const missingSenders = this.db
+      .prepare(
+        `SELECT prompt_id, channel_key, msg_json FROM dingtalk_bridge_pending_prompts
+         WHERE sender_staff_id = ''`
+      )
+      .all()
+    if (missingSenders.length === 0) return
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      const upd = this.db.prepare(
+        `UPDATE dingtalk_bridge_pending_prompts SET sender_staff_id = ? WHERE prompt_id = ?`
+      )
+      for (const r of missingSenders) {
+        let parsed = {}
+        try {
+          parsed = JSON.parse(String(r.msg_json || '{}'))
+        } catch {
+          parsed = {}
+        }
+        let sk = String(parsed.hmStaffId || parsed.senderStaffId || '').trim()
+        if (!sk && String(r.channel_key || '').startsWith('dm:')) {
+          sk = String(r.channel_key).slice(3).trim()
+        }
+        upd.run(sk || 'unknown', String(r.prompt_id))
+      }
+      this.db.exec('COMMIT')
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK')
+      } catch {}
+      throw err
+    }
+  }
+
+  /**
+   * P1-R7-05: Backfill monotonic `prompt_seq` onto `dingtalk_bridge_pending_prompts`
+   * and align legacy `numeric_block_after_rowid` -> `numeric_block_after_prompt_seq`!
+   */
+  _backfillPromptSeqIfNeeded() {
     this.db.exec('BEGIN IMMEDIATE')
     try {
       const maxPromptSeq = Number(
@@ -532,35 +614,63 @@ export class DingTalkBridgeStore {
         }
       }
       this._advancePromptSeqCounterInTx(Math.max(curMax, maxRowid, maxDisBlock))
+      this.db.exec('COMMIT')
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK')
+      } catch {}
+      throw err
+    }
+  }
 
-      if (addedPromptConfirmedAtCol) {
-        const legacyActive = this.db
-          .prepare(
-            `SELECT channel_key, sender_staff_id, created_at FROM dingtalk_disambiguation_pending
-             WHERE status = 'pending' AND numeric_choice_blocked = 0 AND prompt_confirmed_at = 0`
-          )
-          .all()
-        const hasPendingPrompt = this.db.prepare(
-          `SELECT 1 AS hit FROM dingtalk_bridge_pending_prompts
-           WHERE channel_key = ? AND sender_staff_id = ? AND status = 'awaiting_prompt_ack'
-           LIMIT 1`
+  /**
+   * P1-R8-05 Step 3 (Bridge symmetry): Run AFTER sender backfill & `_migrateLegacyPendingPromptsIfNeeded()`.
+   */
+  _backfillDisambiguationPromptConfirmedAtIfNeeded(addedPromptConfirmedAtCol = false) {
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      const activeRows = this.db
+        .prepare(
+          `SELECT channel_key, sender_staff_id, created_at, numeric_choice_blocked, prompt_confirmed_at
+           FROM dingtalk_disambiguation_pending
+           WHERE status = 'pending'`
         )
-        const markConfirmed = this.db.prepare(
-          `UPDATE dingtalk_disambiguation_pending
-           SET prompt_confirmed_at = CASE WHEN created_at > 0 THEN created_at ELSE 1 END
-           WHERE channel_key = ? AND sender_staff_id = ?`
-        )
-        const markBlocked = this.db.prepare(
-          `UPDATE dingtalk_disambiguation_pending
-           SET numeric_choice_blocked = 1
-           WHERE channel_key = ? AND sender_staff_id = ?`
-        )
-        for (const row of legacyActive) {
-          if (hasPendingPrompt.get(String(row.channel_key), String(row.sender_staff_id))) {
-            markBlocked.run(String(row.channel_key), String(row.sender_staff_id))
-          } else {
-            markConfirmed.run(String(row.channel_key), String(row.sender_staff_id))
-          }
+        .all()
+      if (activeRows.length === 0) {
+        this.db.exec('COMMIT')
+        return
+      }
+      const hasPendingDisambigPrompt = this.db.prepare(
+        `SELECT 1 AS hit FROM dingtalk_bridge_pending_prompts
+         WHERE channel_key = ? AND sender_staff_id = ? AND status = 'awaiting_prompt_ack'
+           AND (disambiguation_version > 0
+                OR prompt_kind IN ('disambiguation_prompted', 'disambiguation_buffered', 'disambiguation_stale_reconfirm')
+                OR terminal_event_status IN ('disambiguation_prompted', 'disambiguation_buffered', 'disambiguation_stale_reconfirm'))
+         LIMIT 1`
+      )
+      const markBlocked = this.db.prepare(
+        `UPDATE dingtalk_disambiguation_pending
+         SET numeric_choice_blocked = 1,
+             prompt_confirmed_at = 0,
+             prompt_confirmed_inbound_seq = 0
+         WHERE channel_key = ? AND sender_staff_id = ? AND status = 'pending'`
+      )
+      const markConfirmed = this.db.prepare(
+        `UPDATE dingtalk_disambiguation_pending
+         SET prompt_confirmed_at = CASE WHEN created_at > 0 THEN created_at ELSE 1 END
+         WHERE channel_key = ? AND sender_staff_id = ? AND status = 'pending'`
+      )
+      for (const row of activeRows) {
+        const ck = String(row.channel_key)
+        const sk = String(row.sender_staff_id)
+        if (hasPendingDisambigPrompt.get(ck, sk)) {
+          markBlocked.run(ck, sk)
+        } else if (
+          addedPromptConfirmedAtCol &&
+          Number(row.numeric_choice_blocked || 0) === 0 &&
+          Number(row.prompt_confirmed_at || 0) === 0
+        ) {
+          markConfirmed.run(ck, sk)
         }
       }
       this.db.exec('COMMIT')
@@ -915,17 +1025,35 @@ export class DingTalkBridgeStore {
         .get(channelKey)
       const askHorizonSentSeq = Number(horizonRow?.max_seq ?? 0)
 
-      // P1-R6-02, P1-R6-04 & P1-R7-03: Freeze receipt-time disambiguation version & numeric-block status
+      // P1-R6-02, P1-R6-04, P1-R7-03 & P1-R8-04: Freeze receipt-time disambiguation version & numeric-block status,
+      // including recently consumed menus (`status = 'consumed'` within `expires_at`) when text begins with a menu index!
       const activeDis = this.db
         .prepare(
-          `SELECT version, numeric_choice_blocked, prompt_confirmed_at, expires_at FROM dingtalk_disambiguation_pending
-           WHERE channel_key = ? AND sender_staff_id = ? AND status = 'pending'`
+          `SELECT status, version, options_json, numeric_choice_blocked, prompt_confirmed_at, expires_at
+           FROM dingtalk_disambiguation_pending
+           WHERE channel_key = ? AND sender_staff_id = ? AND status IN ('pending', 'consumed')`
         )
         .get(channelKey, senderKey)
-      const disActiveAtReceipt = Boolean(activeDis) && Number(activeDis.expires_at || 0) >= nowMs
-      const receivedDisambigVersion = disActiveAtReceipt ? Number(activeDis.version || 0) : 0
+      const disValidAtReceipt = Boolean(activeDis) && Number(activeDis.expires_at || 0) >= nowMs
+      const isPendingAtReceipt = disValidAtReceipt && String(activeDis.status) === 'pending'
+      let isConsumedMenuRefAtReceipt = false
+      if (disValidAtReceipt && String(activeDis.status) === 'consumed') {
+        const trimmedMsg = String(msg?.text || '').trim()
+        const cm = BRIDGE_DISAMBIGUATION_CHOICE_RE.exec(trimmedMsg)
+        const cIdx = cm ? Number(cm[1]) : NaN
+        let optLen = 0
+        try {
+          const parsedOpts = JSON.parse(String(activeDis.options_json || '[]'))
+          if (Array.isArray(parsedOpts)) optLen = parsedOpts.length
+        } catch {}
+        if (Number.isInteger(cIdx) && cIdx >= 1 && cIdx <= optLen) {
+          isConsumedMenuRefAtReceipt = true
+        }
+      }
+      const receivedDisambigVersion =
+        isPendingAtReceipt || isConsumedMenuRefAtReceipt ? Number(activeDis.version || 0) : 0
       const receivedNumericBlocked =
-        disActiveAtReceipt &&
+        isPendingAtReceipt &&
         (Number(activeDis.numeric_choice_blocked || 0) === 1 ||
           Number(activeDis.prompt_confirmed_at || 0) <= 0 ||
           Boolean(hasOlderInFlight))
@@ -1004,6 +1132,7 @@ export class DingTalkBridgeStore {
       envelopeText: String(row.envelope_text || ''),
       botId: String(row.bot_id || ''),
       usingExistingTopic: Number(row.using_existing_topic || 0) === 1,
+      scopeLeaseVerified: Number(row.scope_lease_verified || 0) === 1,
       prePostTailMsgId: String(row.pre_post_tail_msg_id || ''),
       sentMsgId: String(row.sent_msg_id || ''),
       sentThread: String(row.sent_thread || ''),
@@ -1498,6 +1627,7 @@ export class DingTalkBridgeStore {
                envelope_text = ?,
                bot_id = CASE WHEN ? != '' THEN ? ELSE bot_id END,
                using_existing_topic = ?,
+               scope_lease_verified = 1,
                status = 'pending_post',
                next_retry_at = 0,
                last_error = ''
@@ -1521,12 +1651,27 @@ export class DingTalkBridgeStore {
         )
       if (clearDisambiguationFor?.channelKey) {
         const sk = String(clearDisambiguationFor.senderStaffId || 'unknown').trim() || 'unknown'
-        this.db
-          .prepare(
-            'DELETE FROM dingtalk_disambiguation_pending WHERE channel_key = ? AND sender_staff_id = ?'
-          )
-          .run(clearDisambiguationFor.channelKey, sk)
-        this._supersedeDisambiguationPromptsInTx(clearDisambiguationFor.channelKey, sk, 0, Date.now())
+        const nowMs = Date.now()
+        if (clearDisambiguationFor.consume) {
+          // P1-R8-04: Soft-consume instead of physical DELETE!
+          this.db
+            .prepare(
+              `UPDATE dingtalk_disambiguation_pending
+               SET status = 'consumed',
+                   chosen_index = ?,
+                   consumed_at = ?,
+                   numeric_choice_blocked = 0
+               WHERE channel_key = ? AND sender_staff_id = ? AND status = 'pending'`
+            )
+            .run(Number(clearDisambiguationFor.chosenIndex || 0), nowMs, clearDisambiguationFor.channelKey, sk)
+        } else {
+          this.db
+            .prepare(
+              'DELETE FROM dingtalk_disambiguation_pending WHERE channel_key = ? AND sender_staff_id = ?'
+            )
+            .run(clearDisambiguationFor.channelKey, sk)
+        }
+        this._supersedeDisambiguationPromptsInTx(clearDisambiguationFor.channelKey, sk, 0, nowMs)
       }
       this.db.exec('COMMIT')
       return this.getInboundEvent(inboundSeq)
@@ -1560,6 +1705,7 @@ export class DingTalkBridgeStore {
                bot_id = CASE WHEN ? != '' THEN ? ELSE bot_id END,
                resolved_topic_root_id = CASE WHEN ? != '' THEN ? ELSE resolved_topic_root_id END,
                using_existing_topic = ?,
+               scope_lease_verified = 1,
                pre_post_tail_msg_id = CASE WHEN ? != '' THEN ? ELSE pre_post_tail_msg_id END,
                excluded_reply_ids_json = ?,
                last_error = ''
@@ -1616,6 +1762,7 @@ export class DingTalkBridgeStore {
              sent_thread = ?,
              resolved_topic_root_id = CASE WHEN ? != '' THEN ? ELSE resolved_topic_root_id END,
              using_existing_topic = ?,
+             scope_lease_verified = 1,
              sent_pending_on_post = CASE WHEN ? = 1 THEN 1 ELSE sent_pending_on_post END,
              next_retry_at = 0,
              last_error = ''
@@ -1876,8 +2023,8 @@ export class DingTalkBridgeStore {
         this.db
           .prepare(
             `INSERT INTO dingtalk_disambiguation_pending
-              (channel_key, sender_staff_id, sender_name, messages_json, options_json, displayed_max_sent_seq, version, numeric_choice_blocked, numeric_block_after_rowid, numeric_block_after_prompt_seq, prompt_confirmed_inbound_seq, prompt_confirmed_at, created_at, expires_at, status)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, 0, ?, ?, 'pending')
+              (channel_key, sender_staff_id, sender_name, messages_json, options_json, displayed_max_sent_seq, version, numeric_choice_blocked, numeric_block_after_rowid, numeric_block_after_prompt_seq, prompt_confirmed_inbound_seq, prompt_confirmed_at, chosen_index, consumed_at, created_at, expires_at, status)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, 0, 0, 0, ?, ?, 'pending')
              ON CONFLICT(channel_key, sender_staff_id) DO UPDATE SET
                sender_name = CASE WHEN excluded.sender_name != '' THEN excluded.sender_name ELSE dingtalk_disambiguation_pending.sender_name END,
                messages_json = excluded.messages_json,
@@ -1889,6 +2036,8 @@ export class DingTalkBridgeStore {
                numeric_block_after_prompt_seq = excluded.numeric_block_after_prompt_seq,
                prompt_confirmed_inbound_seq = 0,
                prompt_confirmed_at = 0,
+               chosen_index = 0,
+               consumed_at = 0,
                created_at = excluded.created_at,
                expires_at = excluded.expires_at,
                status = 'pending'`
@@ -2818,8 +2967,8 @@ export class DingTalkBridgeStore {
       this.db
         .prepare(
           `INSERT INTO dingtalk_disambiguation_pending
-            (channel_key, sender_staff_id, sender_name, messages_json, options_json, displayed_max_sent_seq, version, numeric_choice_blocked, numeric_block_after_rowid, numeric_block_after_prompt_seq, prompt_confirmed_inbound_seq, prompt_confirmed_at, created_at, expires_at, status)
-           VALUES (?, ?, ?, ?, ?, ?, ?, 1, 0, ?, 0, 0, ?, ?, 'pending')
+            (channel_key, sender_staff_id, sender_name, messages_json, options_json, displayed_max_sent_seq, version, numeric_choice_blocked, numeric_block_after_rowid, numeric_block_after_prompt_seq, prompt_confirmed_inbound_seq, prompt_confirmed_at, chosen_index, consumed_at, created_at, expires_at, status)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 1, 0, ?, 0, 0, 0, 0, ?, ?, 'pending')
            ON CONFLICT(channel_key, sender_staff_id) DO UPDATE SET
              sender_name = CASE WHEN excluded.sender_name != '' THEN excluded.sender_name ELSE dingtalk_disambiguation_pending.sender_name END,
              messages_json = excluded.messages_json,
@@ -2831,6 +2980,8 @@ export class DingTalkBridgeStore {
              numeric_block_after_prompt_seq = excluded.numeric_block_after_prompt_seq,
              prompt_confirmed_inbound_seq = 0,
              prompt_confirmed_at = 0,
+             chosen_index = 0,
+             consumed_at = 0,
              created_at = excluded.created_at,
              expires_at = excluded.expires_at,
              status = 'pending'`
@@ -2866,6 +3017,32 @@ export class DingTalkBridgeStore {
       )
       .get(channelKey, senderKey)
     if (!row) return { state: 'none', record: null }
+    // P1-R8-04: Expose recently consumed menu on `consumedRecord` while keeping `state: 'none'` backward compatible!
+    if (String(row.status) === 'consumed') {
+      if (Number(row.expires_at) < nowMs) {
+        return { state: 'none', record: null, consumedRecord: null }
+      }
+      try {
+        const options = JSON.parse(String(row.options_json || '[]'))
+        return {
+          state: 'none',
+          record: null,
+          consumedRecord: {
+            channelKey: String(row.channel_key),
+            senderStaffId: String(row.sender_staff_id),
+            senderName: String(row.sender_name || ''),
+            options: Array.isArray(options) ? options : [],
+            version: Number(row.version || 0),
+            chosenIndex: Number(row.chosen_index || 0),
+            consumedAt: Number(row.consumed_at || 0),
+            createdAt: Number(row.created_at),
+            expiresAt: Number(row.expires_at)
+          }
+        }
+      } catch {
+        return { state: 'none', record: null, consumedRecord: null }
+      }
+    }
     if (String(row.status) === 'expired' || Number(row.expires_at) < nowMs) {
       if (String(row.status) !== 'expired') {
         this.db
