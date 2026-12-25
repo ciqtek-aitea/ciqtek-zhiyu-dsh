@@ -1281,14 +1281,189 @@ export async function runUnifiedInboxReconcile(
     }
   }
 
-  // Build combined alias map from InboxReconcileStore + NodeCliRunner (slot-scoped)
-  const storedAliases = await reconcileStore.getAliasesForSlot(platform, accountId)
+  // Item #720 R5-P1-1: Build persistent candidate ownership graph from TalentPoolStore + base ledger
+  // BEFORE merging volatile runner aliases or projecting inbox rows! This guarantees that a conflicting
+  // transient alias (e.g. inbox row uid=Y carrying X's resumeNumber=kxvQ_linked_001) is stripped &
+  // evicted BEFORE archive index expansion, projection, and reconcileVerifiedAttachmentsFromLedger!
+  const persistentBaseLedger = await inspectLocalCandidateLedger(
+    platform,
+    workspaceDir,
+    talentPoolStore,
+    accountId
+  )
+  const poolListedForOwnership = talentPoolStore
+    ? await talentPoolStore.listTalentPool({ platform, accountId }).catch(() => ({ items: [] }))
+    : { items: [] }
+  const ufParent = new Map<string, string>()
+  const persistentKnownTokens = new Set<string>()
+  const ufFind = (x: string): string => {
+    if (!ufParent.has(x)) {
+      ufParent.set(x, x)
+      return x
+    }
+    let root = x
+    while (ufParent.get(root) !== root) root = ufParent.get(root)!
+    let curr = x
+    while (curr !== root) {
+      const next = ufParent.get(curr)!
+      ufParent.set(curr, root)
+      curr = next
+    }
+    return root
+  }
+  const ufUnion = (canonical: string, member: string): void => {
+    if (!canonical || !member) return
+    persistentKnownTokens.add(canonical)
+    persistentKnownTokens.add(member)
+    const rCanon = ufFind(canonical)
+    const rMem = ufFind(member)
+    if (rCanon !== rMem) ufParent.set(rMem, rCanon)
+  }
+  const poolRootByToken = new Map<string, string>()
+  for (const item of poolListedForOwnership.items ?? []) {
+    const uid = String(item.uid ?? '').trim()
+    if (!uid) continue
+    const itemAcc = (typeof item.accountId === 'string' && item.accountId.trim()) || 'default'
+    if (itemAcc !== accountId) continue
+    const rec = item as unknown as Record<string, unknown>
+    persistentKnownTokens.add(uid)
+    ufFind(uid)
+    const root = ufFind(uid)
+    poolRootByToken.set(uid, root)
+    const linked = [
+      typeof item.candidateRef === 'string' ? item.candidateRef : null,
+      typeof item.candidateId === 'string' ? item.candidateId : null,
+      typeof item.resumeId === 'string' ? item.resumeId : null,
+      typeof rec.encodeUsercId === 'string' ? rec.encodeUsercId : null,
+      ...(Array.isArray(item.aliases) ? item.aliases : [])
+    ]
+    for (const rawTok of linked) {
+      const tok = typeof rawTok === 'string' ? rawTok.trim() : ''
+      if (!tok || tok === uid) continue
+      const existingPoolOwner = poolRootByToken.get(tok)
+      if (existingPoolOwner && ufFind(existingPoolOwner) !== root) continue
+      ufUnion(uid, tok)
+      poolRootByToken.set(tok, ufFind(uid))
+    }
+  }
+  for (const [alias, uid] of persistentBaseLedger.aliasToUid.entries()) {
+    if (!alias || !uid) continue
+    persistentKnownTokens.add(uid)
+    ufFind(uid)
+    if (alias === uid) continue
+    const poolA = poolRootByToken.get(alias)
+    const poolU = poolRootByToken.get(uid)
+    if (poolA && (!poolU || ufFind(poolA) !== ufFind(poolU))) continue
+    ufUnion(uid, alias)
+  }
+  for (const uid of [
+    ...persistentBaseLedger.verifiedAttachmentUids,
+    ...persistentBaseLedger.greetedUids.keys(),
+    ...persistentBaseLedger.inboundUids,
+    ...persistentBaseLedger.poolUids.keys()
+  ]) {
+    if (uid) {
+      persistentKnownTokens.add(uid)
+      ufFind(uid)
+    }
+  }
+
+  const resolvePersistentOwner = (tok: string | null | undefined): string | null => {
+    const clean = typeof tok === 'string' ? tok.trim() : ''
+    if (!clean) return null
+    const poolRoot = poolRootByToken.get(clean)
+    if (poolRoot) return ufFind(poolRoot)
+    if (persistentKnownTokens.has(clean)) return ufFind(clean)
+    return null
+  }
+  const isAliasConflictingWithPersistentOwner = (
+    aliasTok: string | null | undefined,
+    targetTok: string | null | undefined
+  ): boolean => {
+    const cleanAlias = typeof aliasTok === 'string' ? aliasTok.trim() : ''
+    const cleanTarget = typeof targetTok === 'string' ? targetTok.trim() : ''
+    if (!cleanAlias || !cleanTarget || cleanAlias === cleanTarget) return false
+    const aliasOwner = resolvePersistentOwner(cleanAlias)
+    if (!aliasOwner) return false
+    const targetOwner = resolvePersistentOwner(cleanTarget)
+    if (targetOwner) return aliasOwner !== targetOwner
+    return aliasOwner !== cleanTarget
+  }
+
+  // Filter persisted & volatile aliases against persistent ownership BEFORE ledger expansion!
+  const rawStoredAliases = await reconcileStore.getAliasesForSlot(platform, accountId)
+  const storedAliases = new Map<string, string>()
+  for (const [alias, uid] of rawStoredAliases.entries()) {
+    if (!isAliasConflictingWithPersistentOwner(alias, uid)) {
+      storedAliases.set(alias, uid)
+    }
+  }
   if (platform === 'zhilian' && typeof cliRunner.exportZhilianSlotAliases === 'function') {
     const runtimeAliases = cliRunner.exportZhilianSlotAliases()
     for (const [alias, uid] of runtimeAliases.entries()) {
+      if (isAliasConflictingWithPersistentOwner(alias, uid)) {
+        if (typeof cliRunner.evictZhilianSlotAlias === 'function') {
+          cliRunner.evictZhilianSlotAlias(alias, uid)
+        }
+        continue
+      }
       if (!storedAliases.has(alias)) storedAliases.set(alias, uid)
     }
   }
+
+  // Strip conflicting alias fields from raw inbox rows BEFORE projection & ledger reconciliation
+  const sanitizeRawInboxRowArray = (rows: unknown[]): unknown[] =>
+    rows.map((rawRow) => {
+      if (!rawRow || typeof rawRow !== 'object' || Array.isArray(rawRow)) return rawRow
+      const row = rawRow as Record<string, unknown>
+      const rowUidRaw = row.uid ?? row.userId ?? row.userMasterId ?? row.geekId ?? row.candidateId
+      const rowUid =
+        typeof rowUidRaw === 'string'
+          ? rowUidRaw.trim()
+          : typeof rowUidRaw === 'number' && Number.isSafeInteger(rowUidRaw)
+            ? String(rowUidRaw)
+            : ''
+      if (!rowUid) return rawRow
+      let cloned: Record<string, unknown> | null = null
+      for (const field of ['candidateRef', 'resumeNumber', 'resumeId', 'securityId'] as const) {
+        const val = typeof row[field] === 'string' ? row[field].trim() : ''
+        if (val && isAliasConflictingWithPersistentOwner(val, rowUid)) {
+          if (!cloned) cloned = { ...row }
+          delete cloned[field]
+          if (platform === 'zhilian' && typeof cliRunner.evictZhilianSlotAlias === 'function') {
+            cliRunner.evictZhilianSlotAlias(val, rowUid)
+          }
+        }
+      }
+      return cloned ?? rawRow
+    })
+
+  const sanitizeRawProjectionPayload = (
+    rawPayload: Record<string, unknown>
+  ): Record<string, unknown> => {
+    const next: Record<string, unknown> = { ...rawPayload }
+    for (const key of ['items', 'conversations', 'list', 'sessions'] as const) {
+      if (Array.isArray(next[key])) {
+        next[key] = sanitizeRawInboxRowArray(next[key] as unknown[])
+      }
+    }
+    const resp =
+      next.response && typeof next.response === 'object' && !Array.isArray(next.response)
+        ? ({ ...(next.response as Record<string, unknown>) } as Record<string, unknown>)
+        : null
+    if (resp && resp.data && typeof resp.data === 'object' && !Array.isArray(resp.data)) {
+      const respData = { ...(resp.data as Record<string, unknown>) }
+      for (const key of ['items', 'list', 'sessions'] as const) {
+        if (Array.isArray(respData[key])) {
+          respData[key] = sanitizeRawInboxRowArray(respData[key] as unknown[])
+        }
+      }
+      resp.data = respData
+      next.response = resp
+    }
+    return next
+  }
+  rawDataForProjection = sanitizeRawProjectionPayload(rawDataForProjection)
 
   const ledgerIndex = await inspectLocalCandidateLedger(
     platform,
@@ -1371,7 +1546,8 @@ export async function runUnifiedInboxReconcile(
     rawDataForProjection.pendingEvidence.length > 0
 
   // Persist observed threads & aliases to InboxReconcileStore (zero PII, 0600 atomic).
-  // Item #720 R4-P1-1: Strip any candidateRef/resumeNumber already owned by a DIFFERENT candidate in ledgerIndex!
+  // Item #720 R4-P1-1 / R5-P1-1: Strip any candidateRef/resumeNumber/sessionId already owned by a
+  // DIFFERENT persistent candidate before recordObservedThreads!
   const stripConflictingRef = (
     rowUid: string | null | undefined,
     refToken: string | null | undefined
@@ -1379,6 +1555,12 @@ export async function runUnifiedInboxReconcile(
     const cleanUid = typeof rowUid === 'string' ? rowUid.trim() : ''
     const cleanRef = typeof refToken === 'string' ? refToken.trim() : ''
     if (!cleanUid || !cleanRef || cleanRef === cleanUid) return refToken
+    if (isAliasConflictingWithPersistentOwner(cleanRef, cleanUid)) {
+      if (platform === 'zhilian' && typeof cliRunner.evictZhilianSlotAlias === 'function') {
+        cliRunner.evictZhilianSlotAlias(cleanRef, cleanUid)
+      }
+      return null
+    }
     const owner =
       ledgerIndex.verifiedAttachmentMetaByUid?.get(cleanRef)?.canonicalUid ??
       ledgerIndex.aliasToUid.get(cleanRef) ??
@@ -1399,7 +1581,7 @@ export async function runUnifiedInboxReconcile(
     uid: item.uid,
     candidateRef: stripConflictingRef(item.uid, item.candidateRef),
     resumeNumber: stripConflictingRef(item.uid, item.resumeNumber),
-    sessionId: item.conversationId,
+    sessionId: stripConflictingRef(item.uid, item.conversationId),
     jobId: item.jobNumber ?? item.jobId ?? item.encryptJobId,
     jobTitle: item.jobTitle,
     origin: item.origin,

@@ -6473,6 +6473,62 @@ export class NodeCliRunner {
     }
   }
 
+  private indexZhilianHistoryAttachmentOwners(
+    data: Record<string, unknown>,
+    trimmedUid: string
+  ): void {
+    const resp =
+      data.response && typeof data.response === 'object' && !Array.isArray(data.response)
+        ? (data.response as Record<string, unknown>)
+        : null
+    const respData =
+      resp?.data && typeof resp.data === 'object' && !Array.isArray(resp.data)
+        ? (resp.data as Record<string, unknown>)
+        : null
+    const messages = Array.isArray(respData?.messages)
+      ? (respData.messages as Array<Record<string, unknown>>)
+      : Array.isArray(data.messages)
+        ? (data.messages as Array<Record<string, unknown>>)
+        : []
+    for (const msg of messages) {
+      if (!msg || typeof msg !== 'object') continue
+      const directAttId = msg.attachmentIdText ?? msg.attachmentId
+      if (directAttId !== undefined && directAttId !== null && String(directAttId).trim()) {
+        const attKey = this.scopedCacheKey('zhilian', String(directAttId).trim())
+        if (!this.zhilianAttachmentUidMap.has(attKey)) {
+          this.zhilianAttachmentUidMap.set(attKey, trimmedUid)
+        }
+      }
+      if (typeof msg.content === 'string' && msg.content.trim().startsWith('{')) {
+        try {
+          const parsed = JSON.parse(msg.content) as Record<string, unknown>
+          const inner =
+            parsed.content && typeof parsed.content === 'object' && !Array.isArray(parsed.content)
+              ? (parsed.content as Record<string, unknown>)
+              : parsed
+          const attVal =
+            inner.attachmentIdText ??
+            inner.attachmentId ??
+            inner.resumeAttachmentId ??
+            parsed.attachmentIdText ??
+            parsed.attachmentId
+          if (attVal !== undefined && attVal !== null && String(attVal).trim()) {
+            const attKey = this.scopedCacheKey('zhilian', String(attVal).trim())
+            if (!this.zhilianAttachmentUidMap.has(attKey)) {
+              this.zhilianAttachmentUidMap.set(attKey, trimmedUid)
+            }
+          }
+          const rnVal = inner.resumeNumber ?? parsed.resumeNumber
+          if (typeof rnVal === 'string' && rnVal.trim()) {
+            this.setZhilianAliasCacheGuarded(rnVal.trim(), trimmedUid)
+          }
+        } catch {
+          // Ignore non-JSON message content
+        }
+      }
+    }
+  }
+
   private async persistZhilianArtifact(
     workspaceDir: string | undefined,
     kind: 'recommend' | 'search' | 'conversations' | 'resume' | 'history',
@@ -6488,6 +6544,11 @@ export class NodeCliRunner {
         })
       } else if (kind === 'conversations') {
         this.indexZhilianConversations(data, '')
+      } else if (kind === 'history' && meta?.uid) {
+        const trimmedUid = String(meta.uid).trim()
+        if (trimmedUid) {
+          this.indexZhilianHistoryAttachmentOwners(data, trimmedUid)
+        }
       }
       return null
     }
@@ -6556,43 +6617,7 @@ export class NodeCliRunner {
           messages,
           cachedAt: Date.now()
         })
-        for (const msg of messages) {
-          if (!msg || typeof msg !== 'object') continue
-          const directAttId = msg.attachmentIdText ?? msg.attachmentId
-          if (directAttId !== undefined && directAttId !== null && String(directAttId).trim()) {
-            this.zhilianAttachmentUidMap.set(
-              this.scopedCacheKey('zhilian', String(directAttId).trim()),
-              trimmedUid
-            )
-          }
-          if (typeof msg.content === 'string' && msg.content.trim().startsWith('{')) {
-            try {
-              const parsed = JSON.parse(msg.content) as Record<string, unknown>
-              const inner =
-                parsed.content && typeof parsed.content === 'object' && !Array.isArray(parsed.content)
-                  ? (parsed.content as Record<string, unknown>)
-                  : parsed
-              const attVal =
-                inner.attachmentIdText ??
-                inner.attachmentId ??
-                inner.resumeAttachmentId ??
-                parsed.attachmentIdText ??
-                parsed.attachmentId
-              if (attVal !== undefined && attVal !== null && String(attVal).trim()) {
-                this.zhilianAttachmentUidMap.set(
-                  this.scopedCacheKey('zhilian', String(attVal).trim()),
-                  trimmedUid
-                )
-              }
-              const rnVal = inner.resumeNumber ?? parsed.resumeNumber
-              if (typeof rnVal === 'string' && rnVal.trim()) {
-                this.setZhilianAliasCacheGuarded(rnVal.trim(), trimmedUid)
-              }
-            } catch {
-              // Ignore non-JSON message content
-            }
-          }
-        }
+        this.indexZhilianHistoryAttachmentOwners(data, trimmedUid)
       }
     }
     return relFile
@@ -13795,6 +13820,8 @@ export class NodeCliRunner {
       execute?: boolean
       workspaceDir?: string
       skipAutoMarkRead?: boolean
+      /** Item #720 R5-P1-2: Canonical equivalence set of explicitly linked UIDs/aliases for the SAME candidate (from persistent TalentPool/Union-Find) so warm-cache checks recognize linked search UID ↔ numeric IM UID as one candidate while rejecting genuinely distinct candidates. */
+      linkedCandidateUids?: readonly string[]
     } = {}
   ): Promise<CliExecutionResult<Record<string, unknown>>> {
     const raw = params.input ?? {}
@@ -14046,12 +14073,19 @@ export class NodeCliRunner {
         (typeof raw.candidateRef === 'string' && raw.candidateRef.trim()) ||
         (typeof raw.resumeNumber === 'string' && raw.resumeNumber.trim()) ||
         ''
-      // Item #720 R3-P1-1: Fail closed before CLI if Zhilian attachment evidence or resumeNumber cache
-      // belongs to a DIFFERENT candidate than callerUid!
+      // Item #720 R3-P1-1 / R5-P1-2: Fail closed before CLI if Zhilian attachment evidence or resumeNumber cache
+      // belongs to a DIFFERENT candidate than callerUid, while recognizing explicitly linked IDs of the SAME
+      // candidate (e.g. search UID `kxvQ*` ↔ numeric IM UID) passed via `linkedCandidateUids`!
+      const callerEquivalentUids = new Set<string>(
+        [
+          callerUid,
+          ...(params.linkedCandidateUids ?? []).map((u) => (typeof u === 'string' ? u.trim() : ''))
+        ].filter(Boolean)
+      )
       const cachedAttOwnerUid = attachmentId
         ? this.zhilianAttachmentUidMap.get(this.scopedCacheKey('zhilian', attachmentId))
         : undefined
-      if (cachedAttOwnerUid && callerUid && cachedAttOwnerUid !== callerUid) {
+      if (cachedAttOwnerUid && callerUid && !callerEquivalentUids.has(cachedAttOwnerUid)) {
         const msg = `候选人身份冲突：attachmentId=${attachmentId} 对应的智联附件证据归属候选人 ${cachedAttOwnerUid}，与当前目标 uid=${callerUid} 不一致，已阻断下载。`
         const signal = classifyPlatformSignal(
           'zhilian',
@@ -14077,7 +14111,7 @@ export class NodeCliRunner {
       const cachedRefOwnerUid = callerRef
         ? this.zhilianResumeToUidCache.get(this.scopedCacheKey('zhilian', callerRef))
         : undefined
-      if (cachedRefOwnerUid && callerUid && cachedRefOwnerUid !== callerUid) {
+      if (cachedRefOwnerUid && callerUid && !callerEquivalentUids.has(cachedRefOwnerUid)) {
         const msg = `候选人身份冲突：candidateRef=${callerRef} 归属候选人 ${cachedRefOwnerUid}，与当前目标 uid=${callerUid} 不一致，已阻断下载。`
         const signal = classifyPlatformSignal(
           'zhilian',

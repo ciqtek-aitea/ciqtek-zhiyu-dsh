@@ -6747,6 +6747,25 @@ export function createRecruitingToolRegistry(
       return { conflict: aliasOwner !== cleanTarget, owner: aliasOwner }
     }
 
+    const getLinkedTokensForCandidate = async (tok: string): Promise<string[]> => {
+      const clean = tok.trim()
+      if (!clean) return []
+      const root = await resolveCanonicalOwner(clean)
+      if (!root) return [clean]
+      const members = new Set<string>([clean, root])
+      for (const known of knownTokens) {
+        if (ufFind(known) === root) {
+          members.add(known)
+        }
+      }
+      for (const [poolTok, poolRoot] of poolOwnerRootByToken.entries()) {
+        if (ufFind(poolRoot) === root) {
+          members.add(poolTok)
+        }
+      }
+      return [...members]
+    }
+
     return {
       persistedAliases,
       slotThreads,
@@ -6754,6 +6773,7 @@ export function createRecruitingToolRegistry(
       baseLedger,
       resolveCanonicalOwner,
       resolveCanonicalOwnerSync,
+      getLinkedTokensForCandidate,
       isAliasConflictingWithTarget,
       isAliasConflictingWithTargetSync
     }
@@ -6923,7 +6943,7 @@ export function createRecruitingToolRegistry(
     return maxMs
   }
 
-  /** Item #720 R3-P1-1: Pre-download fail-closed candidate identity conflict detector (runs BEFORE dedup AND BEFORE CLI!). */
+  /** Item #720 R3-P1-1 / R5-P1-2: Pre-download fail-closed candidate identity conflict detector + linked equivalence resolver (runs BEFORE dedup AND BEFORE CLI!). */
   const detectDownloadCandidateIdentityConflict = async (params: {
     platform: PlatformId
     accountId: string
@@ -6931,7 +6951,7 @@ export function createRecruitingToolRegistry(
     primaryUidHints: readonly (string | null | undefined)[]
     secondaryRefHints: readonly (string | null | undefined)[]
     sourceEvidencePath?: string | null
-  }): Promise<{ conflict: boolean; reason: string | null }> => {
+  }): Promise<{ conflict: boolean; reason: string | null; linkedUids: string[] }> => {
     const cleanAccount = params.accountId?.trim() || 'default'
     const primaryUids = [
       ...new Set(
@@ -6957,13 +6977,18 @@ export function createRecruitingToolRegistry(
       secondaryRefs.push(evMeta.candidateRef)
     }
     const allTokens = [...new Set([...primaryUids, ...secondaryRefs])]
-    if (allTokens.length <= 1) return { conflict: false, reason: null }
+    if (allTokens.length === 0) return { conflict: false, reason: null, linkedUids: [] }
 
     const ownership = await buildPersistentCandidateOwnershipGraph(
       params.platform,
       cleanAccount,
       params.slot
     )
+
+    if (allTokens.length === 1) {
+      const linkedUids = await ownership.getLinkedTokensForCandidate(allTokens[0]!)
+      return { conflict: false, reason: null, linkedUids }
+    }
 
     const ownerByToken = new Map<string, string | null>()
     const knownOwners = new Set<string>()
@@ -6979,7 +7004,8 @@ export function createRecruitingToolRegistry(
     if (knownOwners.size > 1) {
       return {
         conflict: true,
-        reason: `候选人身份冲突：传入标识（${allTokens.join(' / ')}）指向了多个不同候选人（${[...knownOwners].join(' vs ')}），已阻断下载并禁止跨候选人写入档案或别名。`
+        reason: `候选人身份冲突：传入标识（${allTokens.join(' / ')}）指向了多个不同候选人（${[...knownOwners].join(' vs ')}），已阻断下载并禁止跨候选人写入档案或别名。`,
+        linkedUids: []
       }
     }
 
@@ -6991,7 +7017,8 @@ export function createRecruitingToolRegistry(
       if (!allBelongToSole) {
         return {
           conflict: true,
-          reason: `候选人身份冲突：传入了多个不一致的主标识（${primaryUids.join(' vs ')}），已阻断下载。`
+          reason: `候选人身份冲突：传入了多个不一致的主标识（${primaryUids.join(' vs ')}），已阻断下载。`,
+          linkedUids: []
         }
       }
     }
@@ -7006,14 +7033,21 @@ export function createRecruitingToolRegistry(
           if (ownerByToken.get(prim) !== soleOwner) {
             return {
               conflict: true,
-              reason: `候选人身份冲突：candidateRef/引用已归属现有候选人 ${soleOwner}，与当前目标 uid=${prim} 不一致，已阻断下载以防止错归档他人简历或串写别名。`
+              reason: `候选人身份冲突：candidateRef/引用已归属现有候选人 ${soleOwner}，与当前目标 uid=${prim} 不一致，已阻断下载以防止错归档他人简历或串写别名。`,
+              linkedUids: []
             }
           }
         }
       }
     }
 
-    return { conflict: false, reason: null }
+    const linkedSet = new Set<string>(allTokens)
+    for (const tok of allTokens) {
+      for (const eq of await ownership.getLinkedTokensForCandidate(tok)) {
+        linkedSet.add(eq)
+      }
+    }
+    return { conflict: false, reason: null, linkedUids: [...linkedSet] }
   }
 
   const parseNonNegativeSafeInt = (value: unknown): number | null => {
@@ -8559,7 +8593,7 @@ export function createRecruitingToolRegistry(
             readFirstNonEmptyString(rawInp, ['candidateRef', 'resumeNumber', 'securityId'])
           ],
           sourceEvidencePath: preDownloadSourceEvidence
-        }).catch(() => ({ conflict: false, reason: null }))
+        }).catch(() => ({ conflict: false, reason: null, linkedUids: [] as string[] }))
         if (identityConflict.conflict) {
           const conflictMsg =
             identityConflict.reason ??
@@ -8714,7 +8748,10 @@ export function createRecruitingToolRegistry(
               execute: input.execute,
               workspaceDir: resolved.slot.workspaceDir,
               // Defer autoMarkRead until AFTER SHA-256 verification & InboxReconcileStore check
-              skipAutoMarkRead: true
+              skipAutoMarkRead: true,
+              ...(identityConflict.linkedUids.length > 0
+                ? { linkedCandidateUids: identityConflict.linkedUids }
+                : {})
             })
         )
 
