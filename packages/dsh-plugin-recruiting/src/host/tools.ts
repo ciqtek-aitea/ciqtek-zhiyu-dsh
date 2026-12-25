@@ -6517,14 +6517,286 @@ export function createRecruitingToolRegistry(
     }
   }
 
-  const loadSlotAliasesForAttachments = async (
+  /**
+   * Item #720 R4-P1-1 & R4-P1-2: Centralized persistent candidate ownership & equivalence graph
+   * scoped strictly to `(platform, normalizedAccountId)` across BOTH `TalentPoolStore` AND
+   * `InboxReconcileStore` (+ SQLite ledger), NEVER poisoned by volatile runner caches!
+   * - Unifies explicitly linked IDs on the same candidate record (e.g. search UID `kxvQ*` + numeric IM UID)
+   *   via Union-Find BEFORE checking conflicts (eliminates false 2-candidate conflicts on same candidate!).
+   * - Authoritatively resolves persistent ownership (`TalentPoolStore` first, then `InboxReconcileStore` + SQLite)
+   *   so volatile cache writes can NEVER override or hijack a TalentPool-only candidate alias!
+   */
+  const buildPersistentCandidateOwnershipGraph = async (
     platform: PlatformId,
     accountId: string,
     slot: { workspaceDir: string; sessionPath?: string; stateRoot?: string }
+  ) => {
+    const cleanAccount = accountId?.trim() || 'default'
+    const effectivePool = talentPoolStore ?? new TalentPoolStore({ configStore })
+    const [poolListed, persistedAliases, slotThreads, baseLedger] = await Promise.all([
+      effectivePool.listTalentPool({ platform, accountId: cleanAccount }).catch(() => ({ items: [] })),
+      inboxReconcileStore.getAliasesForSlot(platform, cleanAccount).catch(() => new Map<string, string>()),
+      inboxReconcileStore.listThreadsForSlot(platform, cleanAccount).catch(() => []),
+      inspectLocalCandidateLedger(platform, slot.workspaceDir, effectivePool, cleanAccount).catch(() => null)
+    ])
+
+    const ufParent = new Map<string, string>()
+    const knownTokens = new Set<string>()
+    const ufFind = (x: string): string => {
+      if (!ufParent.has(x)) {
+        ufParent.set(x, x)
+        return x
+      }
+      let root = x
+      while (ufParent.get(root) !== root) {
+        root = ufParent.get(root)!
+      }
+      let curr = x
+      while (curr !== root) {
+        const next = ufParent.get(curr)!
+        ufParent.set(curr, root)
+        curr = next
+      }
+      return root
+    }
+    const ufUnion = (canonical: string, member: string): void => {
+      if (!canonical || !member) return
+      knownTokens.add(canonical)
+      knownTokens.add(member)
+      const rCanon = ufFind(canonical)
+      const rMem = ufFind(member)
+      if (rCanon !== rMem) {
+        ufParent.set(rMem, rCanon)
+      }
+    }
+
+    // 1. Authoritative TalentPoolStore candidate records FIRST: union EVERY explicitly linked ID on each candidate
+    const poolOwnerRootByToken = new Map<string, string>()
+    const registerPoolRecordTokens = (canonicalUid: string, linked: ReadonlyArray<string | null | undefined>) => {
+      const cleanCanon = canonicalUid.trim()
+      if (!cleanCanon) return
+      knownTokens.add(cleanCanon)
+      ufFind(cleanCanon)
+      const canonRoot = ufFind(cleanCanon)
+      poolOwnerRootByToken.set(cleanCanon, canonRoot)
+      for (const raw of linked) {
+        const tok = typeof raw === 'string' ? raw.trim() : ''
+        if (!tok || tok === cleanCanon) continue
+        const existingPoolOwner = poolOwnerRootByToken.get(tok)
+        if (existingPoolOwner && ufFind(existingPoolOwner) !== canonRoot) continue
+        ufUnion(cleanCanon, tok)
+        poolOwnerRootByToken.set(tok, ufFind(cleanCanon))
+      }
+    }
+
+    for (const item of poolListed.items ?? []) {
+      const uid = String(item.uid ?? '').trim()
+      if (!uid) continue
+      const itemAcc = (typeof item.accountId === 'string' && item.accountId.trim()) || 'default'
+      if (itemAcc !== cleanAccount) continue
+      const rec = item as unknown as Record<string, unknown>
+      const linked: Array<string | null | undefined> = [
+        typeof item.candidateRef === 'string' ? item.candidateRef : null,
+        typeof item.candidateId === 'string' ? item.candidateId : null,
+        typeof item.resumeId === 'string' ? item.resumeId : null,
+        typeof rec.encodeUsercId === 'string' ? rec.encodeUsercId : null,
+        ...(Array.isArray(item.aliases) ? item.aliases : [])
+      ]
+      registerPoolRecordTokens(uid, linked)
+    }
+
+    // Helper: refuses to union two tokens that belong to two DIFFERENT authoritative TalentPool candidates
+    const canSafelyUnionWithPoolGuard = (a: string, b: string): boolean => {
+      const poolA = poolOwnerRootByToken.get(a)
+      const poolB = poolOwnerRootByToken.get(b)
+      if (poolA && poolB && ufFind(poolA) !== ufFind(poolB)) return false
+      return true
+    }
+
+    // 2. InboxReconcileStore persisted threads & aliases (respecting TalentPool boundaries!)
+    const threadByUid = new Map<string, (typeof slotThreads)[number]>()
+    for (const th of slotThreads) {
+      threadByUid.set(th.uid, th)
+      knownTokens.add(th.uid)
+      ufFind(th.uid)
+      if (th.candidateRef && th.candidateRef !== th.uid && canSafelyUnionWithPoolGuard(th.uid, th.candidateRef)) {
+        const poolRef = poolOwnerRootByToken.get(th.candidateRef)
+        const poolTh = poolOwnerRootByToken.get(th.uid)
+        if (!poolRef || (poolTh && ufFind(poolRef) === ufFind(poolTh))) {
+          ufUnion(th.uid, th.candidateRef)
+        }
+      }
+    }
+    for (const [alias, uid] of persistedAliases.entries()) {
+      if (!alias || !uid) continue
+      knownTokens.add(uid)
+      ufFind(uid)
+      if (alias === uid) continue
+      const poolAlias = poolOwnerRootByToken.get(alias)
+      const poolUid = poolOwnerRootByToken.get(uid)
+      if (poolAlias && (!poolUid || ufFind(poolAlias) !== ufFind(poolUid))) {
+        // Authoritative TalentPool ownership of `alias` beats a stale/conflicting reconcile alias!
+        continue
+      }
+      if (canSafelyUnionWithPoolGuard(uid, alias)) {
+        ufUnion(uid, alias)
+      }
+    }
+
+    // 3. Persistent SQLite / TalentPool ledger index (built WITHOUT volatile runner cache)
+    if (baseLedger) {
+      for (const [alias, uid] of baseLedger.aliasToUid.entries()) {
+        if (!alias || !uid) continue
+        knownTokens.add(uid)
+        ufFind(uid)
+        if (alias === uid) continue
+        const poolAlias = poolOwnerRootByToken.get(alias)
+        const poolUid = poolOwnerRootByToken.get(uid)
+        if (poolAlias && (!poolUid || ufFind(poolAlias) !== ufFind(poolUid))) continue
+        if (canSafelyUnionWithPoolGuard(uid, alias)) {
+          ufUnion(uid, alias)
+        }
+      }
+      for (const uid of [
+        ...baseLedger.verifiedAttachmentUids,
+        ...baseLedger.greetedUids.keys(),
+        ...baseLedger.inboundUids,
+        ...baseLedger.poolUids.keys()
+      ]) {
+        if (uid) {
+          knownTokens.add(uid)
+          ufFind(uid)
+        }
+      }
+    }
+
+    const hydratedDirectLookups = new Set<string>()
+    const ensureDirectPoolHydrated = async (tok: string): Promise<void> => {
+      if (!tok || hydratedDirectLookups.has(tok)) return
+      hydratedDirectLookups.add(tok)
+      const detail = await effectivePool
+        .getTalentPoolCandidate(tok, platform, cleanAccount)
+        .catch(() => null)
+      if (
+        detail &&
+        detail.profile.platform === platform &&
+        (detail.profile.accountId?.trim() || 'default') === cleanAccount
+      ) {
+        registerPoolRecordTokens(detail.profile.uid, [
+          detail.profile.candidateRef,
+          detail.profile.candidateId,
+          detail.profile.resumeId,
+          detail.profile.encodeUsercId,
+          ...(detail.profile.aliases ?? [])
+        ])
+      }
+    }
+
+    const resolveCanonicalOwner = async (tok: string): Promise<string | null> => {
+      const clean = tok.trim()
+      if (!clean) return null
+      await ensureDirectPoolHydrated(clean)
+      const poolRoot = poolOwnerRootByToken.get(clean)
+      if (poolRoot) return ufFind(poolRoot)
+      if (knownTokens.has(clean)) return ufFind(clean)
+      return null
+    }
+
+    const resolveCanonicalOwnerSync = (tok: string): string | null => {
+      const clean = tok.trim()
+      if (!clean) return null
+      const poolRoot = poolOwnerRootByToken.get(clean)
+      if (poolRoot) return ufFind(poolRoot)
+      if (knownTokens.has(clean)) return ufFind(clean)
+      return null
+    }
+
+    const isAliasConflictingWithTarget = async (
+      aliasTok: string,
+      targetTok: string
+    ): Promise<{ conflict: boolean; owner: string | null }> => {
+      const cleanAlias = aliasTok.trim()
+      const cleanTarget = targetTok.trim()
+      if (!cleanAlias || !cleanTarget || cleanAlias === cleanTarget) {
+        return { conflict: false, owner: null }
+      }
+      const aliasOwner = await resolveCanonicalOwner(cleanAlias)
+      if (!aliasOwner) return { conflict: false, owner: null }
+      const targetOwner = await resolveCanonicalOwner(cleanTarget)
+      if (targetOwner) {
+        return { conflict: aliasOwner !== targetOwner, owner: aliasOwner }
+      }
+      return { conflict: aliasOwner !== cleanTarget, owner: aliasOwner }
+    }
+
+    const isAliasConflictingWithTargetSync = (
+      aliasTok: string,
+      targetTok: string
+    ): { conflict: boolean; owner: string | null } => {
+      const cleanAlias = aliasTok.trim()
+      const cleanTarget = targetTok.trim()
+      if (!cleanAlias || !cleanTarget || cleanAlias === cleanTarget) {
+        return { conflict: false, owner: null }
+      }
+      const aliasOwner = resolveCanonicalOwnerSync(cleanAlias)
+      if (!aliasOwner) return { conflict: false, owner: null }
+      const targetOwner = resolveCanonicalOwnerSync(cleanTarget)
+      if (targetOwner) {
+        return { conflict: aliasOwner !== targetOwner, owner: aliasOwner }
+      }
+      return { conflict: aliasOwner !== cleanTarget, owner: aliasOwner }
+    }
+
+    return {
+      persistedAliases,
+      slotThreads,
+      threadByUid,
+      baseLedger,
+      resolveCanonicalOwner,
+      resolveCanonicalOwnerSync,
+      isAliasConflictingWithTarget,
+      isAliasConflictingWithTargetSync
+    }
+  }
+
+  const evictConflictingRunnerAlias = async (
+    platform: PlatformId,
+    slot: { workspaceDir: string; sessionPath?: string; stateRoot?: string },
+    alias: string,
+    conflictingUid?: string
+  ): Promise<void> => {
+    if (platform !== 'zhilian' || typeof cliRunner.evictZhilianSlotAlias !== 'function') return
+    if (typeof cliRunner.runWithAccountSlot === 'function') {
+      await cliRunner
+        .runWithAccountSlot(
+          slot as Parameters<typeof cliRunner.runWithAccountSlot>[0],
+          async () => {
+            cliRunner.evictZhilianSlotAlias(alias, conflictingUid)
+          }
+        )
+        .catch(() => undefined)
+    } else {
+      cliRunner.evictZhilianSlotAlias(alias, conflictingUid)
+    }
+  }
+
+  const loadSlotAliasesForAttachments = async (
+    platform: PlatformId,
+    accountId: string,
+    slot: { workspaceDir: string; sessionPath?: string; stateRoot?: string },
+    ownershipGraph?: Awaited<ReturnType<typeof buildPersistentCandidateOwnershipGraph>>
   ): Promise<Map<string, string>> => {
-    const extraAliases = await inboxReconcileStore
-      .getAliasesForSlot(platform, accountId)
-      .catch(() => new Map<string, string>())
+    const graph =
+      ownershipGraph ?? (await buildPersistentCandidateOwnershipGraph(platform, accountId, slot))
+    const extraAliases = new Map<string, string>()
+    // Persisted InboxReconcileStore aliases FIRST (skipping any alias owned by a different TalentPool candidate)
+    for (const [alias, uid] of graph.persistedAliases.entries()) {
+      const check = graph.isAliasConflictingWithTargetSync(alias, uid)
+      if (!check.conflict) {
+        extraAliases.set(alias, uid)
+      }
+    }
+    // Volatile Zhilian runner aliases ONLY as fallback when persistent stores do NOT assign that alias to another candidate!
     if (platform === 'zhilian' && typeof cliRunner.exportZhilianSlotAliases === 'function') {
       const slotRuntimeAliases =
         typeof cliRunner.runWithAccountSlot === 'function'
@@ -6534,7 +6806,13 @@ export function createRecruitingToolRegistry(
             )
           : cliRunner.exportZhilianSlotAliases()
       for (const [alias, uid] of slotRuntimeAliases.entries()) {
-        if (!extraAliases.has(alias)) extraAliases.set(alias, uid)
+        if (extraAliases.has(alias)) continue
+        const check = graph.isAliasConflictingWithTargetSync(alias, uid)
+        if (check.conflict) {
+          await evictConflictingRunnerAlias(platform, slot, alias, uid)
+          continue
+        }
+        extraAliases.set(alias, uid)
       }
     }
     return extraAliases
@@ -6681,81 +6959,23 @@ export function createRecruitingToolRegistry(
     const allTokens = [...new Set([...primaryUids, ...secondaryRefs])]
     if (allTokens.length <= 1) return { conflict: false, reason: null }
 
-    const effectivePool = talentPoolStore ?? new TalentPoolStore({ configStore })
-    const extraAliases = await loadSlotAliasesForAttachments(
+    const ownership = await buildPersistentCandidateOwnershipGraph(
       params.platform,
       cleanAccount,
       params.slot
     )
-    const ledgerIndex = await inspectLocalCandidateLedger(
-      params.platform,
-      params.slot.workspaceDir,
-      effectivePool,
-      cleanAccount,
-      extraAliases
-    )
-    const slotThreads = await inboxReconcileStore
-      .listThreadsForSlot(params.platform, cleanAccount)
-      .catch(() => [])
-    const threadByUid = new Map<string, (typeof slotThreads)[number]>()
-    for (const th of slotThreads) {
-      threadByUid.set(th.uid, th)
-    }
-
-    const resolveKnownOwner = async (tok: string): Promise<string | null> => {
-      const aliased = extraAliases.get(tok)
-      if (aliased) return aliased
-      const directThread = threadByUid.get(tok)
-      if (directThread) return directThread.uid
-      const meta = ledgerIndex.verifiedAttachmentMetaByUid?.get(tok)
-      if (meta && meta.accountId === cleanAccount) return meta.canonicalUid
-      const ledgerCanon = ledgerIndex.resolveCanonicalUid(tok, tok)
-      if (
-        ledgerCanon &&
-        (ledgerCanon !== tok ||
-          ledgerIndex.verifiedAttachmentUids.has(tok) ||
-          ledgerIndex.greetedUids.has(tok) ||
-          ledgerIndex.inboundUids.has(tok) ||
-          ledgerIndex.poolUids.has(tok))
-      ) {
-        return ledgerCanon
-      }
-      const directPool = await effectivePool
-        .getTalentPoolCandidate(tok, params.platform, cleanAccount)
-        .catch(() => null)
-      if (
-        directPool &&
-        directPool.profile.platform === params.platform &&
-        (directPool.profile.accountId?.trim() || 'default') === cleanAccount
-      ) {
-        return directPool.profile.uid
-      }
-      return null
-    }
-
-    const tokenBelongsToOwner = (tok: string, ownerUid: string): boolean => {
-      if (tok === ownerUid) return true
-      if (extraAliases.get(tok) === ownerUid) return true
-      const ownerMeta = ledgerIndex.verifiedAttachmentMetaByUid?.get(ownerUid)
-      if (ownerMeta && (ownerMeta.canonicalUid === tok || ownerMeta.aliases.includes(tok))) {
-        return true
-      }
-      const ownerAliases = ledgerIndex.uidToAliases.get(ownerUid)
-      if (ownerAliases?.has(tok)) return true
-      const th = threadByUid.get(ownerUid)
-      if (th && (th.candidateRef === tok || th.sessionId === tok)) return true
-      return false
-    }
 
     const ownerByToken = new Map<string, string | null>()
     const knownOwners = new Set<string>()
     for (const tok of allTokens) {
-      const owner = await resolveKnownOwner(tok)
+      const owner = await ownership.resolveCanonicalOwner(tok)
       ownerByToken.set(tok, owner)
       if (owner) knownOwners.add(owner)
     }
 
-    // 1. Two or more caller identity tokens resolve to DIFFERENT known candidates
+    // 1. Two or more caller identity tokens resolve to DIFFERENT canonical candidates
+    // (explicitly linked search UID + numeric IM UID on the same candidate record have ALREADY
+    // collapsed to the exact same canonical root via Union-Find, so zero false conflicts!)
     if (knownOwners.size > 1) {
       return {
         conflict: true,
@@ -6763,11 +6983,11 @@ export function createRecruitingToolRegistry(
       }
     }
 
-    // 2. Multiple explicit primary UIDs that are not aliases of the same candidate
+    // 2. Multiple explicit primary UIDs that are not explicitly linked to the same candidate
     if (primaryUids.length > 1) {
       const soleOwner = knownOwners.size === 1 ? [...knownOwners][0]! : null
       const allBelongToSole =
-        soleOwner !== null && primaryUids.every((p) => tokenBelongsToOwner(p, soleOwner))
+        soleOwner !== null && primaryUids.every((p) => ownerByToken.get(p) === soleOwner)
       if (!allBelongToSole) {
         return {
           conflict: true,
@@ -6777,13 +6997,13 @@ export function createRecruitingToolRegistry(
     }
 
     // 3. A secondary ref (candidateRef / resumeNumber / securityId) belongs to existing Candidate X,
-    //    while caller supplied an explicit primary UID Y that does NOT belong to Candidate X!
+    //    while caller supplied an explicit primary UID Y that is NOT linked to Candidate X!
     if (knownOwners.size === 1 && primaryUids.length > 0) {
       const soleOwner = [...knownOwners][0]!
       const ownedBySecondaryRef = secondaryRefs.some((ref) => ownerByToken.get(ref) === soleOwner)
       if (ownedBySecondaryRef) {
         for (const prim of primaryUids) {
-          if (!tokenBelongsToOwner(prim, soleOwner)) {
+          if (ownerByToken.get(prim) !== soleOwner) {
             return {
               conflict: true,
               reason: `候选人身份冲突：candidateRef/引用已归属现有候选人 ${soleOwner}，与当前目标 uid=${prim} 不一致，已阻断下载以防止错归档他人简历或串写别名。`
@@ -6984,10 +7204,16 @@ export function createRecruitingToolRegistry(
     const requestedFilename = params.requestedFilename?.trim() || null
     const requestedSentAtMs = parseLooseTimestampMs(params.requestedSentAt)
 
-    const extraAliases = await loadSlotAliasesForAttachments(
+    const dedupOwnership = await buildPersistentCandidateOwnershipGraph(
       params.platform,
       cleanAccount,
       params.slot
+    )
+    const extraAliases = await loadSlotAliasesForAttachments(
+      params.platform,
+      cleanAccount,
+      params.slot,
+      dedupOwnership
     )
     const ledgerIndex = await inspectLocalCandidateLedger(
       params.platform,
@@ -7011,6 +7237,14 @@ export function createRecruitingToolRegistry(
         const byCanonical = ledgerIndex.verifiedAttachmentMetaByUid?.get(canonical)
         if (byCanonical) {
           matchedMetasByCanonical.set(byCanonical.canonicalUid, byCanonical)
+          continue
+        }
+      }
+      const ownerRoot = await dedupOwnership.resolveCanonicalOwner(h)
+      if (ownerRoot) {
+        const byOwner = ledgerIndex.verifiedAttachmentMetaByUid?.get(ownerRoot)
+        if (byOwner) {
+          matchedMetasByCanonical.set(byOwner.canonicalUid, byOwner)
         }
       }
     }
@@ -7019,17 +7253,20 @@ export function createRecruitingToolRegistry(
     const verifiedMeta = [...matchedMetasByCanonical.values()][0]!
     if (!verifiedMeta.sha256 || verifiedMeta.accountId !== cleanAccount) return none
 
-    // Item #720 R2-P1-1: EVERY caller identity hint MUST belong to the SAME candidate!
-    // Passing Candidate Y's `uid` together with Candidate X's `candidateRef` MUST NEVER return X's
-    // archived file or merge X's aliases onto Y!
+    // Item #720 R2-P1-1 / R4-P1-2: EVERY caller identity hint MUST belong to the SAME canonical candidate!
+    // Explicitly linked IDs on the same candidate record (e.g. search UID + numeric IM UID) unify via
+    // `dedupOwnership`, while conflicting hints from another candidate are strictly rejected!
     const verifiedTokenSet = new Set<string>([verifiedMeta.canonicalUid, ...verifiedMeta.aliases])
+    const verifiedCanonicalRoot = await dedupOwnership.resolveCanonicalOwner(verifiedMeta.canonicalUid)
     for (const h of cleanHints) {
       if (verifiedTokenSet.has(h)) continue
       const resolvedCanon = ledgerIndex.resolveCanonicalUid(h, h)
       const aliasedSlot = extraAliases.get(h)
+      const hintRoot = await dedupOwnership.resolveCanonicalOwner(h)
       const belongsToMatched = Boolean(
         (resolvedCanon && verifiedTokenSet.has(resolvedCanon)) ||
-          (aliasedSlot && verifiedTokenSet.has(aliasedSlot))
+          (aliasedSlot && verifiedTokenSet.has(aliasedSlot)) ||
+          (verifiedCanonicalRoot && hintRoot && hintRoot === verifiedCanonicalRoot)
       )
       if (!belongsToMatched) {
         return none
@@ -7130,16 +7367,14 @@ export function createRecruitingToolRegistry(
 
     const hasStrongImmutableId = Boolean(requestedAttId || requestedMsgId)
     if (hasStrongImmutableId) {
+      // Item #720 R4-P1-3: Require exact recorded attachmentId / messageId match ONLY —
+      // NEVER match arbitrary filename prefixes when version attachmentId is null/missing!
       for (let i = versions.length - 1; i >= 0; i--) {
         const v = versions[i]!
         const attMatch =
           !requestedAttId ||
           v.attachmentId === requestedAttId ||
-          v.messageId === requestedAttId ||
-          (v.attachmentId == null &&
-            (v.filename.startsWith(`${requestedAttId}-`) ||
-              v.filename.startsWith(`${requestedAttId}_`) ||
-              v.filename.startsWith(`${requestedAttId}.`)))
+          v.messageId === requestedAttId
         const msgMatch =
           !requestedMsgId || v.messageId === requestedMsgId || v.attachmentId === requestedMsgId
         const idxMatch = requestedIndex === null || v.attachmentIndex === requestedIndex
@@ -7726,10 +7961,16 @@ export function createRecruitingToolRegistry(
           // Item #720: 0ms local archived-attachment annotation on conversations list so stale unread rows
           // (e.g. when platform auto-mark-read failed/skipped) clearly show `attachmentAlreadyArchived: true`.
           try {
-            const convAliases = await loadSlotAliasesForAttachments(
+            const convOwnership = await buildPersistentCandidateOwnershipGraph(
               input.platform,
               resolved.accountId,
               resolved.slot
+            )
+            const convAliases = await loadSlotAliasesForAttachments(
+              input.platform,
+              resolved.accountId,
+              resolved.slot,
+              convOwnership
             )
             const [convLedger, slotThreads] = await Promise.all([
               inspectLocalCandidateLedger(
@@ -7758,11 +7999,7 @@ export function createRecruitingToolRegistry(
               pendingResumeAccept?: boolean
               attachmentIdText?: string | null
             }> = []
-            const convSlotAliases = await loadSlotAliasesForAttachments(
-              input.platform,
-              resolved.accountId,
-              resolved.slot
-            )
+            const poisonedRunnerAliases: Array<{ alias: string; conflictingUid: string }> = []
             const enrichRows = (rows: unknown[]) => {
               for (const rawRow of rows) {
                 const row = asPlainObject(rawRow)
@@ -7771,20 +8008,33 @@ export function createRecruitingToolRegistry(
                   readFirstNonEmptyString(row, ['uid', 'userId', 'userMasterId', 'geekId', 'candidateId']) ??
                   readFirstNonEmptyString(asPlainObject(row.user), ['uid', 'userId'])
                 const rawRowRef =
-                  readFirstNonEmptyString(row, ['candidateRef', 'resumeNumber', 'securityId']) ?? rowUid
-                // Item #720 R3-P1-1: Never allow a conflicting conversation row (uid=Y + candidateRef=refX)
-                // to overwrite Candidate X's alias or borrow Candidate X's archived attachment metadata!
-                const rowRefOwner =
+                  readFirstNonEmptyString(row, ['candidateRef', 'resumeNumber', 'resumeId', 'securityId']) ?? rowUid
+                // Item #720 R3-P1-1 / R4-P1-1: Check persistent ownership (TalentPoolStore + InboxReconcileStore)
+                // across ALL alias/ref fields on the row BEFORE any alias sync or volatile cache trust;
+                // strip conflicting refs & schedule cache eviction so volatile cache NEVER overrides TalentPool!
+                for (const refField of ['candidateRef', 'resumeNumber', 'resumeId', 'securityId'] as const) {
+                  const val = typeof row[refField] === 'string' ? row[refField].trim() : ''
+                  if (val && rowUid && val !== rowUid) {
+                    const fldCheck = convOwnership.isAliasConflictingWithTargetSync(val, rowUid)
+                    if (fldCheck.conflict) {
+                      poisonedRunnerAliases.push({ alias: val, conflictingUid: rowUid })
+                    }
+                  }
+                }
+                const refConflictCheck =
                   rawRowRef && rowUid && rawRowRef !== rowUid
-                    ? (convSlotAliases.get(rawRowRef) ??
-                      threadByKey.get(rawRowRef)?.uid ??
-                      convLedger.verifiedAttachmentMetaByUid?.get(rawRowRef)?.canonicalUid ??
-                      convLedger.aliasToUid.get(rawRowRef) ??
-                      (convLedger.poolUids.has(rawRowRef) ? rawRowRef : null))
-                    : null
-                const rowRefConflictsWithUid = Boolean(
-                  rowRefOwner && rowUid && rowRefOwner !== rowUid
-                )
+                    ? convOwnership.isAliasConflictingWithTargetSync(rawRowRef, rowUid)
+                    : { conflict: false, owner: null }
+                const rowRefConflictsWithUid = refConflictCheck.conflict
+                const rawRowSessionId = readFirstNonEmptyString(row, ['sessionId', 'conversationId'])
+                const sessConflictCheck =
+                  rawRowSessionId && rowUid && rawRowSessionId !== rowUid
+                    ? convOwnership.isAliasConflictingWithTargetSync(rawRowSessionId, rowUid)
+                    : { conflict: false, owner: null }
+                if (sessConflictCheck.conflict && rawRowSessionId && rowUid) {
+                  poisonedRunnerAliases.push({ alias: rawRowSessionId, conflictingUid: rowUid })
+                }
+                const safeRowSessionId = sessConflictCheck.conflict ? null : rawRowSessionId
                 const rowRef = rowRefConflictsWithUid ? rowUid : rawRowRef
                 // Item #720 R3-P1-2: Unified timestamp normalization across ALL conversation/summary fields
                 const rowMsgMs = extractConversationRowTimestampMs(row)
@@ -7800,8 +8050,8 @@ export function createRecruitingToolRegistry(
                   typeof row.unreadCount === 'number' && Number.isFinite(row.unreadCount)
                     ? row.unreadCount
                     : undefined
-                // Item #720 R2-P1-2 / R3-P1-1: Persist observed conversation activity timestamps into InboxReconcileStore
-                // (strictly stripping conflicting candidateRef so it can never overwrite another candidate's alias!)
+                // Item #720 R2-P1-2 / R3-P1-1 / R4-P1-1: Persist observed conversation activity timestamps into
+                // InboxReconcileStore while stripping any conflicting candidateRef/sessionId!
                 if (
                   rowUid &&
                   (rowMsgMs !== null ||
@@ -7815,9 +8065,7 @@ export function createRecruitingToolRegistry(
                     ...(rowRef && rowRef !== rowUid && !rowRefConflictsWithUid
                       ? { candidateRef: rowRef }
                       : {}),
-                    ...(readFirstNonEmptyString(row, ['sessionId', 'conversationId'])
-                      ? { sessionId: readFirstNonEmptyString(row, ['sessionId', 'conversationId']) }
-                      : {}),
+                    ...(safeRowSessionId ? { sessionId: safeRowSessionId } : {}),
                     ...(readFirstNonEmptyString(row, ['jobNumber', 'jobId'])
                       ? { jobId: readFirstNonEmptyString(row, ['jobNumber', 'jobId']) }
                       : {}),
@@ -7893,6 +8141,14 @@ export function createRecruitingToolRegistry(
                 if (Array.isArray(respData.list)) enrichRows(respData.list)
                 if (Array.isArray(respData.sessions)) enrichRows(respData.sessions)
               }
+            }
+            for (const bad of poisonedRunnerAliases) {
+              await evictConflictingRunnerAlias(
+                input.platform,
+                resolved.slot,
+                bad.alias,
+                bad.conflictingUid
+              )
             }
             if (observedConvThreads.length > 0) {
               await inboxReconcileStore
@@ -8007,11 +8263,45 @@ export function createRecruitingToolRegistry(
               expectedTargetUid: histTarget
             }
           )
+          // Item #720 R4-P1-1: Check persistent ownership (TalentPoolStore + InboxReconcileStore) BEFORE
+          // recording history aliases or looking up archived attachment metadata so calling `history` for
+          // uid=Y with a conflicting candidateRef=ref-cand-X NEVER hijacks X's alias or leaks X's archive!
+          const histOwnership = await buildPersistentCandidateOwnershipGraph(
+            input.platform,
+            resolved.accountId,
+            resolved.slot
+          )
+          const sanitizeHistRefForTarget = async (
+            rawRef: string | null | undefined
+          ): Promise<string | null> => {
+            const clean = typeof rawRef === 'string' ? rawRef.trim() : ''
+            if (!clean) return null
+            const check = await histOwnership.isAliasConflictingWithTarget(clean, histTarget)
+            if (check.conflict) {
+              await evictConflictingRunnerAlias(input.platform, resolved.slot, clean, histTarget)
+              return null
+            }
+            return clean
+          }
+          const safeHistCandidateRef = await sanitizeHistRefForTarget(
+            histSummary.candidateRef ?? input.candidateRef
+          )
+          const safeHistResumeNumber = await sanitizeHistRefForTarget(histSummary.resumeNumber)
+          const safeHistSessionId = await sanitizeHistRefForTarget(
+            histSummary.sessionId ?? input.sessionId
+          )
+          const safeHistAliases: string[] = []
+          for (const rawAlias of histSummary.aliases ?? []) {
+            const safe = await sanitizeHistRefForTarget(rawAlias)
+            if (safe) safeHistAliases.push(safe)
+          }
           let updatedThread = await inboxReconcileStore
             .recordHistoryInspection(input.platform, resolved.accountId, histTarget, {
               ...histSummary,
-              candidateRef: histSummary.candidateRef ?? input.candidateRef,
-              sessionId: histSummary.sessionId ?? input.sessionId,
+              candidateRef: safeHistCandidateRef,
+              resumeNumber: safeHistResumeNumber,
+              sessionId: safeHistSessionId,
+              aliases: safeHistAliases,
               expectedRecordVersion,
               expectedLastMsgId,
               expectedLastMessageFingerprint
@@ -8023,7 +8313,8 @@ export function createRecruitingToolRegistry(
             const histAliases = await loadSlotAliasesForAttachments(
               input.platform,
               resolved.accountId,
-              resolved.slot
+              resolved.slot,
+              histOwnership
             )
             const histLedger = await inspectLocalCandidateLedger(
               input.platform,
@@ -8034,9 +8325,9 @@ export function createRecruitingToolRegistry(
             )
             const histLookupTokens = [
               histTarget,
-              input.candidateRef,
-              histSummary.candidateRef,
-              ...(histSummary.aliases ?? [])
+              safeHistCandidateRef,
+              safeHistResumeNumber,
+              ...safeHistAliases
             ].filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
             let vMeta = histLookupTokens
               .map((t) => histLedger.verifiedAttachmentMetaByUid?.get(t))

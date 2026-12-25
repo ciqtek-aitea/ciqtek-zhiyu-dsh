@@ -3601,4 +3601,443 @@ describe('Item #720 Round 3 Blind-Review Edge-Case Counterexamples (R2-P1-1 .. R
       watcher.dispose()
     }
   })
+
+  it('R4-P1-1: history with conflicting candidateRef never hijacks X alias or unlocks download, and TalentPool-only X ref beats conflicting conversations/cache write', async () => {
+    const root = await makeTempDir('item720-r4-p1-1-unified-guard-')
+    const stateRoot = path.join(root, 'state')
+    let downloadCalls = 0
+    const attIdX = '1795000000000000001'
+    const attIdX3 = '1795000000000000003'
+
+    const host = createRecruitingHostPlugin({
+      hrWorkspace: root,
+      platformStateRoot: stateRoot,
+      skipMobileBridge: true,
+      secretStoreOptions: { mode: 'memory' },
+      handoverCooldownRangeMs: [0, 0],
+      sleep: async () => undefined,
+      cliExecutor: async ({ args }) => {
+        const sub = args[1] ?? ''
+        if (sub === 'whoami') {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              ok: true,
+              data: { ok: true, isLoggedIn: true, accountId: '980085', accountName: '智联R4测试号' }
+            }),
+            stderr: ''
+          }
+        }
+        if (sub === 'history') {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              ok: true,
+              data: {
+                ownUserId: '980085',
+                userId: '12950002',
+                sessionId: 'sess-y-hist',
+                messages: [
+                  {
+                    msgId: 'm-y-1',
+                    senderId: '12950002',
+                    senderType: 'CANDIDATE',
+                    msgType: 1,
+                    sendTime: Date.now() - 10_000,
+                    content: '你好'
+                  }
+                ]
+              }
+            }),
+            stderr: ''
+          }
+        }
+        if (sub === 'conversations') {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              ok: true,
+              data: {
+                items: [
+                  {
+                    // Conflicting Zhilian row: Candidate Y3 (12950012) paired with TalentPool-only X3 ref!
+                    uid: '12950012',
+                    userId: '12950012',
+                    resumeNumber: 'ref-tp-only-X3',
+                    sessionId: 'sess-y3-conv',
+                    lastSendTime: '2026-12-24T10:00:00.000Z',
+                    unreadCount: 1,
+                    lastMessage: '您好'
+                  }
+                ]
+              }
+            }),
+            stderr: ''
+          }
+        }
+        if (sub === 'download') {
+          downloadCalls += 1
+          const outPdf = path.join(root, 'dl', `r4-leak-${downloadCalls}.pdf`)
+          await writeMinimalPdf(outPdf, 'SHOULD-NEVER-REACH-CLI')
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({ ok: true, data: { ok: true, savedPath: outPdf, filename: path.basename(outPdf) } }),
+            stderr: ''
+          }
+        }
+        return { exitCode: 0, stdout: JSON.stringify({ ok: true, data: {} }), stderr: '' }
+      }
+    })
+
+    try {
+      await host.coordinator.syncFromBrowserSnapshot('zhilian', {
+        url: 'https://rd6.zhaopin.com/app/im',
+        userAgent: 'Mozilla/5.0 Chrome/134.0',
+        cookies: [
+          { name: 'rt', value: 'rt-r4-p11', domain: '.zhaopin.com', path: '/' },
+          { name: 'at', value: 'at-r4-p11', domain: '.zhaopin.com', path: '/' }
+        ]
+      })
+
+      // Part A: Seed Candidate X (12950001, ref-cand-X) in BOTH TalentPool & InboxReconcileStore
+      const pdfX = path.join(root, 'seed', 'r4-X.pdf')
+      const shaX = await writeMinimalPdf(pdfX, 'r4-cand-X-resume')
+      await host.talentPoolStore.archiveVerifiedOriginalAttachment({
+        platform: 'zhilian',
+        accountId: 'default',
+        uid: '12950001',
+        name: '候选人X',
+        localPath: pdfX,
+        filename: `${attIdX}-X.pdf`,
+        attachmentId: attIdX
+      })
+      await host.inboxReconcileStore.markAttachmentVerified('zhilian', 'default', '12950001', shaX, undefined, {
+        attachmentId: attIdX,
+        aliases: ['12950001', 'ref-cand-X']
+      })
+
+      // Call `history` for Candidate Y (12950002) while passing Candidate X's `ref-cand-X` ->
+      // MUST NOT overwrite `ref-cand-X` onto Y!
+      const histRes = (await host.toolRegistry.invokeTool('recruit_channel_history', {
+        platform: 'zhilian',
+        uid: '12950002',
+        candidateRef: 'ref-cand-X'
+      })) as { ok: boolean }
+      expect(histRes.ok).toBe(true)
+      expect(await host.inboxReconcileStore.resolveAlias('zhilian', 'default', 'ref-cand-X')).toBe('12950001')
+
+      // Subsequent download of (Y, ref-cand-X, X's attachmentId) MUST STILL hard-abort BEFORE CLI!
+      const dlAfterHist = (await host.toolRegistry.invokeTool('recruit_channel_download', {
+        platform: 'zhilian',
+        uid: '12950002',
+        candidateRef: 'ref-cand-X',
+        input: { attachmentIdText: attIdX },
+        execute: true
+      })) as { ok: boolean; errorCode?: string }
+      expect(dlAfterHist.ok).toBe(false)
+      expect(dlAfterHist.errorCode).toBe('CANDIDATE_IDENTITY_CONFLICT')
+      expect(downloadCalls).toBe(0)
+
+      // Part B: Seed Candidate X3 (12950011, candidateRef='ref-tp-only-X3') ONLY in TalentPoolStore (0 reconcile records!)
+      const pdfX3 = path.join(root, 'seed', 'r4-X3.pdf')
+      await writeMinimalPdf(pdfX3, 'r4-cand-X3-talent-pool-only')
+      const resX3 = await host.talentPoolStore.archiveVerifiedOriginalAttachment({
+        platform: 'zhilian',
+        accountId: 'default',
+        uid: '12950011',
+        name: '仅人才库候选人X3',
+        localPath: pdfX3,
+        filename: `${attIdX3}-X3.pdf`,
+        attachmentId: attIdX3
+      })
+      // Attach candidateRef='ref-tp-only-X3' on X3's TalentPool profile + index (ONLY in TalentPoolStore!)
+      const profPathX3 = path.join(path.dirname(path.dirname(resX3.attachment.archivedPath!)), 'profile.json')
+      const profX3 = JSON.parse(await fs.readFile(profPathX3, 'utf8')) as Record<string, unknown>
+      profX3.candidateRef = 'ref-tp-only-X3'
+      profX3.aliases = ['ref-tp-only-X3']
+      await fs.writeFile(profPathX3, JSON.stringify(profX3, null, 2), 'utf8')
+      const idxPath = host.talentPoolStore.getIndexFilePath()
+      const idxDoc = JSON.parse(await fs.readFile(idxPath, 'utf8')) as {
+        entries: Record<string, Record<string, unknown>>
+      }
+      for (const e of Object.values(idxDoc.entries)) {
+        if (e.uid === '12950011') {
+          e.candidateRef = 'ref-tp-only-X3'
+          e.aliases = ['ref-tp-only-X3']
+        }
+      }
+      await fs.writeFile(idxPath, JSON.stringify(idxDoc, null, 2), 'utf8')
+
+      // Conflicting conversations row (`uid=12950012` + `resumeNumber='ref-tp-only-X3'`) runs ->
+      // TalentPool X3 ownership MUST beat conflicting cache write & prevent alias poisoning!
+      const convRes = (await host.toolRegistry.invokeTool('recruit_channel_conversations', {
+        platform: 'zhilian'
+      })) as { ok: boolean; data: { items: Array<Record<string, unknown>> } }
+      expect(convRes.ok).toBe(true)
+      expect(convRes.data.items[0]?.attachmentAlreadyArchived).not.toBe(true)
+      expect(await host.inboxReconcileStore.resolveAlias('zhilian', 'default', 'ref-tp-only-X3')).toBeNull()
+      expect(host.cliRunner.exportZhilianSlotAliases().get('ref-tp-only-X3')).toBeUndefined()
+
+      // Subsequent download for (12950012, ref-tp-only-X3, X3's attId) MUST STILL hard-abort BEFORE CLI!
+      const dlAfterConv = (await host.toolRegistry.invokeTool('recruit_channel_download', {
+        platform: 'zhilian',
+        uid: '12950012',
+        candidateRef: 'ref-tp-only-X3',
+        input: { attachmentIdText: attIdX3 },
+        execute: true
+      })) as { ok: boolean; errorCode?: string }
+      expect(dlAfterConv.ok).toBe(false)
+      expect(dlAfterConv.errorCode).toBe('CANDIDATE_IDENTITY_CONFLICT')
+      expect(downloadCalls).toBe(0)
+    } finally {
+      host.dispose()
+    }
+  })
+
+  it('R4-P1-2: explicitly linked search UID (kxvQ*) + numeric IM UID on the SAME TalentPool candidate pass cleanly without false identity conflict', async () => {
+    const root = await makeTempDir('item720-r4-p1-2-linked-ids-')
+    const stateRoot = path.join(root, 'state')
+    let downloadCalls = 0
+    const attId1 = '1796000000000000001'
+    const attId2 = '1796000000000000002'
+
+    const host = createRecruitingHostPlugin({
+      hrWorkspace: root,
+      platformStateRoot: stateRoot,
+      skipMobileBridge: true,
+      secretStoreOptions: { mode: 'memory' },
+      handoverCooldownRangeMs: [0, 0],
+      sleep: async () => undefined,
+      cliExecutor: async ({ args }) => {
+        const sub = args[1] ?? ''
+        if (sub === 'whoami') {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              ok: true,
+              data: { ok: true, isLoggedIn: true, accountId: '980086', accountName: '智联R4同人号' }
+            }),
+            stderr: ''
+          }
+        }
+        if (sub === 'download') {
+          downloadCalls += 1
+          const outPdf = path.join(root, 'dl', `linked-new-${downloadCalls}.pdf`)
+          await writeMinimalPdf(outPdf, `linked-new-version-${downloadCalls}`)
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({ ok: true, data: { ok: true, savedPath: outPdf, filename: `${attId2}-new.pdf` } }),
+            stderr: ''
+          }
+        }
+        return { exitCode: 0, stdout: JSON.stringify({ ok: true, data: {} }), stderr: '' }
+      }
+    })
+
+    try {
+      await host.coordinator.syncFromBrowserSnapshot('zhilian', {
+        url: 'https://rd6.zhaopin.com/app/im',
+        userAgent: 'Mozilla/5.0 Chrome/134.0',
+        cookies: [
+          { name: 'rt', value: 'rt-r4-p12', domain: '.zhaopin.com', path: '/' },
+          { name: 'at', value: 'at-r4-p12', domain: '.zhaopin.com', path: '/' }
+        ]
+      })
+
+      // Seed ONE candidate in TalentPool with search UID `kxvQ_linked_001` as uid AND numeric IM UID `12960088` linked in aliases!
+      const pdf1 = path.join(root, 'seed', `${attId1}-v1.pdf`)
+      const sha1 = await writeMinimalPdf(pdf1, 'linked-candidate-v1')
+      const res1 = await host.talentPoolStore.archiveVerifiedOriginalAttachment({
+        platform: 'zhilian',
+        accountId: 'default',
+        uid: 'kxvQ_linked_001',
+        name: '同人双ID候选人',
+        localPath: pdf1,
+        filename: `${attId1}-v1.pdf`,
+        attachmentId: attId1
+      })
+      const profPath = path.join(path.dirname(path.dirname(res1.attachment.archivedPath!)), 'profile.json')
+      const profDoc = JSON.parse(await fs.readFile(profPath, 'utf8')) as Record<string, unknown>
+      profDoc.aliases = ['12960088']
+      await fs.writeFile(profPath, JSON.stringify(profDoc, null, 2), 'utf8')
+      const idxPath = host.talentPoolStore.getIndexFilePath()
+      const idxDoc = JSON.parse(await fs.readFile(idxPath, 'utf8')) as {
+        entries: Record<string, Record<string, unknown>>
+      }
+      for (const e of Object.values(idxDoc.entries)) {
+        if (e.uid === 'kxvQ_linked_001') {
+          e.aliases = ['12960088']
+        }
+      }
+      await fs.writeFile(idxPath, JSON.stringify(idxDoc, null, 2), 'utf8')
+
+      // InboxReconcileStore has a thread keyed by numeric IM UID `12960088` (WITHOUT reconcile alias yet!)
+      await host.inboxReconcileStore.recordObservedThreads('zhilian', 'default', [
+        {
+          uid: '12960088',
+          sessionId: 'sess-linked-001',
+          origin: 'recruiterInitiated',
+          unreadCount: 1,
+          hasExplicitAttachmentCard: true,
+          attachmentIdText: attId1,
+          lastMsgTimeMs: Date.now() - 5_000,
+          lastSenderRole: 'candidate'
+        }
+      ])
+
+      // 1. Passing numeric IM uid + linked search UID candidateRef for archived attId1 ->
+      // MUST NOT trigger false CANDIDATE_IDENTITY_CONFLICT and hits 0-network dedup cleanly!
+      const dedupLinked = (await host.toolRegistry.invokeTool('recruit_channel_download', {
+        platform: 'zhilian',
+        uid: '12960088',
+        candidateRef: 'kxvQ_linked_001',
+        input: { attachmentIdText: attId1 },
+        execute: true
+      })) as { ok: boolean; errorCode?: string; data?: { skippedNetworkDownload?: boolean; sha256?: string } }
+      expect(dedupLinked.ok).toBe(true)
+      expect(dedupLinked.errorCode).toBeNull()
+      expect(dedupLinked.data?.skippedNetworkDownload).toBe(true)
+      expect(dedupLinked.data?.sha256).toBe(sha1)
+      expect(downloadCalls).toBe(0)
+
+      // 2. Reverse order (search UID as uid + numeric IM UID as candidateRef) for brand-new attId2 ->
+      // MUST NOT trigger false conflict; proceeds cleanly to real CLI download!
+      const dlNewLinked = (await host.toolRegistry.invokeTool('recruit_channel_download', {
+        platform: 'zhilian',
+        uid: 'kxvQ_linked_001',
+        candidateRef: '12960088',
+        input: { attachmentIdText: attId2 },
+        execute: true
+      })) as { ok: boolean; errorCode?: string; data?: { skippedNetworkDownload?: boolean } }
+      expect(dlNewLinked.ok).toBe(true)
+      expect(dlNewLinked.errorCode).toBeNull()
+      expect(dlNewLinked.data?.skippedNetworkDownload).not.toBe(true)
+      expect(downloadCalls).toBe(1)
+    } finally {
+      host.dispose()
+    }
+  })
+
+  it('R4-P1-3: legacy [att-A, att-A-B] + C NEVER returns att-A-B-resume.pdf for att-A via filename prefix matching', async () => {
+    const root = await makeTempDir('item720-r4-p1-3-no-prefix-hit-')
+    const stateRoot = path.join(root, 'state')
+    let downloadCalls = 0
+
+    const host = createRecruitingHostPlugin({
+      hrWorkspace: root,
+      platformStateRoot: stateRoot,
+      skipMobileBridge: true,
+      secretStoreOptions: { mode: 'memory' },
+      handoverCooldownRangeMs: [0, 0],
+      sleep: async () => undefined,
+      cliExecutor: async ({ args }) => {
+        const sub = args[1] ?? ''
+        if (sub === 'whoami') {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              ok: true,
+              data: { ok: true, isLoggedIn: true, accountId: '980087', accountName: '智联R4前缀号' }
+            }),
+            stderr: ''
+          }
+        }
+        if (sub === 'download') {
+          downloadCalls += 1
+          const outPdf = path.join(root, 'dl', `r4-real-dl-${downloadCalls}.pdf`)
+          await writeMinimalPdf(outPdf, `r4-real-download-content-${downloadCalls}`)
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({ ok: true, data: { ok: true, savedPath: outPdf, filename: path.basename(outPdf) } }),
+            stderr: ''
+          }
+        }
+        return { exitCode: 0, stdout: JSON.stringify({ ok: true, data: {} }), stderr: '' }
+      }
+    })
+
+    try {
+      await host.coordinator.syncFromBrowserSnapshot('zhilian', {
+        url: 'https://rd6.zhaopin.com/app/im',
+        userAgent: 'Mozilla/5.0 Chrome/134.0',
+        cookies: [
+          { name: 'rt', value: 'rt-r4-p13', domain: '.zhaopin.com', path: '/' },
+          { name: 'at', value: 'at-r4-p13', domain: '.zhaopin.com', path: '/' }
+        ]
+      })
+
+      // Seed legacy profile with ['att-A', 'att-A-B'] and filename 'att-A-B-resume.pdf' (no archivedVersions),
+      // then archive new 'att-C' so legacy entry has attachmentId: null & filename: 'att-A-B-resume.pdf'!
+      const pdfAB = path.join(root, 'seed', 'att-A-B-resume.pdf')
+      const shaAB = await writeMinimalPdf(pdfAB, 'legacy-att-A-B-bytes')
+      const resAB = await host.talentPoolStore.archiveVerifiedOriginalAttachment({
+        platform: 'zhilian',
+        accountId: 'default',
+        uid: '12970001',
+        name: '前缀去重候选人',
+        localPath: pdfAB,
+        filename: 'att-A-B-resume.pdf',
+        attachmentId: 'att-A-B'
+      })
+      const profPath = path.join(path.dirname(path.dirname(resAB.attachment.archivedPath!)), 'profile.json')
+      const legacyProf = JSON.parse(await fs.readFile(profPath, 'utf8')) as {
+        attachment: Record<string, unknown>
+      }
+      legacyProf.attachment.attachmentIds = ['att-A', 'att-A-B']
+      delete legacyProf.attachment.archivedVersions
+      await fs.writeFile(profPath, JSON.stringify(legacyProf, null, 2), 'utf8')
+
+      const pdfC = path.join(root, 'seed', 'resume-C.pdf')
+      const shaC = await writeMinimalPdf(pdfC, 'explicit-att-C-bytes')
+      await host.talentPoolStore.archiveVerifiedOriginalAttachment({
+        platform: 'zhilian',
+        accountId: 'default',
+        uid: '12970001',
+        name: '前缀去重候选人',
+        localPath: pdfC,
+        filename: 'resume-C.pdf',
+        attachmentId: 'att-C'
+      })
+
+      // 1. Requesting `att-A` MUST NOT match `att-A-B-resume.pdf` via filename prefix -> fails open to real CLI!
+      const dlA = (await host.toolRegistry.invokeTool('recruit_channel_download', {
+        platform: 'zhilian',
+        uid: '12970001',
+        input: { attachmentIdText: 'att-A' },
+        execute: true
+      })) as {
+        ok: boolean
+        data: { skippedNetworkDownload?: boolean; sha256?: string; workbenchArchived?: { sha256?: string } }
+      }
+      expect(dlA.ok).toBe(true)
+      expect(dlA.data.skippedNetworkDownload).not.toBe(true)
+      expect(downloadCalls).toBe(1)
+      expect(dlA.data.workbenchArchived?.sha256).not.toBe(shaAB)
+
+      // 2. Requesting `att-A-B` (whose legacy entry has attachmentId: null) ALSO fails open cleanly to real CLI!
+      const dlAB = (await host.toolRegistry.invokeTool('recruit_channel_download', {
+        platform: 'zhilian',
+        uid: '12970001',
+        input: { attachmentIdText: 'att-A-B' },
+        execute: true
+      })) as { ok: boolean; data: { skippedNetworkDownload?: boolean } }
+      expect(dlAB.ok).toBe(true)
+      expect(dlAB.data.skippedNetworkDownload).not.toBe(true)
+      expect(downloadCalls).toBe(2)
+
+      // 3. Requesting explicitly bound `att-C` STILL hits 0-network dedup cleanly!
+      const dlC = (await host.toolRegistry.invokeTool('recruit_channel_download', {
+        platform: 'zhilian',
+        uid: '12970001',
+        input: { attachmentIdText: 'att-C' },
+        execute: true
+      })) as { ok: boolean; data: { skippedNetworkDownload?: boolean; sha256?: string } }
+      expect(dlC.ok).toBe(true)
+      expect(dlC.data.skippedNetworkDownload).toBe(true)
+      expect(dlC.data.sha256).toBe(shaC)
+      expect(downloadCalls).toBe(2)
+    } finally {
+      host.dispose()
+    }
+  })
 })

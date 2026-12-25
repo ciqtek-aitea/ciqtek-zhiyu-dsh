@@ -886,6 +886,45 @@ export class InboxReconcileStore {
     return hit?.uid ?? null
   }
 
+  /**
+   * Item #720 R4-P1-1: Unified alias ownership guard across ALL InboxReconcileStore write paths
+   * (registerAlias, recordObservedThreads, recordHistoryInspection, markAttachmentVerified,
+   * reconcileVerifiedAttachmentsFromLedger). Never lets a conflicting call reassign an alias
+   * that already belongs to another candidate or hijack another candidate's thread UID!
+   */
+  private canBindAliasToUid(
+    state: {
+      aliases: Record<string, InboxAliasRecord>
+      threads: Record<string, InboxThreadReconcileRecord>
+    },
+    platform: PlatformId,
+    cleanAccount: string,
+    alias: string,
+    targetUid: string,
+    allowedOrphanUids?: ReadonlySet<string>
+  ): boolean {
+    if (!alias || alias === targetUid) return false
+    const aliasKey = buildInboxAliasKey(platform, cleanAccount, alias)
+    const existingAliasOwner = state.aliases[aliasKey]?.uid ?? null
+    if (
+      existingAliasOwner &&
+      existingAliasOwner !== targetUid &&
+      !allowedOrphanUids?.has(existingAliasOwner)
+    ) {
+      return false
+    }
+    const existingThreadForAlias: InboxThreadReconcileRecord | undefined =
+      state.threads[buildInboxThreadKey(platform, cleanAccount, alias)]
+    if (
+      existingThreadForAlias &&
+      existingThreadForAlias.uid !== targetUid &&
+      !allowedOrphanUids?.has(existingThreadForAlias.uid)
+    ) {
+      return false
+    }
+    return true
+  }
+
   async registerAlias(
     platform: PlatformId,
     accountId: string | null | undefined,
@@ -899,6 +938,7 @@ export class InboxReconcileStore {
     await this.runSerializedMutation((state, defaultNowMs) => {
       const ts = nowMs ?? defaultNowMs
       const cleanAccount = normalizeAccountId(accountId)
+      if (!this.canBindAliasToUid(state, platform, cleanAccount, cleanAlias, cleanUid)) return
       state.aliases[buildInboxAliasKey(platform, cleanAccount, cleanAlias)] = {
         uid: cleanUid,
         updatedAtMs: ts
@@ -931,16 +971,10 @@ export class InboxReconcileStore {
         if (!resolvedUid) continue
 
         for (const alias of [rawRef, rawResume, rawSession]) {
-          if (!alias || alias === resolvedUid) continue
-          // Item #720 R3-P1-1: Never allow a conflicting conversation/inbox row to overwrite an
-          // alias that ALREADY belongs to a different candidate (or hijack another candidate's thread UID)!
-          const aliasKey = buildInboxAliasKey(platform, cleanAccount, alias)
-          const existingAliasOwner = state.aliases[aliasKey]?.uid ?? null
-          if (existingAliasOwner && existingAliasOwner !== resolvedUid) continue
-          const existingThreadForAlias: InboxThreadReconcileRecord | undefined =
-            state.threads[buildInboxThreadKey(platform, cleanAccount, alias)]
-          if (existingThreadForAlias && existingThreadForAlias.uid !== resolvedUid) continue
-          state.aliases[aliasKey] = {
+          if (!alias || !this.canBindAliasToUid(state, platform, cleanAccount, alias, resolvedUid)) {
+            continue
+          }
+          state.aliases[buildInboxAliasKey(platform, cleanAccount, alias)] = {
             uid: resolvedUid,
             updatedAtMs: ts
           }
@@ -1293,7 +1327,10 @@ export class InboxReconcileStore {
       ]
       for (const a of allAliases) {
         const cleanAlias = normalizeIdToken(a)
-        if (cleanAlias && cleanAlias !== resolvedUid) {
+        if (
+          cleanAlias &&
+          this.canBindAliasToUid(state, platform, cleanAccount, cleanAlias, resolvedUid)
+        ) {
           state.aliases[buildInboxAliasKey(platform, cleanAccount, cleanAlias)] = {
             uid: resolvedUid,
             updatedAtMs: ts
@@ -1837,11 +1874,14 @@ export class InboxReconcileStore {
           !isRealImThread(c.rec) &&
           c.rec.attachmentState === 'downloaded_verified'
       )
+      const orphanUidSet = new Set<string>(orphanShells.map((o) => o.uid))
       for (const orphan of orphanShells) {
         delete state.threads[orphan.key]
       }
       for (const tok of allTokens) {
-        if (tok !== resolvedUid) {
+        if (
+          this.canBindAliasToUid(state, platform, cleanAccount, tok, resolvedUid, orphanUidSet)
+        ) {
           state.aliases[buildInboxAliasKey(platform, cleanAccount, tok)] = {
             uid: resolvedUid,
             updatedAtMs: ts
@@ -2105,12 +2145,15 @@ export class InboxReconcileStore {
           continue
         }
 
+        const orphanUidSet = new Set<string>(orphans.map((o) => o.uid))
         for (const orphan of orphans) {
           delete state.threads[orphan.key]
           mergedOrphans += 1
         }
         for (const tok of allTokens) {
-          if (tok !== primary.uid) {
+          if (
+            this.canBindAliasToUid(state, platform, cleanAccount, tok, primary.uid, orphanUidSet)
+          ) {
             state.aliases[buildInboxAliasKey(platform, cleanAccount, tok)] = {
               uid: primary.uid,
               updatedAtMs: ts

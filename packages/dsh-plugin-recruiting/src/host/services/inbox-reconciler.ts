@@ -1370,11 +1370,35 @@ export async function runUnifiedInboxReconcile(
     Array.isArray(rawDataForProjection.pendingEvidence) &&
     rawDataForProjection.pendingEvidence.length > 0
 
-  // Persist observed threads & aliases to InboxReconcileStore (zero PII, 0600 atomic)
+  // Persist observed threads & aliases to InboxReconcileStore (zero PII, 0600 atomic).
+  // Item #720 R4-P1-1: Strip any candidateRef/resumeNumber already owned by a DIFFERENT candidate in ledgerIndex!
+  const stripConflictingRef = (
+    rowUid: string | null | undefined,
+    refToken: string | null | undefined
+  ): string | null | undefined => {
+    const cleanUid = typeof rowUid === 'string' ? rowUid.trim() : ''
+    const cleanRef = typeof refToken === 'string' ? refToken.trim() : ''
+    if (!cleanUid || !cleanRef || cleanRef === cleanUid) return refToken
+    const owner =
+      ledgerIndex.verifiedAttachmentMetaByUid?.get(cleanRef)?.canonicalUid ??
+      ledgerIndex.aliasToUid.get(cleanRef) ??
+      (ledgerIndex.poolUids.has(cleanRef) ? cleanRef : null)
+    if (!owner || owner === cleanUid) return refToken
+    const ownerAliases = ledgerIndex.uidToAliases.get(owner)
+    const ownerMeta = ledgerIndex.verifiedAttachmentMetaByUid?.get(owner)
+    if (
+      ownerAliases?.has(cleanUid) ||
+      ownerMeta?.aliases.includes(cleanUid) ||
+      ledgerIndex.aliasToUid.get(cleanUid) === owner
+    ) {
+      return refToken
+    }
+    return null
+  }
   const observedInputs: ObservedInboxThreadInput[] = initialPass.allItems.map((item) => ({
     uid: item.uid,
-    candidateRef: item.candidateRef,
-    resumeNumber: item.resumeNumber,
+    candidateRef: stripConflictingRef(item.uid, item.candidateRef),
+    resumeNumber: stripConflictingRef(item.uid, item.resumeNumber),
     sessionId: item.conversationId,
     jobId: item.jobNumber ?? item.jobId ?? item.encryptJobId,
     jobTitle: item.jobTitle,

@@ -5538,6 +5538,39 @@ export class NodeCliRunner {
   }
 
   /**
+   * Item #720 R4-P1-1: Guarded Zhilian alias cache writer — never overwrites an existing
+   * alias already mapped to a different candidate UID in the active slot.
+   */
+  private setZhilianAliasCacheGuarded(alias: string, uid: string): boolean {
+    const cleanAlias = alias.trim()
+    const cleanUid = uid.trim()
+    if (!cleanAlias || !cleanUid || cleanAlias === cleanUid) return false
+    const key = this.scopedCacheKey('zhilian', cleanAlias)
+    const existingUid = this.zhilianResumeToUidCache.get(key)
+    if (existingUid && existingUid !== cleanUid) {
+      return false
+    }
+    this.zhilianResumeToUidCache.set(key, cleanUid)
+    return true
+  }
+
+  /**
+   * Item #720 R4-P1-1: Evicts a conflicting/poisoned Zhilian alias entry from the active slot's
+   * volatile in-memory caches when persistent stores (`TalentPoolStore` / `InboxReconcileStore`)
+   * show that alias belongs to a different candidate.
+   */
+  evictZhilianSlotAlias(alias: string, conflictingUid?: string): void {
+    const cleanAlias = alias.trim()
+    if (!cleanAlias) return
+    const key = this.scopedCacheKey('zhilian', cleanAlias)
+    const existingUid = this.zhilianResumeToUidCache.get(key)
+    if (!conflictingUid || existingUid === conflictingUid) {
+      this.zhilianResumeToUidCache.delete(key)
+      this.zhilianConversationCache.delete(key)
+    }
+  }
+
+  /**
    * Exports all cached Zhilian aliases (`resumeNumber/sessionId -> uid`) for the active account slot only.
    */
   exportZhilianSlotAliases(): Map<string, string> {
@@ -6219,10 +6252,7 @@ export class NodeCliRunner {
         indexedCount += 1
       }
       if (extracted.uid && extracted.resumeNumber) {
-        this.zhilianResumeToUidCache.set(
-          this.scopedCacheKey('zhilian', extracted.resumeNumber),
-          extracted.uid
-        )
+        this.setZhilianAliasCacheGuarded(extracted.resumeNumber, extracted.uid)
       }
     }
     return indexedCount
@@ -6274,13 +6304,11 @@ export class NodeCliRunner {
           ...(resumeLanguage ? { resumeLanguage } : {})
         }
         this.zhilianConversationCache.set(this.scopedCacheKey('zhilian', uid), entry)
-        if (sessionId) {
+        if (sessionId && this.setZhilianAliasCacheGuarded(sessionId, uid)) {
           this.zhilianConversationCache.set(this.scopedCacheKey('zhilian', sessionId), entry)
-          this.zhilianResumeToUidCache.set(this.scopedCacheKey('zhilian', sessionId), uid)
         }
-        if (resumeNumber) {
+        if (resumeNumber && this.setZhilianAliasCacheGuarded(resumeNumber, uid)) {
           this.zhilianConversationCache.set(this.scopedCacheKey('zhilian', resumeNumber), entry)
-          this.zhilianResumeToUidCache.set(this.scopedCacheKey('zhilian', resumeNumber), uid)
         }
         indexed += 1
       }
@@ -6421,25 +6449,17 @@ export class NodeCliRunner {
       )
     }
     if (fallbackMatch.sessionId) {
-      this.zhilianConversationCache.set(
-        this.scopedCacheKey('zhilian', fallbackMatch.sessionId),
-        cacheEntry
-      )
-      if (fallbackMatch.uid) {
-        this.zhilianResumeToUidCache.set(
+      if (!fallbackMatch.uid || this.setZhilianAliasCacheGuarded(fallbackMatch.sessionId, fallbackMatch.uid)) {
+        this.zhilianConversationCache.set(
           this.scopedCacheKey('zhilian', fallbackMatch.sessionId),
-          fallbackMatch.uid
+          cacheEntry
         )
       }
     }
-    this.zhilianConversationCache.set(
-      this.scopedCacheKey('zhilian', fallbackMatch.resumeNumber),
-      cacheEntry
-    )
-    if (fallbackMatch.uid) {
-      this.zhilianResumeToUidCache.set(
+    if (!fallbackMatch.uid || this.setZhilianAliasCacheGuarded(fallbackMatch.resumeNumber, fallbackMatch.uid)) {
+      this.zhilianConversationCache.set(
         this.scopedCacheKey('zhilian', fallbackMatch.resumeNumber),
-        fallbackMatch.uid
+        cacheEntry
       )
     }
 
@@ -6521,10 +6541,7 @@ export class NodeCliRunner {
       if (resolvedUid) {
         for (const alias of [meta?.candidateRef, userObj?.resumeNumber]) {
           if (typeof alias === 'string' && alias.trim()) {
-            this.zhilianResumeToUidCache.set(
-              this.scopedCacheKey('zhilian', alias.trim()),
-              resolvedUid
-            )
+            this.setZhilianAliasCacheGuarded(alias.trim(), resolvedUid)
           }
         }
       }
@@ -6569,10 +6586,7 @@ export class NodeCliRunner {
               }
               const rnVal = inner.resumeNumber ?? parsed.resumeNumber
               if (typeof rnVal === 'string' && rnVal.trim()) {
-                this.zhilianResumeToUidCache.set(
-                  this.scopedCacheKey('zhilian', rnVal.trim()),
-                  trimmedUid
-                )
+                this.setZhilianAliasCacheGuarded(rnVal.trim(), trimmedUid)
               }
             } catch {
               // Ignore non-JSON message content
