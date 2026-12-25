@@ -83,7 +83,12 @@ import {
 
 export type ChannelTarget = PlatformId | ChannelSlotKey
 import {
+  filterAndNormalizeBossCookies,
+  filterAndNormalizeZhilianCookies,
+  formatCookieHeader,
   syncBrowserSnapshotToPlatformFile,
+  validateBossAuthCookies,
+  validateZhilianAuthCookies,
   type ReadOnlyBrowserSessionSource
 } from './liepin-cookie-bridge.js'
 import {
@@ -2601,6 +2606,118 @@ async function assertNoSymlinkPathChain(pathsToCheck: readonly string[], fileLea
   return true
 }
 
+const BOSS_LEGACY_LEDGER_SOURCE_FILES = [
+  path.join('整理索引', '候选人跟进索引.json'),
+  '推荐台账.json',
+  '面试反馈台账.json'
+] as const
+
+/**
+ * Item #733: Safely prunes ONLY DSH-created empty transient scratch directories
+ * (`runs/_dsh-inbox`, `runs`, `附件简历/_dsh`, `附件简历`) inside BOSS `dataRoot`
+ * when `boss-ledger.sqlite` and all legacy JSON ledgers are absent.
+ *
+ * Fail-closed invariants:
+ * - Refuses symlinks anywhere in the inspected tree.
+ * - Refuses to remove anything if ANY regular file or unknown directory exists anywhere
+ *   under `dataRoot` (100% preserves `recruit-boss workspace init-ledger`'s historical-data guard).
+ * - Uses `fs.rmdir` bottom-up only (never `rm -rf`), so concurrent file creation fails safely.
+ */
+export async function pruneEmptyDshBossScratchDirsBeforeLedgerInit(
+  dataRoot: string
+): Promise<boolean> {
+  const resolvedRoot = path.resolve(expandHomeDir(dataRoot))
+  try {
+    const rootStat = await fs.lstat(resolvedRoot)
+    if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) return false
+  } catch {
+    return false
+  }
+
+  // Abort if SQLite primary ledger already exists or cannot be checked cleanly
+  try {
+    await fs.lstat(path.join(resolvedRoot, 'boss-ledger.sqlite'))
+    return false
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') return false
+  }
+
+  // Abort if any legacy JSON ledger file exists
+  for (const rel of BOSS_LEGACY_LEDGER_SOURCE_FILES) {
+    try {
+      await fs.lstat(path.join(resolvedRoot, rel))
+      return false
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') return false
+    }
+  }
+
+  let topEntries: fsSync.Dirent[]
+  try {
+    topEntries = await fs.readdir(resolvedRoot, { withFileTypes: true })
+  } catch {
+    return false
+  }
+  if (topEntries.length === 0) return false
+
+  const allowedSubtreeChild: Record<string, string> = {
+    runs: '_dsh-inbox',
+    附件简历: '_dsh'
+  }
+  const rmdirPlan: string[] = []
+
+  for (const entry of topEntries) {
+    const allowedChildName = allowedSubtreeChild[entry.name]
+    if (!allowedChildName) return false
+    const topPath = path.join(resolvedRoot, entry.name)
+    let topStat: fsSync.Stats
+    try {
+      topStat = await fs.lstat(topPath)
+    } catch {
+      return false
+    }
+    if (topStat.isSymbolicLink() || !topStat.isDirectory()) return false
+
+    let children: fsSync.Dirent[]
+    try {
+      children = await fs.readdir(topPath, { withFileTypes: true })
+    } catch {
+      return false
+    }
+    for (const child of children) {
+      if (child.name !== allowedChildName) return false
+      const childPath = path.join(topPath, child.name)
+      let childStat: fsSync.Stats
+      try {
+        childStat = await fs.lstat(childPath)
+      } catch {
+        return false
+      }
+      if (childStat.isSymbolicLink() || !childStat.isDirectory()) return false
+      let grandChildren: fsSync.Dirent[]
+      try {
+        grandChildren = await fs.readdir(childPath, { withFileTypes: true })
+      } catch {
+        return false
+      }
+      if (grandChildren.length > 0) return false
+      rmdirPlan.push(childPath)
+    }
+    rmdirPlan.push(topPath)
+  }
+
+  let removedAny = false
+  for (const dirPath of rmdirPlan) {
+    try {
+      await fs.rmdir(dirPath)
+      removedAny = true
+    } catch {
+      return false
+    }
+  }
+  return removedAny
+}
+
 export async function inspectBossWorkspacePaidSearchPolicy(
   workspaceDir: string | null | undefined,
   jobId?: string | null
@@ -2852,6 +2969,11 @@ export class ChannelSessionCoordinator {
   >()
   private readonly slotSyncEpochs = new Map<ChannelSlotKey, number>()
   private readonly slotVerificationInFlight = new Set<ChannelSlotKey>()
+  private readonly slotManualSyncInFlight = new Map<ChannelSlotKey, number>()
+  private readonly pendingRecoveryBrowserSnapshots = new Map<
+    ChannelSlotKey,
+    { snapshot: BrowserSessionSnapshot; capturedAt: number; cookiesFingerprint: string }
+  >()
   private readonly lastRecoveryIncidentBySlot = new Map<
     ChannelSlotKey,
     { incidentId: string; syncedAt: string }
@@ -3131,6 +3253,7 @@ export class ChannelSessionCoordinator {
     this.statuses.delete(slotKey)
     this.browserSources.delete(slotKey)
     this.lastSnapshots.delete(slotKey)
+    this.pendingRecoveryBrowserSnapshots.delete(slotKey)
     this.hydratedDiskSessions.delete(slotKey)
     this.protocolClients.delete(slotKey)
     this.platformSessionPaths.delete(slotKey)
@@ -5180,9 +5303,10 @@ export class ChannelSessionCoordinator {
           : null
       const boundAccountId = pickNonEmptyString(zlConfig?.accountId, zlAccountObj?.expectedUserId)
       if (boundAccountId && zlConfig) {
-        ledgerMigrated = await this.ensureZhilianLedgerMigrated(targetDir, zlConfig, client, {
+        const zlLedgerRes = await this.ensureZhilianLedgerMigrated(targetDir, zlConfig, client, {
           throwOnFailure: false
         })
+        ledgerMigrated = zlLedgerRes.migrated
       }
     }
 
@@ -5319,10 +5443,18 @@ export class ChannelSessionCoordinator {
     configChanged: boolean
     ledgerInitialized: boolean
     coexistenceWarning: ChannelWorkspaceWarning | null
+    ledgerWarning: ChannelWorkspaceWarning | null
   }> {
     const configPath = path.join(workspaceDir, '招聘配置', 'boss', '当前配置.json')
     const config = await readJsonObjectOrNull(configPath)
-    if (!config) return { configChanged: false, ledgerInitialized: false, coexistenceWarning: null }
+    if (!config) {
+      return {
+        configChanged: false,
+        ledgerInitialized: false,
+        coexistenceWarning: null,
+        ledgerWarning: null
+      }
+    }
 
     let changed = false
 
@@ -5475,17 +5607,19 @@ export class ChannelSessionCoordinator {
         }
       }
     }
+    let ledgerWarning: ChannelWorkspaceWarning | null = null
     const client = options.client
     if (boundExpectedUserId && client?.workspaceInitLedger) {
       const ledgerKey = `${path.resolve(workspaceDir)}::${boundExpectedUserId}`
+      const pathsObj =
+        config.paths && typeof config.paths === 'object' && !Array.isArray(config.paths)
+          ? (config.paths as Record<string, unknown>)
+          : null
+      const dataRootRel = pickNonEmptyString(pathsObj?.dataRoot) ?? path.join('招聘档案', 'boss')
+      const resolvedBossDataRoot = path.resolve(workspaceDir, dataRootRel)
+      const dbFile = path.join(resolvedBossDataRoot, 'boss-ledger.sqlite')
       let shouldInitLedger = options.forceLedgerInit === true
       if (!shouldInitLedger && !this.initializedBossLedgerKeys.has(ledgerKey)) {
-        const pathsObj =
-          config.paths && typeof config.paths === 'object' && !Array.isArray(config.paths)
-            ? (config.paths as Record<string, unknown>)
-            : null
-        const dataRootRel = pickNonEmptyString(pathsObj?.dataRoot) ?? path.join('招聘档案', 'boss')
-        const dbFile = path.resolve(workspaceDir, dataRootRel, 'boss-ledger.sqlite')
         try {
           await fs.access(dbFile)
           this.initializedBossLedgerKeys.add(ledgerKey)
@@ -5495,22 +5629,35 @@ export class ChannelSessionCoordinator {
       }
 
       if (shouldInitLedger) {
+        // Item #733: Safely clear empty DSH scratch subdirs (e.g. `runs/_dsh-inbox/`) before
+        // invoking `recruit-boss workspace init-ledger` so empty scaffolding never trips the
+        // historical-content guard and fails ledger initialization.
+        await pruneEmptyDshBossScratchDirsBeforeLedgerInit(resolvedBossDataRoot).catch(
+          () => undefined
+        )
         const ledgerRes = await client.workspaceInitLedger(workspaceDir)
         if (ledgerRes.ok) {
           this.initializedBossLedgerKeys.add(ledgerKey)
           ledgerInitialized = true
-        } else if (options.throwOnLedgerFailure) {
-          throw createCodedError(
-            ledgerRes.errorCode || 'WORKSPACE_INIT_LEDGER_FAILED',
+        } else {
+          const ledgerErrCode = ledgerRes.errorCode || 'WORKSPACE_INIT_LEDGER_FAILED'
+          const ledgerErrMsg =
             ledgerRes.errorMessage ||
-              ledgerRes.signal.chineseReason ||
-              'BOSS直聘自动初始化本地 SQLite 账本失败。'
-          )
+            ledgerRes.signal.chineseReason ||
+            'BOSS直聘自动初始化本地 SQLite 账本失败。'
+          if (options.throwOnLedgerFailure) {
+            throw createCodedError(ledgerErrCode, ledgerErrMsg)
+          }
+          ledgerWarning = {
+            code: ledgerErrCode,
+            message: ledgerErrMsg,
+            remediation: `请检查 ${resolvedBossDataRoot} 目录状态后重新初始化本地台账，不影响当前已验证的 BOSS 登录态。`
+          }
         }
       }
     }
 
-    return { configChanged: changed, ledgerInitialized, coexistenceWarning }
+    return { configChanged: changed, ledgerInitialized, coexistenceWarning, ledgerWarning }
   }
 
   private async autoBindBossWorkspaceAfterWhoami(
@@ -5519,13 +5666,16 @@ export class ChannelSessionCoordinator {
     client: ChannelProtocolClient,
     sessionPathOverride?: string,
     slotKeyOverride?: ChannelSlotKey
-  ): Promise<{ coexistenceWarning: ChannelWorkspaceWarning | null }> {
+  ): Promise<{
+    coexistenceWarning: ChannelWorkspaceWarning | null
+    ledgerWarning: ChannelWorkspaceWarning | null
+  }> {
     const configPath = path.join(workspaceDir, '招聘配置', 'boss', '当前配置.json')
     const config = await readJsonObjectOrNull(configPath)
-    if (!config) return { coexistenceWarning: null }
+    if (!config) return { coexistenceWarning: null, ledgerWarning: null }
 
     const verifiedUserId = identity.accountId
-    if (!verifiedUserId) return { coexistenceWarning: null }
+    if (!verifiedUserId) return { coexistenceWarning: null, ledgerWarning: null }
 
     const accountObj =
       config.account && typeof config.account === 'object' && !Array.isArray(config.account)
@@ -5549,14 +5699,20 @@ export class ChannelSessionCoordinator {
       await writeJsonFileAtomically0600(configPath, config)
     }
 
+    // Item #733: Keep cross-account LOGIN_IDENTITY_MISMATCH strictly fatal above, while treating
+    // local SQLite ledger init errors as non-fatal workspace warnings so an already-verified fresh
+    // BOSS login + session-stop recovery is NEVER rolled back to an expired session.json!
     const policyRes = await this.ensureBossLiveJobWorkspacePolicy(workspaceDir, identity, {
       sessionPath,
       slotKey: slotKeyOverride ?? makeChannelSlotKey('boss', DEFAULT_ACCOUNT_SLOT_ID),
       client,
-      throwOnLedgerFailure: true,
+      throwOnLedgerFailure: false,
       forceLedgerInit: !existingExpected
     })
-    return { coexistenceWarning: policyRes.coexistenceWarning }
+    return {
+      coexistenceWarning: policyRes.coexistenceWarning,
+      ledgerWarning: policyRes.ledgerWarning
+    }
   }
 
   private async ensureZhilianLedgerMigrated(
@@ -5564,8 +5720,8 @@ export class ChannelSessionCoordinator {
     config: Record<string, unknown>,
     client: ChannelProtocolClient | undefined,
     options: { throwOnFailure: boolean }
-  ): Promise<boolean> {
-    if (!client?.ledgerMigrate) return false
+  ): Promise<{ migrated: boolean; warning: ChannelWorkspaceWarning | null }> {
+    if (!client?.ledgerMigrate) return { migrated: false, warning: null }
     const pathsObj =
       config.paths && typeof config.paths === 'object' && !Array.isArray(config.paths)
         ? (config.paths as Record<string, unknown>)
@@ -5585,19 +5741,26 @@ export class ChannelSessionCoordinator {
         .then(() => true)
         .catch(() => false)
     ])
-    if (hasMarker && hasDb) return true
+    if (hasMarker && hasDb) return { migrated: true, warning: null }
 
     const migrateRes = await client.ledgerMigrate(workspaceDir)
-    if (migrateRes.ok) return true
+    if (migrateRes.ok) return { migrated: true, warning: null }
+    const errCode = migrateRes.errorCode || 'LEDGER_NOT_INITIALIZED'
+    const errMsg =
+      migrateRes.errorMessage ||
+      migrateRes.signal.chineseReason ||
+      '智联招聘自动初始化 SQLite 主账本（ledger migrate）失败。'
     if (options.throwOnFailure) {
-      throw createCodedError(
-        migrateRes.errorCode || 'LEDGER_NOT_INITIALIZED',
-        migrateRes.errorMessage ||
-          migrateRes.signal.chineseReason ||
-          '智联招聘自动初始化 SQLite 主账本（ledger migrate）失败。'
-      )
+      throw createCodedError(errCode, errMsg)
     }
-    return false
+    return {
+      migrated: false,
+      warning: {
+        code: errCode,
+        message: errMsg,
+        remediation: `请检查 ${dataRoot} 目录状态后重试台账初始化，不影响当前已验证的智联招聘登录态。`
+      }
+    }
   }
 
   private async autoBindZhilianWorkspaceAfterWhoami(
@@ -5606,10 +5769,10 @@ export class ChannelSessionCoordinator {
     identity: ExtractedWhoamiIdentity,
     client?: ChannelProtocolClient,
     options: { skipLedgerMigrate?: boolean } = {}
-  ): Promise<void> {
+  ): Promise<{ ledgerWarning: ChannelWorkspaceWarning | null }> {
     const configPath = path.join(workspaceDir, '招聘配置', 'zhilian', '当前配置.json')
     const config = await readJsonObjectOrNull(configPath)
-    if (!config) return
+    if (!config) return { ledgerWarning: null }
 
     const verifiedUserId = identity.accountId
     const accountObj =
@@ -5656,13 +5819,18 @@ export class ChannelSessionCoordinator {
       await writeJsonFileAtomically0600(configPath, config)
     }
 
-    // Ensure Zhilian SQLite main ledger is initialized idempotently once accountId is bound
+    // Item #733: Keep cross-account LOGIN_IDENTITY_MISMATCH fatal above, while treating local
+    // SQLite ledger migrate errors as non-fatal workspace warnings so verified Zhilian relogin +
+    // session-stop recovery is NEVER rolled back to an expired session.json!
+    let ledgerWarning: ChannelWorkspaceWarning | null = null
     const effectiveAccountId = existingAccountId || verifiedUserId
     if (!options.skipLedgerMigrate && effectiveAccountId) {
-      await this.ensureZhilianLedgerMigrated(workspaceDir, config, client, {
-        throwOnFailure: true
+      const migrateRes = await this.ensureZhilianLedgerMigrated(workspaceDir, config, client, {
+        throwOnFailure: false
       })
+      ledgerWarning = migrateRes.warning
     }
+    return { ledgerWarning }
   }
 
   private async autoBind51jobWorkspaceAfterWhoami(
@@ -6159,6 +6327,184 @@ export class ChannelSessionCoordinator {
     return this.syncFromBrowserInHumanMode(platform, snapshot, slotId, options)
   }
 
+  private stashPendingRecoverySnapshot(
+    slotKey: ChannelSlotKey,
+    platform: PlatformId,
+    snapshot?: BrowserSessionSnapshot
+  ): void {
+    if (!snapshot || !Array.isArray(snapshot.cookies) || snapshot.cookies.length === 0) return
+    const nowMs = this.now()
+    if (platform === 'boss') {
+      const normalized = filterAndNormalizeBossCookies(snapshot.cookies, nowMs)
+      if (!validateBossAuthCookies(normalized).valid) return
+    } else if (platform === 'zhilian') {
+      const normalized = filterAndNormalizeZhilianCookies(snapshot.cookies, nowMs)
+      if (!validateZhilianAuthCookies(normalized).valid) return
+    } else {
+      return
+    }
+    this.pendingRecoveryBrowserSnapshots.set(slotKey, {
+      snapshot,
+      capturedAt: nowMs,
+      cookiesFingerprint: this.computeCookiesFingerprint(snapshot.cookies) ?? ''
+    })
+  }
+
+  /**
+   * Item #733: Resolves whether a fresh in-memory embedded-browser snapshot (captured when the HR
+   * logged in inside the embedded tab while `mode=auto` was deferred during a `session_expired`
+   * stop) or a registered read-only browser source should be atomically staged before
+   * user-authorized `verify_and_recover` runs `whoami --probe-session-stop`.
+   *
+   * Strict anti-waste & safety invariants:
+   * - Never stages cookies that fail auth-cookie validation (`wt2` for BOSS, `at`+`rt` for Zhilian).
+   * - Never stages unchanged cookies identical to the existing disk `session.json` (prevents
+   *   bumping `updatedAt` on a stale expired cookie and burning BOSS's single-use probe budget).
+   * - Never overwrites a disk `session.json` that is already newer than both `preSessionStop`
+   *   AND the captured browser snapshot (e.g. a fresh `protocol-qr-login` session).
+   */
+  private async prepareVerifiedBrowserRecoveryCandidate(
+    slotKey: ChannelSlotKey,
+    platform: 'boss' | 'zhilian',
+    slotSessionPath: string,
+    preSessionStop: PlatformStopInspection | null
+  ): Promise<{
+    snapshot: BrowserSessionSnapshot
+    cookiesFingerprint: string
+    fromPendingStash: boolean
+    preSessionBackup: { exists: boolean; bytes: Buffer | null; mode: number }
+  } | null> {
+    let preSessionBackup: { exists: boolean; bytes: Buffer | null; mode: number } = {
+      exists: false,
+      bytes: null,
+      mode: 0o600
+    }
+    let parsedDisk: Record<string, unknown> | null = null
+    try {
+      const st = await fs.lstat(slotSessionPath)
+      if (!st.isSymbolicLink() && st.isFile()) {
+        const bytes = await fs.readFile(slotSessionPath)
+        preSessionBackup = { exists: true, bytes, mode: st.mode & 0o777 }
+        try {
+          const obj = JSON.parse(bytes.toString('utf8')) as unknown
+          if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+            parsedDisk = obj as Record<string, unknown>
+          }
+        } catch {
+          parsedDisk = null
+        }
+      }
+    } catch {
+      preSessionBackup = { exists: false, bytes: null, mode: 0o600 }
+    }
+
+    const diskUpdatedAtMs =
+      typeof parsedDisk?.updatedAt === 'string' && parsedDisk.updatedAt.trim()
+        ? Date.parse(parsedDisk.updatedAt.trim())
+        : NaN
+    const stopObservedAtMs =
+      preSessionStop?.observedAt && preSessionStop.observedAt.trim()
+        ? Date.parse(preSessionStop.observedAt.trim())
+        : NaN
+    const diskIsStaleVsStop =
+      !preSessionBackup.exists ||
+      !parsedDisk ||
+      (Boolean(preSessionStop) &&
+        (!Number.isFinite(diskUpdatedAtMs) ||
+          (Number.isFinite(stopObservedAtMs) && diskUpdatedAtMs <= stopObservedAtMs)))
+
+    let candidateSnapshot: BrowserSessionSnapshot | null = null
+    let candidateCapturedAt = this.now()
+    let candidateFp = ''
+    let fromPendingStash = false
+
+    const pending = this.pendingRecoveryBrowserSnapshots.get(slotKey)
+    if (pending) {
+      candidateSnapshot = pending.snapshot
+      candidateCapturedAt = pending.capturedAt
+      candidateFp = pending.cookiesFingerprint
+      fromPendingStash = true
+    } else if (diskIsStaleVsStop) {
+      const source = this.browserSources.get(slotKey)
+      if (source) {
+        try {
+          const [cookies, userAgent] = await Promise.all([
+            source.getCookies(),
+            source.getUserAgent()
+          ])
+          candidateSnapshot = {
+            cookies,
+            userAgent,
+            url: this.lastSnapshots.get(slotKey)?.url ?? ''
+          }
+          candidateCapturedAt = this.now()
+          candidateFp = this.computeCookiesFingerprint(cookies) ?? ''
+        } catch {
+          candidateSnapshot = null
+        }
+      }
+    }
+
+    if (!candidateSnapshot) return null
+
+    // If disk already has a valid post-stop session that is strictly newer than the stashed
+    // browser snapshot, keep the newer disk session instead of downgrading it.
+    if (
+      !diskIsStaleVsStop &&
+      Number.isFinite(diskUpdatedAtMs) &&
+      diskUpdatedAtMs >= candidateCapturedAt
+    ) {
+      return null
+    }
+
+    const nowMs = this.now()
+    if (platform === 'boss') {
+      const normalized = filterAndNormalizeBossCookies(candidateSnapshot.cookies, nowMs)
+      if (!validateBossAuthCookies(normalized).valid) return null
+      const candidateCookieHeader = formatCookieHeader(normalized).trim()
+      const diskCookieHeader =
+        typeof parsedDisk?.cookie === 'string' ? parsedDisk.cookie.trim() : ''
+      if (preSessionBackup.exists && diskCookieHeader && candidateCookieHeader === diskCookieHeader) {
+        return null
+      }
+    } else {
+      const normalized = filterAndNormalizeZhilianCookies(candidateSnapshot.cookies, nowMs)
+      const val = validateZhilianAuthCookies(normalized)
+      if (!val.valid) return null
+      const byName = new Map(normalized.map((c) => [c.name, c.value.trim()]))
+      const candAt = byName.get('at') ?? ''
+      const candRt = byName.get('rt') ?? ''
+      const candHeader = formatCookieHeader(normalized).trim()
+      const diskCookies =
+        parsedDisk?.cookies &&
+        typeof parsedDisk.cookies === 'object' &&
+        !Array.isArray(parsedDisk.cookies)
+          ? (parsedDisk.cookies as Record<string, unknown>)
+          : null
+      const diskAt = typeof diskCookies?.at === 'string' ? diskCookies.at.trim() : ''
+      const diskRt = typeof diskCookies?.rt === 'string' ? diskCookies.rt.trim() : ''
+      const diskHeader =
+        typeof diskCookies?.cookieHeader === 'string' ? diskCookies.cookieHeader.trim() : ''
+      if (
+        preSessionBackup.exists &&
+        diskAt &&
+        diskRt &&
+        candAt === diskAt &&
+        candRt === diskRt &&
+        (!diskHeader || candHeader === diskHeader)
+      ) {
+        return null
+      }
+    }
+
+    return {
+      snapshot: candidateSnapshot,
+      cookiesFingerprint: candidateFp,
+      fromPendingStash,
+      preSessionBackup
+    }
+  }
+
   /**
    * Performs one-way Browser -> Protocol sync + auto workspace init/bind + whoami/quota
    * while keeping `human_gui` active.
@@ -6174,6 +6520,50 @@ export class ChannelSessionCoordinator {
     this.assertNotLockedByAiSession(slotKey)
     const slotWorkspace = this.getSlotWorkspaceDir(slotKey)
 
+    const { accountId: stopAccountId, explicitSlotStateRoot } = this.getSlotStopOptions(slotKey)
+
+    // Item #733: NEVER let a dropped/deferred background auto-sync bump `slotSyncEpochs` or
+    // `slotSnapshotFingerprints`, which previously invalidated an in-flight manual sync and caused
+    // `restoreCandidateSessionIfUncommitted()` to roll back a newly verified session.json!
+    if (options.background === true) {
+      if (
+        (this.slotManualSyncInFlight.get(slotKey) ?? 0) > 0 ||
+        this.slotVerificationInFlight.has(slotKey) ||
+        this.slotChatRecoveryInFlight.has(slotKey)
+      ) {
+        this.stashPendingRecoverySnapshot(slotKey, platform, directSnapshot)
+        return this.getStatus(slotKey)
+      }
+      if (platform === 'boss') {
+        const bgStopScope = await this.resolveSlotStopScope(slotKey)
+        const bgStopInspection = await inspectPlatformStopFile(
+          platform,
+          this.platformStateRoot,
+          stopAccountId,
+          explicitSlotStateRoot,
+          bgStopScope
+        ).catch(() => null)
+        // Item #558 e6457 / msg_ea2ade94aa78: Background auto-refresh / page load MUST NEVER
+        // initiate BOSS session-expiry recovery (0 whoami, disk=old, lastSnapshots untouched).
+        // Item #733: Retain the fresh valid snapshot in memory only so explicit user-authorized
+        // `@zp` `verify_and_recover` can stage & probe it without forcing an extra click.
+        if (bgStopInspection?.isSessionExpiryOnly) {
+          this.stashPendingRecoverySnapshot(slotKey, platform, directSnapshot)
+          return this.getStatus(slotKey)
+        }
+        if ((this.slotManualSyncInFlight.get(slotKey) ?? 0) > 0) {
+          this.stashPendingRecoverySnapshot(slotKey, platform, directSnapshot)
+          return this.getStatus(slotKey)
+        }
+      }
+    }
+
+    const isManualSync = options.background !== true
+    if (isManualSync) {
+      this.slotManualSyncInFlight.set(slotKey, (this.slotManualSyncInFlight.get(slotKey) ?? 0) + 1)
+    }
+
+    try {
     // A09: Register monotonic sync generation + snapshot fingerprint SYNCHRONOUSLY BEFORE any await
     // so late-arriving superseded syncs (success, error, browser read, or pre-lock file write)
     // can NEVER reuse stale identity or overwrite newer account disk files / states.
@@ -6192,7 +6582,6 @@ export class ChannelSessionCoordinator {
         this.slotSnapshotFingerprints.get(slotKey) !== mySnapshotFingerprint)
     const isCurrentSyncEpoch = () => !isStaleSync()
 
-    const { accountId: stopAccountId, explicitSlotStateRoot } = this.getSlotStopOptions(slotKey)
     const stopScope = await this.resolveSlotStopScope(slotKey)
     let preSyncStopInspection: PlatformStopInspection | null = null
     try {
@@ -6216,9 +6605,9 @@ export class ChannelSessionCoordinator {
     if (isStaleSync()) return this.getStatus(slotKey)
     const hadSessionExpiryStop = Boolean(preSyncStopInspection?.isSessionExpiryOnly)
 
-    // Item #558 e6457 / msg_ea2ade94aa78: Background auto-refresh / page load MUST NEVER initiate
-    // BOSS session-expiry recovery (must be explicitly user-initiated after normal login!).
+    // Item #558 e6457 / msg_ea2ade94aa78: Defense-in-depth if stop appeared concurrently during bg sync.
     if (platform === 'boss' && hadSessionExpiryStop && options.background === true) {
+      this.stashPendingRecoverySnapshot(slotKey, platform, directSnapshot)
       return this.getStatus(slotKey)
     }
 
@@ -6702,14 +7091,16 @@ export class ChannelSessionCoordinator {
       const effectiveMsg =
         errCode === 'RECOVERY_PROBE_UNSUPPORTED'
           ? `${platformDisplayName(platform)}当前运行组件尚不支持在不删除停机记录的情况下核验登录状态，已保留原有保护状态；请勿重复重试，请联系管理员升级组件后再核验。`
-          : whoamiRes.signal.isRiskBlocked
-            ? whoamiRes.signal.chineseReason || preSyncStopInspection.summary
-            : preSyncStopInspection.isSessionExpiryOnly
-              ? sanitizeSessionExpirySummaryForHr(
-                  platform,
-                  whoamiRes.errorMessage || whoamiRes.signal.chineseReason || preSyncStopInspection.summary
-                )
-              : whoamiRes.signal.chineseReason || preSyncStopInspection.summary
+          : effectiveCode === 'BOSS_PROBE_ALREADY_ATTEMPTED'
+            ? 'BOSS直聘该组登录凭证已核验过一次仍未通过，已保留原暂停状态；请先刷新左侧「BOSS直聘」页面或重新扫码登录以获取新凭证，再点击「单向同步登录态」或告诉 @zp 核验恢复。'
+            : whoamiRes.signal.isRiskBlocked
+              ? whoamiRes.signal.chineseReason || preSyncStopInspection.summary
+              : preSyncStopInspection.isSessionExpiryOnly
+                ? sanitizeSessionExpirySummaryForHr(
+                    platform,
+                    whoamiRes.errorMessage || whoamiRes.signal.chineseReason || preSyncStopInspection.summary
+                  )
+                : whoamiRes.signal.chineseReason || preSyncStopInspection.summary
       return this.enterInterventionRequired(slotKey, effectiveCode, effectiveMsg, 'risk_or_auth', {
         lastSyncedAt: this.getStatus(slotKey).lastSyncedAt,
         upstreamDetails: sanitizeUpstreamDetails(whoamiRes.errorMeta)
@@ -7179,6 +7570,7 @@ export class ChannelSessionCoordinator {
 
     // Auto-bind blank workspace & strictly block cross-account mismatch for BOSS / Zhilian / 51job
     let bossCoexistenceWarning: ChannelWorkspaceWarning | null = null
+    let postBindLedgerWarning: ChannelWorkspaceWarning | null = null
     if (slotWorkspace && platform !== 'liepin') {
       if (isStaleSync()) return this.getStatus(slotKey)
       try {
@@ -7191,14 +7583,16 @@ export class ChannelSessionCoordinator {
             slotKey
           )
           bossCoexistenceWarning = bindRes.coexistenceWarning
+          postBindLedgerWarning = bindRes.ledgerWarning
         } else if (platform === 'zhilian') {
-          await this.autoBindZhilianWorkspaceAfterWhoami(
+          const zlBindRes = await this.autoBindZhilianWorkspaceAfterWhoami(
             slotWorkspace,
             this.getPlatformSessionPath(slotKey),
             whoamiIdentity,
             client,
             { skipLedgerMigrate: wsReady?.ledgerMigrated === true }
           )
+          postBindLedgerWarning = zlBindRes.ledgerWarning
         } else if (platform === '51job') {
           await this.autoBind51jobWorkspaceAfterWhoami(
             slotWorkspace,
@@ -7419,12 +7813,16 @@ export class ChannelSessionCoordinator {
         ? null
         : prevStatus.quotaSummary
 
-    const residualWarning = bossCoexistenceWarning ?? (await this.inspectResidualLockOrUnresolvedWarning(slotKey))
+    const residualWarning =
+      bossCoexistenceWarning ??
+      postBindLedgerWarning ??
+      (await this.inspectResidualLockOrUnresolvedWarning(slotKey))
     if (isStaleSync()) return this.getStatus(slotKey)
     committedVerifiedSync = true
     if (directSnapshot) {
       this.lastSnapshots.set(slotKey, directSnapshot)
     }
+    this.pendingRecoveryBrowserSnapshots.delete(slotKey)
     this.hydratedDiskSessions.delete(slotKey)
     const syncedStatus = this.transition(slotKey, {
       state: 'human_gui',
@@ -7481,6 +7879,13 @@ export class ChannelSessionCoordinator {
     } finally {
       await restoreCandidateSessionIfUncommitted()
       this.slotVerificationInFlight.delete(slotKey)
+    }
+    } finally {
+      if (isManualSync) {
+        const nextCount = Math.max(0, (this.slotManualSyncInFlight.get(slotKey) ?? 1) - 1)
+        if (nextCount === 0) this.slotManualSyncInFlight.delete(slotKey)
+        else this.slotManualSyncInFlight.set(slotKey, nextCount)
+      }
     }
   }
 
@@ -9311,7 +9716,11 @@ export class ChannelSessionCoordinator {
       }
     }
 
-    if (this.slotClearingInProgress.has(slotKey) || this.slotChatRecoveryInFlight.has(slotKey)) {
+    if (
+      this.slotClearingInProgress.has(slotKey) ||
+      this.slotChatRecoveryInFlight.has(slotKey) ||
+      this.slotVerificationInFlight.has(slotKey)
+    ) {
       return {
         ok: false,
         action: 'verify_and_recover',
@@ -9579,6 +9988,91 @@ export class ChannelSessionCoordinator {
         }
       }
 
+      const client = this.protocolClients.get(slotKey)
+      if (!client) {
+        return {
+          ok: false,
+          action: 'verify_and_recover',
+          platform,
+          accountId: slotId,
+          label,
+          recovered: false,
+          alreadyHealthy: false,
+          noAutoOutbound: true,
+          state: statusSnapshot.state,
+          lockMode: statusSnapshot.lockMode,
+          aiCanExecute: false,
+          code: 'WHOAMI_CLIENT_UNAVAILABLE',
+          message: `${label}当前核验通道不可用，已保持原有暂停状态，请稍后再试。`
+        }
+      }
+
+      // Item #733: If the HR already logged in inside the embedded tab while `mode=auto` was
+      // deferred (or a browser source holds fresh cookies) and disk session.json is missing or
+      // stale vs `preSessionStop`, atomically stage the candidate snapshot under the same
+      // verification barrier & rollback guard as `syncFromBrowserInHumanMode`!
+      const stagedCandidate = await this.prepareVerifiedBrowserRecoveryCandidate(
+        slotKey,
+        platform,
+        slotSessionPath,
+        preSessionStop
+      )
+      let stagedSessionSha256: string | null = null
+      let committedStagedSession = false
+      const restoreStagedSessionIfUncommitted = async (): Promise<void> => {
+        if (committedStagedSession || !stagedSessionSha256 || !stagedCandidate) return
+        try {
+          const curStat = await fs.lstat(slotSessionPath)
+          if (curStat.isSymbolicLink() || !curStat.isFile()) return
+          const curBytes = await fs.readFile(slotSessionPath)
+          const curSha = createHash('sha256').update(curBytes).digest('hex')
+          if (curSha !== stagedSessionSha256) return
+          const backup = stagedCandidate.preSessionBackup
+          if (backup.exists && backup.bytes) {
+            const tmpRestore = `${slotSessionPath}.restore-${randomUUID().slice(0, 8)}`
+            await fs.writeFile(tmpRestore, backup.bytes, { mode: 0o600 })
+            if (process.platform !== 'win32') {
+              await fs.chmod(tmpRestore, backup.mode || 0o600).catch(() => undefined)
+            }
+            await fs.rename(tmpRestore, slotSessionPath)
+          } else {
+            await fs.unlink(slotSessionPath).catch(() => undefined)
+          }
+        } catch {
+          // Best-effort atomic restore
+        }
+      }
+      const discardRejectedPendingStash = () => {
+        if (!stagedCandidate?.fromPendingStash) return
+        const currentPending = this.pendingRecoveryBrowserSnapshots.get(slotKey)
+        if (currentPending?.cookiesFingerprint === stagedCandidate.cookiesFingerprint) {
+          this.pendingRecoveryBrowserSnapshots.delete(slotKey)
+        }
+      }
+
+      this.slotVerificationInFlight.add(slotKey)
+      try {
+      if (stagedCandidate) {
+        try {
+          await syncBrowserSnapshotToPlatformFile({
+            platform,
+            snapshot: stagedCandidate.snapshot,
+            filePath: slotSessionPath,
+            forbiddenRoots: this.forbiddenRoots,
+            nowMs: this.now(),
+            accountSlotId: slotId
+          })
+          const afterStageStat = await fs.lstat(slotSessionPath)
+          if (!afterStageStat.isSymbolicLink() && afterStageStat.isFile()) {
+            stagedSessionSha256 = createHash('sha256')
+              .update(await fs.readFile(slotSessionPath))
+              .digest('hex')
+          }
+        } catch {
+          stagedSessionSha256 = null
+        }
+      }
+
       const localSessionSyncedAt = await this.readVerifiedLocalSessionSyncedAt(slotKey).catch(
         () => null
       )
@@ -9597,25 +10091,6 @@ export class ChannelSessionCoordinator {
           aiCanExecute: false,
           code: 'CHANNEL_AUTH_REQUIRED',
           message: `${label}尚未检测到本槽有效登录态，请先在官方页面扫码登录当前绑定账号，完成后再告诉我核验恢复。`
-        }
-      }
-
-      const client = this.protocolClients.get(slotKey)
-      if (!client) {
-        return {
-          ok: false,
-          action: 'verify_and_recover',
-          platform,
-          accountId: slotId,
-          label,
-          recovered: false,
-          alreadyHealthy: false,
-          noAutoOutbound: true,
-          state: statusSnapshot.state,
-          lockMode: statusSnapshot.lockMode,
-          aiCanExecute: false,
-          code: 'WHOAMI_CLIENT_UNAVAILABLE',
-          message: `${label}当前核验通道不可用，已保持原有暂停状态，请稍后再试。`
         }
       }
 
@@ -9660,6 +10135,14 @@ export class ChannelSessionCoordinator {
         const failCode = isRisk
           ? 'REAL_PLATFORM_RISK_PRESERVED'
           : whoamiRes.errorCode || whoamiRes.signal.code || 'CHANNEL_AUTH_REQUIRED'
+        if (
+          !isRisk &&
+          /^(?:BOSS_RELOGIN_REQUIRED|BOSS_SESSION_INVALID|BOSS_PROBE_ALREADY_ATTEMPTED|BOSS_PROBE_IDENTITY_UNVERIFIED|ZHILIAN_SESSION_INVALID|SESSION_EXPIRED|ACCOUNT_IDENTITY_MISMATCH|LOGIN_IDENTITY_MISMATCH)$/i.test(
+            failCode
+          )
+        ) {
+          discardRejectedPendingStash()
+        }
         if (!isRisk && !preSessionStop && statusSnapshot.state !== 'intervention_required') {
           this.transition(slotKey, {
             state: 'logged_out',
@@ -9683,6 +10166,13 @@ export class ChannelSessionCoordinator {
           })
         }
         const st = this.getStatus(slotKey)
+        const failMessage = isRisk
+          ? `${label}核验返回平台风险或安全验证限制，已保留暂停状态，请先在官方页面完成验证处理。`
+          : failCode === 'BOSS_PROBE_ALREADY_ATTEMPTED'
+            ? `${label}当前登录凭证已核验过一次仍未通过，已保留原状态；请在左侧「BOSS直聘」内嵌页刷新页面或重新扫码登录，再点击右上角「单向同步登录态」或告诉我核验恢复。`
+            : failCode === 'BOSS_RELOGIN_REQUIRED'
+              ? `${label}尚未同步到最新登录态，已保留原状态；若已在左侧「BOSS直聘」内嵌页完成扫码登录，请点击该页右上角「单向同步登录态」按钮（或重新扫码）后再告诉我核验恢复。`
+              : `${label}平台当前仍未登录或登录态未生效，已保留原状态；请先在官方页面重新扫码登录当前账号，完成后再告诉我核验恢复。`
         return {
           ok: false,
           action: 'verify_and_recover',
@@ -9696,9 +10186,7 @@ export class ChannelSessionCoordinator {
           lockMode: st.lockMode,
           aiCanExecute: false,
           code: failCode,
-          message: isRisk
-            ? `${label}核验返回平台风险或安全验证限制，已保留暂停状态，请先在官方页面完成验证处理。`
-            : `${label}平台当前仍未登录或登录态未生效，已保留原状态；请先在官方页面重新扫码登录当前账号，完成后再告诉我核验恢复。`
+          message: failMessage
         }
       }
 
@@ -9815,6 +10303,7 @@ export class ChannelSessionCoordinator {
         }
       }
       if (frozenExpectedUserId && whoamiIdentity.accountId !== frozenExpectedUserId) {
+        discardRejectedPendingStash()
         const st = this.getStatus(slotKey)
         return {
           ok: false,
@@ -10112,6 +10601,27 @@ export class ChannelSessionCoordinator {
         }
       }
 
+      committedStagedSession = true
+      if (stagedCandidate) {
+        this.lastSnapshots.set(slotKey, stagedCandidate.snapshot)
+      }
+      this.pendingRecoveryBrowserSnapshots.delete(slotKey)
+      this.hydratedDiskSessions.delete(slotKey)
+
+      if (platform === 'boss' && slotWorkspace) {
+        const cfgObj = await readJsonObjectOrNull(
+          path.join(slotWorkspace, '招聘配置', 'boss', '当前配置.json')
+        ).catch(() => null)
+        const pathsObj =
+          cfgObj?.paths && typeof cfgObj.paths === 'object' && !Array.isArray(cfgObj.paths)
+            ? (cfgObj.paths as Record<string, unknown>)
+            : null
+        const dataRootRel = pickNonEmptyString(pathsObj?.dataRoot) ?? path.join('招聘档案', 'boss')
+        await pruneEmptyDshBossScratchDirsBeforeLedgerInit(
+          path.resolve(slotWorkspace, dataRootRel)
+        ).catch(() => undefined)
+      }
+
       const nowIso = new Date(this.now()).toISOString()
       const resolvedAccountName =
         whoamiIdentity.accountName ??
@@ -10162,6 +10672,10 @@ export class ChannelSessionCoordinator {
         aiCanExecute: true,
         verifiedAccountName: resolvedAccountName,
         message: `${label}已核验同一账号身份正常且无新增平台限制，本地历史暂停已恢复可用（未自动发起任何新的外联消息）。`
+      }
+      } finally {
+        await restoreStagedSessionIfUncommitted()
+        this.slotVerificationInFlight.delete(slotKey)
       }
     } finally {
       this.slotChatRecoveryInFlight.delete(slotKey)
@@ -15109,6 +15623,7 @@ export class ChannelSessionCoordinator {
     this.activeTaskByPlatform.delete(slotKey)
     await this.pauseProtocolTools(slotKey)
     this.lastSnapshots.delete(slotKey)
+    this.pendingRecoveryBrowserSnapshots.delete(slotKey)
     return this.transition(slotKey, {
       state: 'logged_out',
       accountName: null,

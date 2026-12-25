@@ -13348,6 +13348,17 @@ export class NodeCliRunner {
         return res
       } finally {
         await fs.rm(outFile, { force: true }).catch(() => undefined)
+        // Item #733: Avoid leaving empty `runs/_dsh-inbox/` behind when `boss-ledger.sqlite`
+        // does not exist yet (which otherwise causes `recruit-boss workspace init-ledger` to fail
+        // with "数据目录已有其他内容，先核历史，不能空初始化"). `rmdir` is strictly a no-op if non-empty.
+        const bossDataRoot = path.join(targetWs, '招聘档案', 'boss')
+        const hasLedger = await fs
+          .access(path.join(bossDataRoot, 'boss-ledger.sqlite'))
+          .then(() => true, () => false)
+        if (!hasLedger) {
+          await fs.rmdir(outDir).catch(() => undefined)
+          await fs.rmdir(path.dirname(outDir)).catch(() => undefined)
+        }
       }
     }
 

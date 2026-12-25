@@ -119,6 +119,7 @@ interface ChannelPaneActions {
   goBack: () => void
   goForward: () => void
   reload: () => void
+  cancelPendingAutoSync?: () => void
 }
 
 interface PersistentChannelWebviewPaneProps {
@@ -326,7 +327,8 @@ function PersistentChannelWebviewPane({
           },
           goBack: () => handle.goBack(),
           goForward: () => handle.goForward(),
-          reload: () => handle.reload()
+          reload: () => handle.reload(),
+          cancelPendingAutoSync: () => autoSyncHandleRef.current?.cancelPending()
         })
       } else {
         onRegisterPaneActionsRef.current(slotKey, null)
@@ -1119,6 +1121,9 @@ export function ChannelBrowserTab({
         descriptors.find((d) => d.platform === platform) ?? DEFAULT_CHANNEL_REGISTRY[0]
       const partition = st?.partition || buildChannelSlotPartition(platform, accountId)
 
+      if (mode === 'manual') {
+        paneActionsRef.current[slotKey]?.cancelPendingAutoSync?.()
+      }
       syncingSetRef.current.add(slotKey)
       setSyncingSlotKey(slotKey)
       try {
@@ -1141,13 +1146,16 @@ export function ChannelBrowserTab({
           ? 'synced'
           : 'retry'
       } catch (err) {
+        if (mode === 'manual') {
+          void refreshChannels()
+        }
         return isTransportAutoSyncError(err) ? 'cooldown' : 'retry'
       } finally {
         syncingSetRef.current.delete(slotKey)
         setSyncingSlotKey((curr) => (curr === slotKey ? null : curr))
       }
     },
-    [apiClient, applyIncomingSlotStatuses, browserBridge, descriptors]
+    [apiClient, applyIncomingSlotStatuses, browserBridge, descriptors, refreshChannels]
   )
 
   const handleAutoSyncForSlot = useCallback(

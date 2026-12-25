@@ -585,7 +585,7 @@ function isCookieExpired(raw: ElectronCookieLike, nowMs: number): boolean {
   return false
 }
 
-function formatCookieHeader(cookies: ReadonlyArray<{ name: string; value: string }>): string {
+export function formatCookieHeader(cookies: ReadonlyArray<{ name: string; value: string }>): string {
   const map = new Map<string, string>()
   for (const c of cookies) {
     if (!c.name || typeof c.value !== 'string') continue
@@ -690,6 +690,37 @@ export interface BossAuthCookieValidation {
   missingReasons: string[]
 }
 
+function bossCookieDomainPriority(bareDomain: string): number {
+  if (bareDomain === 'www.zhipin.com') return 3
+  if (bareDomain === 'zhipin.com') return 2
+  return 1
+}
+
+function zhilianCookieDomainPriority(bareDomain: string): number {
+  if (bareDomain === 'rd6.zhaopin.com') return 3
+  if (bareDomain === 'zhaopin.com') return 2
+  return 1
+}
+
+function shouldReplaceDedupedCookie(
+  existing: { domain: string; path: string } | undefined,
+  candidate: { domain: string; path: string },
+  domainPriority: (bareDomain: string) => number
+): boolean {
+  if (!existing) return true
+  const existingPrio = domainPriority(existing.domain)
+  const candidatePrio = domainPriority(candidate.domain)
+  if (candidatePrio !== existingPrio) {
+    return candidatePrio > existingPrio
+  }
+  const existingIsRoot = existing.path === '/'
+  const candidateIsRoot = candidate.path === '/'
+  if (candidateIsRoot !== existingIsRoot) {
+    return candidateIsRoot
+  }
+  return candidate.path.length <= existing.path.length
+}
+
 export function filterAndNormalizeBossCookies(
   rawCookies: readonly ElectronCookieLike[],
   nowMs = Date.now()
@@ -706,12 +737,15 @@ export function filterAndNormalizeBossCookies(
     const cookiePath = raw.path && raw.path.startsWith('/') ? raw.path : '/'
     if (hasControlChar(cookiePath)) continue
 
-    deduped.set(raw.name, {
+    const candidate = {
       name: raw.name,
       value: raw.value,
       domain: bareDomain,
       path: cookiePath
-    })
+    }
+    if (shouldReplaceDedupedCookie(deduped.get(raw.name), candidate, bossCookieDomainPriority)) {
+      deduped.set(raw.name, candidate)
+    }
   }
   return [...deduped.values()]
 }
@@ -808,12 +842,15 @@ export function filterAndNormalizeZhilianCookies(
     const cookiePath = raw.path && raw.path.startsWith('/') ? raw.path : '/'
     if (hasControlChar(cookiePath)) continue
 
-    deduped.set(raw.name, {
+    const candidate = {
       name: raw.name,
       value: raw.value,
       domain: bareDomain,
       path: cookiePath
-    })
+    }
+    if (shouldReplaceDedupedCookie(deduped.get(raw.name), candidate, zhilianCookieDomainPriority)) {
+      deduped.set(raw.name, candidate)
+    }
   }
   return [...deduped.values()]
 }
