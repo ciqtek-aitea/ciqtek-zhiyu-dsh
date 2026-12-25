@@ -6540,38 +6540,260 @@ export function createRecruitingToolRegistry(
     return extraAliases
   }
 
-  const readAttachmentIdFromSafeEvidenceFile = async (
+  const readSafeEvidenceFileMetadata = async (
     evidencePath: string | null | undefined,
     workspaceDir: string
-  ): Promise<string | null> => {
+  ): Promise<{ attachmentId: string | null; uid: string | null; candidateRef: string | null }> => {
+    const empty = { attachmentId: null, uid: null, candidateRef: null }
     const raw = typeof evidencePath === 'string' ? evidencePath.trim() : ''
-    if (!raw || !path.isAbsolute(raw) || raw.includes('\0')) return null
+    if (!raw || !path.isAbsolute(raw) || raw.includes('\0')) return empty
     const resolvedWs = path.resolve(workspaceDir)
     const resolvedFile = path.resolve(raw)
     if (resolvedFile !== resolvedWs && !resolvedFile.startsWith(`${resolvedWs}${path.sep}`)) {
-      return null
+      return empty
     }
     try {
       const stat = await fs.lstat(resolvedFile)
       if (stat.isSymbolicLink() || !stat.isFile() || stat.size <= 0 || stat.size > 128 * 1024) {
-        return null
+        return empty
       }
       const parsed = JSON.parse(await fs.readFile(resolvedFile, 'utf8')) as unknown
       const obj = asPlainObject(parsed)
-      return (
+      const reqObj = asPlainObject(obj?.request)
+      const reqBody = asPlainObject(reqObj?.body)
+      const dataObj = asPlainObject(obj?.data)
+      const attachmentId =
         readFirstNonEmptyString(obj, ['attachmentId', 'attachmentIdText', 'fileId', 'attachmentMessageId']) ??
-        readFirstNonEmptyString(asPlainObject(obj?.request), ['attachmentId', 'attachmentIdText', 'fileId']) ??
-        readFirstNonEmptyString(asPlainObject(asPlainObject(obj?.request)?.body), [
-          'attachmentId',
-          'attachmentIdText',
-          'fileId'
-        ]) ??
-        readFirstNonEmptyString(asPlainObject(obj?.data), ['attachmentId', 'attachmentIdText', 'fileId']) ??
+        readFirstNonEmptyString(reqObj, ['attachmentId', 'attachmentIdText', 'fileId']) ??
+        readFirstNonEmptyString(reqBody, ['attachmentId', 'attachmentIdText', 'fileId']) ??
+        readFirstNonEmptyString(dataObj, ['attachmentId', 'attachmentIdText', 'fileId']) ??
         null
-      )
+      const uid =
+        readFirstNonEmptyString(obj, ['uid', 'userId', 'geekId', 'candidateId']) ??
+        readFirstNonEmptyString(reqObj, ['uid', 'userId', 'geekId', 'candidateId']) ??
+        readFirstNonEmptyString(reqBody, ['uid', 'userId', 'geekId', 'candidateId']) ??
+        readFirstNonEmptyString(dataObj, ['uid', 'userId', 'geekId', 'candidateId']) ??
+        null
+      const candidateRef =
+        readFirstNonEmptyString(obj, ['candidateRef', 'resumeNumber', 'securityId']) ??
+        readFirstNonEmptyString(reqObj, ['candidateRef', 'resumeNumber', 'securityId']) ??
+        readFirstNonEmptyString(reqBody, ['candidateRef', 'resumeNumber', 'securityId']) ??
+        readFirstNonEmptyString(dataObj, ['candidateRef', 'resumeNumber', 'securityId']) ??
+        null
+      return { attachmentId, uid, candidateRef }
     } catch {
+      return empty
+    }
+  }
+
+  const readAttachmentIdFromSafeEvidenceFile = async (
+    evidencePath: string | null | undefined,
+    workspaceDir: string
+  ): Promise<string | null> => {
+    const meta = await readSafeEvidenceFileMetadata(evidencePath, workspaceDir)
+    return meta.attachmentId
+  }
+
+  /** Item #720 R3-P1-2: Unified conversation/summary timestamp extractor covering ALL platform row variants. */
+  const extractConversationRowTimestampMs = (row: Record<string, unknown>): number | null => {
+    const convSummary = asPlainObject(row.conversationSummary)
+    const lastMsgObj = asPlainObject(row.lastMessage)
+    const latestMsgObj = asPlainObject(row.latestMessage)
+    const lastSentenceObj = asPlainObject(row.lastSentence)
+    const candidates: unknown[] = [
+      row.lastSendTime,
+      row.sendTime,
+      row.lastMsgTime,
+      row.latestMsgTime,
+      row.lastMessageTime,
+      row.latestMessageTime,
+      row.lastChatTime,
+      row.msgTime,
+      row.messageTime,
+      row.lastTime,
+      row.lastActiveTime,
+      row.timestamp,
+      row.updateTime,
+      row.updatedAt,
+      convSummary?.lastMsgTime,
+      convSummary?.latestMsgTime,
+      convSummary?.lastSendTime,
+      convSummary?.sendTime,
+      convSummary?.lastMessageTime,
+      convSummary?.latestMessageTime,
+      convSummary?.timestamp,
+      convSummary?.updatedAt,
+      lastMsgObj?.sendTime,
+      lastMsgObj?.msgTime,
+      lastMsgObj?.timestamp,
+      lastMsgObj?.createdAt,
+      latestMsgObj?.sendTime,
+      latestMsgObj?.msgTime,
+      latestMsgObj?.timestamp,
+      latestMsgObj?.createdAt,
+      lastSentenceObj?.sendTime,
+      lastSentenceObj?.msgTime,
+      lastSentenceObj?.timestamp
+    ]
+    let maxMs: number | null = null
+    for (const rawVal of candidates) {
+      const parsedMs = parseLooseTimestampMs(rawVal)
+      if (parsedMs !== null && (maxMs === null || parsedMs > maxMs)) {
+        maxMs = parsedMs
+      }
+    }
+    return maxMs
+  }
+
+  /** Item #720 R3-P1-1: Pre-download fail-closed candidate identity conflict detector (runs BEFORE dedup AND BEFORE CLI!). */
+  const detectDownloadCandidateIdentityConflict = async (params: {
+    platform: PlatformId
+    accountId: string
+    slot: { workspaceDir: string; sessionPath?: string; stateRoot?: string }
+    primaryUidHints: readonly (string | null | undefined)[]
+    secondaryRefHints: readonly (string | null | undefined)[]
+    sourceEvidencePath?: string | null
+  }): Promise<{ conflict: boolean; reason: string | null }> => {
+    const cleanAccount = params.accountId?.trim() || 'default'
+    const primaryUids = [
+      ...new Set(
+        params.primaryUidHints
+          .map((v) => (typeof v === 'string' ? v.trim() : ''))
+          .filter((v): v is string => Boolean(v))
+      )
+    ]
+    const secondaryRefs = [
+      ...new Set(
+        params.secondaryRefHints
+          .map((v) => (typeof v === 'string' ? v.trim() : ''))
+          .filter((v): v is string => Boolean(v))
+      )
+    ]
+    const evMeta = params.sourceEvidencePath
+      ? await readSafeEvidenceFileMetadata(params.sourceEvidencePath, params.slot.workspaceDir)
+      : { attachmentId: null, uid: null, candidateRef: null }
+    if (evMeta.uid && !primaryUids.includes(evMeta.uid)) {
+      primaryUids.push(evMeta.uid)
+    }
+    if (evMeta.candidateRef && !secondaryRefs.includes(evMeta.candidateRef)) {
+      secondaryRefs.push(evMeta.candidateRef)
+    }
+    const allTokens = [...new Set([...primaryUids, ...secondaryRefs])]
+    if (allTokens.length <= 1) return { conflict: false, reason: null }
+
+    const effectivePool = talentPoolStore ?? new TalentPoolStore({ configStore })
+    const extraAliases = await loadSlotAliasesForAttachments(
+      params.platform,
+      cleanAccount,
+      params.slot
+    )
+    const ledgerIndex = await inspectLocalCandidateLedger(
+      params.platform,
+      params.slot.workspaceDir,
+      effectivePool,
+      cleanAccount,
+      extraAliases
+    )
+    const slotThreads = await inboxReconcileStore
+      .listThreadsForSlot(params.platform, cleanAccount)
+      .catch(() => [])
+    const threadByUid = new Map<string, (typeof slotThreads)[number]>()
+    for (const th of slotThreads) {
+      threadByUid.set(th.uid, th)
+    }
+
+    const resolveKnownOwner = async (tok: string): Promise<string | null> => {
+      const aliased = extraAliases.get(tok)
+      if (aliased) return aliased
+      const directThread = threadByUid.get(tok)
+      if (directThread) return directThread.uid
+      const meta = ledgerIndex.verifiedAttachmentMetaByUid?.get(tok)
+      if (meta && meta.accountId === cleanAccount) return meta.canonicalUid
+      const ledgerCanon = ledgerIndex.resolveCanonicalUid(tok, tok)
+      if (
+        ledgerCanon &&
+        (ledgerCanon !== tok ||
+          ledgerIndex.verifiedAttachmentUids.has(tok) ||
+          ledgerIndex.greetedUids.has(tok) ||
+          ledgerIndex.inboundUids.has(tok) ||
+          ledgerIndex.poolUids.has(tok))
+      ) {
+        return ledgerCanon
+      }
+      const directPool = await effectivePool
+        .getTalentPoolCandidate(tok, params.platform, cleanAccount)
+        .catch(() => null)
+      if (
+        directPool &&
+        directPool.profile.platform === params.platform &&
+        (directPool.profile.accountId?.trim() || 'default') === cleanAccount
+      ) {
+        return directPool.profile.uid
+      }
       return null
     }
+
+    const tokenBelongsToOwner = (tok: string, ownerUid: string): boolean => {
+      if (tok === ownerUid) return true
+      if (extraAliases.get(tok) === ownerUid) return true
+      const ownerMeta = ledgerIndex.verifiedAttachmentMetaByUid?.get(ownerUid)
+      if (ownerMeta && (ownerMeta.canonicalUid === tok || ownerMeta.aliases.includes(tok))) {
+        return true
+      }
+      const ownerAliases = ledgerIndex.uidToAliases.get(ownerUid)
+      if (ownerAliases?.has(tok)) return true
+      const th = threadByUid.get(ownerUid)
+      if (th && (th.candidateRef === tok || th.sessionId === tok)) return true
+      return false
+    }
+
+    const ownerByToken = new Map<string, string | null>()
+    const knownOwners = new Set<string>()
+    for (const tok of allTokens) {
+      const owner = await resolveKnownOwner(tok)
+      ownerByToken.set(tok, owner)
+      if (owner) knownOwners.add(owner)
+    }
+
+    // 1. Two or more caller identity tokens resolve to DIFFERENT known candidates
+    if (knownOwners.size > 1) {
+      return {
+        conflict: true,
+        reason: `候选人身份冲突：传入标识（${allTokens.join(' / ')}）指向了多个不同候选人（${[...knownOwners].join(' vs ')}），已阻断下载并禁止跨候选人写入档案或别名。`
+      }
+    }
+
+    // 2. Multiple explicit primary UIDs that are not aliases of the same candidate
+    if (primaryUids.length > 1) {
+      const soleOwner = knownOwners.size === 1 ? [...knownOwners][0]! : null
+      const allBelongToSole =
+        soleOwner !== null && primaryUids.every((p) => tokenBelongsToOwner(p, soleOwner))
+      if (!allBelongToSole) {
+        return {
+          conflict: true,
+          reason: `候选人身份冲突：传入了多个不一致的主标识（${primaryUids.join(' vs ')}），已阻断下载。`
+        }
+      }
+    }
+
+    // 3. A secondary ref (candidateRef / resumeNumber / securityId) belongs to existing Candidate X,
+    //    while caller supplied an explicit primary UID Y that does NOT belong to Candidate X!
+    if (knownOwners.size === 1 && primaryUids.length > 0) {
+      const soleOwner = [...knownOwners][0]!
+      const ownedBySecondaryRef = secondaryRefs.some((ref) => ownerByToken.get(ref) === soleOwner)
+      if (ownedBySecondaryRef) {
+        for (const prim of primaryUids) {
+          if (!tokenBelongsToOwner(prim, soleOwner)) {
+            return {
+              conflict: true,
+              reason: `候选人身份冲突：candidateRef/引用已归属现有候选人 ${soleOwner}，与当前目标 uid=${prim} 不一致，已阻断下载以防止错归档他人简历或串写别名。`
+            }
+          }
+        }
+      }
+    }
+
+    return { conflict: false, reason: null }
   }
 
   const parseNonNegativeSafeInt = (value: unknown): number | null => {
@@ -6851,20 +7073,36 @@ export function createRecruitingToolRegistry(
           : profileAtt.verified && profileAtt.archivedPath && profileAtt.sha256 && profileAtt.filename
             ? [
                 {
+                  // Item #720 R3-P1-3: Exact complete token equality only (no ambiguous prefix/substring match)
                   attachmentId: (() => {
                     const flatIds = [
                       ...new Set([
                         ...(profileAtt.attachmentIds ?? []),
                         ...verifiedMeta.attachmentIds
-                      ])
+                      ].map((x) => x.trim()).filter(Boolean))
                     ]
                     if (flatIds.length === 1) return flatIds[0]!
-                    const prefixMatch = flatIds.find((id) =>
-                      profileAtt.filename!.startsWith(`${id}-`) ||
-                      profileAtt.filename!.startsWith(`${id}_`) ||
-                      profileAtt.filename!.startsWith(`${id}.`)
+                    if (flatIds.length === 0) return null
+                    const baseName = path.basename(profileAtt.filename!).trim()
+                    const ext = path.extname(baseName)
+                    const stem = ext ? baseName.slice(0, -ext.length) : baseName
+                    const exactStemMatches = flatIds.filter(
+                      (id) => stem === id || baseName === id
                     )
-                    return prefixMatch ?? null
+                    if (exactStemMatches.length === 1) return exactStemMatches[0]!
+                    const zhilianNum = /^(\d{10,24})(?:[-_.]|$)/.exec(baseName)?.[1] ?? null
+                    if (zhilianNum) {
+                      const zMatches = flatIds.filter((id) => id === zhilianNum)
+                      if (zMatches.length === 1) return zMatches[0]!
+                    }
+                    const job51Match = /(51job-attachment:[a-f0-9]{64})/i.exec(baseName)?.[1] ?? null
+                    if (job51Match) {
+                      const jMatches = flatIds.filter(
+                        (id) => id.toLowerCase() === job51Match.toLowerCase()
+                      )
+                      if (jMatches.length === 1) return jMatches[0]!
+                    }
+                    return null
                   })(),
                   messageId: null,
                   attachmentIndex: null,
@@ -7520,6 +7758,11 @@ export function createRecruitingToolRegistry(
               pendingResumeAccept?: boolean
               attachmentIdText?: string | null
             }> = []
+            const convSlotAliases = await loadSlotAliasesForAttachments(
+              input.platform,
+              resolved.accountId,
+              resolved.slot
+            )
             const enrichRows = (rows: unknown[]) => {
               for (const rawRow of rows) {
                 const row = asPlainObject(rawRow)
@@ -7527,28 +7770,24 @@ export function createRecruitingToolRegistry(
                 const rowUid =
                   readFirstNonEmptyString(row, ['uid', 'userId', 'userMasterId', 'geekId', 'candidateId']) ??
                   readFirstNonEmptyString(asPlainObject(row.user), ['uid', 'userId'])
-                const rowRef =
+                const rawRowRef =
                   readFirstNonEmptyString(row, ['candidateRef', 'resumeNumber', 'securityId']) ?? rowUid
-                const rawTime =
-                  row.lastSendTime ??
-                  row.lastMessageTime ??
-                  row.lastChatTime ??
-                  row.updatedAt ??
-                  asPlainObject(row.conversationSummary)?.latestMsgTime
-                const numTime =
-                  typeof rawTime === 'number'
-                    ? rawTime
-                    : typeof rawTime === 'string' && /^\d+$/.test(rawTime.trim())
-                      ? Number(rawTime.trim())
-                      : typeof rawTime === 'string'
-                        ? Date.parse(rawTime)
-                        : NaN
-                const rowMsgMs =
-                  Number.isFinite(numTime) && numTime > 0
-                    ? numTime < 1e11
-                      ? Math.trunc(numTime * 1000)
-                      : Math.trunc(numTime)
+                // Item #720 R3-P1-1: Never allow a conflicting conversation row (uid=Y + candidateRef=refX)
+                // to overwrite Candidate X's alias or borrow Candidate X's archived attachment metadata!
+                const rowRefOwner =
+                  rawRowRef && rowUid && rawRowRef !== rowUid
+                    ? (convSlotAliases.get(rawRowRef) ??
+                      threadByKey.get(rawRowRef)?.uid ??
+                      convLedger.verifiedAttachmentMetaByUid?.get(rawRowRef)?.canonicalUid ??
+                      convLedger.aliasToUid.get(rawRowRef) ??
+                      (convLedger.poolUids.has(rawRowRef) ? rawRowRef : null))
                     : null
+                const rowRefConflictsWithUid = Boolean(
+                  rowRefOwner && rowUid && rowRefOwner !== rowUid
+                )
+                const rowRef = rowRefConflictsWithUid ? rowUid : rawRowRef
+                // Item #720 R3-P1-2: Unified timestamp normalization across ALL conversation/summary fields
+                const rowMsgMs = extractConversationRowTimestampMs(row)
                 const rowAttachmentId = readFirstNonEmptyString(row, [
                   'attachmentIdText',
                   'attachmentId',
@@ -7561,8 +7800,8 @@ export function createRecruitingToolRegistry(
                   typeof row.unreadCount === 'number' && Number.isFinite(row.unreadCount)
                     ? row.unreadCount
                     : undefined
-                // Item #720 R2-P1-2: Persist observed conversation activity timestamps into InboxReconcileStore
-                // so a subsequent direct download (e.g. BOSS index 0) immediately sees next-day activity!
+                // Item #720 R2-P1-2 / R3-P1-1: Persist observed conversation activity timestamps into InboxReconcileStore
+                // (strictly stripping conflicting candidateRef so it can never overwrite another candidate's alias!)
                 if (
                   rowUid &&
                   (rowMsgMs !== null ||
@@ -7573,7 +7812,9 @@ export function createRecruitingToolRegistry(
                 ) {
                   observedConvThreads.push({
                     uid: rowUid,
-                    ...(rowRef && rowRef !== rowUid ? { candidateRef: rowRef } : {}),
+                    ...(rowRef && rowRef !== rowUid && !rowRefConflictsWithUid
+                      ? { candidateRef: rowRef }
+                      : {}),
                     ...(readFirstNonEmptyString(row, ['sessionId', 'conversationId'])
                       ? { sessionId: readFirstNonEmptyString(row, ['sessionId', 'conversationId']) }
                       : {}),
@@ -7594,10 +7835,12 @@ export function createRecruitingToolRegistry(
                 const vMeta =
                   (canonical ? convLedger.verifiedAttachmentMetaByUid?.get(canonical) : undefined) ??
                   (rowUid ? convLedger.verifiedAttachmentMetaByUid?.get(rowUid) : undefined) ??
-                  (rowRef ? convLedger.verifiedAttachmentMetaByUid?.get(rowRef) : undefined)
+                  (!rowRefConflictsWithUid && rowRef
+                    ? convLedger.verifiedAttachmentMetaByUid?.get(rowRef)
+                    : undefined)
                 const th =
                   (rowUid ? threadByKey.get(rowUid) : undefined) ??
-                  (rowRef ? threadByKey.get(rowRef) : undefined) ??
+                  (!rowRefConflictsWithUid && rowRef ? threadByKey.get(rowRef) : undefined) ??
                   (canonical ? threadByKey.get(canonical) : undefined)
                 if (!vMeta && th?.attachmentState !== 'downloaded_verified') continue
                 const knownIds = [
@@ -8010,6 +8253,50 @@ export function createRecruitingToolRegistry(
           'sourceEvidence',
           'evidenceFile'
         ])
+        // Item #720 R3-P1-1: Hard-abort BEFORE 0-network dedup AND BEFORE CLI download whenever
+        // candidate identifiers (`uid`, `candidateRef`, `sourceEvidence`) conflict across distinct candidates!
+        const identityConflict = await detectDownloadCandidateIdentityConflict({
+          platform: input.platform,
+          accountId: resolved.accountId,
+          slot: resolved.slot,
+          primaryUidHints: [
+            input.uid,
+            readFirstNonEmptyString(rawInp, ['uid', 'userId', 'geekId'])
+          ],
+          secondaryRefHints: [
+            input.candidateRef,
+            readFirstNonEmptyString(rawInp, ['candidateRef', 'resumeNumber', 'securityId'])
+          ],
+          sourceEvidencePath: preDownloadSourceEvidence
+        }).catch(() => ({ conflict: false, reason: null }))
+        if (identityConflict.conflict) {
+          const conflictMsg =
+            identityConflict.reason ??
+            '候选人身份冲突：传入的 uid 与 candidateRef/附件证据分属不同候选人，已阻断下载。'
+          return formatAccountCliToolResult(
+            {
+              ok: false,
+              exitCode: 1,
+              category: 'business_error',
+              data: null,
+              errorCode: 'CANDIDATE_IDENTITY_CONFLICT',
+              errorMessage: conflictMsg,
+              rawStdout: '',
+              rawStderr: conflictMsg,
+              signal: {
+                exitCode: 1,
+                category: 'business_error',
+                kind: 'none',
+                isRiskBlocked: false,
+                isAuthLost: false,
+                code: 'CANDIDATE_IDENTITY_CONFLICT',
+                chineseReason: conflictMsg
+              },
+              durationMs: 0
+            },
+            resolved
+          )
+        }
         // Item #720: Zero-network short-circuit when the exact same verified attachment version is
         // already archived and passes strict integrity checks on disk (all 4 platforms).
         if (input.execute !== false && !input.out) {
@@ -8354,9 +8641,20 @@ export function createRecruitingToolRegistry(
                     verifyAliases.push(candTok)
                   }
                 }
-                const archivedAtMs = parseLooseTimestampMs(archivedRes.attachment.archivedAt)
-                // Item #720 R2-P1-4: Re-downloading an already-archived attachment A (same historical SHA
-                // or already-downloaded attachmentId) MUST NOT clear a newer ID-less pending attachment B!
+                // Item #720 R2-P1-4 / R3-P1-4: Re-downloading an already-archived historical attachment A
+                // (even after archiving another version C!) MUST pass A's ORIGINAL archived/sent timestamp
+                // (NOT Date.now()!) so newer ID-less pending attachment B is NEVER cleared!
+                const matchedHistoricalVersion = (archivedRes.attachment.archivedVersions ?? []).find(
+                  (v) =>
+                    (archivedRes.attachment.sha256 &&
+                      v.sha256.trim().toLowerCase() ===
+                        archivedRes.attachment.sha256.trim().toLowerCase()) ||
+                    (downloadedAttachmentId && v.attachmentId === downloadedAttachmentId)
+                )
+                const originalArchivedAtMs =
+                  parseLooseTimestampMs(matchedHistoricalVersion?.archivedAt) ??
+                  parseLooseTimestampMs(matchedHistoricalVersion?.sentAt) ??
+                  parseLooseTimestampMs(archivedRes.attachment.archivedAt)
                 const isHistoricalReplay =
                   archivedRes.isNewAttachment === false ||
                   Boolean(
@@ -8373,7 +8671,7 @@ export function createRecruitingToolRegistry(
                     {
                       attachmentId: downloadedAttachmentId,
                       aliases: verifyAliases,
-                      archivedAtMs,
+                      archivedAtMs: originalArchivedAtMs,
                       isHistoricalReplay
                     }
                   )

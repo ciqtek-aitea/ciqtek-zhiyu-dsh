@@ -931,11 +931,18 @@ export class InboxReconcileStore {
         if (!resolvedUid) continue
 
         for (const alias of [rawRef, rawResume, rawSession]) {
-          if (alias && alias !== resolvedUid) {
-            state.aliases[buildInboxAliasKey(platform, cleanAccount, alias)] = {
-              uid: resolvedUid,
-              updatedAtMs: ts
-            }
+          if (!alias || alias === resolvedUid) continue
+          // Item #720 R3-P1-1: Never allow a conflicting conversation/inbox row to overwrite an
+          // alias that ALREADY belongs to a different candidate (or hijack another candidate's thread UID)!
+          const aliasKey = buildInboxAliasKey(platform, cleanAccount, alias)
+          const existingAliasOwner = state.aliases[aliasKey]?.uid ?? null
+          if (existingAliasOwner && existingAliasOwner !== resolvedUid) continue
+          const existingThreadForAlias: InboxThreadReconcileRecord | undefined =
+            state.threads[buildInboxThreadKey(platform, cleanAccount, alias)]
+          if (existingThreadForAlias && existingThreadForAlias.uid !== resolvedUid) continue
+          state.aliases[aliasKey] = {
+            uid: resolvedUid,
+            updatedAtMs: ts
           }
         }
 

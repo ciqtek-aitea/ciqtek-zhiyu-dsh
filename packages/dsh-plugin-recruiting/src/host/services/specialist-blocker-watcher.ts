@@ -618,7 +618,7 @@ export class SpecialistBlockerWatcher {
   private readonly staleLockPresent = new Map<string, boolean>()
   private readonly ticketTransientErrorCount = new Map<string, number>()
   private readonly ticketTurnTrackers = new Map<string, TicketTurnTracker>()
-  /** Item #720 P1-4 / R2-P1-5: Per-slot specialist report records scoped by (ticketId, category, reportAtMs, stopHash) so an auth or older report NEVER swallows a new CAPTCHA/risk alert or fresh platform-stop.json! */
+  /** Item #720 P1-4 / R2-P1-5 / R3-P1-5: Per-slot specialist report records scoped by (ticketId, category, reportAtMs, stopHash, epoch) so an auth, older, or pre-recovery report NEVER swallows a new CAPTCHA/risk alert or fresh platform-stop.json! */
   private readonly recentSpecialistReportsBySlot = new Map<
     string,
     Array<{
@@ -627,8 +627,12 @@ export class SpecialistBlockerWatcher {
       ticketId: string
       category: string
       stopHash: string | null
+      incidentEpoch: number
+      toolEpoch: number
     }>
   >()
+  /** Item #720 R3-P1-5: Exact millisecond recovery watermark per `(slotKey, category)` so ANY pre-recovery report (even 1ms / 500ms earlier) is strictly rejected from cancelling or deduplicating a post-recovery alert! */
+  private readonly lastRecoveredAtBySlotCategory = new Map<string, number>()
   private readonly recentPlatformActivityAt = new Map<string, number>()
   private readonly selfInjectedMessageIds = new Set<string>()
   /** Item #720: Tracks native DSH Bots ticket reports (`bots:report:t<id>:<idx>:<at>`) observed on `@zp`'s active session so the fallback watcher never double-pushes an already-delivered native report. */
@@ -1317,6 +1321,28 @@ export class SpecialistBlockerWatcher {
     }
   }
 
+  private recordRecoveryWatermark(slotKey: string, categories: readonly string[], atMs: number): void {
+    const catSet = new Set(categories)
+    for (const cat of categories) {
+      const k = `${slotKey}:${cat}`
+      const prev = this.lastRecoveredAtBySlotCategory.get(k) ?? 0
+      if (atMs > prev) {
+        this.lastRecoveredAtBySlotCategory.set(k, atMs)
+      }
+    }
+    const existingReports = this.recentSpecialistReportsBySlot.get(slotKey)
+    if (existingReports && existingReports.length > 0) {
+      const remaining = existingReports.filter(
+        (r) => !(catSet.has(r.category) && r.reportAtMs <= atMs)
+      )
+      if (remaining.length === 0) {
+        this.recentSpecialistReportsBySlot.delete(slotKey)
+      } else {
+        this.recentSpecialistReportsBySlot.set(slotKey, remaining)
+      }
+    }
+  }
+
   private recordSpecialistReportForSlot(
     slotKey: string,
     entry: {
@@ -1327,10 +1353,18 @@ export class SpecialistBlockerWatcher {
       stopHash: string | null
     }
   ): void {
+    const recoveredAt = this.lastRecoveredAtBySlotCategory.get(`${slotKey}:${entry.category}`)
+    if (recoveredAt !== undefined && entry.reportAtMs <= recoveredAt) {
+      return
+    }
     const list = (this.recentSpecialistReportsBySlot.get(slotKey) ?? []).filter(
       (r) => entry.atMs - r.atMs <= 5 * 60_000
     )
-    list.push(entry)
+    list.push({
+      ...entry,
+      incidentEpoch: this.getIncidentEpoch(slotKey, entry.category),
+      toolEpoch: this.getIncidentEpoch(slotKey, `tool:${entry.category}`)
+    })
     this.recentSpecialistReportsBySlot.set(slotKey, list.slice(-20))
   }
 
@@ -1340,18 +1374,23 @@ export class SpecialistBlockerWatcher {
     reportCategory: string,
     reportAtMs?: number | null
   ): void {
+    // Item #720 R3-P1-5: Require exact millisecond timestamp >= timer's scheduledAtMs AND strictly after
+    // any recovery watermark (ZERO 1000ms tolerance slop!) so pre-recovery reports even 1ms/500ms earlier
+    // NEVER cancel a brand-new post-recovery CAPTCHA/risk alert!
+    if (typeof reportAtMs !== 'number' || !Number.isFinite(reportAtMs) || reportAtMs <= 0) {
+      return
+    }
+    const recoveredAt = this.lastRecoveredAtBySlotCategory.get(`${slotKey}:${reportCategory}`)
+    if (recoveredAt !== undefined && reportAtMs <= recoveredAt) {
+      return
+    }
     for (const [gKey, gEntry] of [...this.graceTimers.entries()]) {
       if (gEntry.slotKey !== slotKey || gEntry.source !== 'tool_or_cli') continue
-      // Item #720 P1-4 / R2-P1-5: NEVER let an auth/session report, older report, or other ticket cancel this timer!
+      // Item #720 P1-4 / R2-P1-5 / R3-P1-5: NEVER let an auth/session report, older/pre-recovery report, or other ticket cancel this timer!
       if (gEntry.category !== reportCategory) continue
       if (gEntry.ticketId && gEntry.ticketId !== ticketId) continue
       if (gEntry.isIndependentToolBlocker && gEntry.ticketId !== ticketId) continue
-      if (
-        typeof reportAtMs === 'number' &&
-        Number.isFinite(reportAtMs) &&
-        reportAtMs > 0 &&
-        reportAtMs < gEntry.scheduledAtMs - 1_000
-      ) {
+      if (reportAtMs < gEntry.scheduledAtMs) {
         continue
       }
       clearTimeout(gEntry.timer)
@@ -1411,14 +1450,17 @@ export class SpecialistBlockerWatcher {
           return
         }
       }
-      // Item #720 P1-4 / R2-P1-5: Coalesce ONLY when a specialist report's OWN event timestamp & stop version
-      // strictly match this exact `(slotKey, category)` AND (`ticketId` for tool_or_cli, or exact `stopHash` with
-      // `reportAtMs >= stopEventAtMs` for platform_stop). Older reports or cross-ticket reports NEVER swallow!
+      // Item #720 P1-4 / R2-P1-5 / R3-P1-5: Coalesce ONLY when a specialist report's OWN exact-ms timestamp,
+      // epoch, and stop version strictly match this alert (ZERO 1000ms slop!). Any pre-recovery or older report
+      // (even 1ms / 500ms earlier) MUST NEVER swallow a brand-new post-recovery CAPTCHA/risk alert!
       if (platformKey) {
         const recentReports = this.recentSpecialistReportsBySlot.get(slotKey) ?? []
+        const recoveredAt = this.lastRecoveredAtBySlotCategory.get(`${slotKey}:${category}`)
         const suppressedByMatchingReport = recentReports.some((r) => {
           if (r.category !== category) return false
+          if (recoveredAt !== undefined && r.reportAtMs <= recoveredAt) return false
           if (source === 'platform_stop') {
+            if (r.incidentEpoch !== capturedEpoch) return false
             if (!meta?.stopHash || !r.stopHash || r.stopHash !== meta.stopHash) {
               return false
             }
@@ -1429,11 +1471,13 @@ export class SpecialistBlockerWatcher {
             return r.reportAtMs >= stopFloorMs
           }
           if (source === 'tool_or_cli') {
+            const reportEpoch = meta?.isIndependentToolBlocker ? r.toolEpoch : r.incidentEpoch
+            if (reportEpoch !== capturedEpoch) return false
             if (meta?.ticketId && r.ticketId !== meta.ticketId) return false
             if (meta?.isIndependentToolBlocker && (!meta.ticketId || r.ticketId !== meta.ticketId)) {
               return false
             }
-            return r.reportAtMs >= scheduledAt - 1_000
+            return r.reportAtMs >= scheduledAt
           }
           return false
         })
@@ -2286,6 +2330,7 @@ export class SpecialistBlockerWatcher {
         this.slotStopCategory.delete(slotKey)
         this.observedStopState.delete(slotKey)
         this.markStopHistoryCleared(slotKey, nowMs)
+        this.recordRecoveryWatermark(slotKey, [clearedCategory], nowMs)
         this.bumpIncidentEpoch(slotKey, clearedCategory)
         this.cancelGraceTimersByPrefix(`grace:stop:${slotKey}:${clearedCategory}`)
         this.cancelGraceTimersByPrefix(
@@ -3123,14 +3168,16 @@ export class SpecialistBlockerWatcher {
     }
 
     if (scope === 'session_stop') {
+      const recoveryNowMs = this.now()
       const currentCategory =
         this.observedStopState.get(slotKey)?.category ?? this.slotStopCategory.get(slotKey)
       if (currentCategory !== 'risk') {
         this.platformStopPresent.set(slotKey, false)
         this.slotStopCategory.delete(slotKey)
         this.observedStopState.delete(slotKey)
-        this.markStopHistoryCleared(slotKey, this.now())
+        this.markStopHistoryCleared(slotKey, recoveryNowMs)
       }
+      this.recordRecoveryWatermark(slotKey, ['auth'], recoveryNowMs)
       const targetAuthEpoch =
         typeof options.authEpoch === 'number' ? options.authEpoch : this.getIncidentEpoch(slotKey, 'auth')
       if (this.getIncidentEpoch(slotKey, 'auth') <= targetAuthEpoch) {
@@ -3151,7 +3198,9 @@ export class SpecialistBlockerWatcher {
     }
 
     if (scope === 'lock_only') {
+      const recoveryNowMs = this.now()
       this.staleLockPresent.set(slotKey, false)
+      this.recordRecoveryWatermark(slotKey, ['lock'], recoveryNowMs)
       this.bumpIncidentEpoch(slotKey, 'lock')
       this.bumpIncidentEpoch(slotKey, 'tool:lock')
       cancelTimer(`grace:lock:${slotKey}`)
@@ -3295,10 +3344,12 @@ export class SpecialistBlockerWatcher {
         clearedCategories.size > 0 ? [...clearedCategories] : ['auth', 'risk']
 
       if (!preserveNewerStopState) {
+        const recoveryNowMs = this.now()
         this.platformStopPresent.set(slotKey, false)
         this.slotStopCategory.delete(slotKey)
         this.observedStopState.delete(slotKey)
-        this.markStopHistoryCleared(slotKey, this.now())
+        this.markStopHistoryCleared(slotKey, recoveryNowMs)
+        this.recordRecoveryWatermark(slotKey, categoriesToReset, recoveryNowMs)
         for (const cat of categoriesToReset) {
           this.bumpIncidentEpoch(slotKey, cat)
           this.cooldownMap.delete(`platform:${slotKey}:incident:${cat}`)
@@ -3351,10 +3402,16 @@ export class SpecialistBlockerWatcher {
     }
 
     // scope === 'all' (explicit full slot reset only — still strictly scoped to exact `slotId`)
+    const recoveryNowMs = this.now()
     this.platformStopPresent.set(slotKey, false)
     this.slotStopCategory.delete(slotKey)
     this.observedStopState.delete(slotKey)
-    this.markStopHistoryCleared(slotKey, this.now())
+    this.markStopHistoryCleared(slotKey, recoveryNowMs)
+    this.recordRecoveryWatermark(
+      slotKey,
+      ['auth', 'risk', 'lock', 'quota', 'disambiguation', 'general'],
+      recoveryNowMs
+    )
     this.staleLockPresent.set(slotKey, false)
     this.bumpIncidentEpoch(slotKey, 'auth')
     this.bumpIncidentEpoch(slotKey, 'risk')

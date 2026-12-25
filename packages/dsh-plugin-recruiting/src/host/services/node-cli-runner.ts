@@ -14022,6 +14022,70 @@ export class NodeCliRunner {
         }
       }
       const attachmentId = dlDistinctAtt[0] ?? ''
+      const callerUid =
+        params.uid?.trim() ||
+        (typeof raw.uid === 'string' && raw.uid.trim()) ||
+        (typeof raw.userId === 'string' && raw.userId.trim()) ||
+        ''
+      const callerRef =
+        params.candidateRef?.trim() ||
+        (typeof raw.candidateRef === 'string' && raw.candidateRef.trim()) ||
+        (typeof raw.resumeNumber === 'string' && raw.resumeNumber.trim()) ||
+        ''
+      // Item #720 R3-P1-1: Fail closed before CLI if Zhilian attachment evidence or resumeNumber cache
+      // belongs to a DIFFERENT candidate than callerUid!
+      const cachedAttOwnerUid = attachmentId
+        ? this.zhilianAttachmentUidMap.get(this.scopedCacheKey('zhilian', attachmentId))
+        : undefined
+      if (cachedAttOwnerUid && callerUid && cachedAttOwnerUid !== callerUid) {
+        const msg = `候选人身份冲突：attachmentId=${attachmentId} 对应的智联附件证据归属候选人 ${cachedAttOwnerUid}，与当前目标 uid=${callerUid} 不一致，已阻断下载。`
+        const signal = classifyPlatformSignal(
+          'zhilian',
+          `CANDIDATE_IDENTITY_CONFLICT: ${msg}`,
+          1,
+          { ok: false, error: { code: 'CANDIDATE_IDENTITY_CONFLICT', message: msg } },
+          'download'
+        )
+        return {
+          ok: false,
+          exitCode: 1,
+          category: 'business_error',
+          data: { ok: false, error: { code: 'CANDIDATE_IDENTITY_CONFLICT', message: msg } },
+          errorCode: 'CANDIDATE_IDENTITY_CONFLICT',
+          errorMessage: msg,
+          rawStdout: '',
+          rawStderr: msg,
+          signal,
+          durationMs: 0,
+          subcommand: 'download'
+        }
+      }
+      const cachedRefOwnerUid = callerRef
+        ? this.zhilianResumeToUidCache.get(this.scopedCacheKey('zhilian', callerRef))
+        : undefined
+      if (cachedRefOwnerUid && callerUid && cachedRefOwnerUid !== callerUid) {
+        const msg = `候选人身份冲突：candidateRef=${callerRef} 归属候选人 ${cachedRefOwnerUid}，与当前目标 uid=${callerUid} 不一致，已阻断下载。`
+        const signal = classifyPlatformSignal(
+          'zhilian',
+          `CANDIDATE_IDENTITY_CONFLICT: ${msg}`,
+          1,
+          { ok: false, error: { code: 'CANDIDATE_IDENTITY_CONFLICT', message: msg } },
+          'download'
+        )
+        return {
+          ok: false,
+          exitCode: 1,
+          category: 'business_error',
+          data: { ok: false, error: { code: 'CANDIDATE_IDENTITY_CONFLICT', message: msg } },
+          errorCode: 'CANDIDATE_IDENTITY_CONFLICT',
+          errorMessage: msg,
+          rawStdout: '',
+          rawStderr: msg,
+          signal,
+          durationMs: 0,
+          subcommand: 'download'
+        }
+      }
       const sourceEvidence =
         (typeof raw.sourceEvidence === 'string' && raw.sourceEvidence.trim()) ||
         (attachmentId

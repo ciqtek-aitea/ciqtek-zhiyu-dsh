@@ -3503,13 +3503,22 @@ export class TalentPoolStore {
 
         // Historical backlog watermark protection: re-archiving the EXACT same verified SHA-256
         // MUST preserve its original `archivedAt` timestamp so old attachments can NEVER bypass `enabledAt`!
-        const isSameVerifiedSha = Boolean(
-          existing?.verified &&
-            existing.sha256 &&
-            existing.sha256.trim().toLowerCase() === actualSha256.toLowerCase() &&
-            existing.archivedAt
+        // Item #720 R3-P1-4: Also check ALL prior `archivedVersions` (not just the latest top-level `existing.sha256`)
+        // so re-downloading historical version A after archiving C still preserves A's original `archivedAt`!
+        const priorSameShaVersion = (existing?.archivedVersions ?? []).find(
+          (v) =>
+            v.sha256.trim().toLowerCase() === actualSha256.toLowerCase() &&
+            Boolean(v.archivedAt?.trim())
         )
-        const archivedAt = isSameVerifiedSha ? existing!.archivedAt! : new Date().toISOString()
+        const preservedOriginalArchivedAt =
+          priorSameShaVersion?.archivedAt ??
+          (existing?.verified &&
+          existing.sha256 &&
+          existing.sha256.trim().toLowerCase() === actualSha256.toLowerCase() &&
+          existing.archivedAt
+            ? existing.archivedAt
+            : null)
+        const archivedAt = preservedOriginalArchivedAt ?? new Date().toISOString()
         const incomingAttId = asNonEmptyString(incoming.attachmentId)
         const incomingMsgId = asNonEmptyString(incoming.attachmentMessageId)
         const incomingIdx =
@@ -3533,18 +3542,34 @@ export class TalentPoolStore {
           : existing?.verified && existing.archivedPath && existing.sha256 && existing.filename
             ? [
                 {
+                  // Item #720 R3-P1-3: Match legacy version IDs strictly by exact complete token equality
+                  // (NEVER substring `.includes()` or ambiguous prefix matching like `att-A` matching `att-AB-resume.pdf`)!
                   attachmentId: (() => {
-                    const legacyIds = existing.attachmentIds ?? []
+                    const legacyIds = [
+                      ...new Set((existing.attachmentIds ?? []).map((x) => x.trim()).filter(Boolean))
+                    ]
                     if (legacyIds.length === 1) return legacyIds[0]!
-                    const fname = existing.filename!
-                    const explicitMatch = legacyIds.find(
-                      (id) =>
-                        fname.startsWith(`${id}-`) ||
-                        fname.startsWith(`${id}_`) ||
-                        fname.startsWith(`${id}.`) ||
-                        fname.includes(id)
+                    if (legacyIds.length === 0) return null
+                    const baseName = path.basename(existing.filename!).trim()
+                    const ext = path.extname(baseName)
+                    const stem = ext ? baseName.slice(0, -ext.length) : baseName
+                    const exactStemMatches = legacyIds.filter(
+                      (id) => stem === id || baseName === id
                     )
-                    return explicitMatch ?? null
+                    if (exactStemMatches.length === 1) return exactStemMatches[0]!
+                    const zhilianNum = /^(\d{10,24})(?:[-_.]|$)/.exec(baseName)?.[1] ?? null
+                    if (zhilianNum) {
+                      const zMatches = legacyIds.filter((id) => id === zhilianNum)
+                      if (zMatches.length === 1) return zMatches[0]!
+                    }
+                    const job51Match = /(51job-attachment:[a-f0-9]{64})/i.exec(baseName)?.[1] ?? null
+                    if (job51Match) {
+                      const jMatches = legacyIds.filter(
+                        (id) => id.toLowerCase() === job51Match.toLowerCase()
+                      )
+                      if (jMatches.length === 1) return jMatches[0]!
+                    }
+                    return null
                   })(),
                   messageId: null,
                   attachmentIndex: null,
@@ -3770,8 +3795,13 @@ export class TalentPoolStore {
         },
         existingProfile?.attachment
       )
-      const isNewAttachment =
-        !prevVerifiedSha || prevVerifiedSha !== actualSha256.trim().toLowerCase()
+      const prevKnownShas = new Set<string>([
+        ...(prevVerifiedSha ? [prevVerifiedSha] : []),
+        ...(existingProfile?.attachment?.archivedVersions ?? [])
+          .map((v) => v.sha256?.trim().toLowerCase())
+          .filter((s): s is string => Boolean(s))
+      ])
+      const isNewAttachment = !prevKnownShas.has(actualSha256.trim().toLowerCase())
       if (!archivedAttachment.verified) {
         const err = new Error(
           archivedAttachment.reason || 'ATTACHMENT_ARCHIVE_FAILED: 附件原件核验归档失败'
