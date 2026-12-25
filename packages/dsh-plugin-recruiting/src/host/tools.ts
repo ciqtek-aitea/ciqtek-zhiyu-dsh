@@ -60,6 +60,7 @@ import {
   type PlatformKeywordsMap,
   type ReviewCandidate,
   type ReviewRoundFile,
+  type TalentPoolArchivedAttachmentVersion,
   type TalentPoolCandidateDetail
 } from '../shared/types.js'
 import { enforceRoundGrounding } from './grounding.js'
@@ -6573,12 +6574,143 @@ export function createRecruitingToolRegistry(
     }
   }
 
+  const parseNonNegativeSafeInt = (value: unknown): number | null => {
+    if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) return value
+    if (typeof value === 'string' && /^\d+$/.test(value.trim())) {
+      const n = Number(value.trim())
+      if (Number.isSafeInteger(n) && n >= 0) return n
+    }
+    return null
+  }
+
+  const parseLooseTimestampMs = (value: unknown): number | null => {
+    if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+      return value < 1e11 ? Math.trunc(value * 1000) : Math.trunc(value)
+    }
+    if (typeof value === 'string' && value.trim()) {
+      const s = value.trim()
+      if (/^\d+$/.test(s)) {
+        const n = Number(s)
+        if (Number.isFinite(n) && n > 0) return n < 1e11 ? Math.trunc(n * 1000) : Math.trunc(n)
+      }
+      const parsed = Date.parse(s)
+      if (Number.isFinite(parsed) && parsed > 0) return parsed
+    }
+    return null
+  }
+
+  const verifyArchivedAttachmentFileIntegrity = async (
+    filePath: string,
+    expected: {
+      sha256?: string | null
+      sizeBytes?: number | null
+      filename?: string | null
+      mimeType?: string | null
+    }
+  ): Promise<boolean> => {
+    try {
+      const st = await fs.lstat(filePath)
+      if (st.isSymbolicLink() || !st.isFile() || st.size < 32) return false
+      if (
+        typeof expected.sizeBytes === 'number' &&
+        Number.isFinite(expected.sizeBytes) &&
+        expected.sizeBytes > 0 &&
+        st.size !== expected.sizeBytes
+      ) {
+        return false
+      }
+      const bytes = await fs.readFile(filePath)
+      if (bytes.byteLength < 32) return false
+      if (
+        typeof expected.sizeBytes === 'number' &&
+        Number.isFinite(expected.sizeBytes) &&
+        expected.sizeBytes > 0 &&
+        bytes.byteLength !== expected.sizeBytes
+      ) {
+        return false
+      }
+      const expSha = expected.sha256?.trim().toLowerCase() || null
+      if (expSha && /^[a-f0-9]{64}$/.test(expSha)) {
+        const actualSha = createHash('sha256').update(bytes).digest('hex').toLowerCase()
+        if (actualSha !== expSha) return false
+      }
+      const ext = path.extname(expected.filename || filePath).toLowerCase()
+      const mime = (expected.mimeType || '').toLowerCase()
+      if (ext === '.pdf' || mime.includes('pdf')) {
+        if (bytes.byteLength < 64) return false
+        const head = bytes.subarray(0, 16).toString('latin1')
+        const tail = bytes.subarray(Math.max(0, bytes.byteLength - 2048)).toString('latin1')
+        if (!head.includes('%PDF-') || !tail.includes('%%EOF')) return false
+      } else if (
+        ext === '.docx' ||
+        ext === '.xlsx' ||
+        ext === '.pptx' ||
+        ext === '.zip' ||
+        mime.includes('officedocument') ||
+        mime.includes('zip')
+      ) {
+        const isZip =
+          bytes.byteLength >= 4 &&
+          bytes[0] === 0x50 &&
+          bytes[1] === 0x4b &&
+          (bytes[2] === 0x03 || bytes[2] === 0x05) &&
+          (bytes[3] === 0x04 || bytes[3] === 0x06)
+        if (!isZip) return false
+      } else if (ext === '.doc' || mime.includes('msword')) {
+        const isOle =
+          bytes.byteLength >= 8 &&
+          bytes[0] === 0xd0 &&
+          bytes[1] === 0xcf &&
+          bytes[2] === 0x11 &&
+          bytes[3] === 0xe0 &&
+          bytes[4] === 0xa1 &&
+          bytes[5] === 0xb1 &&
+          bytes[6] === 0x1a &&
+          bytes[7] === 0xe1
+        const isZip =
+          bytes.byteLength >= 4 && bytes[0] === 0x50 && bytes[1] === 0x4b && bytes[2] === 0x03 && bytes[3] === 0x04
+        const headText = bytes.subarray(0, 32).toString('latin1').trimStart()
+        const isRtfOrMarkup = headText.startsWith('{\\rtf') || headText.startsWith('<')
+        if (!isOle && !isZip && !isRtfOrMarkup) return false
+      } else if (ext === '.png' || mime === 'image/png') {
+        const isPng =
+          bytes.byteLength >= 8 &&
+          bytes[0] === 0x89 &&
+          bytes[1] === 0x50 &&
+          bytes[2] === 0x4e &&
+          bytes[3] === 0x47 &&
+          bytes[4] === 0x0d &&
+          bytes[5] === 0x0a &&
+          bytes[6] === 0x1a &&
+          bytes[7] === 0x0a
+        if (!isPng) return false
+      } else if (ext === '.jpg' || ext === '.jpeg' || mime === 'image/jpeg') {
+        const isJpg =
+          bytes.byteLength >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff
+        if (!isJpg) return false
+      } else if (ext === '.webp' || mime === 'image/webp') {
+        const isWebp =
+          bytes.byteLength >= 12 &&
+          bytes.subarray(0, 4).toString('latin1') === 'RIFF' &&
+          bytes.subarray(8, 12).toString('latin1') === 'WEBP'
+        if (!isWebp) return false
+      }
+      return true
+    } catch {
+      return false
+    }
+  }
+
   const resolveExistingArchivedAttachmentMatch = async (params: {
     platform: PlatformId
     accountId: string
     slot: { workspaceDir: string; sessionPath?: string; stateRoot?: string }
     uidHints: readonly (string | null | undefined)[]
     requestedAttachmentId?: string | null
+    requestedMessageId?: string | null
+    requestedAttachmentIndex?: number | null
+    requestedFilename?: string | null
+    requestedSentAt?: unknown
     sourceEvidencePath?: string | null
     allowThreadTimestampMatch?: boolean
   }): Promise<{
@@ -6589,6 +6721,7 @@ export function createRecruitingToolRegistry(
     primaryImUid: string | null
     sha256: string | null
     archivedAt: string | null
+    archivedAtMs: number | null
     filename: string | null
     filePath: string | null
     aliases: string[]
@@ -6601,10 +6734,12 @@ export function createRecruitingToolRegistry(
       primaryImUid: null,
       sha256: null,
       archivedAt: null,
+      archivedAtMs: null,
       filename: null,
       filePath: null,
       aliases: [] as string[]
     }
+    const cleanAccount = params.accountId?.trim() || 'default'
     const cleanHints = [
       ...new Set(
         params.uidHints
@@ -6612,6 +6747,9 @@ export function createRecruitingToolRegistry(
           .filter((v): v is string => Boolean(v))
       )
     ]
+    // Item #720 P1-1: Strictly require candidate identity hints scoped to (platform, cleanAccount).
+    // NEVER scan unrelated candidates by bare attachmentId!
+    if (cleanHints.length === 0) return none
     let requestedAttId = params.requestedAttachmentId?.trim() || null
     if (!requestedAttId && params.sourceEvidencePath) {
       requestedAttId = await readAttachmentIdFromSafeEvidenceFile(
@@ -6619,17 +6757,21 @@ export function createRecruitingToolRegistry(
         params.slot.workspaceDir
       )
     }
-    if (cleanHints.length === 0 && !(requestedAttId && requestedAttId.length >= 8)) return none
+    const requestedMsgId = params.requestedMessageId?.trim() || null
+    const requestedIndex = parseNonNegativeSafeInt(params.requestedAttachmentIndex)
+    const requestedFilename = params.requestedFilename?.trim() || null
+    const requestedSentAtMs = parseLooseTimestampMs(params.requestedSentAt)
+
     const extraAliases = await loadSlotAliasesForAttachments(
       params.platform,
-      params.accountId,
+      cleanAccount,
       params.slot
     )
     const ledgerIndex = await inspectLocalCandidateLedger(
       params.platform,
       params.slot.workspaceDir,
       effectiveTalentPoolStore,
-      params.accountId,
+      cleanAccount,
       extraAliases
     )
     let verifiedMeta = cleanHints
@@ -6644,38 +6786,29 @@ export function createRecruitingToolRegistry(
         }
       }
     }
-    // Fallback for rotated encrypted platform refs (e.g. Zhilian search-era SmPws vs IM-era SmKws)
-    // when a strong unique attachmentId (>=8 chars) already exists in local verified TalentPool metadata.
-    if (!verifiedMeta && requestedAttId && requestedAttId.length >= 8 && ledgerIndex.verifiedAttachmentMetaByUid) {
-      const seenMeta = new Set<string>()
-      for (const m of ledgerIndex.verifiedAttachmentMetaByUid.values()) {
-        if (seenMeta.has(m.canonicalUid)) continue
-        seenMeta.add(m.canonicalUid)
-        if (!m.attachmentIds.includes(requestedAttId)) continue
-        // Refuse cross-matching if any caller hint already maps to a DIFFERENT known candidate.
-        const conflictsOtherCandidate = cleanHints.some((h) => {
-          const existing = ledgerIndex.verifiedAttachmentMetaByUid?.get(h)
-          if (existing && existing.canonicalUid !== m.canonicalUid) return true
-          const canonical = ledgerIndex.resolveCanonicalUid(h, h)
-          if (canonical && canonical !== h && canonical !== m.canonicalUid && !m.aliases.includes(canonical)) {
-            const st = ledgerIndex.resolveStatus(canonical, canonical)
-            if (st.status !== 'fresh') return true
-          }
-          return false
-        })
-        if (!conflictsOtherCandidate) {
-          verifiedMeta = m
-          break
-        }
-      }
-    }
     if (!verifiedMeta || !verifiedMeta.sha256) return none
+    if (verifiedMeta.accountId !== cleanAccount) return none
 
-    const threadLookupTokens = [...new Set([...cleanHints, verifiedMeta.canonicalUid, ...verifiedMeta.aliases])]
+    const candidateDetail = await effectiveTalentPoolStore
+      .getTalentPoolCandidate(verifiedMeta.canonicalUid, params.platform, cleanAccount)
+      .catch(() => null)
+    if (!candidateDetail) return none
+    const detailAcc = candidateDetail.profile.accountId?.trim() || 'default'
+    if (
+      candidateDetail.profile.platform !== params.platform ||
+      detailAcc !== cleanAccount ||
+      candidateDetail.profile.uid !== verifiedMeta.canonicalUid
+    ) {
+      return none
+    }
+
+    const threadLookupTokens = [
+      ...new Set([...cleanHints, verifiedMeta.canonicalUid, ...verifiedMeta.aliases])
+    ]
     let matchedThread = null as Awaited<ReturnType<typeof inboxReconcileStore.getThread>>
     for (const tok of threadLookupTokens) {
       const th = await inboxReconcileStore
-        .getThread(params.platform, params.accountId, tok)
+        .getThread(params.platform, cleanAccount, tok)
         .catch(() => null)
       if (th) {
         if (!matchedThread || (th.lastSeenMsgTimeMs ?? 0) > (matchedThread.lastSeenMsgTimeMs ?? 0)) {
@@ -6684,59 +6817,136 @@ export function createRecruitingToolRegistry(
       }
     }
 
-    const knownArchivedIds = [
-      ...new Set([
-        ...(matchedThread?.downloadedAttachmentIds ?? []),
-        ...verifiedMeta.attachmentIds
-      ])
-    ]
-    const idMatched = Boolean(requestedAttId && knownArchivedIds.includes(requestedAttId))
-    const timestampMatched = Boolean(
-      !requestedAttId &&
-        params.allowThreadTimestampMatch === true &&
-        matchedThread?.attachmentState === 'downloaded_verified' &&
-        matchedThread.lastSeenMsgTimeMs != null &&
-        verifiedMeta.archivedAtMs != null &&
-        matchedThread.lastSeenMsgTimeMs <= verifiedMeta.archivedAtMs
-    )
-    if (!idMatched && !timestampMatched) return none
+    // Build exact per-version catalog so requesting A NEVER returns B and index 1 NEVER hits index 0!
+    const profileAtt = candidateDetail.profile.attachment
+    const versions: TalentPoolArchivedAttachmentVersion[] =
+      Array.isArray(profileAtt.archivedVersions) && profileAtt.archivedVersions.length > 0
+        ? [...profileAtt.archivedVersions]
+        : verifiedMeta.archivedVersions.length > 0
+          ? [...verifiedMeta.archivedVersions]
+          : profileAtt.verified && profileAtt.archivedPath && profileAtt.sha256 && profileAtt.filename
+            ? [
+                {
+                  attachmentId: (() => {
+                    const flatIds = [
+                      ...new Set([
+                        ...(profileAtt.attachmentIds ?? []),
+                        ...verifiedMeta.attachmentIds
+                      ])
+                    ]
+                    if (flatIds.length === 1) return flatIds[0]!
+                    const prefixMatch = flatIds.find((id) =>
+                      profileAtt.filename!.startsWith(`${id}-`) ||
+                      profileAtt.filename!.startsWith(`${id}_`) ||
+                      profileAtt.filename!.startsWith(`${id}.`)
+                    )
+                    return prefixMatch ?? null
+                  })(),
+                  messageId: null,
+                  attachmentIndex: null,
+                  filename: profileAtt.filename,
+                  archivedPath: profileAtt.archivedPath,
+                  sha256: profileAtt.sha256,
+                  sizeBytes: profileAtt.sizeBytes ?? 0,
+                  mimeType: profileAtt.mimeType ?? 'application/octet-stream',
+                  sentAt: null,
+                  archivedAt: profileAtt.archivedAt ?? verifiedMeta.archivedAt ?? ''
+                }
+              ]
+            : []
+    if (versions.length === 0) return none
 
-    const candidateDetail = await effectiveTalentPoolStore
-      .getTalentPoolCandidate(verifiedMeta.canonicalUid, params.platform, params.accountId)
-      .catch(() => null)
-    const candidatePaths = [
-      candidateDetail?.profile.attachment.archivedPath,
-      candidateDetail?.profile.attachment.localPath,
-      verifiedMeta.localPath
-    ].filter((p): p is string => typeof p === 'string' && p.trim().length > 0)
-    let existingFilePath: string | null = null
-    for (const p of candidatePaths) {
-      try {
-        const st = await fs.lstat(p)
-        if (!st.isSymbolicLink() && st.isFile() && st.size > 0) {
-          existingFilePath = p
+    const matchesFilename = (v: TalentPoolArchivedAttachmentVersion): boolean => {
+      if (!requestedFilename) return true
+      return (
+        path.basename(v.filename).toLowerCase() === path.basename(requestedFilename).toLowerCase()
+      )
+    }
+
+    let matchedVersion: TalentPoolArchivedAttachmentVersion | null = null
+    let matchMode: 'attachment_id' | 'thread_timestamp' | 'none' = 'none'
+
+    const hasStrongImmutableId = Boolean(requestedAttId || requestedMsgId)
+    if (hasStrongImmutableId) {
+      for (let i = versions.length - 1; i >= 0; i--) {
+        const v = versions[i]!
+        const attMatch =
+          !requestedAttId ||
+          v.attachmentId === requestedAttId ||
+          v.messageId === requestedAttId ||
+          (v.attachmentId == null &&
+            (v.filename.startsWith(`${requestedAttId}-`) ||
+              v.filename.startsWith(`${requestedAttId}_`) ||
+              v.filename.startsWith(`${requestedAttId}.`)))
+        const msgMatch =
+          !requestedMsgId || v.messageId === requestedMsgId || v.attachmentId === requestedMsgId
+        const idxMatch = requestedIndex === null || v.attachmentIndex === requestedIndex
+        if (attMatch && msgMatch && idxMatch && matchesFilename(v)) {
+          matchedVersion = v
+          matchMode = 'attachment_id'
           break
         }
-      } catch {
-        // try next candidate path
+      }
+    } else if (params.allowThreadTimestampMatch === true) {
+      // Positional (BOSS attachmentIndex) or bare download: require thread settled with NO newer messages!
+      const threadSettled =
+        matchedThread?.attachmentState === 'downloaded_verified' &&
+        matchedThread.lastSeenMsgTimeMs != null &&
+        (matchedThread.pendingAttachmentIds?.length ?? 0) === 0
+      if (threadSettled && matchedThread?.lastSeenMsgTimeMs != null) {
+        if (requestedIndex !== null) {
+          for (let i = versions.length - 1; i >= 0; i--) {
+            const v = versions[i]!
+            if (v.attachmentIndex !== requestedIndex) continue
+            const vArchMs = parseLooseTimestampMs(v.archivedAt)
+            if (vArchMs === null || matchedThread.lastSeenMsgTimeMs > vArchMs) continue
+            if (!matchesFilename(v)) continue
+            if (requestedSentAtMs !== null && requestedSentAtMs > vArchMs + 60_000) continue
+            matchedVersion = v
+            matchMode = 'thread_timestamp'
+            break
+          }
+        } else if (versions.length === 1) {
+          const v = versions[0]!
+          const vArchMs = parseLooseTimestampMs(v.archivedAt)
+          if (
+            vArchMs !== null &&
+            matchedThread.lastSeenMsgTimeMs <= vArchMs &&
+            matchesFilename(v) &&
+            (requestedSentAtMs === null || requestedSentAtMs <= vArchMs + 60_000)
+          ) {
+            matchedVersion = v
+            matchMode = 'thread_timestamp'
+          }
+        }
       }
     }
-    if (!existingFilePath) return none
+
+    if (!matchedVersion) return none
+
+    // Item #720 P1-2: Strict on-disk integrity check (size, SHA-256, magic bytes).
+    // Fail open to real re-download if missing, 1-byte, truncated, or corrupted!
+    const fileHealthy = await verifyArchivedAttachmentFileIntegrity(matchedVersion.archivedPath, {
+      sha256: matchedVersion.sha256,
+      sizeBytes: matchedVersion.sizeBytes,
+      filename: matchedVersion.filename,
+      mimeType: matchedVersion.mimeType
+    })
+    if (!fileHealthy) return none
 
     const primaryImUid = matchedThread?.uid ?? cleanHints[0] ?? verifiedMeta.canonicalUid
     return {
       matched: true,
-      matchMode: idMatched ? 'attachment_id' : 'thread_timestamp',
-      attachmentId: requestedAttId ?? knownArchivedIds[0] ?? null,
+      matchMode,
+      attachmentId:
+        requestedAttId ?? requestedMsgId ?? matchedVersion.attachmentId ?? matchedVersion.messageId ?? null,
       canonicalUid: verifiedMeta.canonicalUid,
       primaryImUid,
-      sha256: verifiedMeta.sha256,
-      archivedAt: verifiedMeta.archivedAt,
-      filename:
-        candidateDetail?.profile.attachment.filename ??
-        verifiedMeta.filename ??
-        path.basename(existingFilePath),
-      filePath: existingFilePath,
+      sha256: matchedVersion.sha256,
+      archivedAt: matchedVersion.archivedAt || verifiedMeta.archivedAt,
+      archivedAtMs: parseLooseTimestampMs(matchedVersion.archivedAt) ?? verifiedMeta.archivedAtMs,
+      filename: matchedVersion.filename,
+      filePath: matchedVersion.archivedPath,
       aliases: threadLookupTokens
     }
   }
@@ -6811,7 +7021,12 @@ export function createRecruitingToolRegistry(
                 archivedHit.primaryImUid,
                 archivedHit.sha256,
                 undefined,
-                { attachmentId: requestedAttachmentId, aliases: archivedHit.aliases }
+                {
+                  attachmentId: requestedAttachmentId,
+                  aliases: archivedHit.aliases,
+                  archivedAtMs: archivedHit.archivedAtMs,
+                  isHistoricalReplay: true
+                }
               )
               .catch(() => undefined)
             const msg = `零网络跳过：该候选人的同版本附件简历原件（attachmentId=${requestedAttachmentId}）已于 ${archivedHit.archivedAt ?? '此前'} 核验归档至本地人才库，无需重复查询或下载（仅当候选人发送新 attachmentId 或传 force: true 时才重新拉取）。`
@@ -7304,19 +7519,46 @@ export function createRecruitingToolRegistry(
                       ? Math.trunc(numTime * 1000)
                       : Math.trunc(numTime)
                     : null
-                const isNewerThanArchive = Boolean(
-                  rowMsgMs !== null &&
-                    vMeta?.archivedAtMs != null &&
-                    rowMsgMs > vMeta.archivedAtMs + 60_000 &&
-                    th?.attachmentState !== 'downloaded_verified'
-                )
-                if (isNewerThanArchive) continue
                 const knownIds = [
                   ...new Set([
                     ...(th?.downloadedAttachmentIds ?? []),
                     ...(vMeta?.attachmentIds ?? [])
                   ])
                 ]
+                const rowAttachmentId = readFirstNonEmptyString(row, [
+                  'attachmentIdText',
+                  'attachmentId',
+                  'attachmentMessageId'
+                ])
+                const rowPendingAccept =
+                  row.pendingResumeAccept === true || th?.attachmentState === 'pending_accept'
+                if (rowPendingAccept) continue
+                const rowHasUnarchivedPending = Boolean(
+                  (th?.pendingAttachmentIds ?? []).some((id) => !knownIds.includes(id))
+                )
+                if (rowHasUnarchivedPending) continue
+                if (rowAttachmentId && !knownIds.includes(rowAttachmentId)) continue
+                // Item #720 P1-2: A next-day/newer message after archivedAtMs MUST NOT be stamped
+                // `attachmentAlreadyArchived: true` unless its explicit attachmentId is already archived
+                // or history has already been checked at/after `rowMsgMs` without a new attachment card!
+                const rowHasExplicitCard =
+                  row.hasExplicitAttachmentCard === true || row.hasAttachmentCard === true
+                const rowCoveredByVerifiedHistoryCheck = Boolean(
+                  th?.attachmentState === 'downloaded_verified' &&
+                    !rowHasExplicitCard &&
+                    th.lastCheckedMsgTimeMs != null &&
+                    rowMsgMs !== null &&
+                    rowMsgMs <= th.lastCheckedMsgTimeMs
+                )
+                const isNewerThanArchive = Boolean(
+                  !rowAttachmentId &&
+                    rowMsgMs !== null &&
+                    vMeta?.archivedAtMs != null &&
+                    rowMsgMs > vMeta.archivedAtMs + 60_000 &&
+                    !rowCoveredByVerifiedHistoryCheck
+                )
+                if (isNewerThanArchive) continue
+                if (th?.attachmentState === 'pending_download' && !rowAttachmentId) continue
                 row.attachmentState = 'downloaded_verified'
                 row.attachmentAlreadyArchived = true
                 if (vMeta?.archivedAt) row.attachmentArchivedAt = vMeta.archivedAt
@@ -7499,7 +7741,24 @@ export function createRecruitingToolRegistry(
             const unarchivedAttachmentIds = validIds.filter(
               (id) => !knownArchivedIds.includes(id)
             )
+            const histLatestMs = histSummary.latestMsgTimeMs ?? null
+            const histCoversLatest =
+              !isPartialOrIncompleteHistory &&
+              histSummary.partialResult !== true &&
+              histSummary.hasPendingEvidence !== true &&
+              histSummary.sessionConflict !== true &&
+              histSummary.verifyAttachment !== true &&
+              histSummary.attachmentVerificationRequired !== true &&
+              histLatestMs !== null &&
+              (updatedThread?.lastSeenMsgTimeMs == null ||
+                histLatestMs >= updatedThread.lastSeenMsgTimeMs) &&
+              (updatedThread?.pendingAttachmentMsgTimeMs == null ||
+                histLatestMs >= updatedThread.pendingAttachmentMsgTimeMs) &&
+              !(updatedThread?.pendingAttachmentIds ?? []).some(
+                (id) => !knownArchivedIds.includes(id)
+              )
             if (
+              histCoversLatest &&
               alreadyArchivedAttachmentIds.length > 0 &&
               unarchivedAttachmentIds.length === 0 &&
               vMeta?.sha256 &&
@@ -7517,7 +7776,8 @@ export function createRecruitingToolRegistry(
                     undefined,
                     {
                       attachmentId: alreadyArchivedAttachmentIds[0],
-                      aliases: [...histLookupTokens, vMeta.canonicalUid, ...vMeta.aliases]
+                      aliases: [...histLookupTokens, vMeta.canonicalUid, ...vMeta.aliases],
+                      archivedAtMs: vMeta.archivedAtMs
                     }
                   )
                   .catch(() => null)) ?? updatedThread
@@ -7661,12 +7921,18 @@ export function createRecruitingToolRegistry(
           'attachmentMessageId',
           'fileId'
         ])
+        const preDownloadMessageId = readFirstNonEmptyString(rawInp, ['msgId', 'messageId'])
+        const preDownloadAttachmentIndex = parseNonNegativeSafeInt(
+          rawInp.attachmentIndex !== undefined ? rawInp.attachmentIndex : rawInp.index
+        )
+        const preDownloadFilename = readFirstNonEmptyString(rawInp, ['filename', 'fileName'])
+        const preDownloadSentAt = rawInp.sentAt ?? rawInp.sendTime ?? null
         const preDownloadSourceEvidence = readFirstNonEmptyString(rawInp, [
           'sourceEvidence',
           'evidenceFile'
         ])
-        // Item #720: Zero-network short-circuit when the exact same verified attachment is already
-        // archived on disk (all 4 platforms). Never skips when a new attachmentId arrives, file is missing, or explicit custom --out is requested!
+        // Item #720: Zero-network short-circuit when the exact same verified attachment version is
+        // already archived and passes strict integrity checks on disk (all 4 platforms).
         if (input.execute !== false && !input.out) {
           const archivedHit = await resolveExistingArchivedAttachmentMatch({
             platform: input.platform,
@@ -7685,6 +7951,10 @@ export function createRecruitingToolRegistry(
               ])
             ],
             requestedAttachmentId: preDownloadAttachmentId,
+            requestedMessageId: preDownloadMessageId,
+            requestedAttachmentIndex: preDownloadAttachmentIndex,
+            requestedFilename: preDownloadFilename,
+            requestedSentAt: preDownloadSentAt,
             sourceEvidencePath: preDownloadSourceEvidence,
             allowThreadTimestampMatch: !input.out
           }).catch(() => null)
@@ -7698,7 +7968,9 @@ export function createRecruitingToolRegistry(
                 undefined,
                 {
                   attachmentId: archivedHit.attachmentId,
-                  aliases: archivedHit.aliases
+                  aliases: archivedHit.aliases,
+                  archivedAtMs: archivedHit.archivedAtMs,
+                  isHistoricalReplay: true
                 }
               )
               .catch(() => undefined)
@@ -7865,6 +8137,21 @@ export function createRecruitingToolRegistry(
                   'fileId'
                 ]) ??
                 null
+              const downloadedMessageId =
+                readFirstNonEmptyString(input.input, ['msgId', 'messageId']) ??
+                readFirstNonEmptyString(dataObj, ['msgId', 'messageId']) ??
+                null
+              const downloadedAttachmentIndex =
+                parseNonNegativeSafeInt(
+                  rawInp.attachmentIndex !== undefined ? rawInp.attachmentIndex : rawInp.index
+                ) ??
+                parseNonNegativeSafeInt(
+                  dataObj?.attachmentIndex !== undefined ? dataObj.attachmentIndex : dataObj?.index
+                )
+              const downloadedSentAt =
+                readFirstNonEmptyString(input.input, ['sentAt', 'sendTime']) ??
+                readFirstNonEmptyString(dataObj, ['sentAt', 'sendTime']) ??
+                null
               const archivedRes = await effectivePool.archiveVerifiedOriginalAttachment({
                 platform: input.platform,
                 accountId: resolved.accountId,
@@ -7876,6 +8163,9 @@ export function createRecruitingToolRegistry(
                 jobTitle: resolvedJobTitle,
                 filename: downloaded.filename,
                 attachmentId: downloadedAttachmentId,
+                messageId: downloadedMessageId,
+                attachmentIndex: downloadedAttachmentIndex,
+                sentAt: downloadedSentAt,
                 sourcingChannel: resolvedChannel
               })
               if (captureBatchStore) {

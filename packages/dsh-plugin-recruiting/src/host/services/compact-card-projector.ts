@@ -5,7 +5,8 @@ import type {
   BossPaidSearchPolicyInfo,
   CalibrationKeywordNotice,
   CrossJobBacklogNotice,
-  PlatformId
+  PlatformId,
+  TalentPoolArchivedAttachmentVersion
 } from '../../shared/types.js'
 import type {
   InboxAttachmentState,
@@ -30,12 +31,16 @@ export interface CandidateLedgerPoolEntry {
 
 export interface VerifiedAttachmentLedgerMeta {
   canonicalUid: string
+  accountId: string
   archivedAt: string | null
   archivedAtMs: number | null
   sha256: string | null
   filename: string | null
   localPath: string | null
+  sizeBytes: number | null
+  mimeType: string | null
   attachmentIds: readonly string[]
+  archivedVersions: readonly TalentPoolArchivedAttachmentVersion[]
   aliases: readonly string[]
 }
 
@@ -1015,6 +1020,19 @@ export async function inspectLocalCandidateLedger(
     }
     const nestedId = pickStr(nestedAtt, ['attachmentId', 'attachmentMessageId'])
     if (nestedId) ids.add(nestedId)
+    const rawVersions = Array.isArray(rec.archivedVersions)
+      ? rec.archivedVersions
+      : Array.isArray(nestedAtt?.archivedVersions)
+        ? nestedAtt.archivedVersions
+        : []
+    for (const rawVer of rawVersions) {
+      const ver = asRecord(rawVer)
+      if (!ver) continue
+      const vAtt = pickStr(ver, ['attachmentId'])
+      const vMsg = pickStr(ver, ['messageId'])
+      if (vAtt) ids.add(vAtt)
+      if (vMsg) ids.add(vMsg)
+    }
     if (filename) {
       const zhilianPrefix = /^(\d{10,24})[-_.]/.exec(filename)
       if (zhilianPrefix?.[1]) ids.add(zhilianPrefix[1])
@@ -1030,16 +1048,20 @@ export async function inspectLocalCandidateLedger(
     }
   }
 
+  const cleanAccount = accountId?.trim() || 'default'
+
   if (talentPoolStore) {
     try {
       const listed = await talentPoolStore.listTalentPool({
         platform,
-        ...(accountId && accountId !== 'default' ? { accountId } : {})
+        accountId: cleanAccount
       })
       for (const item of listed.items ?? []) {
         const uid = String(item.uid ?? '').trim()
         if (!uid) continue
         const rec = item as unknown as Record<string, unknown>
+        const entryAcc = (typeof rec.accountId === 'string' && rec.accountId.trim()) || 'default'
+        if (entryAcc !== cleanAccount) continue
         const candidateRef = pickStr(rec, ['candidateRef', 'securityId', 'resumeNumber'])
         const candidateId = pickStr(rec, ['candidateId'])
         registerAliasPair(aliasToUid, uidToAliases, candidateRef, uid)
@@ -1099,14 +1121,58 @@ export async function inspectLocalCandidateLedger(
             pickStr(rec, ['attachmentLocalPath']) ??
             pickStr(asRecord(rec.attachment), ['archivedPath', 'localPath']) ??
             null
+          const rawSize = rec.attachmentSizeBytes ?? asRecord(rec.attachment)?.sizeBytes
+          const attSizeBytes =
+            typeof rawSize === 'number' && Number.isFinite(rawSize) && rawSize > 0 ? rawSize : null
+          const attMimeType =
+            pickStr(asRecord(rec.attachment), ['mimeType']) ?? null
+          const rawArchivedVersions = Array.isArray(rec.archivedVersions)
+            ? rec.archivedVersions
+            : Array.isArray(asRecord(rec.attachment)?.archivedVersions)
+              ? (asRecord(rec.attachment)!.archivedVersions as unknown[])
+              : []
+          const parsedArchivedVersions: TalentPoolArchivedAttachmentVersion[] = []
+          for (const rv of rawArchivedVersions) {
+            const vo = asRecord(rv)
+            if (!vo) continue
+            const vPath = pickStr(vo, ['archivedPath'])
+            const vSha = pickStr(vo, ['sha256'])
+            const vFilename = pickStr(vo, ['filename'])
+            const vArchivedAt = pickStr(vo, ['archivedAt']) ?? attArchivedAt ?? ''
+            if (!vPath || !vSha || !vFilename) continue
+            const vSize =
+              typeof vo.sizeBytes === 'number' && Number.isFinite(vo.sizeBytes) ? vo.sizeBytes : 0
+            const vIdx =
+              typeof vo.attachmentIndex === 'number' &&
+              Number.isSafeInteger(vo.attachmentIndex) &&
+              vo.attachmentIndex >= 0
+                ? vo.attachmentIndex
+                : null
+            parsedArchivedVersions.push({
+              attachmentId: pickStr(vo, ['attachmentId']) ?? null,
+              messageId: pickStr(vo, ['messageId']) ?? null,
+              attachmentIndex: vIdx,
+              filename: vFilename,
+              archivedPath: vPath,
+              sha256: vSha,
+              sizeBytes: vSize,
+              mimeType: pickStr(vo, ['mimeType']) ?? 'application/octet-stream',
+              sentAt: pickStr(vo, ['sentAt']) ?? null,
+              archivedAt: vArchivedAt
+            })
+          }
           const meta: VerifiedAttachmentLedgerMeta = {
             canonicalUid: uid,
+            accountId: cleanAccount,
             archivedAt: attArchivedAt,
             archivedAtMs: parseTimestampMs(attArchivedAt),
             sha256: attSha256,
             filename: attFilename,
             localPath: attLocalPath,
+            sizeBytes: attSizeBytes,
+            mimeType: attMimeType,
             attachmentIds: extractKnownAttachmentIds(rec, attFilename),
+            archivedVersions: parsedArchivedVersions,
             aliases: itemAliasList
           }
           verifiedRecordsForExpansion.push({ keys: itemAliasList, meta })
@@ -2201,18 +2267,46 @@ export async function projectCompactInboxOutputDetailed(
     const attachmentIdAlreadyDownloaded = Boolean(
       attachmentIdText && knownDownloadedIds.length > 0 && knownDownloadedIds.includes(attachmentIdText)
     )
+    const threadPendingIds = threadState?.pendingAttachmentIds ?? []
+    const threadHasUnarchivedPendingId = threadPendingIds.some(
+      (id) => !knownDownloadedIds.includes(id)
+    )
+    const effectivePendingTimeMs =
+      threadState?.pendingAttachmentMsgTimeMs ?? threadState?.lastSeenMsgTimeMs ?? msgTimeMs
+    const threadHasUnverifiedPendingAttachment = Boolean(
+      !attachmentIdAlreadyDownloaded &&
+        (threadState?.attachmentState === 'pending_accept' ||
+          (threadState?.attachmentState === 'pending_download' &&
+            (threadHasUnarchivedPendingId ||
+              threadState.attachmentVerificationRequired === true ||
+              (effectivePendingTimeMs !== null &&
+                (verifiedMeta?.archivedAtMs == null ||
+                  effectivePendingTimeMs > verifiedMeta.archivedAtMs)) ||
+              ((threadState.attachmentEvidence === 'card' ||
+                threadState.attachmentEvidence === 'history' ||
+                threadState.attachmentEvidence === 'accept') &&
+                !(
+                  effectivePendingTimeMs !== null &&
+                  verifiedMeta?.archivedAtMs != null &&
+                  effectivePendingTimeMs <= verifiedMeta.archivedAtMs &&
+                  threadPendingIds.length === 0
+                )))))
+    )
     const hasNewUnverifiedAttachmentAfterDownload = Boolean(
       !attachmentIdAlreadyDownloaded &&
-        ((hasExplicitAttachmentCard &&
-          attachmentIdText &&
-          knownDownloadedIds.length > 0 &&
-          !knownDownloadedIds.includes(attachmentIdText)) ||
+        (threadHasUnverifiedPendingAttachment ||
+          (hasExplicitAttachmentCard &&
+            attachmentIdText &&
+            knownDownloadedIds.length > 0 &&
+            !knownDownloadedIds.includes(attachmentIdText)) ||
           (threadState?.attachmentState === 'downloaded_verified' &&
             hasExplicitAttachmentCard &&
             lastMessageFingerprint &&
             knownDownloadedFps.length > 0 &&
             !knownDownloadedFps.includes(lastMessageFingerprint)) ||
-          ((hasExplicitAttachmentCard || pendingResumeAccept) &&
+          ((hasExplicitAttachmentCard ||
+            pendingResumeAccept ||
+            (hasAttachmentHint && !isHistoryVerifiedNoAttachment)) &&
             msgTimeMs !== null &&
             verifiedMeta?.archivedAtMs != null &&
             msgTimeMs > verifiedMeta.archivedAtMs + 60_000 &&

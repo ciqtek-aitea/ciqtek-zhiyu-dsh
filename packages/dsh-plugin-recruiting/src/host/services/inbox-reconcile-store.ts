@@ -53,6 +53,11 @@ export interface InboxThreadReconcileRecord {
   lastVerifiedFingerprint?: string | null
   downloadedAttachmentIds?: string[]
   downloadedAttachmentFingerprints?: string[]
+  /** Item #720 P1-3: Current unarchived pending attachment version tracking so older A never clears newer B. */
+  pendingAttachmentIds?: string[]
+  pendingAttachmentMsgTimeMs?: number | null
+  pendingAttachmentMsgId?: string | null
+  pendingAttachmentFingerprint?: string | null
   ownPlatformAccountId?: string | null
   recordVersion?: number
   updatedAtMs: number
@@ -569,6 +574,30 @@ export class InboxReconcileStore {
                 .slice(-30)
               return fps.length > 0 ? { downloadedAttachmentFingerprints: fps } : {}
             })()
+          : {}),
+        ...(Array.isArray(rec.pendingAttachmentIds)
+          ? (() => {
+              const ids = (rec.pendingAttachmentIds as unknown[])
+                .map((x) => normalizeIdToken(typeof x === 'string' ? x : null))
+                .filter((x): x is string => Boolean(x))
+                .slice(-30)
+              return ids.length > 0 ? { pendingAttachmentIds: ids } : {}
+            })()
+          : {}),
+        ...(typeof rec.pendingAttachmentMsgTimeMs === 'number' &&
+        Number.isFinite(rec.pendingAttachmentMsgTimeMs) &&
+        rec.pendingAttachmentMsgTimeMs > 0
+          ? { pendingAttachmentMsgTimeMs: rec.pendingAttachmentMsgTimeMs }
+          : {}),
+        ...(normalizeIdToken(rec.pendingAttachmentMsgId as string | undefined)
+          ? { pendingAttachmentMsgId: normalizeIdToken(rec.pendingAttachmentMsgId as string | undefined) }
+          : {}),
+        ...(normalizeIdToken(rec.pendingAttachmentFingerprint as string | undefined)
+          ? {
+              pendingAttachmentFingerprint: normalizeIdToken(
+                rec.pendingAttachmentFingerprint as string | undefined
+              )
+            }
           : {}),
         ...(typeof rec.recordVersion === 'number' && Number.isInteger(rec.recordVersion) && rec.recordVersion > 0
           ? { recordVersion: rec.recordVersion }
@@ -1126,6 +1155,44 @@ export class InboxReconcileStore {
 
         const nextJobTitle = normalizeJobTitleToken(item.jobTitle) ?? prev?.jobTitle ?? null
         const nextSenderType = item.lastSenderType ?? prev?.lastSenderType ?? null
+        const isPendingAttachmentNow =
+          attachmentState === 'pending_download' || attachmentState === 'pending_accept'
+        const prevPendingAttIds = (prev?.pendingAttachmentIds ?? []).filter(
+          (id) => !downloadedIds.includes(id)
+        )
+        const nextPendingAttIds = isPendingAttachmentNow
+          ? [
+              ...new Set([
+                ...prevPendingAttIds,
+                ...(incomingAttachmentId && !downloadedIds.includes(incomingAttachmentId)
+                  ? [incomingAttachmentId]
+                  : [])
+              ])
+            ].slice(-30)
+          : []
+        const observedNewPendingCard = Boolean(
+          isPendingAttachmentNow &&
+            (hasNewAttachmentAfterVerified ||
+              item.hasExplicitAttachmentCard === true ||
+              item.pendingResumeAccept === true ||
+              item.attachmentVerificationRequired === true ||
+              (incomingAttachmentId && !downloadedIds.includes(incomingAttachmentId)))
+        )
+        const nextPendingAttMsgTimeMs = isPendingAttachmentNow
+          ? observedNewPendingCard && incomingMsgTimeMs !== null
+            ? Math.max(prev?.pendingAttachmentMsgTimeMs ?? 0, incomingMsgTimeMs)
+            : (prev?.pendingAttachmentMsgTimeMs ?? (observedNewPendingCard ? nextSeenTime : null))
+          : null
+        const nextPendingAttMsgId = isPendingAttachmentNow
+          ? observedNewPendingCard && incomingMsgId
+            ? incomingMsgId
+            : (prev?.pendingAttachmentMsgId ?? null)
+          : null
+        const nextPendingAttFp = isPendingAttachmentNow
+          ? observedNewPendingCard && incomingFingerprint
+            ? incomingFingerprint
+            : (prev?.pendingAttachmentFingerprint ?? null)
+          : null
 
         const nextRec: InboxThreadReconcileRecord = {
           platform,
@@ -1173,6 +1240,12 @@ export class InboxReconcileStore {
           ...(prev?.downloadedAttachmentFingerprints && prev.downloadedAttachmentFingerprints.length > 0
             ? { downloadedAttachmentFingerprints: prev.downloadedAttachmentFingerprints }
             : {}),
+          ...(nextPendingAttIds.length > 0 ? { pendingAttachmentIds: nextPendingAttIds } : {}),
+          ...(nextPendingAttMsgTimeMs != null
+            ? { pendingAttachmentMsgTimeMs: nextPendingAttMsgTimeMs }
+            : {}),
+          ...(nextPendingAttMsgId ? { pendingAttachmentMsgId: nextPendingAttMsgId } : {}),
+          ...(nextPendingAttFp ? { pendingAttachmentFingerprint: nextPendingAttFp } : {}),
           ...(normalizeIdToken(item.ownPlatformAccountId) || prev?.ownPlatformAccountId
             ? {
                 ownPlatformAccountId:
@@ -1306,16 +1379,41 @@ export class InboxReconcileStore {
         .map((x) => normalizeIdToken(x))
         .filter((x): x is string => Boolean(x))
       const downloadedIds = prev?.downloadedAttachmentIds ?? []
+      const unarchivedValidAttIds = validAttIds.filter((id) => !downloadedIds.includes(id))
+      const prevUnarchivedPendingIds = (prev?.pendingAttachmentIds ?? []).filter(
+        (id) => !downloadedIds.includes(id)
+      )
+      const coversPendingAttTime =
+        prev?.pendingAttachmentMsgTimeMs == null ||
+        (incomingLatestTime !== null && incomingLatestTime >= prev.pendingAttachmentMsgTimeMs)
+      const coversPendingAttMsg =
+        !prev?.pendingAttachmentMsgId ||
+        incomingIds.has(prev.pendingAttachmentMsgId) ||
+        (incomingLatestTime !== null &&
+          prev?.pendingAttachmentMsgTimeMs != null &&
+          incomingLatestTime > prev.pendingAttachmentMsgTimeMs)
+      const historyCoversCurrentPending = Boolean(
+        coversCurrentThreadVersion &&
+          coversPendingAttTime &&
+          coversPendingAttMsg &&
+          recordVersionMatches &&
+          !ownAccountMismatch &&
+          summary.partialResult !== true &&
+          summary.hasPendingEvidence !== true &&
+          summary.sessionConflict !== true &&
+          summary.verifyAttachment !== true &&
+          summary.attachmentVerificationRequired !== true &&
+          prevUnarchivedPendingIds.length === 0
+      )
       const allValidAttIdsAlreadyDownloaded = Boolean(
-        validAttIds.length > 0 &&
+        historyCoversCurrentPending &&
+          validAttIds.length > 0 &&
           downloadedIds.length > 0 &&
-          validAttIds.every((id) => downloadedIds.includes(id))
+          unarchivedValidAttIds.length === 0
       )
       const hasNewUnverifiedAttInHistory = Boolean(
         attachmentState === 'downloaded_verified' &&
-          ((validAttIds.length > 0 &&
-            downloadedIds.length > 0 &&
-            validAttIds.some((id) => !downloadedIds.includes(id))) ||
+          (unarchivedValidAttIds.length > 0 ||
             (validAttIds.length > 0 &&
               downloadedIds.length === 0 &&
               incomingLatestTime !== null &&
@@ -1327,7 +1425,6 @@ export class InboxReconcileStore {
       if (
         !recordVersionMatches &&
         !hasNewUnverifiedAttInHistory &&
-        !allValidAttIdsAlreadyDownloaded &&
         summary.hasPendingAttachment !== true &&
         summary.pendingResumeAccept !== true &&
         summary.pendingResumeAcceptState !== 'valid' &&
@@ -1587,6 +1684,30 @@ export class InboxReconcileStore {
         ...(prev?.downloadedAttachmentFingerprints && prev.downloadedAttachmentFingerprints.length > 0
           ? { downloadedAttachmentFingerprints: prev.downloadedAttachmentFingerprints }
           : {}),
+        ...(() => {
+          const isStillPending =
+            attachmentState === 'pending_download' || attachmentState === 'pending_accept'
+          if (!isStillPending) return {}
+          const mergedPendingIds = [
+            ...new Set([...prevUnarchivedPendingIds, ...unarchivedValidAttIds])
+          ].slice(-30)
+          const pendingTime =
+            unarchivedValidAttIds.length > 0 && incomingLatestTime !== null
+              ? Math.max(prev?.pendingAttachmentMsgTimeMs ?? 0, incomingLatestTime)
+              : (prev?.pendingAttachmentMsgTimeMs ?? null)
+          const pendingId =
+            unarchivedValidAttIds.length > 0 && incomingLatestId
+              ? incomingLatestId
+              : (prev?.pendingAttachmentMsgId ?? null)
+          return {
+            ...(mergedPendingIds.length > 0 ? { pendingAttachmentIds: mergedPendingIds } : {}),
+            ...(pendingTime != null ? { pendingAttachmentMsgTimeMs: pendingTime } : {}),
+            ...(pendingId ? { pendingAttachmentMsgId: pendingId } : {}),
+            ...(prev?.pendingAttachmentFingerprint
+              ? { pendingAttachmentFingerprint: prev.pendingAttachmentFingerprint }
+              : {})
+          }
+        })(),
         ...(prev?.ownPlatformAccountId || (!ownAccountMismatch && summaryOwnAcct)
           ? { ownPlatformAccountId: prev?.ownPlatformAccountId ?? summaryOwnAcct ?? null }
           : {}),
@@ -1654,6 +1775,8 @@ export class InboxReconcileStore {
       attachmentId?: string | null
       messageFingerprint?: string | null
       aliases?: readonly (string | null | undefined)[]
+      archivedAtMs?: number | null
+      isHistoricalReplay?: boolean
     }
   ): Promise<InboxThreadReconcileRecord | null> {
     const rawToken = normalizeIdToken(uidOrAlias)
@@ -1733,7 +1856,42 @@ export class InboxReconcileStore {
           ...(attId ? [attId] : [])
         ])
       ].slice(-30)
-      const msgFp = normalizeIdToken(meta?.messageFingerprint) ?? prev?.lastMessageFingerprint ?? null
+      const remainingPendingIds = (prev?.pendingAttachmentIds ?? []).filter(
+        (id) => !downloadedAttachmentIds.includes(id)
+      )
+      const prevWasPending =
+        prev?.attachmentState === 'pending_download' || prev?.attachmentState === 'pending_accept'
+      const prevPendingTimeMs = prev?.pendingAttachmentMsgTimeMs ?? prev?.lastSeenMsgTimeMs ?? null
+      const metaArchivedAtMs =
+        typeof meta?.archivedAtMs === 'number' &&
+        Number.isFinite(meta.archivedAtMs) &&
+        meta.archivedAtMs > 0
+          ? meta.archivedAtMs
+          : null
+      const explicitlySatisfiedSolePendingId = Boolean(
+        attId &&
+          (prev?.pendingAttachmentIds ?? []).includes(attId) &&
+          remainingPendingIds.length === 0
+      )
+      const hasNewerUnresolvedPending = Boolean(
+        prevWasPending &&
+          (remainingPendingIds.length > 0 ||
+            (meta?.isHistoricalReplay === true &&
+              !explicitlySatisfiedSolePendingId &&
+              (prev?.attachmentState === 'pending_accept' ||
+                prevPendingTimeMs === null ||
+                metaArchivedAtMs === null ||
+                prevPendingTimeMs > metaArchivedAtMs)) ||
+            (!explicitlySatisfiedSolePendingId &&
+              metaArchivedAtMs !== null &&
+              prevPendingTimeMs !== null &&
+              prevPendingTimeMs > metaArchivedAtMs + 60_000))
+      )
+      // Item #720 P1-3: Never stamp newer pending attachment B's fingerprint into downloadedAttachmentFingerprints
+      // when only re-reading/verifying older archived attachment A!
+      const msgFp = hasNewerUnresolvedPending
+        ? normalizeIdToken(meta?.messageFingerprint)
+        : (normalizeIdToken(meta?.messageFingerprint) ?? prev?.lastMessageFingerprint ?? null)
       const downloadedAttachmentFingerprints = [
         ...new Set([
           ...(prev?.downloadedAttachmentFingerprints ?? []),
@@ -1741,6 +1899,14 @@ export class InboxReconcileStore {
           ...(msgFp ? [msgFp] : [])
         ])
       ].slice(-30)
+      const nextAttachmentState: InboxAttachmentState = hasNewerUnresolvedPending
+        ? prev!.attachmentState
+        : 'downloaded_verified'
+      const nextReplyTriageState: InboxReplyTriageState = hasNewerUnresolvedPending
+        ? prev!.replyTriageState
+        : stillNeedsReply
+          ? prev!.replyTriageState
+          : 'handled'
       const nextRec: InboxThreadReconcileRecord = {
         platform,
         accountId: cleanAccount,
@@ -1753,16 +1919,21 @@ export class InboxReconcileStore {
         ...(prev?.lastSenderType ? { lastSenderType: prev.lastSenderType } : {}),
         lastSeenMsgTimeMs: prev?.lastSeenMsgTimeMs ?? null,
         lastSeenMsgId: prev?.lastSeenMsgId ?? null,
-        lastHandledMsgTimeMs: stillNeedsReply
-          ? (prev?.lastHandledMsgTimeMs ?? null)
-          : Math.max(prev?.lastHandledMsgTimeMs ?? 0, prev?.lastSeenMsgTimeMs ?? ts),
-        lastHandledMsgId: stillNeedsReply
-          ? (prev?.lastHandledMsgId ?? null)
-          : (prev?.lastSeenMsgId ?? prev?.lastHandledMsgId ?? null),
-        attachmentState: 'downloaded_verified',
+        lastHandledMsgTimeMs:
+          hasNewerUnresolvedPending || stillNeedsReply
+            ? (prev?.lastHandledMsgTimeMs ?? null)
+            : Math.max(prev?.lastHandledMsgTimeMs ?? 0, prev?.lastSeenMsgTimeMs ?? ts),
+        lastHandledMsgId:
+          hasNewerUnresolvedPending || stillNeedsReply
+            ? (prev?.lastHandledMsgId ?? null)
+            : (prev?.lastSeenMsgId ?? prev?.lastHandledMsgId ?? null),
+        attachmentState: nextAttachmentState,
         ...(prev?.attachmentEvidence ? { attachmentEvidence: prev.attachmentEvidence } : {}),
+        ...(hasNewerUnresolvedPending && prev?.attachmentVerificationRequired
+          ? { attachmentVerificationRequired: true }
+          : {}),
         ...(validSha ? { verifiedAttachmentSha256: validSha } : {}),
-        replyTriageState: stillNeedsReply ? prev!.replyTriageState : 'handled',
+        replyTriageState: nextReplyTriageState,
         lastCheckedAtMs: ts,
         ...(prev?.lastCheckedMsgTimeMs != null
           ? { lastCheckedMsgTimeMs: prev.lastCheckedMsgTimeMs }
@@ -1783,6 +1954,18 @@ export class InboxReconcileStore {
           : {}),
         ...(downloadedAttachmentIds.length > 0 ? { downloadedAttachmentIds } : {}),
         ...(downloadedAttachmentFingerprints.length > 0 ? { downloadedAttachmentFingerprints } : {}),
+        ...(hasNewerUnresolvedPending && remainingPendingIds.length > 0
+          ? { pendingAttachmentIds: remainingPendingIds }
+          : {}),
+        ...(hasNewerUnresolvedPending && prev?.pendingAttachmentMsgTimeMs != null
+          ? { pendingAttachmentMsgTimeMs: prev.pendingAttachmentMsgTimeMs }
+          : {}),
+        ...(hasNewerUnresolvedPending && prev?.pendingAttachmentMsgId
+          ? { pendingAttachmentMsgId: prev.pendingAttachmentMsgId }
+          : {}),
+        ...(hasNewerUnresolvedPending && prev?.pendingAttachmentFingerprint
+          ? { pendingAttachmentFingerprint: prev.pendingAttachmentFingerprint }
+          : {}),
         ...(prev?.ownPlatformAccountId ? { ownPlatformAccountId: prev.ownPlatformAccountId } : {}),
         recordVersion: (prev?.recordVersion ?? 0) + 1,
         updatedAtMs: ts
@@ -1888,8 +2071,16 @@ export class InboxReconcileStore {
             ? entry.archivedAtMs
             : null
         const seenMs = target.lastSeenMsgTimeMs
+        const unarchivedTargetPendingIds = (target.pendingAttachmentIds ?? []).filter(
+          (id) => !mergedAttIds.includes(id)
+        )
+        const pendingAttTimeBlocked =
+          target.pendingAttachmentMsgTimeMs != null &&
+          (archMs === null || target.pendingAttachmentMsgTimeMs > archMs)
         const canSettlePending =
-          (target.attachmentState === 'pending_download' || target.attachmentState === 'pending_accept') &&
+          target.attachmentState === 'pending_download' &&
+          unarchivedTargetPendingIds.length === 0 &&
+          !pendingAttTimeBlocked &&
           ((seenMs !== null && archMs !== null && seenMs <= archMs) ||
             (seenMs === null && orphans.length > 0))
 

@@ -101,7 +101,11 @@ const AUTOMATED_TURN_TEXT_MARKERS: readonly RegExp[] = [
   /\[URGENT_BLOCKER_ESCALATION\]/i,
   /\bbots:report:recruiting-blocker-/i,
   /\[BEISEN_PHONE_READBACK_NOTIFY\]/i,
-  /\bbots:report:beisen-phone-readback-/i
+  /\bbots:report:beisen-phone-readback-/i,
+  /^\[Status check\]\s+Task\s+t[a-z0-9]+/i,
+  /^\[Retry(?:\s+\d+)?\]\s+The last step of task\s+t[a-z0-9]+/i,
+  /^\[Recovery\]\s+DeepSeek Harness restarted while you were working on task\s+t[a-z0-9]+/i,
+  /\bbots:(?:nudge|continue|recover|remind):/i
 ]
 
 const AUTOMATED_TURN_FIELD_VALUE_RE =
@@ -502,16 +506,62 @@ export function extractDirectUserMessageTextFromEvent(ev: unknown): string | nul
  * context injections (`time-context`, `agent-instructions`, `memory`, etc.), and assistant/tool
  * events are never allowed to poison the current human turn.
  */
+// Verified against @kadaliao/dsh-bots 0.24.2: ONLY `bots:msg:<ticketId>:<uuid>` (panel task box)
+// and `bots:panel:<msgId>:<ticketId>` (panel reply routed to ticket) can ever carry a genuine local
+// HR reply into a ticket. All other `bots:*` keys (`assign`, `nudge`, `continue`, `recover`, `report`,
+// `remind`, `followup`, `dm`, and external channel bridges like `telegram`/`feishu`/`dingtalk`) are rejected.
+const ALLOWED_BOTS_HUMAN_TICKET_EVENT_ID_RE =
+  /^bots:(?:msg:t[a-z0-9]+:[^:\s]+|panel:[^:\s]+:t[a-z0-9]+)$/i
 const NON_HUMAN_TICKET_EVENT_ID_RE =
-  /^(?:bots:assign:|bots:report:|bots:remind:|schedule:|cron:|watchdog:)/i
+  /^(?:schedule:|cron:|watchdog:|recruiting-blocker-|beisen-phone-readback-)/i
 const NON_HUMAN_TICKET_TEXT_PREFIX_RE =
-  /^(?:New task\s+t[a-z0-9]+\s+from\s+@|Bot message from\s+@|Report from\s+@|\[URGENT_BLOCKER_ESCALATION\]|\[SCHEDULE)/i
+  /^(?:New task\s+t[a-z0-9]+\s+from\b|Bot message from\b|Report from\s+@|\[Status check\]|\[Retry(?:\s+\d+)?\]|\[Recovery\]|\[Reminder\]|\[URGENT_BLOCKER_ESCALATION\]|\[SCHEDULE|\[DINGTALK_HM_SESSION\]|\[(?:Telegram|Feishu|Lark|Discord|Slack)\b)/i
+
+function collectRawTextBlocksFromEvent(obj: Record<string, unknown>): string[] {
+  const dataObj =
+    obj.data && typeof obj.data === 'object' && !Array.isArray(obj.data)
+      ? (obj.data as Record<string, unknown>)
+      : null
+  const msgObj =
+    dataObj?.message && typeof dataObj.message === 'object' && !Array.isArray(dataObj.message)
+      ? (dataObj.message as Record<string, unknown>)
+      : obj.message && typeof obj.message === 'object' && !Array.isArray(obj.message)
+        ? (obj.message as Record<string, unknown>)
+        : null
+  const sources: unknown[] = [
+    msgObj?.content,
+    msgObj?.text,
+    dataObj?.content,
+    dataObj?.text,
+    obj.content,
+    obj.text
+  ]
+  const out: string[] = []
+  for (const src of sources) {
+    if (typeof src === 'string' && src.trim()) {
+      out.push(src.trim())
+    } else if (Array.isArray(src)) {
+      for (const item of src) {
+        if (typeof item === 'string' && item.trim()) {
+          out.push(item.trim())
+        } else if (item && typeof item === 'object' && !Array.isArray(item)) {
+          const rec = item as Record<string, unknown>
+          if (typeof rec.text === 'string' && rec.text.trim()) out.push(rec.text.trim())
+          else if (typeof rec.content === 'string' && rec.content.trim()) out.push(rec.content.trim())
+        }
+      }
+    }
+  }
+  return out
+}
 
 /**
  * Authoritatively proves whether a single DSH `user/message` event is a genuine direct human HR
  * message (e.g. HR personally typing into `@boss` ticket `t82at91w7` with `source.kind === 'user'`),
  * strictly rejecting `@zp` bot dispatches (`bots:assign:`, `source.kind === 'agent-message'`),
- * reports, reminders, schedules, and internal harness injections.
+ * `dsh-bots` watchdog nudges/retries/recoveries (`bots:nudge:`, `bots:continue:`, `bots:recover:`),
+ * external chat bridges (`[DINGTALK_HM_SESSION]`, Telegram/Feishu/etc.), reports, reminders,
+ * schedules, and internal harness injections.
  */
 export function isDirectHumanTicketReplyEvent(ev: unknown): boolean {
   if (!ev || typeof ev !== 'object' || Array.isArray(ev)) return false
@@ -537,7 +587,19 @@ export function isDirectHumanTicketReplyEvent(ev: unknown): boolean {
     (typeof dataObj?.id === 'string' && dataObj.id.trim()) ||
     (typeof obj.id === 'string' && obj.id.trim()) ||
     ''
-  if (rawId && NON_HUMAN_TICKET_EVENT_ID_RE.test(rawId)) return false
+  if (rawId) {
+    if (rawId.toLowerCase().startsWith('bots:')) {
+      if (!ALLOWED_BOTS_HUMAN_TICKET_EVENT_ID_RE.test(rawId)) return false
+    } else if (NON_HUMAN_TICKET_EVENT_ID_RE.test(rawId)) {
+      return false
+    }
+  }
+  const rawBlocks = collectRawTextBlocksFromEvent(obj)
+  if (rawBlocks.length === 0) return false
+  for (const blk of rawBlocks) {
+    if (NON_HUMAN_TICKET_TEXT_PREFIX_RE.test(blk)) return false
+    if (/^\s*\[DINGTALK_HM_SESSION\]/im.test(blk)) return false
+  }
   const directText = extractDirectUserMessageTextFromEvent(obj)
   if (!directText) return false
   if (NON_HUMAN_TICKET_TEXT_PREFIX_RE.test(directText.trimStart())) return false

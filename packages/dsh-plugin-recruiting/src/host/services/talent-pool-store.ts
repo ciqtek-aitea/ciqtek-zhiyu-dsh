@@ -29,6 +29,7 @@ import type {
   ReviewRoundFile,
   SourcingChannel,
   TalentPoolArchivedAttachment,
+  TalentPoolArchivedAttachmentVersion,
   TalentPoolCandidateDetail,
   TalentPoolCandidateProfile,
   TalentPoolEvaluationRecord,
@@ -149,6 +150,9 @@ export interface ArchiveVerifiedOriginalAttachmentInput {
   jobTitle?: string | null
   filename?: string | null
   attachmentId?: string | null
+  messageId?: string | null
+  attachmentIndex?: number | null
+  sentAt?: string | null
   capturedAt?: string | null
   roundId?: string | null
   sourcingChannel?: SourcingChannel | null
@@ -2071,6 +2075,9 @@ function buildIndexEntryFromProfile(
     ...(profile.attachment.attachmentIds && profile.attachment.attachmentIds.length > 0
       ? { attachmentIds: profile.attachment.attachmentIds }
       : {}),
+    ...(profile.attachment.archivedVersions && profile.attachment.archivedVersions.length > 0
+      ? { archivedVersions: profile.attachment.archivedVersions }
+      : {}),
     latestPushStatus: mergedLatestPushState?.status ?? null,
     firstSeenAt: profile.firstSeenAt,
     lastEvaluatedAt: profile.lastEvaluatedAt,
@@ -3500,12 +3507,95 @@ export class TalentPoolStore {
         )
         const archivedAt = isSameVerifiedSha ? existing!.archivedAt! : new Date().toISOString()
         const incomingAttId = asNonEmptyString(incoming.attachmentId)
+        const incomingMsgId = asNonEmptyString(incoming.attachmentMessageId)
+        const incomingIdx =
+          typeof incoming.attachmentIndex === 'number' &&
+          Number.isSafeInteger(incoming.attachmentIndex) &&
+          incoming.attachmentIndex >= 0
+            ? incoming.attachmentIndex
+            : null
+        const incomingSentAt = asNonEmptyString(incoming.attachmentSentAt)
         const mergedAttachmentIds = [
           ...new Set([
             ...(existing?.attachmentIds ?? []),
-            ...(incomingAttId ? [incomingAttId] : [])
+            ...(incomingAttId ? [incomingAttId] : []),
+            ...(incomingMsgId ? [incomingMsgId] : [])
           ])
         ].slice(-30)
+        const existingVersions: TalentPoolArchivedAttachmentVersion[] = Array.isArray(
+          existing?.archivedVersions
+        )
+          ? existing.archivedVersions.map((v) => ({ ...v }))
+          : existing?.verified && existing.archivedPath && existing.sha256 && existing.filename
+            ? [
+                {
+                  attachmentId: existing.attachmentIds?.[0] ?? null,
+                  messageId: null,
+                  attachmentIndex: null,
+                  filename: existing.filename,
+                  archivedPath: existing.archivedPath,
+                  sha256: existing.sha256,
+                  sizeBytes: existing.sizeBytes ?? 0,
+                  mimeType: existing.mimeType ?? 'application/octet-stream',
+                  sentAt: null,
+                  archivedAt: existing.archivedAt ?? archivedAt
+                }
+              ]
+            : []
+        const newVersionEntry: TalentPoolArchivedAttachmentVersion = {
+          ...(incomingAttId ? { attachmentId: incomingAttId } : { attachmentId: null }),
+          ...(incomingMsgId ? { messageId: incomingMsgId } : { messageId: null }),
+          ...(incomingIdx !== null ? { attachmentIndex: incomingIdx } : { attachmentIndex: null }),
+          filename: safeName,
+          archivedPath,
+          sha256: actualSha256,
+          sizeBytes: bytes.byteLength,
+          mimeType,
+          ...(incomingSentAt ? { sentAt: incomingSentAt } : { sentAt: null }),
+          archivedAt
+        }
+        const matchIdx = existingVersions.findIndex((v) => {
+          if (incomingAttId && v.attachmentId === incomingAttId) return true
+          if (incomingMsgId && v.messageId === incomingMsgId) return true
+          if (
+            !incomingAttId &&
+            !incomingMsgId &&
+            incomingIdx !== null &&
+            v.attachmentIndex === incomingIdx &&
+            v.sha256.toLowerCase() === actualSha256.toLowerCase()
+          ) {
+            return true
+          }
+          if (
+            !incomingAttId &&
+            !incomingMsgId &&
+            incomingIdx === null &&
+            v.sha256.toLowerCase() === actualSha256.toLowerCase() &&
+            !v.attachmentId &&
+            !v.messageId
+          ) {
+            return true
+          }
+          return false
+        })
+        if (matchIdx >= 0) {
+          const prevV = existingVersions[matchIdx]!
+          existingVersions[matchIdx] = {
+            ...prevV,
+            ...newVersionEntry,
+            attachmentId: incomingAttId ?? prevV.attachmentId ?? null,
+            messageId: incomingMsgId ?? prevV.messageId ?? null,
+            attachmentIndex: incomingIdx !== null ? incomingIdx : (prevV.attachmentIndex ?? null),
+            sentAt: incomingSentAt ?? prevV.sentAt ?? null,
+            archivedAt:
+              prevV.sha256.toLowerCase() === actualSha256.toLowerCase()
+                ? prevV.archivedAt
+                : archivedAt
+          }
+        } else {
+          existingVersions.push(newVersionEntry)
+        }
+        const archivedVersions = existingVersions.slice(-30)
         return {
           kind: 'original_attachment',
           verified: true,
@@ -3517,6 +3607,7 @@ export class TalentPoolStore {
           sizeBytes: bytes.byteLength,
           archivedAt,
           ...(mergedAttachmentIds.length > 0 ? { attachmentIds: mergedAttachmentIds } : {}),
+          ...(archivedVersions.length > 0 ? { archivedVersions } : {}),
           reason: null
         }
       } catch (err) {
@@ -3643,6 +3734,17 @@ export class TalentPoolStore {
           filename: safeFilename,
           ...(asNonEmptyString(input.attachmentId)
             ? { attachmentId: asNonEmptyString(input.attachmentId) }
+            : {}),
+          ...(asNonEmptyString(input.messageId)
+            ? { attachmentMessageId: asNonEmptyString(input.messageId) }
+            : {}),
+          ...(typeof input.attachmentIndex === 'number' &&
+          Number.isSafeInteger(input.attachmentIndex) &&
+          input.attachmentIndex >= 0
+            ? { attachmentIndex: input.attachmentIndex }
+            : {}),
+          ...(asNonEmptyString(input.sentAt)
+            ? { attachmentSentAt: asNonEmptyString(input.sentAt) }
             : {})
         },
         existingProfile?.attachment

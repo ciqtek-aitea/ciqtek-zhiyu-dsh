@@ -1449,6 +1449,14 @@ export async function runUnifiedInboxReconcile(
         t.replyTriageState === 'needs_hr_decision') &&
       !(t.replyTriageState !== 'needs_download' && t.lastSenderType === 'STAFF')
     if (isPendingAtt || isPendingReply) {
+      const firstUnarchivedPendingId = (t.pendingAttachmentIds ?? []).find(
+        (id) => !(t.downloadedAttachmentIds ?? []).includes(id)
+      )
+      const hasStrongPendingAtt =
+        t.attachmentState === 'pending_download' &&
+        (t.attachmentEvidence === 'card' ||
+          t.attachmentEvidence === 'history' ||
+          Boolean(firstUnarchivedPendingId))
       missingStorePendingRows.push({
         uid: t.uid,
         candidateRef: t.candidateRef ?? t.uid,
@@ -1459,6 +1467,10 @@ export async function runUnifiedInboxReconcile(
         ...(t.lastSenderType ? { lastSenderType: t.lastSenderType } : {}),
         unreadCount: 0,
         hasAttachmentHint: isPendingAtt,
+        ...(hasStrongPendingAtt ? { hasExplicitAttachmentCard: true } : {}),
+        ...(t.attachmentVerificationRequired ? { attachmentVerificationRequired: true } : {}),
+        ...(firstUnarchivedPendingId ? { attachmentIdText: firstUnarchivedPendingId } : {}),
+        ...(t.lastMessageFingerprint ? { lastMessageFingerprint: t.lastMessageFingerprint } : {}),
         pendingResumeAccept: t.attachmentState === 'pending_accept',
         lastMsgTime: t.lastSeenMsgTimeMs ? new Date(t.lastSeenMsgTimeMs).toISOString() : undefined,
         isNewOrChanged: true

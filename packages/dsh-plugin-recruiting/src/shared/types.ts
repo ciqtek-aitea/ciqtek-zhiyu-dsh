@@ -620,6 +620,9 @@ export interface CandidateAttachment {
   sourceUrl?: string | null
   archivedAt?: string | null
   attachmentId?: string | null
+  attachmentMessageId?: string | null
+  attachmentIndex?: number | null
+  attachmentSentAt?: string | null
 }
 
 export type CandidatePushStatus =
@@ -1297,6 +1300,19 @@ export interface TalentPoolOnlineResumeExport {
   containsContactInfo?: boolean | null
 }
 
+export interface TalentPoolArchivedAttachmentVersion {
+  attachmentId?: string | null
+  messageId?: string | null
+  attachmentIndex?: number | null
+  filename: string
+  archivedPath: string
+  sha256: string
+  sizeBytes: number
+  mimeType: string
+  sentAt?: string | null
+  archivedAt: string
+}
+
 export interface TalentPoolArchivedAttachment {
   kind: 'original_attachment' | 'none'
   verified: boolean
@@ -1308,6 +1324,7 @@ export interface TalentPoolArchivedAttachment {
   sizeBytes: number | null
   archivedAt: string | null
   attachmentIds?: string[]
+  archivedVersions?: TalentPoolArchivedAttachmentVersion[]
   reason?: string | null
 }
 
@@ -1580,6 +1597,7 @@ export interface TalentPoolIndexEntry {
   attachmentReason?: string | null
   attachmentArchivedAt?: string | null
   attachmentIds?: string[]
+  archivedVersions?: TalentPoolArchivedAttachmentVersion[]
   latestPushStatus: CandidatePushStatus | null
   firstSeenAt: string
   lastEvaluatedAt: string
