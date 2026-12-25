@@ -60,6 +60,8 @@ import {
   extractPlatformGreetExecuteTarget,
   fullResumeRequiredErrorCode,
   hasAuthoritativeHumanCurrentTurnInExec,
+  hasDirectHumanTicketTurnInExec,
+  isDirectHumanTicketReplyEvent,
   isDshScheduleChangeNotice,
   isInternalHarnessContextMessage,
   isSessionEventArray
@@ -3195,6 +3197,20 @@ export function projectRecruitingConversationsOutput(
     if (oppositeRead !== null) item.oppositeRead = oppositeRead
     if (hasAttachmentCard) item.hasAttachmentCard = true
     if (rawTags.length > 0) item.tags = rawTags
+    if (typeof rec.attachmentState === 'string' && rec.attachmentState.trim()) {
+      item.attachmentState = rec.attachmentState.trim()
+    }
+    if (rec.attachmentAlreadyArchived === true) {
+      item.attachmentAlreadyArchived = true
+    }
+    if (typeof rec.attachmentArchivedAt === 'string' && rec.attachmentArchivedAt.trim()) {
+      item.attachmentArchivedAt = rec.attachmentArchivedAt.trim()
+    }
+    if (Array.isArray(rec.downloadedAttachmentIds) && rec.downloadedAttachmentIds.length > 0) {
+      item.downloadedAttachmentIds = rec.downloadedAttachmentIds
+        .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+        .slice(0, 10)
+    }
     return item
   }
 
@@ -3484,7 +3500,19 @@ export function projectRecruitingHistoryOutput(
         }
       : {})
   }
-  for (const metaKey of ['uid', 'candidateRef', 'sessionId', 'hasMore', 'nextEndTime', 'autoMarkRead']) {
+  for (const metaKey of [
+    'uid',
+    'candidateRef',
+    'sessionId',
+    'hasMore',
+    'nextEndTime',
+    'autoMarkRead',
+    'attachmentState',
+    'alreadyArchivedAttachmentIds',
+    'unarchivedAttachmentIds',
+    'attachmentAlreadyArchived',
+    'attachmentArchivedAt'
+  ]) {
     if (dataObj[metaKey] !== undefined) {
       compactData[metaKey] = dataObj[metaKey]!
     }
@@ -5550,6 +5578,8 @@ export function buildRecruitingDshToolSpecs(
     resolveContextEpoch?: (sessionId: string) => string
     /** Optional resolver returning the current open human turn's verbatim user message text for strict recovery intent validation. */
     resolveCurrentUserTurnText?: (sessionId: string | null, exec: unknown) => string | null
+    /** Optional resolver returning authoritative live proof that the current turn is a direct human HR reply (e.g. inside a specialist ticket). */
+    resolveHasDirectHumanTicketTurn?: (sessionId: string | null, exec: unknown) => boolean
     /** Optional resolver returning whether the active execution belongs to an external DingTalk HM session. */
     resolveIsDingTalkHmSession?: (sessionId: string | null, exec: unknown) => boolean
   }
@@ -11335,6 +11365,11 @@ export function buildRecruitingDshToolSpecs(
         const currentUserTurnText =
           specOptions?.resolveCurrentUserTurnText?.(sessionId, exec) ??
           extractCurrentHumanTurnTextFromExec(exec)
+        const hasDirectHumanTicketTurn =
+          automatedSource !== null
+            ? false
+            : specOptions?.resolveHasDirectHumanTicketTurn?.(sessionId, exec) ??
+              hasDirectHumanTicketTurnInExec(exec)
         const res = await host.toolRegistry.invokeTool(
           CHANNEL_HANDOVER_CONTROL_TOOL_NAME,
           parsed.data as Record<string, unknown>,
@@ -11346,7 +11381,8 @@ export function buildRecruitingDshToolSpecs(
               hasDingTalkHmSessionMarker(exec),
             isAutomatedTurn: automatedSource !== null,
             automatedTurnSource: automatedSource,
-            currentUserTurnText
+            currentUserTurnText,
+            hasDirectHumanTicketTurn
           }
         )
         return toLosslessJson(res)
@@ -12079,6 +12115,7 @@ export function createRecruitingDshTools(
       isAutomatedTurn?: boolean
       automatedTurnSource?: string | null
       currentUserTurnText?: string | null
+      hasDirectHumanTicketTurn?: boolean
     }
   }
 ): DshToolDefinition[] {
@@ -12090,6 +12127,9 @@ export function createRecruitingDshTools(
     resolveCurrentUserTurnText: (sessionId, exec) =>
       options?.resolveSessionGuardFlags?.(sessionId, exec)?.currentUserTurnText ??
       extractCurrentHumanTurnTextFromExec(exec),
+    resolveHasDirectHumanTicketTurn: (sessionId, exec) =>
+      options?.resolveSessionGuardFlags?.(sessionId, exec)?.hasDirectHumanTicketTurn ??
+      hasDirectHumanTicketTurnInExec(exec),
     resolveIsDingTalkHmSession: (sessionId, exec) =>
       options?.resolveSessionGuardFlags?.(sessionId, exec)?.isDingTalkHmSession === true ||
       hasDingTalkHmSessionMarker(exec)
@@ -12184,7 +12224,9 @@ export function createRecruitingDshTools(
             isTicketSession: ticketOrigin.isTicketSession,
             isScheduleOriginatedTicket: ticketOrigin.isScheduleOriginated,
             currentUserTurnText:
-              sessionFlags?.currentUserTurnText ?? extractCurrentHumanTurnTextFromExec(exec)
+              sessionFlags?.currentUserTurnText ?? extractCurrentHumanTurnTextFromExec(exec),
+            hasDirectHumanTicketTurn:
+              sessionFlags?.hasDirectHumanTicketTurn ?? hasDirectHumanTicketTurnInExec(exec)
           })
           if (!cosDecision.allowed) {
             const err = new Error(cosDecision.reason) as Error & { code?: string }
@@ -12442,6 +12484,7 @@ export async function apply(
   const speculativeDingTalkFromInbox = new Set<string>()
   const activeAutomatedTurnsBySession = new Map<string, string>()
   const activeUserTurnTextBySession = new Map<string, string>()
+  const activeDirectHumanTurnBySession = new Set<string>()
   const scopedPromptRefreshers = new Map<string, () => void>()
 
   // ConfigStore synchronously reads .workbench/config.json in its constructor. Gate it first.
@@ -12754,12 +12797,18 @@ export async function apply(
           : extractCurrentHumanTurnTextFromExec(exec) ??
             activeUserTurnTextBySession.get(canonicalSession) ??
             null
+      const hasDirectHumanTicketTurn =
+        automatedTurnSource !== null
+          ? false
+          : hasDirectHumanTicketTurnInExec(exec) ||
+            activeDirectHumanTurnBySession.has(canonicalSession)
       return {
         isDingTalkHmSession,
         dingTalkScene: hmState.scene,
         isAutomatedTurn: automatedTurnSource !== null,
         automatedTurnSource,
-        currentUserTurnText
+        currentUserTurnText,
+        hasDirectHumanTicketTurn
       }
     }
   })
@@ -12859,6 +12908,12 @@ export async function apply(
     const automatedTurnSource = resolveAutomatedTurnSourceForExec(exec, sessionId)
     const currentUserTurnText =
       automatedTurnSource !== null ? null : resolveCurrentUserTurnTextForExec(exec, sessionId)
+    const canonicalForHuman = normalizeTrackerSessionKey(sessionId)
+    const hasDirectHumanTicketTurn =
+      automatedTurnSource !== null
+        ? false
+        : hasDirectHumanTicketTurnInExec(exec) ||
+          activeDirectHumanTurnBySession.has(canonicalForHuman)
     return evaluateChiefOfStaffToolGuard({
       toolName: exec.name,
       args: argObj,
@@ -12874,7 +12929,8 @@ export async function apply(
           : null),
       isTicketSession: ticketOrigin.isTicketSession,
       isScheduleOriginatedTicket: ticketOrigin.isScheduleOriginated,
-      currentUserTurnText
+      currentUserTurnText,
+      hasDirectHumanTicketTurn
     })
   }
 
@@ -14519,6 +14575,9 @@ export async function apply(
           const pendingUserText = activeUserTurnTextBySession.get(pendingKey)
           if (pendingUserText) activeUserTurnTextBySession.set(sessionId, pendingUserText)
           activeUserTurnTextBySession.delete(pendingKey)
+          if (activeDirectHumanTurnBySession.delete(pendingKey)) {
+            activeDirectHumanTurnBySession.add(sessionId)
+          }
           const oldTopic = activeTurnTopicByDelivery.get(`${pendingKey}::${deliveryId}`)
           activeTurnTopicByDelivery.delete(`${pendingKey}::${deliveryId}`)
           activeTurnTopicByDelivery.set(`${sessionId}::${deliveryId}`, oldTopic ?? topicId ?? null)
@@ -14633,9 +14692,11 @@ export async function apply(
           if (automatedEventSource) {
             activeAutomatedTurnsBySession.set(hmKey, automatedEventSource)
             activeUserTurnTextBySession.delete(hmKey)
+            activeDirectHumanTurnBySession.delete(hmKey)
           } else {
             // Fresh direct human turn clears any stale automated-turn marker and previous turn text
             activeAutomatedTurnsBySession.delete(hmKey)
+            activeDirectHumanTurnBySession.delete(hmKey)
             const startText = rawSessionEvent
               ? extractDirectUserMessageTextFromEvent(rawSessionEvent)
               : null
@@ -14652,12 +14713,16 @@ export async function apply(
           if (automatedEventSource) {
             activeAutomatedTurnsBySession.set(hmKey, automatedEventSource)
             activeUserTurnTextBySession.delete(hmKey)
+            activeDirectHumanTurnBySession.delete(hmKey)
           } else {
             const directText = rawSessionEvent
               ? extractDirectUserMessageTextFromEvent(rawSessionEvent)
               : null
             if (directText) {
               activeUserTurnTextBySession.set(hmKey, directText)
+            }
+            if (rawSessionEvent && isDirectHumanTicketReplyEvent(rawSessionEvent)) {
+              activeDirectHumanTurnBySession.add(hmKey)
             }
             if (sessionId && eventType === 'user/message') {
               host.roundHygieneSupervisor.recordHumanInteraction(sessionId, Date.now())
@@ -14755,6 +14820,7 @@ export async function apply(
             speculativeDingTalkFromInbox.delete(turnKey)
             activeAutomatedTurnsBySession.delete(turnKey)
             activeUserTurnTextBySession.delete(turnKey)
+            activeDirectHumanTurnBySession.delete(turnKey)
             if (hadHm) {
               scopedPromptRefreshers.get(sessionId)?.()
             }
@@ -14794,6 +14860,7 @@ export async function apply(
             speculativeDingTalkFromInbox.delete(turnKey)
             activeAutomatedTurnsBySession.delete(turnKey)
             activeUserTurnTextBySession.delete(turnKey)
+            activeDirectHumanTurnBySession.delete(turnKey)
             activeSessionTurns.delete(turnKey)
             host.captureBatchStore.endTurn(turnKey)
             void host.roundProgressTracker
@@ -14839,6 +14906,7 @@ export async function apply(
       speculativeDingTalkFromInbox.delete(turnKey)
       activeAutomatedTurnsBySession.delete(turnKey)
       activeUserTurnTextBySession.delete(turnKey)
+      activeDirectHumanTurnBySession.delete(turnKey)
       activeSessionTurns.delete(turnKey)
       clearTurnTopicsForSession(turnKey)
       if (!targetDeliveryId || activeTurnDeliveryBySession.get(turnKey) === targetDeliveryId) {
@@ -15720,6 +15788,7 @@ export async function apply(
       speculativeDingTalkFromInbox.clear()
       activeAutomatedTurnsBySession.clear()
       activeUserTurnTextBySession.clear()
+      activeDirectHumanTurnBySession.clear()
       activeTurnSessionId = null
       host.captureBatchStore.clearAllTurns()
       for (const cleanup of [...activeSseCleanups]) {

@@ -148,6 +148,7 @@ export interface ArchiveVerifiedOriginalAttachmentInput {
   jobKey?: string | null
   jobTitle?: string | null
   filename?: string | null
+  attachmentId?: string | null
   capturedAt?: string | null
   roundId?: string | null
   sourcingChannel?: SourcingChannel | null
@@ -2067,6 +2068,9 @@ function buildIndexEntryFromProfile(
     attachmentSizeBytes: profile.attachment.sizeBytes,
     attachmentReason: profile.attachment.reason ?? null,
     attachmentArchivedAt: profile.attachment.archivedAt ?? null,
+    ...(profile.attachment.attachmentIds && profile.attachment.attachmentIds.length > 0
+      ? { attachmentIds: profile.attachment.attachmentIds }
+      : {}),
     latestPushStatus: mergedLatestPushState?.status ?? null,
     firstSeenAt: profile.firstSeenAt,
     lastEvaluatedAt: profile.lastEvaluatedAt,
@@ -3495,6 +3499,13 @@ export class TalentPoolStore {
             existing.archivedAt
         )
         const archivedAt = isSameVerifiedSha ? existing!.archivedAt! : new Date().toISOString()
+        const incomingAttId = asNonEmptyString(incoming.attachmentId)
+        const mergedAttachmentIds = [
+          ...new Set([
+            ...(existing?.attachmentIds ?? []),
+            ...(incomingAttId ? [incomingAttId] : [])
+          ])
+        ].slice(-30)
         return {
           kind: 'original_attachment',
           verified: true,
@@ -3505,6 +3516,7 @@ export class TalentPoolStore {
           mimeType,
           sizeBytes: bytes.byteLength,
           archivedAt,
+          ...(mergedAttachmentIds.length > 0 ? { attachmentIds: mergedAttachmentIds } : {}),
           reason: null
         }
       } catch (err) {
@@ -3628,7 +3640,10 @@ export class TalentPoolStore {
           verified: true,
           localPath: rawLocal,
           sha256: actualSha256,
-          filename: safeFilename
+          filename: safeFilename,
+          ...(asNonEmptyString(input.attachmentId)
+            ? { attachmentId: asNonEmptyString(input.attachmentId) }
+            : {})
         },
         existingProfile?.attachment
       )

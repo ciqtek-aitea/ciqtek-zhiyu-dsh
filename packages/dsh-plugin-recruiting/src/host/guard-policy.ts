@@ -322,6 +322,7 @@ export interface SessionLogCurrentTurnInspection {
   readonly hasSessionLog: boolean
   readonly hasOpenTurn: boolean
   readonly hasExplicitHumanCurrentTurn: boolean
+  readonly hasDirectHumanTicketReply: boolean
   readonly automatedSource: string | null
   /** Verbatim text of direct human user message(s) in the current open turn (null if none or automated). */
   readonly currentHumanTurnText: string | null
@@ -501,6 +502,48 @@ export function extractDirectUserMessageTextFromEvent(ev: unknown): string | nul
  * context injections (`time-context`, `agent-instructions`, `memory`, etc.), and assistant/tool
  * events are never allowed to poison the current human turn.
  */
+const NON_HUMAN_TICKET_EVENT_ID_RE =
+  /^(?:bots:assign:|bots:report:|bots:remind:|schedule:|cron:|watchdog:)/i
+const NON_HUMAN_TICKET_TEXT_PREFIX_RE =
+  /^(?:New task\s+t[a-z0-9]+\s+from\s+@|Bot message from\s+@|Report from\s+@|\[URGENT_BLOCKER_ESCALATION\]|\[SCHEDULE)/i
+
+/**
+ * Authoritatively proves whether a single DSH `user/message` event is a genuine direct human HR
+ * message (e.g. HR personally typing into `@boss` ticket `t82at91w7` with `source.kind === 'user'`),
+ * strictly rejecting `@zp` bot dispatches (`bots:assign:`, `source.kind === 'agent-message'`),
+ * reports, reminders, schedules, and internal harness injections.
+ */
+export function isDirectHumanTicketReplyEvent(ev: unknown): boolean {
+  if (!ev || typeof ev !== 'object' || Array.isArray(ev)) return false
+  const obj = ev as Record<string, unknown>
+  const evType = typeof obj.type === 'string' ? obj.type.trim() : ''
+  if (evType && evType !== 'user/message') return false
+  if (isDshScheduleChangeNotice(obj) || isInternalHarnessContextMessage(obj)) return false
+  if (detectAutomatedTurnSource(obj) !== null) return false
+  const sourceKind = extractMessageSourceKind(obj)
+  if (!sourceKind || !HUMAN_MESSAGE_SOURCE_KINDS.has(sourceKind)) return false
+  const dataObj =
+    obj.data && typeof obj.data === 'object' && !Array.isArray(obj.data)
+      ? (obj.data as Record<string, unknown>)
+      : null
+  const msgObj =
+    dataObj?.message && typeof dataObj.message === 'object' && !Array.isArray(dataObj.message)
+      ? (dataObj.message as Record<string, unknown>)
+      : obj.message && typeof obj.message === 'object' && !Array.isArray(obj.message)
+        ? (obj.message as Record<string, unknown>)
+        : null
+  const rawId =
+    (typeof msgObj?.id === 'string' && msgObj.id.trim()) ||
+    (typeof dataObj?.id === 'string' && dataObj.id.trim()) ||
+    (typeof obj.id === 'string' && obj.id.trim()) ||
+    ''
+  if (rawId && NON_HUMAN_TICKET_EVENT_ID_RE.test(rawId)) return false
+  const directText = extractDirectUserMessageTextFromEvent(obj)
+  if (!directText) return false
+  if (NON_HUMAN_TICKET_TEXT_PREFIX_RE.test(directText.trimStart())) return false
+  return true
+}
+
 export function inspectCurrentTurnFromSessionLog(
   events: readonly Record<string, unknown>[]
 ): SessionLogCurrentTurnInspection {
@@ -515,6 +558,7 @@ export function inspectCurrentTurnFromSessionLog(
         hasSessionLog: true,
         hasOpenTurn: false,
         hasExplicitHumanCurrentTurn: false,
+        hasDirectHumanTicketReply: false,
         automatedSource: null,
         currentHumanTurnText: null
       }
@@ -544,6 +588,7 @@ export function inspectCurrentTurnFromSessionLog(
   }
 
   let hasExplicitHumanCurrentTurn = false
+  let hasDirectHumanTicketReply = false
   const humanTurnTexts: string[] = []
   for (const ev of currentTurnEvents) {
     const evType = typeof ev?.type === 'string' ? ev.type.trim() : ''
@@ -554,6 +599,7 @@ export function inspectCurrentTurnFromSessionLog(
           hasSessionLog: true,
           hasOpenTurn: true,
           hasExplicitHumanCurrentTurn: false,
+          hasDirectHumanTicketReply: false,
           automatedSource: hit,
           currentHumanTurnText: null
         }
@@ -568,6 +614,7 @@ export function inspectCurrentTurnFromSessionLog(
         hasSessionLog: true,
         hasOpenTurn: true,
         hasExplicitHumanCurrentTurn: false,
+        hasDirectHumanTicketReply: false,
         automatedSource: hit,
         currentHumanTurnText: null
       }
@@ -575,6 +622,9 @@ export function inspectCurrentTurnFromSessionLog(
     const sourceKind = extractMessageSourceKind(ev)
     if (sourceKind && HUMAN_MESSAGE_SOURCE_KINDS.has(sourceKind)) {
       hasExplicitHumanCurrentTurn = true
+      if (isDirectHumanTicketReplyEvent(ev)) {
+        hasDirectHumanTicketReply = true
+      }
     }
     const directText = extractDirectUserMessageTextFromEvent(ev)
     if (directText) {
@@ -586,9 +636,29 @@ export function inspectCurrentTurnFromSessionLog(
     hasSessionLog: true,
     hasOpenTurn: sawTurnBoundary || currentTurnEvents.length > 0,
     hasExplicitHumanCurrentTurn,
+    hasDirectHumanTicketReply,
     automatedSource: null,
     currentHumanTurnText: humanTurnTexts.length > 0 ? humanTurnTexts.join('\n').trim() : null
   }
+}
+
+/**
+ * Authoritatively checks whether an execution context's live current open turn is a direct human
+ * HR reply suitable for in-ticket session-expiry recovery (strictly rejects bot dispatches,
+ * schedules, reports, and empty/closed turns).
+ */
+export function hasDirectHumanTicketTurnInExec(value: unknown): boolean {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+  const obj = value as Record<string, unknown>
+  const events = extractNestedSessionEventLog(obj)
+  if (!events) return false
+  const inspected = inspectCurrentTurnFromSessionLog(events)
+  return (
+    inspected.hasOpenTurn &&
+    inspected.hasDirectHumanTicketReply &&
+    inspected.automatedSource === null &&
+    !hasDirectTurnLevelAutomationFlag(obj)
+  )
 }
 
 /**
@@ -856,31 +926,43 @@ export interface ChiefOfStaffAccessGuardInput {
   isScheduleOriginatedTicket?: boolean
   /** Actual raw text of the current human turn when captured at runtime (takes precedence against model-rewritten quotes). */
   currentUserTurnText?: string | null
+  /** Authoritative proof from live DSH turn events that a ticket session turn was triggered directly by a human HR reply (source.kind === 'user'). */
+  hasDirectHumanTicketTurn?: boolean
 }
 
 /**
- * Item #340 Unified Fail-Closed Security Guard for all 6 `@zp` Chief-of-Staff tools:
+ * Item #340 + #558 + #720 Unified Fail-Closed Security Guard for all 6 `@zp` Chief-of-Staff tools:
  * 1. `[DINGTALK_HM_SESSION]` -> `DINGTALK_HM_CHIEF_OF_STAFF_FORBIDDEN` (all 6 tools, read & write)
  * 2. `@xs` / commission bot -> `COMMISSION_RECRUITING_TOOL_FORBIDDEN`
  * 3. Non-`@zp` (platform specialists, `@beisen`, ticket session, or unresolved non-dispatcher) -> `ZP_ONLY_TOOL_FORBIDDEN`
+ *    (Exception strictly scoped to `verify_and_recover` on enabled BOSS/Zhilian specialist direct chats OR
+ *     authoritatively verified direct human replies inside a non-scheduled BOSS/Zhilian ticket)
  * 4. Write actions during scheduled / watchdog / automated turns -> `SCHEDULED_TURN_MUTATION_FORBIDDEN`
  *    or bot-report (`agent-message` / `report`) turns -> `NON_HUMAN_TURN_MUTATION_FORBIDDEN`
  * 5. Read-only actions (`status`, `overview`, `list_failed_pushes`, ledger summary, candidate lookup, Zhiyu query)
  *    are permitted on `@zp` direct and scheduled turns.
  */
 const EXPLICIT_HR_RECOVERY_ACTION_RE =
-  /(?:恢复|解开|解除|解封|重新核验|核验恢复|继续刚才|继续任务|继续跑|继续寻聘|已经正常了|已正常|正常了|已经好了|登录好了|登好了|扫码好了|已扫码|已登录|验证好了|处理好了|处理完了|可以继续)/i
+  /(?:恢复|解开|解除|解封|重新核验|核验恢复|核验一下|核验下|去核验|继续刚才|继续任务|继续跑|继续寻聘|继续盘点|继续执行|继续查|补跑|重跑|已经正常了?|已正常|正常了|已经好了|处理好了?|处理完了?|已处理|已经处理|处理了|验证好了?|验证完了?|验证过了?|已验证|过验证了|已过验证|登录好了?|登好了?|登上了|登进去了|重新登录了?|已重新登录|已重登|重登了|已登录|登录了|扫码好了?|扫好了?|扫完了?|重新扫了?|已扫码|扫码了|弄好了|搞定了|办好了|可以继续)/i
+
+// Natural short direct confirmations (e.g. "好了", "可以了", "行了", "继续吧", "已完成") accepted
+// ONLY as a short standalone HR utterance OR alongside explicit platform/login/recovery context,
+// preventing accidental matches in unrelated longer sentences like "岗位提示词配好了".
+const SHORT_DIRECT_HR_RECOVERY_CONFIRM_RE =
+  /^(?:(?:嗯|好|好的|ok)[，,\s]*)?(?:好了|好啦|可以了|行了|已完成|完成了|继续|继续吧|恢复吧|核验吧|改好了|切好了)[!！。~～\s]*$/i
+const RECOVERY_CONTEXT_WITH_SHORT_CONFIRM_RE =
+  /(?:\bboss\b|boss直聘|直聘|智联|\bzhilian\b|账号|主号|副号|登录|扫码|验证|滑块|暂停|风控|官方页|页面).*(?:好了|好啦|可以了|行了|已完成|完成了|继续吧?|改好了|切好了)|(?:好了|好啦|可以了|行了|已完成|完成了|改好了|切好了).*(?:\bboss\b|boss直聘|直聘|智联|\bzhilian\b|账号|主号|副号|登录|扫码|验证|滑块|暂停|继续|盘点|寻聘)/i
 
 // Reject-first patterns: quotes, relays, candidate/third-party speech, questions, status checks, and negations
-// ALWAYS take absolute precedence over any positive recovery keyword (e.g. "恢复" inside a quoted sentence).
+// ALWAYS take absolute precedence over any positive recovery keyword (e.g. "恢复" or "已处理" inside a quoted sentence).
 const RECOVERY_QUOTE_OR_RELAY_RE =
-  /(?:(?:候选人|求职者|应聘者|面试官|用人部门|对方|别人|他人|同事|客户|老板|系统|页面|弹窗|报错|日志|截图|消息|短信|邮件|聊天记录|他|她|有人|群里|微信里|钉钉里)[^\n。；;，,]{0,6}(?:说|说道|讲|提到|发来|发了|回复|回道|问|写|写着|显示|提示|称|表示|让我|叫我|要我|反馈|转发|转述))|(?:^|[\s，,。；;])(?:引用|转述|转发|原话|原文|摘录|复述|贴一下|附一下|复制自|来自|quoted?|relay(?:ed)?|forwarded?|candidate\s+said)|^\s*>|^\s*[「『"“'《【][\s\S]*[」』"”'》】]\s*$|[「『"“'][^」』"”']*(?:恢复|解开|解除|解封|重新核验|核验恢复|继续)[^」』"”']*[」』"”']|^[\u4e00-\u9fa5A-Za-z0-9_@（）()]{1,12}\s*(?:说|说道|回|问|道)\s*[：:]/i
+  /(?:^|\n)\s*(?:Bot\s+message\s+from|New\s+task\s+\S+\s+from|Report\s+from)\s+@|(?:(?:候选人|求职者|应聘者|面试官|用人部门|对方|别人|他人|同事|客户|老板|系统|页面|弹窗|报错|日志|截图|消息|短信|邮件|聊天记录|他|她|有人|群里|微信里|钉钉里)[^\n。；;，,]{0,6}(?:说|说道|讲|提到|发来|发了|回复|回道|问|写|写着|显示|提示|称|表示|让我|叫我|要我|反馈|转发|转述))|(?:^|[\s，,。；;])(?:引用|转述|转发|原话|原文|摘录|复述|贴一下|附一下|复制自|来自|quoted?|relay(?:ed)?|forwarded?|candidate\s+said)|^\s*>|^\s*[「『"“'《【][\s\S]*[」』"”'》】]\s*$|[「『"“'][^」』"”']*(?:恢复|解开|解除|解封|重新核验|核验恢复|继续|已处理|已登录|已扫码|已验证|弄好|搞定|登好|扫好|处理好|处理完|验证好|可以了|好了)[^」』"”']*[」』"”']|^[\u4e00-\u9fa5A-Za-z0-9_@（）()]{1,12}\s*(?:说|说道|回|问|道)\s*[：:]/i
 
 const RECOVERY_QUESTION_OR_STATUS_RE =
-  /[?？]|(?:状态怎么样|看看状态|查一下状态|查下状态|查看状态|仅查看|只看状态|只查状态|查一下|查下.*(?:状态|是不是|是否|有没有|恢复)|看看.*(?:状态|是不是|是否|有没有|恢复)|是否正常|是否恢复|是不是恢复|有没有暂停|有没有恢复|现在什么状态|情况如何|恢复了吗|恢复了没|恢复了没有|恢复没|好了吗|好了没|好了没有|正常了吗|正常了没|正常了没有|解除没|解除了吗|解开了吗|能恢复吗|可以恢复吗|要不要恢复|需不需要恢复|能不能恢复|怎么恢复|如何恢复|为什么暂停|为什么停了|如果恢复|要是恢复|假如恢复|假设)|(?:吗|么|呢)\s*[。!！]?$/i
+  /[?？]|(?:状态怎么样|看看状态|查一下状态|查下状态|查看状态|仅查看|只看状态|只查状态|查一下|查下.*(?:状态|是不是|是否|有没有|恢复)|看看.*(?:状态|是不是|是否|有没有|恢复)|是否(?:正常|恢复|已?登录|已?处理|已?验证|已?解封|已?解除|可用|可以|有效|失效|在线)|是不是(?:正常|恢复|已?登录|已?处理|已?验证|已?解封|可用|可以|失效)|有没有(?:暂停|恢复|登录|处理|验证|解封|失效)|能不能|可不可以|还能不能|现在什么状态|情况如何|恢复了吗|恢复了没|恢复了没有|恢复没|好了吗|好了没|好了没有|正常了吗|正常了没|正常了没有|解除没|解除了吗|解开了吗|处理了吗|处理了没|处理了没有|处理好没|处理完没|登录了吗|登录了没|登录了没有|登好没|扫码了吗|扫码了没|扫好没|验证了吗|验证了没|验证好没|弄好没|搞定没|可以了没|可以了吗|行了吗|行了没|完成了吗|完成了没|能恢复吗|可以恢复吗|要不要恢复|需不需要恢复|能不能恢复|怎么恢复|如何恢复|为什么暂停|为什么停了|如果恢复|要是恢复|假如恢复|假设)|(?:吗|么|呢)\s*[。!！]?$/i
 
 const RECOVERY_NEGATION_OR_DEFERRAL_RE =
-  /(?:不要|别|先别|不用|不必|无须|无需|暂不|先不|暂时不|千万别|切勿|禁止|拒绝|取消|暂缓|别急着|等会再|稍后再|过会再|以后再|晚点再|不要去|别去)[^\n。；;，,]{0,16}(?:恢复|解开|解除|解封|核验|继续|重试|跑|动|托管|启用)|(?:还没|尚未|并未|没有|未)(?:有|能|来得及|去|完成)?\s*(?:恢复|正常|登录|扫码|验证|解封|处理完|搞定|弄好)/i
+  /(?:不要|别|先别|不用|不必|无须|无需|暂不|先不|暂时不|千万别|切勿|禁止|拒绝|取消|暂缓|别急着|等会再|稍后再|过会再|以后再|晚点再|不要去|别去)[^\n。；;，,]{0,16}(?:恢复|解开|解除|解封|核验|继续|重试|跑|动|托管|启用|处理|补跑|重跑)|(?:还没|尚未|并未|没有|未|没)(?:有|能|来得及|去|完成)?\s*(?:恢复|正常|登录|登好|登上|重登|扫码|扫好|扫完|验证|过验证|解封|处理|处理完|处理好|搞定|弄好|办好|改好|完成|好)|(?:不|还没)(?:行|可以)/i
 
 export function isExplicitHrRecoveryQuoteAllowed(quote?: string | null): boolean {
   const trimmed = typeof quote === 'string' ? quote.trim() : ''
@@ -889,8 +971,12 @@ export function isExplicitHrRecoveryQuoteAllowed(quote?: string | null): boolean
   if (RECOVERY_QUOTE_OR_RELAY_RE.test(trimmed)) return false
   if (RECOVERY_QUESTION_OR_STATUS_RE.test(trimmed)) return false
   if (RECOVERY_NEGATION_OR_DEFERRAL_RE.test(trimmed)) return false
-  // 2. Only direct affirmative HR recovery instructions pass
-  return EXPLICIT_HR_RECOVERY_ACTION_RE.test(trimmed)
+  // 2. Only direct affirmative HR recovery instructions or natural completion confirmations pass
+  return (
+    EXPLICIT_HR_RECOVERY_ACTION_RE.test(trimmed) ||
+    SHORT_DIRECT_HR_RECOVERY_CONFIRM_RE.test(trimmed) ||
+    RECOVERY_CONTEXT_WITH_SHORT_CONFIRM_RE.test(trimmed)
+  )
 }
 
 function compactRecoveryText(text: string): string {
@@ -984,20 +1070,26 @@ export function evaluateChiefOfStaffToolGuard(
         '安全隔离红线：销售提成专员（@xs）禁止调用任何招聘与大管家工具；请切换到招聘总控 @zp。'
     }
   }
-  if (input.isTicketSession === true) {
-    return {
-      allowed: false,
-      code: isChatPauseRecovery ? 'AUTOMATED_RECOVERY_FORBIDDEN' : 'ZP_ONLY_TOOL_FORBIDDEN',
-      reason: isChatPauseRecovery
-        ? '安全红线：内部派单/工单会话严禁发起本地暂停恢复，仅允许 HR 在直接对话中明确下达恢复指令。'
-        : '安全红线：招聘大管家工具仅限招聘总控 @zp 主会话调用，严禁在子专员工单会话中调用。'
-    }
-  }
-  const isZp = input.isDispatcherSession === true || cleanHandle === 'zp'
   const argPlatform =
     typeof input.args?.platform === 'string' ? input.args.platform.trim().toLowerCase() : null
   const isAllowedSpecialistRecovery =
     isChatPauseRecovery && isAuthorizedChatRecoverySpecialistHandle(cleanHandle, argPlatform)
+  const isDirectHumanAuthorizedTicketRecovery =
+    isAllowedSpecialistRecovery &&
+    input.hasDirectHumanTicketTurn === true &&
+    input.isScheduleOriginatedTicket !== true &&
+    input.isAutomatedTurn !== true &&
+    Boolean(typeof input.currentUserTurnText === 'string' && input.currentUserTurnText.trim())
+  if (input.isTicketSession === true && !isDirectHumanAuthorizedTicketRecovery) {
+    return {
+      allowed: false,
+      code: isChatPauseRecovery ? 'AUTOMATED_RECOVERY_FORBIDDEN' : 'ZP_ONLY_TOOL_FORBIDDEN',
+      reason: isChatPauseRecovery
+        ? '安全红线：内部派单/工单会话严禁在无 HR 本人直接回复时发起本地暂停恢复，仅允许 HR 直接明确下达恢复指令。'
+        : '安全红线：招聘大管家工具仅限招聘总控 @zp 主会话调用，严禁在子专员工单会话中调用。'
+    }
+  }
+  const isZp = input.isDispatcherSession === true || cleanHandle === 'zp'
   if (!isZp && !isAllowedSpecialistRecovery) {
     const who = cleanHandle ? `@${cleanHandle}` : '非招聘总控会话'
     return {
@@ -2630,13 +2722,23 @@ export async function evaluatePreExecuteGuard(
     }
 
     if (status.state === 'intervention_required') {
+      const codeAndReason = `${status.interventionCode ?? ''} ${status.interventionReason ?? ''}`
+      const isPureSessionExpiry =
+        /(?:SESSION_INVALID|SESSION_EXPIRED|RELOGIN_REQUIRED|LOGIN_REQUIRED|401|会话过期|登录态.*失效)/i.test(
+          codeAndReason
+        ) &&
+        !/(?:RISK|CAPTCHA|SLIDER|FORBIDDEN|403|429|风控|滑块|安全验证|封禁|受限)/i.test(codeAndReason)
       return {
         allowed: false,
         code: 'CHANNEL_INTERVENTION_REQUIRED',
         reason:
           status.interventionReason ||
-          `${accountDisplay}当前处于风控验证或登录态失效待人工介入状态，已暂停 AI 协议工具。`,
-        remediation: `请在${label}官方页面完成安全验证或重新登录，确认正常后直接在对话中告诉 @zp 核验恢复（其他账号仍可正常使用）。`,
+          (isPureSessionExpiry
+            ? `${accountDisplay}当前处于登录态失效待人工重新登录状态，已暂停 AI 协议工具。`
+            : `${accountDisplay}当前处于风控验证或登录态失效待人工介入状态，已暂停 AI 协议工具。`),
+        remediation: isPureSessionExpiry
+          ? `请在${label}官方页面重新扫码登录，确认正常后直接在对话中告诉 @zp 核验恢复（其他账号仍可正常使用）。`
+          : `请在${label}官方页面完成安全验证或重新登录，确认正常后直接在对话中告诉 @zp 核验恢复（其他账号仍可正常使用）。`,
         acquiredLock: false,
         platform: targetPlatform,
         accountId: targetAccountId,

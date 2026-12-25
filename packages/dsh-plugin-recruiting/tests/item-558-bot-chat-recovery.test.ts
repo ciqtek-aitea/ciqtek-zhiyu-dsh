@@ -795,7 +795,9 @@ describe('Item #558 Owner Subtraction: Headless Bot Chat Local-Pause Recovery (N
       },
       cliExecutor: async ({ args, env }) => {
         cliCalls.push([...args])
-        const isZhilian = args.some((a) => a.includes('zhilian'))
+        const isZhilian = args.some(
+          (a) => /(?:^|[/\\])zhilian(?:[/\\]|$)/.test(a) || path.basename(a).toLowerCase().includes('zhilian')
+        )
         if (isZhilian) {
           return {
             exitCode: 0,

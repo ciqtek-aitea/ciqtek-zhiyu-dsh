@@ -28,11 +28,23 @@ export interface CandidateLedgerPoolEntry {
   updatedAt?: string
 }
 
+export interface VerifiedAttachmentLedgerMeta {
+  canonicalUid: string
+  archivedAt: string | null
+  archivedAtMs: number | null
+  sha256: string | null
+  filename: string | null
+  localPath: string | null
+  attachmentIds: readonly string[]
+  aliases: readonly string[]
+}
+
 export interface CandidateLedgerLookup {
   readonly platform: PlatformId
   readonly greetedUids: ReadonlyMap<string, string>
   readonly greetedAtMs: ReadonlyMap<string, number>
   readonly verifiedAttachmentUids: ReadonlySet<string>
+  readonly verifiedAttachmentMetaByUid?: ReadonlyMap<string, VerifiedAttachmentLedgerMeta>
   readonly inboundUids: ReadonlySet<string>
   readonly rejectedUids: ReadonlyMap<string, string>
   readonly poolUids: ReadonlyMap<string, CandidateLedgerPoolEntry>
@@ -978,11 +990,39 @@ export async function inspectLocalCandidateLedger(
   const greetedUids = new Map<string, string>()
   const greetedAtMs = new Map<string, number>()
   const verifiedAttachmentUids = new Set<string>()
+  const verifiedAttachmentMetaByUid = new Map<string, VerifiedAttachmentLedgerMeta>()
+  const verifiedRecordsForExpansion: Array<{ keys: string[]; meta: VerifiedAttachmentLedgerMeta }> = []
   const inboundUids = new Set<string>()
   const rejectedUids = new Map<string, string>()
   const poolUids = new Map<string, CandidateLedgerPoolEntry>()
   const aliasToUid = new Map<string, string>()
   const uidToAliases = new Map<string, Set<string>>()
+
+  const extractKnownAttachmentIds = (rec: Record<string, unknown>, filename: string | null): string[] => {
+    const ids = new Set<string>()
+    if (Array.isArray(rec.attachmentIds)) {
+      for (const raw of rec.attachmentIds) {
+        if (typeof raw === 'string' && raw.trim()) ids.add(raw.trim())
+      }
+    }
+    const singleId = pickStr(rec, ['attachmentId', 'attachmentMessageId'])
+    if (singleId) ids.add(singleId)
+    const nestedAtt = asRecord(rec.attachment)
+    if (Array.isArray(nestedAtt?.attachmentIds)) {
+      for (const raw of nestedAtt.attachmentIds) {
+        if (typeof raw === 'string' && raw.trim()) ids.add(raw.trim())
+      }
+    }
+    const nestedId = pickStr(nestedAtt, ['attachmentId', 'attachmentMessageId'])
+    if (nestedId) ids.add(nestedId)
+    if (filename) {
+      const zhilianPrefix = /^(\d{10,24})[-_.]/.exec(filename)
+      if (zhilianPrefix?.[1]) ids.add(zhilianPrefix[1])
+      const job51Match = /(51job-attachment:[a-f0-9]{64})/i.exec(filename)
+      if (job51Match?.[1]) ids.add(job51Match[1])
+    }
+    return [...ids]
+  }
 
   if (extraAliases) {
     for (const [alias, uid] of extraAliases.entries()) {
@@ -1001,10 +1041,19 @@ export async function inspectLocalCandidateLedger(
         if (!uid) continue
         const rec = item as unknown as Record<string, unknown>
         const candidateRef = pickStr(rec, ['candidateRef', 'securityId', 'resumeNumber'])
+        const candidateId = pickStr(rec, ['candidateId'])
         registerAliasPair(aliasToUid, uidToAliases, candidateRef, uid)
+        registerAliasPair(aliasToUid, uidToAliases, candidateId, uid)
+        const itemAliasList: string[] = [uid]
+        if (candidateRef && !itemAliasList.includes(candidateRef)) itemAliasList.push(candidateRef)
+        if (candidateId && !itemAliasList.includes(candidateId)) itemAliasList.push(candidateId)
         if (Array.isArray(rec.aliases)) {
           for (const a of rec.aliases) {
-            if (typeof a === 'string') registerAliasPair(aliasToUid, uidToAliases, a, uid)
+            if (typeof a === 'string') {
+              registerAliasPair(aliasToUid, uidToAliases, a, uid)
+              const cleanA = a.trim()
+              if (cleanA && !itemAliasList.includes(cleanA)) itemAliasList.push(cleanA)
+            }
           }
         }
         const decision =
@@ -1034,7 +1083,33 @@ export async function inspectLocalCandidateLedger(
           updatedAt
         })
         if (hasOriginalAttachment) {
-          verifiedAttachmentUids.add(uid)
+          const attArchivedAt =
+            pickStr(rec, ['attachmentArchivedAt']) ??
+            pickStr(asRecord(rec.attachment), ['archivedAt']) ??
+            null
+          const attFilename =
+            pickStr(rec, ['attachmentFilename']) ??
+            pickStr(asRecord(rec.attachment), ['filename']) ??
+            null
+          const attSha256 =
+            pickStr(rec, ['attachmentSha256']) ??
+            pickStr(asRecord(rec.attachment), ['sha256']) ??
+            null
+          const attLocalPath =
+            pickStr(rec, ['attachmentLocalPath']) ??
+            pickStr(asRecord(rec.attachment), ['archivedPath', 'localPath']) ??
+            null
+          const meta: VerifiedAttachmentLedgerMeta = {
+            canonicalUid: uid,
+            archivedAt: attArchivedAt,
+            archivedAtMs: parseTimestampMs(attArchivedAt),
+            sha256: attSha256,
+            filename: attFilename,
+            localPath: attLocalPath,
+            attachmentIds: extractKnownAttachmentIds(rec, attFilename),
+            aliases: itemAliasList
+          }
+          verifiedRecordsForExpansion.push({ keys: itemAliasList, meta })
         }
         if (sourcingChannel === 'im' || rec.inbound === true) {
           inboundUids.add(uid)
@@ -1141,11 +1216,42 @@ export async function inspectLocalCandidateLedger(
     return false
   }
 
+  // Propagate verified attachment status & metadata across ALL aliases (talent-pool + SQLite + extraAliases)
+  for (const { keys, meta } of verifiedRecordsForExpansion) {
+    const expanded = new Set<string>(keys)
+    for (const k of [...expanded]) {
+      const mapped = aliasToUid.get(k)
+      if (mapped) expanded.add(mapped)
+      const revDirect = uidToAliases.get(k)
+      if (revDirect) {
+        for (const a of revDirect) expanded.add(a)
+      }
+      if (mapped) {
+        const revMapped = uidToAliases.get(mapped)
+        if (revMapped) {
+          for (const a of revMapped) expanded.add(a)
+        }
+      }
+    }
+    const expandedMeta: VerifiedAttachmentLedgerMeta = {
+      ...meta,
+      aliases: [...expanded]
+    }
+    for (const k of expanded) {
+      verifiedAttachmentUids.add(k)
+      const prevMeta = verifiedAttachmentMetaByUid.get(k)
+      if (!prevMeta || (expandedMeta.archivedAtMs ?? 0) >= (prevMeta.archivedAtMs ?? 0)) {
+        verifiedAttachmentMetaByUid.set(k, expandedMeta)
+      }
+    }
+  }
+
   return {
     platform,
     greetedUids,
     greetedAtMs,
     verifiedAttachmentUids,
+    verifiedAttachmentMetaByUid,
     inboundUids,
     rejectedUids,
     poolUids,
@@ -2081,23 +2187,44 @@ export async function projectCompactInboxOutputDetailed(
             (!latestMessageId || verifiedNoAttIds.size === 0 || verifiedNoAttIds.has(latestMessageId))))
     )
 
+    const verifiedMeta =
+      (canonicalUid ? ledgerIndex.verifiedAttachmentMetaByUid?.get(canonicalUid) : undefined) ??
+      (uid ? ledgerIndex.verifiedAttachmentMetaByUid?.get(uid) : undefined) ??
+      (candidateRef ? ledgerIndex.verifiedAttachmentMetaByUid?.get(candidateRef) : undefined)
+    const knownDownloadedIds = [
+      ...new Set([
+        ...(threadState?.downloadedAttachmentIds ?? []),
+        ...(verifiedMeta?.attachmentIds ?? [])
+      ])
+    ]
+    const knownDownloadedFps = threadState?.downloadedAttachmentFingerprints ?? []
+    const attachmentIdAlreadyDownloaded = Boolean(
+      attachmentIdText && knownDownloadedIds.length > 0 && knownDownloadedIds.includes(attachmentIdText)
+    )
     const hasNewUnverifiedAttachmentAfterDownload = Boolean(
-      threadState?.attachmentState === 'downloaded_verified' &&
-        hasExplicitAttachmentCard &&
-        ((attachmentIdText &&
-          Array.isArray(threadState.downloadedAttachmentIds) &&
-          threadState.downloadedAttachmentIds.length > 0 &&
-          !threadState.downloadedAttachmentIds.includes(attachmentIdText)) ||
-          (lastMessageFingerprint &&
-            Array.isArray(threadState.downloadedAttachmentFingerprints) &&
-            threadState.downloadedAttachmentFingerprints.length > 0 &&
-            !threadState.downloadedAttachmentFingerprints.includes(lastMessageFingerprint)))
+      !attachmentIdAlreadyDownloaded &&
+        ((hasExplicitAttachmentCard &&
+          attachmentIdText &&
+          knownDownloadedIds.length > 0 &&
+          !knownDownloadedIds.includes(attachmentIdText)) ||
+          (threadState?.attachmentState === 'downloaded_verified' &&
+            hasExplicitAttachmentCard &&
+            lastMessageFingerprint &&
+            knownDownloadedFps.length > 0 &&
+            !knownDownloadedFps.includes(lastMessageFingerprint)) ||
+          ((hasExplicitAttachmentCard || pendingResumeAccept) &&
+            msgTimeMs !== null &&
+            verifiedMeta?.archivedAtMs != null &&
+            msgTimeMs > verifiedMeta.archivedAtMs + 60_000 &&
+            !(lastMessageFingerprint && knownDownloadedFps.includes(lastMessageFingerprint))))
     )
 
     const isVerifiedInLedger = Boolean(
       !hasNewUnverifiedAttachmentAfterDownload &&
-        ((canonicalUid && ledgerIndex.verifiedAttachmentUids.has(canonicalUid)) ||
+        (attachmentIdAlreadyDownloaded ||
+          (canonicalUid && ledgerIndex.verifiedAttachmentUids.has(canonicalUid)) ||
           (uid && ledgerIndex.verifiedAttachmentUids.has(uid)) ||
+          (candidateRef && ledgerIndex.verifiedAttachmentUids.has(candidateRef)) ||
           threadState?.attachmentState === 'downloaded_verified')
     )
     const isPartialResponse = Boolean(
@@ -2122,15 +2249,15 @@ export async function projectCompactInboxOutputDetailed(
           (threadState?.attachmentState === 'pending_accept' && isHistoryVerifiedNoAttachment))
     )
     const effectiveHasExplicitAttachmentCard = hasExplicitAttachmentCard
-    const effectiveHasAttachmentHint =
-      hasExplicitAttachmentCard || attachmentVerificationRequired
+    const effectiveHasAttachmentHint = isVerifiedInLedger
+      ? false
+      : hasExplicitAttachmentCard || attachmentVerificationRequired
         ? true
         : isHistoryVerifiedNoAttachment
           ? false
           : hasAttachmentHint
-    const effectivePendingResumeAccept = isHistoryVerifiedNoAttachment
-      ? false
-      : pendingResumeAccept
+    const effectivePendingResumeAccept =
+      isVerifiedInLedger || isHistoryVerifiedNoAttachment ? false : pendingResumeAccept
     const attachmentState: InboxAttachmentState | undefined = isVerifiedInLedger
       ? 'downloaded_verified'
       : effectivePendingResumeAccept
@@ -2213,9 +2340,11 @@ export async function projectCompactInboxOutputDetailed(
     if (targetJobSet !== null) item.inTargetJobScope = inTargetJobScope
     if (attachmentState) item.attachmentState = attachmentState
     const effectiveReplyTriageState =
-      shouldHealLegacyFalsePending && threadState?.replyTriageState === 'needs_download'
-        ? 'none'
-        : threadState?.replyTriageState
+      isVerifiedInLedger && threadState?.replyTriageState === 'needs_download'
+        ? 'handled'
+        : shouldHealLegacyFalsePending && threadState?.replyTriageState === 'needs_download'
+          ? 'none'
+          : threadState?.replyTriageState
     if (effectiveReplyTriageState) item.replyTriageState = effectiveReplyTriageState
     if (rawReviewAction) item.reviewAction = rawReviewAction
     if (isVerifySessionItem) item.sessionConflict = true

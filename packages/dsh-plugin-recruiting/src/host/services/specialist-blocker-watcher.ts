@@ -105,7 +105,7 @@ const STOP_FILE_DERIVED_TOOL_BLOCKER_CODE_RE =
   /(?:PLATFORM_PAUSED|PLATFORM_STOPPED|SESSION_EXPIRED|SESSION_INVALID|LOGIN_REQUIRED|AUTH_REQUIRED)/i
 
 const ACTIONABLE_TOOL_BLOCKER_RE =
-  /\b(?:ACCOUNT_ON_HOLD|ACCOUNT_HOLD|ACCOUNT_ACTION_UNRESOLVED|ACCOUNT_LOCK_PRESENT|ACCOUNT_LOCK_UNRESOLVED|WRITE_LOCK_PRESENT|UNRESOLVED_REQUESTS|UNRESOLVED_REQUEST_INTENT|EXTERNAL_ACTION_UNKNOWN|ACCOUNT_DISAMBIGUATION_REQUIRED|PLATFORM_STOPPED|PLATFORM_PAUSED|RISK_VERIFICATION_REQUIRED|CAPTCHA_REQUIRED|PLATFORM_LOGIN_REQUIRED|SESSION_EXPIRED|SESSION_INVALID|BEISEN_WEB_AUTH_EXPIRED|BEISEN_WEB_QUARK_DRIFT|ZHIYU_AUTH_REQUIRED|QUOTA_EXHAUSTED|[A-Z0-9_]+_RISK_BLOCKED|[A-Z0-9_]+_PLATFORM_PAUSED|[A-Z0-9_]+_ACCOUNT_RISK_PAUSED|[A-Z0-9_]+_SESSION_EXPIRED|[A-Z0-9_]+_PAID_REQUIRED|[A-Z0-9_]+_PERMISSION_REQUIRED|[A-Z0-9_]+_WRITE_UNKNOWN)\b/i
+  /\b(?:ACCOUNT_ON_HOLD|ACCOUNT_HOLD|ACCOUNT_ACTION_UNRESOLVED|ACCOUNT_LOCK_PRESENT|ACCOUNT_LOCK_UNRESOLVED|WRITE_LOCK_PRESENT|UNRESOLVED_REQUESTS|UNRESOLVED_REQUEST_INTENT|EXTERNAL_ACTION_UNKNOWN|ACCOUNT_DISAMBIGUATION_REQUIRED|PLATFORM_STOPPED|PLATFORM_PAUSED|RISK_VERIFICATION_REQUIRED|CAPTCHA_REQUIRED|PLATFORM_LOGIN_REQUIRED|SESSION_EXPIRED|SESSION_INVALID|BEISEN_WEB_AUTH_EXPIRED|BEISEN_WEB_QUARK_DRIFT|ZHIYU_AUTH_REQUIRED|QUOTA_EXHAUSTED|[A-Z0-9_]+_RISK_BLOCKED|[A-Z0-9_]+_PLATFORM_PAUSED|[A-Z0-9_]+_ACCOUNT_RISK_PAUSED|[A-Z0-9_]+_SESSION_EXPIRED|[A-Z0-9_]+_SESSION_INVALID|[A-Z0-9_]+_PAID_REQUIRED|[A-Z0-9_]+_PERMISSION_REQUIRED|[A-Z0-9_]+_WRITE_UNKNOWN)\b/i
 
 const SILENT_TEXT_BLOCKER_RE =
   /安全验证|验证码|滑块|风控|登录态(?:已)?失效|掉线|重新扫码|残留写锁|中断写操作|已自动暂停|暂停\s*AI|需要(?:你|您|主人|HR)(?:确认|拍板|扫码|过验证|处理|授权|解锁)|额度(?:不足|耗尽)|重名面试官|未完成知遇授权/
@@ -606,6 +606,15 @@ export class SpecialistBlockerWatcher {
   private readonly recentSpecialistReportBySlot = new Map<string, number>()
   private readonly recentPlatformActivityAt = new Map<string, number>()
   private readonly selfInjectedMessageIds = new Set<string>()
+  /** Item #720: Tracks native DSH Bots ticket reports (`bots:report:t<id>:<idx>:<at>`) observed on `@zp`'s active session so the fallback watcher never double-pushes an already-delivered native report. */
+  private readonly nativeTicketReportsReceivedByZp = new Map<
+    string,
+    { sessionId: string; ticketId: string; reportAtMs: number; receivedAtMs: number; repliedVisibly: boolean }
+  >()
+  private readonly recentWatcherPushByTicketAndSlot = new Map<
+    string,
+    { atMs: number; alertId: string; source: BlockerAlertItem['source'] }
+  >()
 
   private cachedBotsMtimeMs = -1
   private cachedBots: RawBotRecord[] = []
@@ -781,13 +790,20 @@ export class SpecialistBlockerWatcher {
     return count
   }
 
-  private resolveAlertsMatching(predicate: (item: BlockerAlertItem) => boolean): void {
+  private resolveAlertsMatching(
+    predicate: (item: BlockerAlertItem) => boolean,
+    options?: { preservePlatformCooldown?: boolean }
+  ): void {
     const resolvedAt = new Date(this.now()).toISOString()
     for (const [id, item] of this.activeAlerts.entries()) {
       if (item.resolvedAt) continue
       if (!predicate(item)) continue
       item.resolvedAt = resolvedAt
-      this.cooldownMap.delete(item.fingerprint)
+      const keepCooldown =
+        options?.preservePlatformCooldown === true && item.fingerprint.startsWith('platform:')
+      if (!keepCooldown) {
+        this.cooldownMap.delete(item.fingerprint)
+      }
       const watch = this.healthyWatches.get(id)
       if (watch) {
         clearTimeout(watch.timer)
@@ -1051,7 +1067,16 @@ export class SpecialistBlockerWatcher {
     }
     alert.zpDeliveryMode = delivered ? 'watcher_injected' : 'ui_fallback_only'
     if (delivered) {
-      alert.zpNotifiedAt = new Date(this.now()).toISOString()
+      const notifiedMs = this.now()
+      alert.zpNotifiedAt = new Date(notifiedMs).toISOString()
+      if (alert.ticketId) {
+        const slotKey = `${alert.platform ?? 'general'}:${alert.accountSlotId ?? DEFAULT_ACCOUNT_SLOT_ID}`
+        this.recentWatcherPushByTicketAndSlot.set(`${alert.ticketId}::${slotKey}`, {
+          atMs: notifiedMs,
+          alertId: alert.alertId,
+          source: alert.source
+        })
+      }
     }
     this.upsertActiveAlert(alert)
   }
@@ -1479,11 +1504,21 @@ export class SpecialistBlockerWatcher {
 
       if (!stillBlocked) {
         this.ticketTransientErrorCount.delete(t.id)
-        this.resolveAlertsMatching((a) => a.ticketId === t.id)
+        // Preserve `platform:<slot>:incident:*` cooldown while on-disk platform-stop.json is still present
+        // so retrying a ticket seconds later does not immediately double-spam @zp on the same unchanged stop.
+        this.resolveAlertsMatching((a) => a.ticketId === t.id, { preservePlatformCooldown: true })
         continue
       }
 
       const routeHealthy = isTicketRouteHealthy(t, zpSessionId)
+      const isPlainPanelSessionRollover = Boolean(
+        !routeHealthy &&
+          zpBot?.id &&
+          zpSessionId &&
+          t.requester?.botId === zpBot.id &&
+          typeof t.origin?.threadKey === 'string' &&
+          /^panel:session-[^:]+$/.test(t.origin.threadKey.trim())
+      )
 
       // 1. Unanswered `blocked` or `question` report
       if (!t.ended && last && (last.status === 'blocked' || last.status === 'question') && lastUnanswered) {
@@ -1510,9 +1545,16 @@ export class SpecialistBlockerWatcher {
           ) {
             continue
           }
+          const reportSlotKey = `${plat ?? 'general'}:${boundAccountSlotId ?? DEFAULT_ACCOUNT_SLOT_ID}`
           if (plat) {
-            const reportSlotKey = `${plat}:${boundAccountSlotId ?? DEFAULT_ACCOUNT_SLOT_ID}`
             this.recentSpecialistReportBySlot.set(reportSlotKey, nowMs)
+          }
+          // Cancel any in-flight tool_blocker grace timer for this slot so it won't race behind this report
+          for (const [gKey, gEntry] of [...this.graceTimers.entries()]) {
+            if (gEntry.slotKey === reportSlotKey && gEntry.source === 'tool_or_cli') {
+              clearTimeout(gEntry.timer)
+              this.graceTimers.delete(gKey)
+            }
           }
           const alert: BlockerAlertItem = {
             alertId: `blk_${randomUUID().replace(/-/g, '').slice(0, 12)}`,
@@ -1539,9 +1581,36 @@ export class SpecialistBlockerWatcher {
             zpNotifiedAt: null,
             zpDeliveryMode: 'pending'
           }
+          const nativeReceipt = this.nativeTicketReportsReceivedByZp.get(`${t.id}:${last.at}`)
+          if (nativeReceipt && nativeReceipt.sessionId === zpSessionId && nativeReceipt.repliedVisibly) {
+            alert.zpDeliveryMode = 'native_healthy'
+            alert.zpNotifiedAt = new Date(nativeReceipt.receivedAtMs).toISOString()
+            this.upsertActiveAlert(alert)
+            continue
+          }
+          const recentSameTicketSlotPush = this.recentWatcherPushByTicketAndSlot.get(
+            `${t.id}::${reportSlotKey}`
+          )
+          if (
+            !isQuestion &&
+            recentSameTicketSlotPush &&
+            recentSameTicketSlotPush.source === 'tool_blocker' &&
+            nowMs - recentSameTicketSlotPush.atMs < 60_000
+          ) {
+            // Tool blocker already pushed an urgent escalation for this exact (ticket, slot) seconds ago ->
+            // record UI alert cleanly without pushing a duplicate [URGENT_BLOCKER_ESCALATION] to @zp.
+            alert.zpDeliveryMode = 'watcher_injected'
+            alert.zpNotifiedAt = new Date(recentSameTicketSlotPush.atMs).toISOString()
+            this.upsertActiveAlert(alert)
+            continue
+          }
+          const effectiveRouteHealthy =
+            routeHealthy ||
+            isPlainPanelSessionRollover ||
+            Boolean(nativeReceipt && nativeReceipt.sessionId === zpSessionId)
           await this.escalateAlert(alert, {
-            healthyNativeRoute: routeHealthy,
-            extraNote: routeHealthy
+            healthyNativeRoute: effectiveRouteHealthy,
+            extraNote: effectiveRouteHealthy
               ? undefined
               : '该工单原属旧会话/旧子话题，已由系统自动切换至当前活跃主会话上报。'
           })
@@ -2027,17 +2096,25 @@ export class SpecialistBlockerWatcher {
     const isGenericStopCode = /(?:^|_)PLATFORM_(?:PAUSED|STOPPED)$/i.test(detectedCode)
     const explicitRiskTextRe =
       /RISK|CAPTCHA|VERIFY|SLIDER|FORBIDDEN|403|429|HOLD|RATE_LIMIT|ABNORMAL|LIMIT|风控|验证|滑块|封禁/i
+    // Strip generic parenthetical remediation guidance ("请在...官方页面完成安全验证或重新登录...")
+    // before testing risk keywords so pure session-expiry errors (e.g. BOSS_SESSION_INVALID) are never
+    // misclassified as platform risk/captcha stops!
+    const combinedWithoutGenericRemediation = combined.replace(
+      /[（(]请在[^）)]*官方页面完成安全验证或重新登录[^）)]*[）)]/g,
+      ''
+    )
     const isExplicitRiskIssue =
       /RISK|CAPTCHA|VERIFY|SLIDER|ACCOUNT_RISK_PAUSED|ACCOUNT_ON_HOLD|ACCOUNT_HOLD|RATE_LIMIT|403|429/i.test(
         detectedCode
-      ) || explicitRiskTextRe.test(combined)
+      ) || explicitRiskTextRe.test(combinedWithoutGenericRemediation)
     const isAuthStopInherited =
       isGenericStopCode && !isExplicitRiskIssue && this.slotStopCategory.get(slotKey) === 'auth'
     const isAuthIssue =
       !isExplicitRiskIssue &&
       (isAuthStopInherited ||
         /LOGIN|AUTH|SESSION_EXPIRED|SESSION_INVALID|ZHIYU_AUTH/i.test(detectedCode) ||
-        (/\b401\b/.test(combined) && /session|登录|失效/i.test(combined)))
+        (/\b401\b/.test(combinedWithoutGenericRemediation) &&
+          /session|登录|失效|会话过期/i.test(combinedWithoutGenericRemediation)))
 
     const codeGroup = isDecisionNeeded
       ? 'disambiguation'
@@ -2299,6 +2376,56 @@ export class SpecialistBlockerWatcher {
 
     const zpBot = this.resolveDispatcherBot()
     if (zpBot?.sessionId && sessionId === zpBot.sessionId) {
+      if (eventType === 'user/message') {
+        const msgObj =
+          data?.message && typeof data.message === 'object'
+            ? (data.message as Record<string, unknown>)
+            : null
+        const msgId =
+          (typeof data?.id === 'string' && data.id) ||
+          (typeof msgObj?.id === 'string' && msgObj.id) ||
+          ''
+        const nativeReportMatch = /^bots:report:(t[a-z0-9]{8}):\d+:(\d+)$/.exec(msgId)
+        if (nativeReportMatch?.[1] && nativeReportMatch?.[2]) {
+          const nativeTicketId = nativeReportMatch[1]
+          const nativeReportAtMs = Number(nativeReportMatch[2])
+          const nowMs = this.now()
+          this.nativeTicketReportsReceivedByZp.set(`${nativeTicketId}:${nativeReportAtMs}`, {
+            sessionId,
+            ticketId: nativeTicketId,
+            reportAtMs: nativeReportAtMs,
+            receivedAtMs: nowMs,
+            repliedVisibly: false
+          })
+          if (this.nativeTicketReportsReceivedByZp.size > 200) {
+            const oldestKey = this.nativeTicketReportsReceivedByZp.keys().next().value
+            if (oldestKey) this.nativeTicketReportsReceivedByZp.delete(oldestKey)
+          }
+          // Cancel any in-flight tool_blocker grace timer for this ticket's bound slot so it won't double-push
+          const matchedTicketBot = (() => {
+            try {
+              const raw = fsSync.readFileSync(this.getTicketsFilePath(), 'utf8')
+              const parsedTickets = parseRawTickets(JSON.parse(raw) as unknown)
+              const tRec = parsedTickets.find((x) => x.id === nativeTicketId)
+              return tRec ? this.resolveBotById(tRec.botId) : null
+            } catch {
+              return null
+            }
+          })()
+          const matchedBinding = this.resolveSpecialistBinding(matchedTicketBot)
+          if (matchedBinding.platform) {
+            const slotKey = `${matchedBinding.platform}:${matchedBinding.accountSlotId ?? DEFAULT_ACCOUNT_SLOT_ID}`
+            this.recentSpecialistReportBySlot.set(slotKey, nowMs)
+            for (const [gKey, gEntry] of [...this.graceTimers.entries()]) {
+              if (gEntry.slotKey === slotKey && gEntry.source === 'tool_or_cli') {
+                clearTimeout(gEntry.timer)
+                this.graceTimers.delete(gKey)
+              }
+            }
+          }
+        }
+        return
+      }
       if (eventType === 'assistant/message') {
         const msgObj =
           data?.message && typeof data.message === 'object'
@@ -2316,6 +2443,11 @@ export class SpecialistBlockerWatcher {
             }
           } else {
             // @zp emitted a genuine visible reply to the user in main chat!
+            for (const receipt of this.nativeTicketReportsReceivedByZp.values()) {
+              if (receipt.sessionId === sessionId && !receipt.repliedVisibly) {
+                receipt.repliedVisibly = true
+              }
+            }
             for (const [alertId, watch] of [...this.healthyWatches.entries()]) {
               if (watch.zpSessionId !== sessionId) continue
               clearTimeout(watch.timer)

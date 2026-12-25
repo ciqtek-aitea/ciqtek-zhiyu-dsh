@@ -1307,6 +1307,8 @@ export interface InvokeToolOptions extends EvaluatePreExecuteGuardOptions {
   deliveryStartedAtMs?: number | null
   /** Verbatim raw text of the current human turn when captured at runtime. */
   currentUserTurnText?: string | null
+  /** Authoritative proof from live DSH turn events that a ticket session turn was triggered directly by a human HR reply (source.kind === 'user'). */
+  hasDirectHumanTicketTurn?: boolean
 }
 
 const ambientInvokeToolOptions = new AsyncLocalStorage<InvokeToolOptions>()
@@ -6514,6 +6516,231 @@ export function createRecruitingToolRegistry(
     }
   }
 
+  const loadSlotAliasesForAttachments = async (
+    platform: PlatformId,
+    accountId: string,
+    slot: { workspaceDir: string; sessionPath?: string; stateRoot?: string }
+  ): Promise<Map<string, string>> => {
+    const extraAliases = await inboxReconcileStore
+      .getAliasesForSlot(platform, accountId)
+      .catch(() => new Map<string, string>())
+    if (platform === 'zhilian' && typeof cliRunner.exportZhilianSlotAliases === 'function') {
+      const slotRuntimeAliases =
+        typeof cliRunner.runWithAccountSlot === 'function'
+          ? await cliRunner.runWithAccountSlot(
+              slot as Parameters<typeof cliRunner.runWithAccountSlot>[0],
+              async () => cliRunner.exportZhilianSlotAliases()
+            )
+          : cliRunner.exportZhilianSlotAliases()
+      for (const [alias, uid] of slotRuntimeAliases.entries()) {
+        if (!extraAliases.has(alias)) extraAliases.set(alias, uid)
+      }
+    }
+    return extraAliases
+  }
+
+  const readAttachmentIdFromSafeEvidenceFile = async (
+    evidencePath: string | null | undefined,
+    workspaceDir: string
+  ): Promise<string | null> => {
+    const raw = typeof evidencePath === 'string' ? evidencePath.trim() : ''
+    if (!raw || !path.isAbsolute(raw) || raw.includes('\0')) return null
+    const resolvedWs = path.resolve(workspaceDir)
+    const resolvedFile = path.resolve(raw)
+    if (resolvedFile !== resolvedWs && !resolvedFile.startsWith(`${resolvedWs}${path.sep}`)) {
+      return null
+    }
+    try {
+      const stat = await fs.lstat(resolvedFile)
+      if (stat.isSymbolicLink() || !stat.isFile() || stat.size <= 0 || stat.size > 128 * 1024) {
+        return null
+      }
+      const parsed = JSON.parse(await fs.readFile(resolvedFile, 'utf8')) as unknown
+      const obj = asPlainObject(parsed)
+      return (
+        readFirstNonEmptyString(obj, ['attachmentId', 'attachmentIdText', 'fileId', 'attachmentMessageId']) ??
+        readFirstNonEmptyString(asPlainObject(obj?.request), ['attachmentId', 'attachmentIdText', 'fileId']) ??
+        readFirstNonEmptyString(asPlainObject(asPlainObject(obj?.request)?.body), [
+          'attachmentId',
+          'attachmentIdText',
+          'fileId'
+        ]) ??
+        readFirstNonEmptyString(asPlainObject(obj?.data), ['attachmentId', 'attachmentIdText', 'fileId']) ??
+        null
+      )
+    } catch {
+      return null
+    }
+  }
+
+  const resolveExistingArchivedAttachmentMatch = async (params: {
+    platform: PlatformId
+    accountId: string
+    slot: { workspaceDir: string; sessionPath?: string; stateRoot?: string }
+    uidHints: readonly (string | null | undefined)[]
+    requestedAttachmentId?: string | null
+    sourceEvidencePath?: string | null
+    allowThreadTimestampMatch?: boolean
+  }): Promise<{
+    matched: boolean
+    matchMode: 'attachment_id' | 'thread_timestamp' | 'none'
+    attachmentId: string | null
+    canonicalUid: string | null
+    primaryImUid: string | null
+    sha256: string | null
+    archivedAt: string | null
+    filename: string | null
+    filePath: string | null
+    aliases: string[]
+  }> => {
+    const none = {
+      matched: false,
+      matchMode: 'none' as const,
+      attachmentId: null,
+      canonicalUid: null,
+      primaryImUid: null,
+      sha256: null,
+      archivedAt: null,
+      filename: null,
+      filePath: null,
+      aliases: [] as string[]
+    }
+    const cleanHints = [
+      ...new Set(
+        params.uidHints
+          .map((v) => (typeof v === 'string' ? v.trim() : ''))
+          .filter((v): v is string => Boolean(v))
+      )
+    ]
+    let requestedAttId = params.requestedAttachmentId?.trim() || null
+    if (!requestedAttId && params.sourceEvidencePath) {
+      requestedAttId = await readAttachmentIdFromSafeEvidenceFile(
+        params.sourceEvidencePath,
+        params.slot.workspaceDir
+      )
+    }
+    if (cleanHints.length === 0 && !(requestedAttId && requestedAttId.length >= 8)) return none
+    const extraAliases = await loadSlotAliasesForAttachments(
+      params.platform,
+      params.accountId,
+      params.slot
+    )
+    const ledgerIndex = await inspectLocalCandidateLedger(
+      params.platform,
+      params.slot.workspaceDir,
+      effectiveTalentPoolStore,
+      params.accountId,
+      extraAliases
+    )
+    let verifiedMeta = cleanHints
+      .map((h) => ledgerIndex.verifiedAttachmentMetaByUid?.get(h))
+      .find((m) => Boolean(m))
+    if (!verifiedMeta) {
+      for (const h of cleanHints) {
+        const canonical = ledgerIndex.resolveCanonicalUid(h, h)
+        if (canonical) {
+          verifiedMeta = ledgerIndex.verifiedAttachmentMetaByUid?.get(canonical)
+          if (verifiedMeta) break
+        }
+      }
+    }
+    // Fallback for rotated encrypted platform refs (e.g. Zhilian search-era SmPws vs IM-era SmKws)
+    // when a strong unique attachmentId (>=8 chars) already exists in local verified TalentPool metadata.
+    if (!verifiedMeta && requestedAttId && requestedAttId.length >= 8 && ledgerIndex.verifiedAttachmentMetaByUid) {
+      const seenMeta = new Set<string>()
+      for (const m of ledgerIndex.verifiedAttachmentMetaByUid.values()) {
+        if (seenMeta.has(m.canonicalUid)) continue
+        seenMeta.add(m.canonicalUid)
+        if (!m.attachmentIds.includes(requestedAttId)) continue
+        // Refuse cross-matching if any caller hint already maps to a DIFFERENT known candidate.
+        const conflictsOtherCandidate = cleanHints.some((h) => {
+          const existing = ledgerIndex.verifiedAttachmentMetaByUid?.get(h)
+          if (existing && existing.canonicalUid !== m.canonicalUid) return true
+          const canonical = ledgerIndex.resolveCanonicalUid(h, h)
+          if (canonical && canonical !== h && canonical !== m.canonicalUid && !m.aliases.includes(canonical)) {
+            const st = ledgerIndex.resolveStatus(canonical, canonical)
+            if (st.status !== 'fresh') return true
+          }
+          return false
+        })
+        if (!conflictsOtherCandidate) {
+          verifiedMeta = m
+          break
+        }
+      }
+    }
+    if (!verifiedMeta || !verifiedMeta.sha256) return none
+
+    const threadLookupTokens = [...new Set([...cleanHints, verifiedMeta.canonicalUid, ...verifiedMeta.aliases])]
+    let matchedThread = null as Awaited<ReturnType<typeof inboxReconcileStore.getThread>>
+    for (const tok of threadLookupTokens) {
+      const th = await inboxReconcileStore
+        .getThread(params.platform, params.accountId, tok)
+        .catch(() => null)
+      if (th) {
+        if (!matchedThread || (th.lastSeenMsgTimeMs ?? 0) > (matchedThread.lastSeenMsgTimeMs ?? 0)) {
+          matchedThread = th
+        }
+      }
+    }
+
+    const knownArchivedIds = [
+      ...new Set([
+        ...(matchedThread?.downloadedAttachmentIds ?? []),
+        ...verifiedMeta.attachmentIds
+      ])
+    ]
+    const idMatched = Boolean(requestedAttId && knownArchivedIds.includes(requestedAttId))
+    const timestampMatched = Boolean(
+      !requestedAttId &&
+        params.allowThreadTimestampMatch === true &&
+        matchedThread?.attachmentState === 'downloaded_verified' &&
+        matchedThread.lastSeenMsgTimeMs != null &&
+        verifiedMeta.archivedAtMs != null &&
+        matchedThread.lastSeenMsgTimeMs <= verifiedMeta.archivedAtMs
+    )
+    if (!idMatched && !timestampMatched) return none
+
+    const candidateDetail = await effectiveTalentPoolStore
+      .getTalentPoolCandidate(verifiedMeta.canonicalUid, params.platform, params.accountId)
+      .catch(() => null)
+    const candidatePaths = [
+      candidateDetail?.profile.attachment.archivedPath,
+      candidateDetail?.profile.attachment.localPath,
+      verifiedMeta.localPath
+    ].filter((p): p is string => typeof p === 'string' && p.trim().length > 0)
+    let existingFilePath: string | null = null
+    for (const p of candidatePaths) {
+      try {
+        const st = await fs.lstat(p)
+        if (!st.isSymbolicLink() && st.isFile() && st.size > 0) {
+          existingFilePath = p
+          break
+        }
+      } catch {
+        // try next candidate path
+      }
+    }
+    if (!existingFilePath) return none
+
+    const primaryImUid = matchedThread?.uid ?? cleanHints[0] ?? verifiedMeta.canonicalUid
+    return {
+      matched: true,
+      matchMode: idMatched ? 'attachment_id' : 'thread_timestamp',
+      attachmentId: requestedAttId ?? knownArchivedIds[0] ?? null,
+      canonicalUid: verifiedMeta.canonicalUid,
+      primaryImUid,
+      sha256: verifiedMeta.sha256,
+      archivedAt: verifiedMeta.archivedAt,
+      filename:
+        candidateDetail?.profile.attachment.filename ??
+        verifiedMeta.filename ??
+        path.basename(existingFilePath),
+      filePath: existingFilePath,
+      aliases: threadLookupTokens
+    }
+  }
+
   const channelAttachmentsTool: RecruitingToolDefinition<
     z.infer<typeof channelAttachmentsInputSchema>
   > = {
@@ -6543,26 +6770,23 @@ export function createRecruitingToolRegistry(
         input.candidateRef ??
         readFirstNonEmptyString(input.input, ['candidateRef', 'securityId', 'resumeNumber']) ??
         null
+      const requestedAttachmentId =
+        input.attachmentMessageId?.trim() ||
+        readFirstNonEmptyString(input.input, [
+          'attachmentIdText',
+          'attachmentId',
+          'attachmentMessageId',
+          'fileId'
+        ]) ||
+        null
 
-      // Item #306 + #404: Zero-HTTP pre-guard for attachments mode (with slot-scoped persisted + runtime Zhilian alias resolution)
+      // Item #306 + #404 + #720: Zero-HTTP pre-guard & already-archived same-version short-circuit
       if (input.mode !== 'conversations' && input.force !== true) {
-        const extraAliases = await inboxReconcileStore
-          .getAliasesForSlot(input.platform, resolved.accountId)
-          .catch(() => new Map<string, string>())
-        if (
-          input.platform === 'zhilian' &&
-          typeof cliRunner.exportZhilianSlotAliases === 'function'
-        ) {
-          const slotRuntimeAliases =
-            typeof cliRunner.runWithAccountSlot === 'function'
-              ? await cliRunner.runWithAccountSlot(resolved.slot, async () =>
-                  cliRunner.exportZhilianSlotAliases()
-                )
-              : cliRunner.exportZhilianSlotAliases()
-          for (const [alias, uid] of slotRuntimeAliases.entries()) {
-            if (!extraAliases.has(alias)) extraAliases.set(alias, uid)
-          }
-        }
+        const extraAliases = await loadSlotAliasesForAttachments(
+          input.platform,
+          resolved.accountId,
+          resolved.slot
+        )
         const ledgerIndex = await inspectLocalCandidateLedger(
           input.platform,
           resolved.slot.workspaceDir,
@@ -6570,6 +6794,64 @@ export function createRecruitingToolRegistry(
           resolved.accountId,
           extraAliases
         )
+        if (requestedAttachmentId) {
+          const archivedHit = await resolveExistingArchivedAttachmentMatch({
+            platform: input.platform,
+            accountId: resolved.accountId,
+            slot: resolved.slot,
+            uidHints: [targetUidHint, targetRefHint],
+            requestedAttachmentId,
+            allowThreadTimestampMatch: false
+          }).catch(() => null)
+          if (archivedHit?.matched && archivedHit.primaryImUid) {
+            await inboxReconcileStore
+              .markAttachmentVerified(
+                input.platform,
+                resolved.accountId,
+                archivedHit.primaryImUid,
+                archivedHit.sha256,
+                undefined,
+                { attachmentId: requestedAttachmentId, aliases: archivedHit.aliases }
+              )
+              .catch(() => undefined)
+            const msg = `零网络跳过：该候选人的同版本附件简历原件（attachmentId=${requestedAttachmentId}）已于 ${archivedHit.archivedAt ?? '此前'} 核验归档至本地人才库，无需重复查询或下载（仅当候选人发送新 attachmentId 或传 force: true 时才重新拉取）。`
+            return formatAccountCliToolResult(
+              {
+                ok: true,
+                exitCode: 0,
+                category: 'success',
+                data: {
+                  platform: input.platform,
+                  skippedByGuard: true,
+                  alreadyArchived: true,
+                  code: 'ATTACHMENT_ALREADY_ARCHIVED',
+                  attachmentId: requestedAttachmentId,
+                  sha256: archivedHit.sha256,
+                  archivedAt: archivedHit.archivedAt,
+                  filename: archivedHit.filename,
+                  localPath: archivedHit.filePath,
+                  attachments: [],
+                  message: msg
+                },
+                errorCode: null,
+                errorMessage: null,
+                rawStdout: '',
+                rawStderr: '',
+                signal: {
+                  exitCode: 0,
+                  category: 'success',
+                  kind: 'none',
+                  isRiskBlocked: false,
+                  isAuthLost: false,
+                  code: 'ATTACHMENT_ALREADY_ARCHIVED',
+                  chineseReason: msg
+                },
+                durationMs: 0
+              },
+              resolved
+            )
+          }
+        }
         const slotInbox = recentInboxActivityBySlot.get(resolved.slotKey)
         const slotChecked = lastAttachmentCheckedBySlot.get(resolved.slotKey)
         const canonical = ledgerIndex.resolveCanonicalUid(targetUidHint, targetRefHint)
@@ -6960,6 +7242,102 @@ export function createRecruitingToolRegistry(
               jobTitle: extractJobTitleHint(input.input)
             }
           )
+          // Item #720: 0ms local archived-attachment annotation on conversations list so stale unread rows
+          // (e.g. when platform auto-mark-read failed/skipped) clearly show `attachmentAlreadyArchived: true`.
+          try {
+            const convAliases = await loadSlotAliasesForAttachments(
+              input.platform,
+              resolved.accountId,
+              resolved.slot
+            )
+            const [convLedger, slotThreads] = await Promise.all([
+              inspectLocalCandidateLedger(
+                input.platform,
+                resolved.slot.workspaceDir,
+                effectiveTalentPoolStore,
+                resolved.accountId,
+                convAliases
+              ),
+              inboxReconcileStore.listThreadsForSlot(input.platform, resolved.accountId)
+            ])
+            const threadByKey = new Map<string, (typeof slotThreads)[number]>()
+            for (const th of slotThreads) {
+              threadByKey.set(th.uid, th)
+              if (th.candidateRef) threadByKey.set(th.candidateRef, th)
+            }
+            const enrichRows = (rows: unknown[]) => {
+              for (const rawRow of rows) {
+                const row = asPlainObject(rawRow)
+                if (!row) continue
+                const rowUid =
+                  readFirstNonEmptyString(row, ['uid', 'userId', 'userMasterId', 'geekId', 'candidateId']) ??
+                  readFirstNonEmptyString(asPlainObject(row.user), ['uid', 'userId'])
+                const rowRef =
+                  readFirstNonEmptyString(row, ['candidateRef', 'resumeNumber', 'securityId']) ?? rowUid
+                const canonical = convLedger.resolveCanonicalUid(rowUid, rowRef)
+                const vMeta =
+                  (canonical ? convLedger.verifiedAttachmentMetaByUid?.get(canonical) : undefined) ??
+                  (rowUid ? convLedger.verifiedAttachmentMetaByUid?.get(rowUid) : undefined) ??
+                  (rowRef ? convLedger.verifiedAttachmentMetaByUid?.get(rowRef) : undefined)
+                const th =
+                  (rowUid ? threadByKey.get(rowUid) : undefined) ??
+                  (rowRef ? threadByKey.get(rowRef) : undefined) ??
+                  (canonical ? threadByKey.get(canonical) : undefined)
+                if (!vMeta && th?.attachmentState !== 'downloaded_verified') continue
+                const rawTime =
+                  row.lastSendTime ??
+                  row.lastMessageTime ??
+                  row.lastChatTime ??
+                  row.updatedAt ??
+                  asPlainObject(row.conversationSummary)?.latestMsgTime
+                const numTime =
+                  typeof rawTime === 'number'
+                    ? rawTime
+                    : typeof rawTime === 'string' && /^\d+$/.test(rawTime.trim())
+                      ? Number(rawTime.trim())
+                      : typeof rawTime === 'string'
+                        ? Date.parse(rawTime)
+                        : NaN
+                const rowMsgMs =
+                  Number.isFinite(numTime) && numTime > 0
+                    ? numTime < 1e11
+                      ? Math.trunc(numTime * 1000)
+                      : Math.trunc(numTime)
+                    : null
+                const isNewerThanArchive = Boolean(
+                  rowMsgMs !== null &&
+                    vMeta?.archivedAtMs != null &&
+                    rowMsgMs > vMeta.archivedAtMs + 60_000 &&
+                    th?.attachmentState !== 'downloaded_verified'
+                )
+                if (isNewerThanArchive) continue
+                const knownIds = [
+                  ...new Set([
+                    ...(th?.downloadedAttachmentIds ?? []),
+                    ...(vMeta?.attachmentIds ?? [])
+                  ])
+                ]
+                row.attachmentState = 'downloaded_verified'
+                row.attachmentAlreadyArchived = true
+                if (vMeta?.archivedAt) row.attachmentArchivedAt = vMeta.archivedAt
+                if (knownIds.length > 0) row.downloadedAttachmentIds = knownIds
+              }
+            }
+            const ndObj = asPlainObject(normalizedData)
+            if (ndObj) {
+              if (Array.isArray(ndObj.items)) enrichRows(ndObj.items)
+              if (Array.isArray(ndObj.conversations)) enrichRows(ndObj.conversations)
+              if (Array.isArray(ndObj.list)) enrichRows(ndObj.list)
+              const respData = asPlainObject(asPlainObject(ndObj.response)?.data)
+              if (respData) {
+                if (Array.isArray(respData.items)) enrichRows(respData.items)
+                if (Array.isArray(respData.list)) enrichRows(respData.list)
+                if (Array.isArray(respData.sessions)) enrichRows(respData.sessions)
+              }
+            }
+          } catch {
+            // Non-fatal enrichment
+          }
           return formatAccountCliToolResult({ ...result, data: normalizedData }, resolved)
         }
         return formatAccountCliToolResult(result, resolved)
@@ -7065,7 +7443,7 @@ export function createRecruitingToolRegistry(
               expectedTargetUid: histTarget
             }
           )
-          await inboxReconcileStore
+          let updatedThread = await inboxReconcileStore
             .recordHistoryInspection(input.platform, resolved.accountId, histTarget, {
               ...histSummary,
               candidateRef: histSummary.candidateRef ?? input.candidateRef,
@@ -7074,7 +7452,94 @@ export function createRecruitingToolRegistry(
               expectedLastMsgId,
               expectedLastMessageFingerprint
             })
-            .catch(() => undefined)
+            .catch(() => null)
+          // Item #720: Cross-check history attachment IDs against local TalentPool + InboxReconcileStore
+          // so already-archived historical attachments are surfaced & settled without re-downloading.
+          try {
+            const histAliases = await loadSlotAliasesForAttachments(
+              input.platform,
+              resolved.accountId,
+              resolved.slot
+            )
+            const histLedger = await inspectLocalCandidateLedger(
+              input.platform,
+              resolved.slot.workspaceDir,
+              effectiveTalentPoolStore,
+              resolved.accountId,
+              histAliases
+            )
+            const histLookupTokens = [
+              histTarget,
+              input.candidateRef,
+              histSummary.candidateRef,
+              ...(histSummary.aliases ?? [])
+            ].filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+            let vMeta = histLookupTokens
+              .map((t) => histLedger.verifiedAttachmentMetaByUid?.get(t))
+              .find((m) => Boolean(m))
+            if (!vMeta) {
+              for (const t of histLookupTokens) {
+                const c = histLedger.resolveCanonicalUid(t, t)
+                if (c) {
+                  vMeta = histLedger.verifiedAttachmentMetaByUid?.get(c)
+                  if (vMeta) break
+                }
+              }
+            }
+            const knownArchivedIds = [
+              ...new Set([
+                ...(updatedThread?.downloadedAttachmentIds ?? []),
+                ...(vMeta?.attachmentIds ?? [])
+              ])
+            ]
+            const validIds = histSummary.validAttachmentIds ?? []
+            const alreadyArchivedAttachmentIds = validIds.filter((id) =>
+              knownArchivedIds.includes(id)
+            )
+            const unarchivedAttachmentIds = validIds.filter(
+              (id) => !knownArchivedIds.includes(id)
+            )
+            if (
+              alreadyArchivedAttachmentIds.length > 0 &&
+              unarchivedAttachmentIds.length === 0 &&
+              vMeta?.sha256 &&
+              updatedThread?.attachmentState !== 'downloaded_verified' &&
+              histSummary.pendingResumeAccept !== true &&
+              histSummary.pendingResumeAcceptState !== 'valid'
+            ) {
+              updatedThread =
+                (await inboxReconcileStore
+                  .markAttachmentVerified(
+                    input.platform,
+                    resolved.accountId,
+                    histTarget,
+                    vMeta.sha256,
+                    undefined,
+                    {
+                      attachmentId: alreadyArchivedAttachmentIds[0],
+                      aliases: [...histLookupTokens, vMeta.canonicalUid, ...vMeta.aliases]
+                    }
+                  )
+                  .catch(() => null)) ?? updatedThread
+            }
+            const dataTarget = asPlainObject(result.data)
+            if (dataTarget) {
+              if (updatedThread?.attachmentState) {
+                dataTarget.attachmentState = updatedThread.attachmentState
+              }
+              if (alreadyArchivedAttachmentIds.length > 0 || unarchivedAttachmentIds.length > 0) {
+                dataTarget.alreadyArchivedAttachmentIds = alreadyArchivedAttachmentIds
+                dataTarget.unarchivedAttachmentIds = unarchivedAttachmentIds
+                dataTarget.attachmentAlreadyArchived =
+                  alreadyArchivedAttachmentIds.length > 0 && unarchivedAttachmentIds.length === 0
+                if (vMeta?.archivedAt && alreadyArchivedAttachmentIds.length > 0) {
+                  dataTarget.attachmentArchivedAt = vMeta.archivedAt
+                }
+              }
+            }
+          } catch {
+            // Non-fatal history archive annotation
+          }
         }
         const invokeOpts = ambientInvokeToolOptions.getStore()
         const activeSessionId = invokeOpts?.sessionId ?? 'default'
@@ -7190,6 +7655,123 @@ export function createRecruitingToolRegistry(
         jobTitle: resolvedJobTitle
       })
       try {
+        const preDownloadAttachmentId = readFirstNonEmptyString(rawInp, [
+          'attachmentIdText',
+          'attachmentId',
+          'attachmentMessageId',
+          'fileId'
+        ])
+        const preDownloadSourceEvidence = readFirstNonEmptyString(rawInp, [
+          'sourceEvidence',
+          'evidenceFile'
+        ])
+        // Item #720: Zero-network short-circuit when the exact same verified attachment is already
+        // archived on disk (all 4 platforms). Never skips when a new attachmentId arrives, file is missing, or explicit custom --out is requested!
+        if (input.execute !== false && !input.out) {
+          const archivedHit = await resolveExistingArchivedAttachmentMatch({
+            platform: input.platform,
+            accountId: resolved.accountId,
+            slot: resolved.slot,
+            uidHints: [
+              input.uid,
+              input.candidateRef,
+              readFirstNonEmptyString(rawInp, [
+                'uid',
+                'userId',
+                'geekId',
+                'candidateRef',
+                'resumeNumber',
+                'securityId'
+              ])
+            ],
+            requestedAttachmentId: preDownloadAttachmentId,
+            sourceEvidencePath: preDownloadSourceEvidence,
+            allowThreadTimestampMatch: !input.out
+          }).catch(() => null)
+          if (archivedHit?.matched && archivedHit.primaryImUid && archivedHit.filePath) {
+            await inboxReconcileStore
+              .markAttachmentVerified(
+                input.platform,
+                resolved.accountId,
+                archivedHit.primaryImUid,
+                archivedHit.sha256,
+                undefined,
+                {
+                  attachmentId: archivedHit.attachmentId,
+                  aliases: archivedHit.aliases
+                }
+              )
+              .catch(() => undefined)
+            const existingDetail = await effectiveTalentPoolStore
+              .getTalentPoolCandidate(
+                archivedHit.canonicalUid ?? archivedHit.primaryImUid,
+                input.platform,
+                resolved.accountId
+              )
+              .catch(() => null)
+            const existingContact = existingDetail?.profile.unlockedContact
+            const alreadyHydrated = existingDetail
+              ? !needsUnlockedOnlineResumeRefresh(existingDetail)
+              : false
+            const onlineResumeHydration = {
+              attempted: false,
+              ok: true,
+              hasUnlockedPhone: Boolean(extractUnmaskedPhone(existingContact?.phone)),
+              hasUnlockedEmail: Boolean(extractUnmaskedEmail(existingContact?.email)),
+              hasUnlockedWechat: Boolean(extractUnmaskedWechat(existingContact?.wechat)),
+              mobileType: existingContact?.mobileType ?? null,
+              skippedReason: alreadyHydrated
+                ? 'already_hydrated_with_contact'
+                : 'attachment_already_archived'
+            }
+            const msg = `零网络去重跳过：该候选人的同版本附件简历原件${archivedHit.attachmentId ? `（attachmentId=${archivedHit.attachmentId}）` : ''}已于 ${archivedHit.archivedAt ?? '此前'} 核验归档在本地人才库，已同步消警并直接复用本地原件，无需重复下载。`
+            return formatAccountCliToolResult(
+              {
+                ok: true,
+                exitCode: 0,
+                category: 'success',
+                data: {
+                  platform: input.platform,
+                  api: 'download',
+                  alreadyArchived: true,
+                  deduped: true,
+                  skippedNetworkDownload: true,
+                  attachmentId: archivedHit.attachmentId,
+                  sha256: archivedHit.sha256,
+                  saved: archivedHit.filePath,
+                  savedPath: archivedHit.filePath,
+                  archivedAt: archivedHit.archivedAt,
+                  message: msg,
+                  onlineResumeHydration,
+                  workbenchArchived: {
+                    archived: true,
+                    uid: archivedHit.canonicalUid,
+                    filename: archivedHit.filename,
+                    sha256: archivedHit.sha256,
+                    verified: true,
+                    alreadyArchived: true
+                  }
+                },
+                errorCode: null,
+                errorMessage: null,
+                rawStdout: '',
+                rawStderr: '',
+                signal: {
+                  exitCode: 0,
+                  category: 'success',
+                  kind: 'none',
+                  isRiskBlocked: false,
+                  isAuthLost: false,
+                  code: 'ATTACHMENT_ALREADY_ARCHIVED',
+                  chineseReason: msg
+                },
+                durationMs: 0
+              },
+              resolved
+            )
+          }
+        }
+
         const { result } = await runForResolvedAccount(
           'recruit_channel_download',
           input as unknown as Record<string, unknown>,
@@ -7269,6 +7851,20 @@ export function createRecruitingToolRegistry(
                   resolvedUid,
                   input.candidateRef ?? null
                 ) ?? 'im'
+              const downloadedAttachmentId =
+                readFirstNonEmptyString(input.input, [
+                  'attachmentIdText',
+                  'attachmentId',
+                  'attachmentMessageId',
+                  'fileId'
+                ]) ??
+                readFirstNonEmptyString(dataObj, [
+                  'attachmentId',
+                  'attachmentIdText',
+                  'attachmentMessageId',
+                  'fileId'
+                ]) ??
+                null
               const archivedRes = await effectivePool.archiveVerifiedOriginalAttachment({
                 platform: input.platform,
                 accountId: resolved.accountId,
@@ -7279,6 +7875,7 @@ export function createRecruitingToolRegistry(
                 jobKey: resolvedJobKey,
                 jobTitle: resolvedJobTitle,
                 filename: downloaded.filename,
+                attachmentId: downloadedAttachmentId,
                 sourcingChannel: resolvedChannel
               })
               if (captureBatchStore) {
@@ -7309,20 +7906,23 @@ export function createRecruitingToolRegistry(
                 verified: archivedRes.attachment.verified
               }
               if (archivedRes.attachment.verified) {
-                const downloadedAttachmentId =
-                  readFirstNonEmptyString(input.input, [
-                    'attachmentIdText',
-                    'attachmentId',
-                    'attachmentMessageId'
-                  ]) ?? null
+                const verifyAliases = [
+                  archivedRes.uid,
+                  input.uid,
+                  input.candidateRef,
+                  readFirstNonEmptyString(rawInp, ['uid', 'userId', 'geekId']),
+                  readFirstNonEmptyString(rawInp, ['candidateRef', 'resumeNumber', 'securityId']),
+                  readFirstNonEmptyString(dataObj, ['uid', 'userId', 'candidateId']),
+                  readFirstNonEmptyString(dataObj, ['resumeNumber', 'candidateRef', 'securityId'])
+                ].filter((v): v is string => Boolean(v))
                 await inboxReconcileStore
                   .markAttachmentVerified(
                     input.platform,
                     resolved.accountId,
-                    archivedRes.uid,
+                    resolvedUid,
                     archivedRes.attachment.sha256,
                     undefined,
-                    { attachmentId: downloadedAttachmentId }
+                    { attachmentId: downloadedAttachmentId, aliases: verifyAliases }
                   )
                   .catch(() => undefined)
                 recordRoundEvent(input.platform, resolved.accountId, {
@@ -9636,7 +10236,8 @@ export function createRecruitingToolRegistry(
           : null),
       isTicketSession: ticketOrigin?.isTicketSession === true,
       isScheduleOriginatedTicket: ticketOrigin?.isScheduleOriginated === true,
-      currentUserTurnText: ambient?.currentUserTurnText ?? null
+      currentUserTurnText: ambient?.currentUserTurnText ?? null,
+      hasDirectHumanTicketTurn: ambient?.hasDirectHumanTicketTurn === true
     })
     if (!decision.allowed) {
       const err = new Error(decision.reason) as Error & { code?: string }

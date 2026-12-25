@@ -619,6 +619,7 @@ export interface CandidateAttachment {
   sizeLabel?: string | null
   sourceUrl?: string | null
   archivedAt?: string | null
+  attachmentId?: string | null
 }
 
 export type CandidatePushStatus =
@@ -1306,6 +1307,7 @@ export interface TalentPoolArchivedAttachment {
   mimeType: string | null
   sizeBytes: number | null
   archivedAt: string | null
+  attachmentIds?: string[]
   reason?: string | null
 }
 
@@ -1577,6 +1579,7 @@ export interface TalentPoolIndexEntry {
   attachmentSizeBytes?: number | null
   attachmentReason?: string | null
   attachmentArchivedAt?: string | null
+  attachmentIds?: string[]
   latestPushStatus: CandidatePushStatus | null
   firstSeenAt: string
   lastEvaluatedAt: string

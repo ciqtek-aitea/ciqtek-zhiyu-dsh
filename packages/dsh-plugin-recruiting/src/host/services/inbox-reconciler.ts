@@ -746,6 +746,7 @@ export interface ComputeCrossJobBacklogNoticeParams {
   offlineJobStates?: ReadonlyMap<string, OfflineJobArchiveRecord>
   excludeJobIds?: ReadonlySet<string>
   verifiedAttachmentUids?: ReadonlySet<string>
+  verifiedAttachmentMetaByUid?: ReadonlyMap<string, { archivedAtMs: number | null }>
   nowMs?: number
 }
 
@@ -768,6 +769,7 @@ export function computeCrossJobBacklogNotice(
   const offlineJobStates = params.offlineJobStates
   const excludeJobIds = params.excludeJobIds
   const verifiedAttachmentUids = params.verifiedAttachmentUids
+  const verifiedAttachmentMetaByUid = params.verifiedAttachmentMetaByUid
 
   let mutedOfflineJobCount = 0
   if (offlineJobStates) {
@@ -792,7 +794,21 @@ export function computeCrossJobBacklogNotice(
   const buckets = new Map<string, JobBucket>()
 
   for (const t of params.threads) {
-    const isVerifiedInLedger = Boolean(verifiedAttachmentUids?.has(t.uid))
+    const verifiedMeta =
+      verifiedAttachmentMetaByUid?.get(t.uid) ??
+      (t.candidateRef ? verifiedAttachmentMetaByUid?.get(t.candidateRef) : undefined)
+    const hasNewerActivityAfterArchive = Boolean(
+      (t.attachmentState === 'pending_download' || t.attachmentState === 'pending_accept') &&
+        t.lastSeenMsgTimeMs != null &&
+        verifiedMeta?.archivedAtMs != null &&
+        t.lastSeenMsgTimeMs > verifiedMeta.archivedAtMs + 60_000
+    )
+    const isVerifiedInLedger =
+      !hasNewerActivityAfterArchive &&
+      Boolean(
+        verifiedAttachmentUids?.has(t.uid) ||
+          (t.candidateRef && verifiedAttachmentUids?.has(t.candidateRef))
+      )
     const isPendingAccept = !isVerifiedInLedger && t.attachmentState === 'pending_accept'
     const isPendingDownload = !isVerifiedInLedger && t.attachmentState === 'pending_download'
     const isPendingReply =
@@ -1282,6 +1298,39 @@ export async function runUnifiedInboxReconcile(
     storedAliases
   )
 
+  // Self-heal historical phantom orphan verified shells & alias mismatches across all 4 platforms
+  // BEFORE loading thread states (strictly preserves pending_download when a newer message arrived after archive).
+  if (ledgerIndex.verifiedAttachmentMetaByUid && ledgerIndex.verifiedAttachmentMetaByUid.size > 0) {
+    const uniqueEntriesByCanonical = new Map<
+      string,
+      {
+        canonicalUid: string
+        aliases: string[]
+        archivedAtMs: number | null
+        sha256: string | null
+        attachmentIds: string[]
+      }
+    >()
+    for (const meta of ledgerIndex.verifiedAttachmentMetaByUid.values()) {
+      if (uniqueEntriesByCanonical.has(meta.canonicalUid)) continue
+      uniqueEntriesByCanonical.set(meta.canonicalUid, {
+        canonicalUid: meta.canonicalUid,
+        aliases: [...meta.aliases],
+        archivedAtMs: meta.archivedAtMs,
+        sha256: meta.sha256,
+        attachmentIds: [...meta.attachmentIds]
+      })
+    }
+    await reconcileStore
+      .reconcileVerifiedAttachmentsFromLedger(
+        platform,
+        accountId,
+        [...uniqueEntriesByCanonical.values()],
+        nowMs
+      )
+      .catch(() => undefined)
+  }
+
   const existingThreadsList = await reconcileStore.listThreadsForSlot(platform, accountId)
   const existingThreadMap = new Map<string, InboxThreadReconcileRecord>()
   for (const t of existingThreadsList) {
@@ -1697,6 +1746,7 @@ export async function runUnifiedInboxReconcile(
       offlineJobStates,
       excludeJobIds: excludeSet,
       verifiedAttachmentUids: ledgerIndex.verifiedAttachmentUids,
+      verifiedAttachmentMetaByUid: ledgerIndex.verifiedAttachmentMetaByUid,
       nowMs
     })
   }

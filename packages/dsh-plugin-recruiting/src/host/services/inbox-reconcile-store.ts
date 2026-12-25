@@ -174,6 +174,14 @@ export interface InboxReconcileStoreOptions {
   pendingTtlMs?: number
 }
 
+export interface VerifiedLedgerAttachmentReconcileInput {
+  canonicalUid: string
+  aliases?: readonly string[]
+  archivedAtMs?: number | null
+  sha256?: string | null
+  attachmentIds?: readonly string[]
+}
+
 export const INBOX_RECONCILE_STORE_UNSAFE_PATH_CODE = 'INBOX_RECONCILE_STORE_UNSAFE_PATH'
 export const DEFAULT_HANDLED_TTL_MS = 30 * 86_400_000
 export const DEFAULT_PENDING_TTL_MS = 90 * 86_400_000
@@ -957,15 +965,25 @@ export class InboxReconcileStore {
                 (!incomingMsgId || verifiedIdSet.size === 0 || verifiedIdSet.has(incomingMsgId))))
         )
 
-        // Item #558 P1-3: Downloading one attachment settles ONLY that attachment ID / fingerprint.
-        // If a new unseen attachmentId OR a changed fingerprint with explicit card arrives, re-open pending_download!
+        // Item #558 P1-3 + #720: Downloading one attachment settles ONLY that attachment ID / fingerprint.
+        // If a new unseen attachmentId, a changed fingerprint with explicit card, OR a strictly newer
+        // explicit attachment card (>60s after prev lastSeenMsgTimeMs, not matching known IDs/fps) arrives,
+        // re-open pending_download so a candidate's new/updated PDF is NEVER missed!
         const downloadedIds = prev?.downloadedAttachmentIds ?? []
         const downloadedFps = prev?.downloadedAttachmentFingerprints ?? []
+        const isKnownDownloadedAttachment = Boolean(
+          (incomingAttachmentId && downloadedIds.includes(incomingAttachmentId)) ||
+            (incomingFingerprint && downloadedFps.includes(incomingFingerprint))
+        )
         const hasNewAttachmentAfterVerified = Boolean(
           attachmentState === 'downloaded_verified' &&
             item.hasExplicitAttachmentCard === true &&
+            !isKnownDownloadedAttachment &&
             ((incomingAttachmentId && downloadedIds.length > 0 && !downloadedIds.includes(incomingAttachmentId)) ||
-              (incomingFingerprint && downloadedFps.length > 0 && !downloadedFps.includes(incomingFingerprint)))
+              (incomingFingerprint && downloadedFps.length > 0 && !downloadedFps.includes(incomingFingerprint)) ||
+              (incomingMsgTimeMs !== null &&
+                prev?.lastSeenMsgTimeMs != null &&
+                incomingMsgTimeMs > prev.lastSeenMsgTimeMs + 60_000))
         )
         if (hasNewAttachmentAfterVerified) {
           attachmentState = 'pending_download'
@@ -1288,17 +1306,28 @@ export class InboxReconcileStore {
         .map((x) => normalizeIdToken(x))
         .filter((x): x is string => Boolean(x))
       const downloadedIds = prev?.downloadedAttachmentIds ?? []
+      const allValidAttIdsAlreadyDownloaded = Boolean(
+        validAttIds.length > 0 &&
+          downloadedIds.length > 0 &&
+          validAttIds.every((id) => downloadedIds.includes(id))
+      )
       const hasNewUnverifiedAttInHistory = Boolean(
         attachmentState === 'downloaded_verified' &&
-          validAttIds.length > 0 &&
-          downloadedIds.length > 0 &&
-          validAttIds.some((id) => !downloadedIds.includes(id))
+          ((validAttIds.length > 0 &&
+            downloadedIds.length > 0 &&
+            validAttIds.some((id) => !downloadedIds.includes(id))) ||
+            (validAttIds.length > 0 &&
+              downloadedIds.length === 0 &&
+              incomingLatestTime !== null &&
+              prev?.lastHandledMsgTimeMs != null &&
+              incomingLatestTime > prev.lastHandledMsgTimeMs))
       )
       // If a concurrent thread update landed while read-only history was in flight, NEVER let a stale
       // non-attachment history result mutate or clear the newer thread state!
       if (
         !recordVersionMatches &&
         !hasNewUnverifiedAttInHistory &&
+        !allValidAttIdsAlreadyDownloaded &&
         summary.hasPendingAttachment !== true &&
         summary.pendingResumeAccept !== true &&
         summary.pendingResumeAcceptState !== 'valid' &&
@@ -1374,6 +1403,15 @@ export class InboxReconcileStore {
           historyVerifiedNoAttachmentMsgId = null
           historyVerifiedNoAttachmentMsgIds = undefined
           verifiedNoAttachmentFingerprint = null
+        } else if (
+          allValidAttIdsAlreadyDownloaded &&
+          summary.attachmentVerificationRequired !== true &&
+          summary.sessionConflict !== true &&
+          summary.verifyAttachment !== true
+        ) {
+          attachmentState = 'downloaded_verified'
+          attachmentVerificationRequired = false
+          healedFromHistory = true
         } else if (summary.hasPendingAttachment === true) {
           attachmentState = 'pending_download'
           attachmentEvidence = 'history'
@@ -1612,27 +1650,96 @@ export class InboxReconcileStore {
     uidOrAlias: string,
     sha256?: string | null,
     nowMs?: number,
-    meta?: { attachmentId?: string | null; messageFingerprint?: string | null }
+    meta?: {
+      attachmentId?: string | null
+      messageFingerprint?: string | null
+      aliases?: readonly (string | null | undefined)[]
+    }
   ): Promise<InboxThreadReconcileRecord | null> {
     const rawToken = normalizeIdToken(uidOrAlias)
-    if (!rawToken) return null
+    const extraAliases = (meta?.aliases ?? [])
+      .map((a) => normalizeIdToken(a))
+      .filter((a): a is string => Boolean(a))
+    const allTokens = [...new Set([...(rawToken ? [rawToken] : []), ...extraAliases])]
+    if (allTokens.length === 0) return null
     return this.runSerializedMutation((state, defaultNowMs) => {
       const ts = nowMs ?? defaultNowMs
       const cleanAccount = normalizeAccountId(accountId)
+
+      const candidateThreads: Array<{ uid: string; key: string; rec: InboxThreadReconcileRecord }> = []
+      const seenUids = new Set<string>()
+      const considerUid = (candUid: string | null) => {
+        if (!candUid || seenUids.has(candUid)) return
+        seenUids.add(candUid)
+        const key = buildInboxThreadKey(platform, cleanAccount, candUid)
+        const rec = state.threads[key]
+        if (rec) candidateThreads.push({ uid: candUid, key, rec })
+      }
+      for (const tok of allTokens) {
+        const aliased = state.aliases[buildInboxAliasKey(platform, cleanAccount, tok)]?.uid ?? null
+        considerUid(aliased)
+        considerUid(tok)
+      }
+
+      const isRealImThread = (rec: InboxThreadReconcileRecord): boolean =>
+        rec.lastSeenMsgTimeMs != null || Boolean(rec.sessionId) || rec.origin !== 'unknown'
+      candidateThreads.sort((a, b) => {
+        const aReal = isRealImThread(a.rec) ? 1 : 0
+        const bReal = isRealImThread(b.rec) ? 1 : 0
+        if (bReal !== aReal) return bReal - aReal
+        const aSeen = a.rec.lastSeenMsgTimeMs ?? 0
+        const bSeen = b.rec.lastSeenMsgTimeMs ?? 0
+        if (bSeen !== aSeen) return bSeen - aSeen
+        return (b.rec.recordVersion ?? 0) - (a.rec.recordVersion ?? 0)
+      })
+
+      const primaryMatch = candidateThreads[0] ?? null
       const resolvedUid =
-        state.aliases[buildInboxAliasKey(platform, cleanAccount, rawToken)]?.uid ?? rawToken
+        primaryMatch?.uid ??
+        (rawToken ? (state.aliases[buildInboxAliasKey(platform, cleanAccount, rawToken)]?.uid ?? rawToken) : allTokens[0]!)
       const key = buildInboxThreadKey(platform, cleanAccount, resolvedUid)
       const prev = state.threads[key]
-      const validSha = isValidSha256(sha256) ?? prev?.verifiedAttachmentSha256 ?? null
+
+      const orphanShells = candidateThreads.filter(
+        (c) =>
+          c.uid !== resolvedUid &&
+          !isRealImThread(c.rec) &&
+          c.rec.attachmentState === 'downloaded_verified'
+      )
+      for (const orphan of orphanShells) {
+        delete state.threads[orphan.key]
+      }
+      for (const tok of allTokens) {
+        if (tok !== resolvedUid) {
+          state.aliases[buildInboxAliasKey(platform, cleanAccount, tok)] = {
+            uid: resolvedUid,
+            updatedAtMs: ts
+          }
+        }
+      }
+
+      const validSha =
+        isValidSha256(sha256) ??
+        orphanShells.map((o) => o.rec.verifiedAttachmentSha256).find(Boolean) ??
+        prev?.verifiedAttachmentSha256 ??
+        null
       const stillNeedsReply =
         prev?.replyTriageState === 'needs_reply' || prev?.replyTriageState === 'needs_hr_decision'
       const attId = normalizeIdToken(meta?.attachmentId)
       const downloadedAttachmentIds = [
-        ...new Set([...(prev?.downloadedAttachmentIds ?? []), ...(attId ? [attId] : [])])
+        ...new Set([
+          ...(prev?.downloadedAttachmentIds ?? []),
+          ...orphanShells.flatMap((o) => o.rec.downloadedAttachmentIds ?? []),
+          ...(attId ? [attId] : [])
+        ])
       ].slice(-30)
       const msgFp = normalizeIdToken(meta?.messageFingerprint) ?? prev?.lastMessageFingerprint ?? null
       const downloadedAttachmentFingerprints = [
-        ...new Set([...(prev?.downloadedAttachmentFingerprints ?? []), ...(msgFp ? [msgFp] : [])])
+        ...new Set([
+          ...(prev?.downloadedAttachmentFingerprints ?? []),
+          ...orphanShells.flatMap((o) => o.rec.downloadedAttachmentFingerprints ?? []),
+          ...(msgFp ? [msgFp] : [])
+        ])
       ].slice(-30)
       const nextRec: InboxThreadReconcileRecord = {
         platform,
@@ -1676,11 +1783,174 @@ export class InboxReconcileStore {
           : {}),
         ...(downloadedAttachmentIds.length > 0 ? { downloadedAttachmentIds } : {}),
         ...(downloadedAttachmentFingerprints.length > 0 ? { downloadedAttachmentFingerprints } : {}),
+        ...(prev?.ownPlatformAccountId ? { ownPlatformAccountId: prev.ownPlatformAccountId } : {}),
         recordVersion: (prev?.recordVersion ?? 0) + 1,
         updatedAtMs: ts
       }
       state.threads[key] = nextRec
       return nextRec
+    })
+  }
+
+  /**
+   * Reconciles already-verified talent-pool attachments and any historical phantom orphan verified
+   * shells back into canonical IM threads (all 4 platforms). Strictly preserves `pending_download`
+   * when a candidate has a newer message after `archivedAtMs` so new/updated PDFs are NEVER missed.
+   */
+  async reconcileVerifiedAttachmentsFromLedger(
+    platform: PlatformId,
+    accountId: string | null | undefined,
+    verifiedEntries: readonly VerifiedLedgerAttachmentReconcileInput[],
+    nowMs?: number
+  ): Promise<{ healedThreads: number; mergedOrphans: number }> {
+    if (verifiedEntries.length === 0) return { healedThreads: 0, mergedOrphans: 0 }
+    return this.runSerializedMutation((state, defaultNowMs) => {
+      const ts = nowMs ?? defaultNowMs
+      const cleanAccount = normalizeAccountId(accountId)
+      const isRealImThread = (rec: InboxThreadReconcileRecord): boolean =>
+        rec.lastSeenMsgTimeMs != null || Boolean(rec.sessionId) || rec.origin !== 'unknown'
+
+      let healedThreads = 0
+      let mergedOrphans = 0
+
+      for (const entry of verifiedEntries) {
+        const allTokens = [
+          ...new Set(
+            [entry.canonicalUid, ...(entry.aliases ?? [])]
+              .map((t) => normalizeIdToken(t))
+              .filter((t): t is string => Boolean(t))
+          )
+        ]
+        if (allTokens.length === 0) continue
+
+        const matchedThreads: Array<{ uid: string; key: string; rec: InboxThreadReconcileRecord }> = []
+        const seenUids = new Set<string>()
+        const considerUid = (candUid: string | null) => {
+          if (!candUid || seenUids.has(candUid)) return
+          seenUids.add(candUid)
+          const tKey = buildInboxThreadKey(platform, cleanAccount, candUid)
+          const rec = state.threads[tKey]
+          if (rec) matchedThreads.push({ uid: candUid, key: tKey, rec })
+        }
+        for (const tok of allTokens) {
+          const aliased = state.aliases[buildInboxAliasKey(platform, cleanAccount, tok)]?.uid ?? null
+          considerUid(aliased)
+          considerUid(tok)
+        }
+        if (matchedThreads.length === 0) continue
+
+        matchedThreads.sort((a, b) => {
+          const aReal = isRealImThread(a.rec) ? 1 : 0
+          const bReal = isRealImThread(b.rec) ? 1 : 0
+          if (bReal !== aReal) return bReal - aReal
+          const aSeen = a.rec.lastSeenMsgTimeMs ?? 0
+          const bSeen = b.rec.lastSeenMsgTimeMs ?? 0
+          if (bSeen !== aSeen) return bSeen - aSeen
+          return (b.rec.recordVersion ?? 0) - (a.rec.recordVersion ?? 0)
+        })
+
+        const primary = matchedThreads[0]!
+        if (!isRealImThread(primary.rec)) continue
+
+        const orphans = matchedThreads.filter(
+          (m) =>
+            m.uid !== primary.uid &&
+            !isRealImThread(m.rec) &&
+            m.rec.attachmentState === 'downloaded_verified'
+        )
+        const target = primary.rec
+        const entryAttIds = (entry.attachmentIds ?? [])
+          .map((id) => normalizeIdToken(id))
+          .filter((id): id is string => Boolean(id))
+        const mergedAttIds = [
+          ...new Set([
+            ...(target.downloadedAttachmentIds ?? []),
+            ...orphans.flatMap((o) => o.rec.downloadedAttachmentIds ?? []),
+            ...entryAttIds
+          ])
+        ].slice(-30)
+        const mergedFps = [
+          ...new Set([
+            ...(target.downloadedAttachmentFingerprints ?? []),
+            ...orphans.flatMap((o) => o.rec.downloadedAttachmentFingerprints ?? [])
+          ])
+        ].slice(-30)
+        const validSha =
+          isValidSha256(entry.sha256) ??
+          orphans.map((o) => o.rec.verifiedAttachmentSha256).find(Boolean) ??
+          target.verifiedAttachmentSha256 ??
+          null
+
+        const archMs =
+          typeof entry.archivedAtMs === 'number' &&
+          Number.isFinite(entry.archivedAtMs) &&
+          entry.archivedAtMs > 0
+            ? entry.archivedAtMs
+            : null
+        const seenMs = target.lastSeenMsgTimeMs
+        const canSettlePending =
+          (target.attachmentState === 'pending_download' || target.attachmentState === 'pending_accept') &&
+          ((seenMs !== null && archMs !== null && seenMs <= archMs) ||
+            (seenMs === null && orphans.length > 0))
+
+        const hadNewAliases = allTokens.some(
+          (tok) =>
+            tok !== primary.uid &&
+            state.aliases[buildInboxAliasKey(platform, cleanAccount, tok)]?.uid !== primary.uid
+        )
+        const attIdsChanged = mergedAttIds.length !== (target.downloadedAttachmentIds?.length ?? 0)
+        const fpsChanged = mergedFps.length !== (target.downloadedAttachmentFingerprints?.length ?? 0)
+        const shaChanged = Boolean(validSha && validSha !== target.verifiedAttachmentSha256)
+
+        if (!canSettlePending && orphans.length === 0 && !hadNewAliases && !attIdsChanged && !fpsChanged && !shaChanged) {
+          continue
+        }
+
+        for (const orphan of orphans) {
+          delete state.threads[orphan.key]
+          mergedOrphans += 1
+        }
+        for (const tok of allTokens) {
+          if (tok !== primary.uid) {
+            state.aliases[buildInboxAliasKey(platform, cleanAccount, tok)] = {
+              uid: primary.uid,
+              updatedAtMs: ts
+            }
+          }
+        }
+
+        const stillNeedsReply =
+          target.replyTriageState === 'needs_reply' || target.replyTriageState === 'needs_hr_decision'
+        const settledFps =
+          canSettlePending && target.lastMessageFingerprint
+            ? [...new Set([...mergedFps, target.lastMessageFingerprint])].slice(-30)
+            : mergedFps
+
+        state.threads[primary.key] = {
+          ...target,
+          ...(validSha ? { verifiedAttachmentSha256: validSha } : {}),
+          ...(mergedAttIds.length > 0 ? { downloadedAttachmentIds: mergedAttIds } : {}),
+          ...(settledFps.length > 0 ? { downloadedAttachmentFingerprints: settledFps } : {}),
+          ...(canSettlePending
+            ? {
+                attachmentState: 'downloaded_verified',
+                attachmentVerificationRequired: undefined,
+                replyTriageState: stillNeedsReply ? target.replyTriageState : 'handled',
+                lastHandledMsgTimeMs: stillNeedsReply
+                  ? target.lastHandledMsgTimeMs
+                  : Math.max(target.lastHandledMsgTimeMs ?? 0, seenMs ?? archMs ?? ts),
+                lastHandledMsgId: stillNeedsReply
+                  ? target.lastHandledMsgId
+                  : (target.lastSeenMsgId ?? target.lastHandledMsgId ?? null)
+              }
+            : {}),
+          recordVersion: (target.recordVersion ?? 0) + 1,
+          updatedAtMs: ts
+        }
+        if (canSettlePending) healedThreads += 1
+      }
+
+      return { healedThreads, mergedOrphans }
     })
   }
 
