@@ -2271,46 +2271,64 @@ export async function projectCompactInboxOutputDetailed(
     const threadHasUnarchivedPendingId = threadPendingIds.some(
       (id) => !knownDownloadedIds.includes(id)
     )
-    const effectivePendingTimeMs =
-      threadState?.pendingAttachmentMsgTimeMs ?? threadState?.lastSeenMsgTimeMs ?? msgTimeMs
+    const threadOwnPendingTimeMs =
+      threadState?.pendingAttachmentMsgTimeMs ?? threadState?.lastSeenMsgTimeMs ?? null
+    const effectivePendingTimeMs = threadOwnPendingTimeMs ?? msgTimeMs
+    const threadHasStrongPendingEvidence = Boolean(
+      threadHasUnarchivedPendingId ||
+        threadState?.attachmentVerificationRequired === true ||
+        threadState?.attachmentEvidence === 'card' ||
+        threadState?.attachmentEvidence === 'history' ||
+        threadState?.attachmentEvidence === 'accept'
+    )
+    // Item #720 R2-P1-4: A thread's own newer/distinct strong pending attachment B MUST NEVER be hidden
+    // or zeroed out merely because an inbox row carries an older archived attachmentId A (while still
+    // letting weak/legacy STAFF false-positive pending_download records self-heal via shouldHealLegacyFalsePending).
+    const threadHasDistinctNewerPending = Boolean(
+      threadState?.attachmentState === 'pending_accept' ||
+        (threadState?.attachmentState === 'pending_download' &&
+          threadHasStrongPendingEvidence &&
+          (threadHasUnarchivedPendingId ||
+            threadState.attachmentVerificationRequired === true ||
+            threadState.attachmentEvidence === 'accept' ||
+            (threadPendingIds.length === 0 &&
+              (threadOwnPendingTimeMs === null ||
+                verifiedMeta?.archivedAtMs == null ||
+                threadOwnPendingTimeMs > verifiedMeta.archivedAtMs))))
+    )
     const threadHasUnverifiedPendingAttachment = Boolean(
-      !attachmentIdAlreadyDownloaded &&
-        (threadState?.attachmentState === 'pending_accept' ||
-          (threadState?.attachmentState === 'pending_download' &&
-            (threadHasUnarchivedPendingId ||
-              threadState.attachmentVerificationRequired === true ||
-              (effectivePendingTimeMs !== null &&
-                (verifiedMeta?.archivedAtMs == null ||
-                  effectivePendingTimeMs > verifiedMeta.archivedAtMs)) ||
-              ((threadState.attachmentEvidence === 'card' ||
-                threadState.attachmentEvidence === 'history' ||
-                threadState.attachmentEvidence === 'accept') &&
-                !(
-                  effectivePendingTimeMs !== null &&
-                  verifiedMeta?.archivedAtMs != null &&
-                  effectivePendingTimeMs <= verifiedMeta.archivedAtMs &&
-                  threadPendingIds.length === 0
-                )))))
+      threadHasDistinctNewerPending ||
+        (!attachmentIdAlreadyDownloaded &&
+          threadState?.attachmentState === 'pending_download' &&
+          (threadState.attachmentEvidence === 'card' ||
+            threadState.attachmentEvidence === 'history' ||
+            threadState.attachmentEvidence === 'accept') &&
+          !(
+            effectivePendingTimeMs !== null &&
+            verifiedMeta?.archivedAtMs != null &&
+            effectivePendingTimeMs <= verifiedMeta.archivedAtMs &&
+            threadPendingIds.length === 0
+          ))
     )
     const hasNewUnverifiedAttachmentAfterDownload = Boolean(
-      !attachmentIdAlreadyDownloaded &&
-        (threadHasUnverifiedPendingAttachment ||
-          (hasExplicitAttachmentCard &&
+      threadHasUnverifiedPendingAttachment ||
+        (!attachmentIdAlreadyDownloaded &&
+          ((hasExplicitAttachmentCard &&
             attachmentIdText &&
             knownDownloadedIds.length > 0 &&
             !knownDownloadedIds.includes(attachmentIdText)) ||
-          (threadState?.attachmentState === 'downloaded_verified' &&
-            hasExplicitAttachmentCard &&
-            lastMessageFingerprint &&
-            knownDownloadedFps.length > 0 &&
-            !knownDownloadedFps.includes(lastMessageFingerprint)) ||
-          ((hasExplicitAttachmentCard ||
-            pendingResumeAccept ||
-            (hasAttachmentHint && !isHistoryVerifiedNoAttachment)) &&
-            msgTimeMs !== null &&
-            verifiedMeta?.archivedAtMs != null &&
-            msgTimeMs > verifiedMeta.archivedAtMs + 60_000 &&
-            !(lastMessageFingerprint && knownDownloadedFps.includes(lastMessageFingerprint))))
+            (threadState?.attachmentState === 'downloaded_verified' &&
+              hasExplicitAttachmentCard &&
+              lastMessageFingerprint &&
+              knownDownloadedFps.length > 0 &&
+              !knownDownloadedFps.includes(lastMessageFingerprint)) ||
+            ((hasExplicitAttachmentCard ||
+              pendingResumeAccept ||
+              (hasAttachmentHint && !isHistoryVerifiedNoAttachment)) &&
+              msgTimeMs !== null &&
+              verifiedMeta?.archivedAtMs != null &&
+              msgTimeMs > verifiedMeta.archivedAtMs + 60_000 &&
+              !(lastMessageFingerprint && knownDownloadedFps.includes(lastMessageFingerprint)))))
     )
 
     const isVerifiedInLedger = Boolean(
@@ -2345,7 +2363,9 @@ export async function projectCompactInboxOutputDetailed(
     const effectiveHasExplicitAttachmentCard = hasExplicitAttachmentCard
     const effectiveHasAttachmentHint = isVerifiedInLedger
       ? false
-      : hasExplicitAttachmentCard || attachmentVerificationRequired
+      : hasExplicitAttachmentCard ||
+          attachmentVerificationRequired ||
+          (threadHasDistinctNewerPending && !shouldHealLegacyFalsePending)
         ? true
         : isHistoryVerifiedNoAttachment
           ? false

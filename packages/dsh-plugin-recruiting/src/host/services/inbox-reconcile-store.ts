@@ -1004,6 +1004,7 @@ export class InboxReconcileStore {
           (incomingAttachmentId && downloadedIds.includes(incomingAttachmentId)) ||
             (incomingFingerprint && downloadedFps.includes(incomingFingerprint))
         )
+        const prevBaselineTimeMs = prev?.lastSeenMsgTimeMs ?? prev?.lastHandledMsgTimeMs ?? null
         const hasNewAttachmentAfterVerified = Boolean(
           attachmentState === 'downloaded_verified' &&
             item.hasExplicitAttachmentCard === true &&
@@ -1011,8 +1012,8 @@ export class InboxReconcileStore {
             ((incomingAttachmentId && downloadedIds.length > 0 && !downloadedIds.includes(incomingAttachmentId)) ||
               (incomingFingerprint && downloadedFps.length > 0 && !downloadedFps.includes(incomingFingerprint)) ||
               (incomingMsgTimeMs !== null &&
-                prev?.lastSeenMsgTimeMs != null &&
-                incomingMsgTimeMs > prev.lastSeenMsgTimeMs + 60_000))
+                prevBaselineTimeMs !== null &&
+                incomingMsgTimeMs > prevBaselineTimeMs + 60_000))
         )
         if (hasNewAttachmentAfterVerified) {
           attachmentState = 'pending_download'

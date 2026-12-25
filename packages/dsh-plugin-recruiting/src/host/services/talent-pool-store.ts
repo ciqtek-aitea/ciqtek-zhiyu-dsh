@@ -3486,14 +3486,18 @@ export class TalentPoolStore {
         }
 
         await ensureDir0700(candidateAttachmentsDir)
-        let alreadyExists = false
+        let alreadyExistsValid = false
         try {
           const stat = await fs.lstat(archivedPath)
-          alreadyExists = stat.isFile() && !stat.isSymbolicLink()
+          if (stat.isFile() && !stat.isSymbolicLink() && stat.size === bytes.byteLength) {
+            const existingBytes = await fs.readFile(archivedPath)
+            const existingSha = createHash('sha256').update(existingBytes).digest('hex')
+            alreadyExistsValid = existingSha.toLowerCase() === actualSha256.toLowerCase()
+          }
         } catch {
-          alreadyExists = false
+          alreadyExistsValid = false
         }
-        if (!alreadyExists) {
+        if (!alreadyExistsValid) {
           await atomicWriteBuffer0600(archivedPath, bytes)
         }
 
@@ -3529,7 +3533,19 @@ export class TalentPoolStore {
           : existing?.verified && existing.archivedPath && existing.sha256 && existing.filename
             ? [
                 {
-                  attachmentId: existing.attachmentIds?.[0] ?? null,
+                  attachmentId: (() => {
+                    const legacyIds = existing.attachmentIds ?? []
+                    if (legacyIds.length === 1) return legacyIds[0]!
+                    const fname = existing.filename!
+                    const explicitMatch = legacyIds.find(
+                      (id) =>
+                        fname.startsWith(`${id}-`) ||
+                        fname.startsWith(`${id}_`) ||
+                        fname.startsWith(`${id}.`) ||
+                        fname.includes(id)
+                    )
+                    return explicitMatch ?? null
+                  })(),
                   messageId: null,
                   attachmentIndex: null,
                   filename: existing.filename,
@@ -3562,7 +3578,10 @@ export class TalentPoolStore {
             !incomingMsgId &&
             incomingIdx !== null &&
             v.attachmentIndex === incomingIdx &&
-            v.sha256.toLowerCase() === actualSha256.toLowerCase()
+            !v.attachmentId &&
+            !v.messageId &&
+            v.sha256.toLowerCase() === actualSha256.toLowerCase() &&
+            v.archivedPath === archivedPath
           ) {
             return true
           }
@@ -3570,9 +3589,11 @@ export class TalentPoolStore {
             !incomingAttId &&
             !incomingMsgId &&
             incomingIdx === null &&
-            v.sha256.toLowerCase() === actualSha256.toLowerCase() &&
+            v.attachmentIndex == null &&
             !v.attachmentId &&
-            !v.messageId
+            !v.messageId &&
+            v.sha256.toLowerCase() === actualSha256.toLowerCase() &&
+            v.archivedPath === archivedPath
           ) {
             return true
           }

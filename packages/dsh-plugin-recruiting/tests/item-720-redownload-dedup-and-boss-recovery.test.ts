@@ -25,6 +25,7 @@ import {
   SpecialistBlockerWatcher,
   type DshWakeableAgentLike
 } from '../src/host/services/specialist-blocker-watcher.js'
+import { TalentPoolStore } from '../src/host/services/talent-pool-store.js'
 
 const tempDirs: string[] = []
 
@@ -1661,7 +1662,6 @@ describe('Item #720 Round 2 Adversarial Counterexamples (P1-1 .. P1-4 + dsh-bots
       })
 
       const day1Ms = Date.parse('2026-12-23T06:00:00.000Z')
-      const day2Ms = Date.parse('2026-12-24T10:00:00.000Z')
 
       await host.inboxReconcileStore.recordObservedThreads(
         'boss',
@@ -1780,22 +1780,8 @@ describe('Item #720 Round 2 Adversarial Counterexamples (P1-1 .. P1-4 + dsh-bots
       })) as { ok: boolean; data: { items: Array<Record<string, unknown>> } }
       expect(convDay2.data.items[0]?.attachmentAlreadyArchived).not.toBe(true)
 
-      await host.inboxReconcileStore.recordObservedThreads(
-        'boss',
-        'default',
-        [
-          {
-            uid: '77001001',
-            sessionId: 'boss-sess-1',
-            origin: 'recruiterInitiated',
-            unreadCount: 1,
-            hasExplicitAttachmentCard: true,
-            lastMsgTimeMs: day2Ms,
-            lastSenderRole: 'candidate'
-          }
-        ],
-        day2Ms
-      )
+      // Item #720 R2-P1-2: NO manual recordObservedThreads() — conversations alone persisted day2 activity,
+      // so direct download(attachmentIndex: 0) MUST fail open to real CLI download!
       const callsBeforeDay2 = cliCalls.length
       nextBossPdfMarker = 'boss-day2-new-attachment'
       nextBossPdfName = 'resume-day2.pdf'
@@ -2307,5 +2293,750 @@ describe('Item #720 Round 2 Adversarial Counterexamples (P1-1 .. P1-4 + dsh-bots
         }
       })
     ).toBe(true)
+  })
+})
+
+describe('Item #720 Round 3 Blind-Review Edge-Case Counterexamples (R2-P1-1 .. R2-P1-5)', () => {
+  it('R2-P1-1: conflicting Candidate Y uid + Candidate X candidateRef NEVER returns X archived file and NEVER writes X alias onto Y', async () => {
+    const root = await makeTempDir('item720-r2-p1-1-conflict-')
+    const stateRoot = path.join(root, 'state')
+    let downloadCalls = 0
+
+    const host = createRecruitingHostPlugin({
+      hrWorkspace: root,
+      platformStateRoot: stateRoot,
+      skipMobileBridge: true,
+      secretStoreOptions: { mode: 'memory' },
+      handoverCooldownRangeMs: [0, 0],
+      sleep: async () => undefined,
+      cliExecutor: async ({ args }) => {
+        const sub = args[1] ?? ''
+        if (sub === 'whoami') {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              ok: true,
+              data: { ok: true, isLoggedIn: true, accountId: '980071', accountName: '智联R2测试号' }
+            }),
+            stderr: ''
+          }
+        }
+        if (sub === 'download') {
+          downloadCalls += 1
+          const outPdf = path.join(root, 'dl', `cand-y-real-${downloadCalls}.pdf`)
+          await writeMinimalPdf(outPdf, `real-candidate-Y-pdf-${downloadCalls}`)
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              ok: true,
+              data: {
+                ok: true,
+                savedPath: outPdf,
+                filename: path.basename(outPdf)
+              }
+            }),
+            stderr: ''
+          }
+        }
+        return { exitCode: 0, stdout: JSON.stringify({ ok: true, data: {} }), stderr: '' }
+      }
+    })
+
+    try {
+      await host.coordinator.syncFromBrowserSnapshot('zhilian', {
+        url: 'https://rd6.zhaopin.com/app/im',
+        userAgent: 'Mozilla/5.0 Chrome/134.0',
+        cookies: [
+          { name: 'rt', value: 'rt-r2-p11', domain: '.zhaopin.com', path: '/' },
+          { name: 'at', value: 'at-r2-p11', domain: '.zhaopin.com', path: '/' }
+        ]
+      })
+
+      // Seed Candidate X (uid=12910001, alias ref-cand-X) with archived PDF X
+      const pdfX = path.join(root, 'seed', 'cand-X.pdf')
+      const shaX = await writeMinimalPdf(pdfX, 'candidate-X-original-resume')
+      await host.talentPoolStore.archiveVerifiedOriginalAttachment({
+        platform: 'zhilian',
+        accountId: 'default',
+        uid: '12910001',
+        name: '候选人X',
+        localPath: pdfX,
+        filename: '1799000000000000001-X.pdf',
+        attachmentId: '1799000000000000001'
+      })
+      await host.inboxReconcileStore.markAttachmentVerified(
+        'zhilian',
+        'default',
+        '12910001',
+        shaX,
+        undefined,
+        { attachmentId: '1799000000000000001', aliases: ['12910001', 'ref-cand-X'] }
+      )
+
+      // Seed Candidate X2 ONLY in TalentPoolStore (not yet in InboxReconcileStore)
+      const pdfX2 = path.join(root, 'seed', 'cand-X2.pdf')
+      const shaX2 = await writeMinimalPdf(pdfX2, 'candidate-X2-original-resume')
+      await host.talentPoolStore.archiveVerifiedOriginalAttachment({
+        platform: 'zhilian',
+        accountId: 'default',
+        uid: '12910011',
+        name: '候选人X2',
+        localPath: pdfX2,
+        filename: '1799000000000000002-X2.pdf',
+        attachmentId: '1799000000000000002'
+      })
+
+      // 1. Pass Candidate Y's uid + Candidate X's candidateRef -> MUST NOT return X's file AND MUST NOT rewrite ref-cand-X onto Y!
+      const conflictRes = (await host.toolRegistry.invokeTool('recruit_channel_download', {
+        platform: 'zhilian',
+        uid: '12910002',
+        candidateRef: 'ref-cand-X',
+        input: { attachmentIdText: '1799000000000000001' },
+        execute: true
+      })) as {
+        ok: boolean
+        data: { skippedNetworkDownload?: boolean; sha256?: string; workbenchArchived?: { sha256?: string } }
+      }
+      expect(conflictRes.ok).toBe(true)
+      expect(conflictRes.data.skippedNetworkDownload).not.toBe(true)
+      expect(downloadCalls).toBe(1)
+      expect(conflictRes.data.workbenchArchived?.sha256).toBeTruthy()
+      expect(conflictRes.data.workbenchArchived?.sha256).not.toBe(shaX)
+      expect(await host.inboxReconcileStore.resolveAlias('zhilian', 'default', 'ref-cand-X')).toBe('12910001')
+
+      // 2. Pass Candidate Y2's uid + Candidate X2's TalentPool uid as candidateRef -> MUST NOT return X2's file or bind X2 onto Y2!
+      const conflictRes2 = (await host.toolRegistry.invokeTool('recruit_channel_download', {
+        platform: 'zhilian',
+        uid: '12910012',
+        candidateRef: '12910011',
+        input: { attachmentIdText: '1799000000000000002' },
+        execute: true
+      })) as {
+        ok: boolean
+        data: { skippedNetworkDownload?: boolean; workbenchArchived?: { sha256?: string } }
+      }
+      expect(conflictRes2.ok).toBe(true)
+      expect(conflictRes2.data.skippedNetworkDownload).not.toBe(true)
+      expect(downloadCalls).toBe(2)
+      expect(conflictRes2.data.workbenchArchived?.sha256).not.toBe(shaX2)
+      expect(await host.inboxReconcileStore.resolveAlias('zhilian', 'default', '12910011')).not.toBe('12910012')
+    } finally {
+      host.dispose()
+    }
+  })
+
+  it('R2-P1-2: BOSS next-day conversations directly followed by attachmentIndex 0 download fails open to real download without manual store update', async () => {
+    const root = await makeTempDir('item720-r2-p1-2-conv-idx0-')
+    const stateRoot = path.join(root, 'state')
+    let convTimeIso = '2026-12-23T06:00:00.000Z'
+    let convUnread = 1
+    let pdfContent = 'boss-day1-original'
+    let pdfFilename = 'boss-day1.pdf'
+    let downloadCalls = 0
+
+    const host = createRecruitingHostPlugin({
+      hrWorkspace: root,
+      platformStateRoot: stateRoot,
+      skipMobileBridge: true,
+      secretStoreOptions: { mode: 'memory' },
+      handoverCooldownRangeMs: [0, 0],
+      sleep: async () => undefined,
+      cliExecutor: async ({ args }) => {
+        const sub = args[1] ?? ''
+        if (sub === 'whoami') {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              ok: true,
+              data: { ok: true, isLoggedIn: true, accountId: 'boss-r2-1', accountName: 'BOSS R2测试号' }
+            }),
+            stderr: ''
+          }
+        }
+        if (sub === 'conversations') {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              ok: true,
+              data: {
+                items: [
+                  {
+                    uid: '77990001',
+                    name: '次日直下候选人',
+                    sessionId: 'boss-r2-sess-1',
+                    unreadCount: convUnread,
+                    lastSendTime: convTimeIso,
+                    lastMessage: '发了一份最新简历'
+                  }
+                ]
+              }
+            }),
+            stderr: ''
+          }
+        }
+        if (sub === 'download') {
+          downloadCalls += 1
+          const outPdf = path.join(root, 'dl', `${downloadCalls}-${pdfFilename}`)
+          await writeMinimalPdf(outPdf, pdfContent)
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              ok: true,
+              data: { ok: true, savedPath: outPdf, filename: pdfFilename }
+            }),
+            stderr: ''
+          }
+        }
+        return { exitCode: 0, stdout: JSON.stringify({ ok: true, data: {} }), stderr: '' }
+      }
+    })
+
+    try {
+      await host.coordinator.syncFromBrowserSnapshot('boss', {
+        url: 'https://www.zhipin.com/web/chat/index',
+        userAgent: 'Mozilla/5.0 Chrome/134.0',
+        cookies: [{ name: 'wt2', value: 'wt2-r2-p12', domain: '.zhipin.com', path: '/' }]
+      })
+
+      // Day 1: conversations + download index 0
+      await host.toolRegistry.invokeTool('recruit_channel_conversations', { platform: 'boss', unread: true })
+      const dlDay1 = (await host.toolRegistry.invokeTool('recruit_channel_download', {
+        platform: 'boss',
+        uid: '77990001',
+        input: { attachmentIndex: 0 },
+        execute: true
+      })) as { ok: boolean; data: { workbenchArchived?: { sha256?: string } } }
+      expect(dlDay1.ok).toBe(true)
+      expect(downloadCalls).toBe(1)
+      const shaDay1 = dlDay1.data.workbenchArchived?.sha256
+
+      // Backdate archived timestamps to Day 1
+      const detail = await host.talentPoolStore.getTalentPoolCandidate('77990001', 'boss', 'default')
+      const profPath = path.join(path.dirname(path.dirname(detail!.profile.attachment.archivedPath!)), 'profile.json')
+      const profDoc = JSON.parse(await fs.readFile(profPath, 'utf8')) as {
+        attachment: { archivedAt: string; archivedVersions?: Array<{ archivedAt: string }> }
+      }
+      profDoc.attachment.archivedAt = '2026-12-23T06:05:00.000Z'
+      for (const v of profDoc.attachment.archivedVersions ?? []) v.archivedAt = '2026-12-23T06:05:00.000Z'
+      await fs.writeFile(profPath, JSON.stringify(profDoc, null, 2), 'utf8')
+      const idxPath = host.talentPoolStore.getIndexFilePath()
+      const idxDoc = JSON.parse(await fs.readFile(idxPath, 'utf8')) as {
+        entries: Record<string, { attachmentArchivedAt?: string; archivedVersions?: Array<{ archivedAt: string }> }>
+      }
+      for (const e of Object.values(idxDoc.entries)) {
+        e.attachmentArchivedAt = '2026-12-23T06:05:00.000Z'
+        for (const v of e.archivedVersions ?? []) v.archivedAt = '2026-12-23T06:05:00.000Z'
+      }
+      await fs.writeFile(idxPath, JSON.stringify(idxDoc, null, 2), 'utf8')
+
+      // Day 2: ONLY call conversations (even with unreadCount: 0, read in browser) -> immediately download index 0
+      convTimeIso = '2026-12-24T11:30:00.000Z'
+      convUnread = 0
+      const convDay2 = (await host.toolRegistry.invokeTool('recruit_channel_conversations', {
+        platform: 'boss'
+      })) as { ok: boolean; data: { items: Array<Record<string, unknown>> } }
+      expect(convDay2.data.items[0]?.attachmentAlreadyArchived).not.toBe(true)
+
+      pdfContent = 'boss-day2-brand-new-resume'
+      pdfFilename = 'boss-day2.pdf'
+      const dlDay2 = (await host.toolRegistry.invokeTool('recruit_channel_download', {
+        platform: 'boss',
+        uid: '77990001',
+        input: { attachmentIndex: 0 },
+        execute: true
+      })) as {
+        ok: boolean
+        data: { skippedNetworkDownload?: boolean; workbenchArchived?: { sha256?: string } }
+      }
+      expect(dlDay2.ok).toBe(true)
+      expect(dlDay2.data.skippedNetworkDownload).not.toBe(true)
+      expect(downloadCalls).toBe(2)
+      expect(dlDay2.data.workbenchArchived?.sha256).not.toBe(shaDay1)
+    } finally {
+      host.dispose()
+    }
+  })
+
+  it('R2-P1-3: re-archiving valid PDF overwrites 1-byte corrupt file on disk AND legacy [A, B] + C NEVER misbinds B onto A', async () => {
+    const root = await makeTempDir('item720-r2-p1-3-store-')
+    const configStore = new ConfigStore({ hrWorkspace: root })
+    const store = new TalentPoolStore({ configStore })
+
+    // Part 1: Re-archiving a good file with the SAME filename & SHA MUST overwrite a 1-byte corrupt file on disk!
+    const goodPdf = path.join(root, 'seed', 'same-name.pdf')
+    const expectedSha = await writeMinimalPdf(goodPdf, 'valid-pdf-full-payload-r2-p1-3')
+    const firstRes = await store.archiveVerifiedOriginalAttachment({
+      platform: 'zhilian',
+      accountId: 'default',
+      uid: '12930001',
+      name: '损坏自愈候选人',
+      localPath: goodPdf,
+      filename: 'same-name.pdf',
+      attachmentId: '1793000000000000001'
+    })
+    const archivedPath = firstRes.attachment.archivedPath!
+    expect(archivedPath).toBeTruthy()
+
+    // Corrupt archivedPath on disk to 1 byte ("x")
+    await fs.writeFile(archivedPath, 'x', 'utf8')
+    expect((await fs.stat(archivedPath)).size).toBe(1)
+
+    // Re-archive the exact same good PDF -> MUST atomically replace the 1-byte corrupt file!
+    await store.archiveVerifiedOriginalAttachment({
+      platform: 'zhilian',
+      accountId: 'default',
+      uid: '12930001',
+      name: '损坏自愈候选人',
+      localPath: goodPdf,
+      filename: 'same-name.pdf',
+      attachmentId: '1793000000000000001'
+    })
+    const healedBuf = await fs.readFile(archivedPath)
+    expect(healedBuf.byteLength).toBeGreaterThan(20)
+    expect(healedBuf.subarray(0, 5).toString('ascii')).toBe('%PDF-')
+    expect(createHash('sha256').update(healedBuf).digest('hex')).toBe(expectedSha)
+
+    // Part 2: Legacy profile with attachmentIds: ['att-A', 'att-B'] (no archivedVersions, current file is B) + new C
+    // MUST NOT misbind B's file onto 'att-A'!
+    const pdfB = path.join(root, 'seed', 'legacy-B.pdf')
+    const shaB = await writeMinimalPdf(pdfB, 'legacy-version-B-content')
+    const resB = await store.archiveVerifiedOriginalAttachment({
+      platform: 'zhilian',
+      accountId: 'default',
+      uid: '12930002',
+      name: '历史多版本候选人',
+      localPath: pdfB,
+      filename: 'resume-version-two.pdf',
+      attachmentId: 'att-B'
+    })
+    const profPath2 = path.join(path.dirname(path.dirname(resB.attachment.archivedPath!)), 'profile.json')
+    const legacyProf = JSON.parse(await fs.readFile(profPath2, 'utf8')) as {
+      attachment: Record<string, unknown>
+    }
+    // Simulate legacy pre-Item-#720 profile with multiple attachmentIds [att-A, att-B] and NO archivedVersions
+    legacyProf.attachment.attachmentIds = ['att-A', 'att-B']
+    delete legacyProf.attachment.archivedVersions
+    await fs.writeFile(profPath2, JSON.stringify(legacyProf, null, 2), 'utf8')
+
+    // Now archive a brand-new attachment C
+    const pdfC = path.join(root, 'seed', 'new-C.pdf')
+    const shaC = await writeMinimalPdf(pdfC, 'brand-new-version-C-content')
+    const resC = await store.archiveVerifiedOriginalAttachment({
+      platform: 'zhilian',
+      accountId: 'default',
+      uid: '12930002',
+      name: '历史多版本候选人',
+      localPath: pdfC,
+      filename: 'resume-version-three.pdf',
+      attachmentId: 'att-C'
+    })
+    const versions = resC.attachment.archivedVersions ?? []
+    expect(versions).toHaveLength(2)
+    const entryB = versions.find((v) => v.sha256 === shaB)
+    const entryC = versions.find((v) => v.sha256 === shaC)
+    expect(entryB).toBeTruthy()
+    expect(entryB?.attachmentId).toBeNull() // MUST NOT guess and misbind B onto 'att-A'!
+    expect(entryC?.attachmentId).toBe('att-C')
+  })
+
+  it('R2-P1-4: old inbox row A NEVER zeroes pending B count AND re-downloading old A NEVER clears ID-less pending B', async () => {
+    const root = await makeTempDir('item720-r2-p1-4-pending-')
+    const stateRoot = path.join(root, 'state')
+    const day1Iso = '2026-12-23T06:00:00.000Z'
+    const day1Ms = Date.parse(day1Iso)
+    const day2Ms = Date.parse('2026-12-24T12:00:00.000Z')
+    const attIdA = '1794000000000000001'
+    const attIdB = '1794000000000000002'
+    const seedOldPdfA = path.join(root, 'seed', `${attIdA}-oldA.pdf`)
+    const shaA = await writeMinimalPdf(seedOldPdfA, 'r2-p1-4-old-A-payload')
+
+    const host = createRecruitingHostPlugin({
+      hrWorkspace: root,
+      platformStateRoot: stateRoot,
+      skipMobileBridge: true,
+      secretStoreOptions: { mode: 'memory' },
+      handoverCooldownRangeMs: [0, 0],
+      sleep: async () => undefined,
+      cliExecutor: async ({ args }) => {
+        const sub = args[1] ?? ''
+        if (sub === 'whoami') {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              ok: true,
+              data: { ok: true, isLoggedIn: true, accountId: '980074', accountName: '智联P1-4测试号' }
+            }),
+            stderr: ''
+          }
+        }
+        if (sub === 'inbox') {
+          // Inbox row STILL exposes old archived attachmentIdText=attIdA while threadState has newer pending B!
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              ok: true,
+              data: {
+                items: [
+                  {
+                    uid: '12940001',
+                    candidateRef: '12940001',
+                    name: '旧行A新待收B(带ID)',
+                    sessionId: 'sess-r2-p14-1',
+                    unreadCount: 0,
+                    lastMsgTime: day1Iso,
+                    lastSenderType: 'CANDIDATE',
+                    hasExplicitAttachmentCard: true,
+                    attachmentIdText: attIdA,
+                    lastMessage: '[附件简历] old-A.pdf'
+                  },
+                  {
+                    uid: '12940002',
+                    candidateRef: '12940002',
+                    name: '旧行A新待收B(无ID)',
+                    sessionId: 'sess-r2-p14-2',
+                    unreadCount: 0,
+                    lastMsgTime: day1Iso,
+                    lastSenderType: 'CANDIDATE',
+                    hasExplicitAttachmentCard: true,
+                    attachmentIdText: attIdA,
+                    lastMessage: '[附件简历] old-A.pdf'
+                  }
+                ],
+                total: 2
+              }
+            }),
+            stderr: ''
+          }
+        }
+        if (sub === 'download') {
+          // CLI returns old A again (same SHA -> isNewAttachment === false)
+          const copyPath = path.join(root, 'dl', 're-downloaded-old-A.pdf')
+          await fs.mkdir(path.dirname(copyPath), { recursive: true })
+          await fs.copyFile(seedOldPdfA, copyPath)
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              ok: true,
+              data: { ok: true, savedPath: copyPath, filename: `${attIdA}-oldA.pdf` }
+            }),
+            stderr: ''
+          }
+        }
+        return { exitCode: 0, stdout: JSON.stringify({ ok: true, data: {} }), stderr: '' }
+      }
+    })
+
+    try {
+      await host.coordinator.syncFromBrowserSnapshot('zhilian', {
+        url: 'https://rd6.zhaopin.com/app/im',
+        userAgent: 'Mozilla/5.0 Chrome/134.0',
+        cookies: [
+          { name: 'rt', value: 'rt-r2-p14', domain: '.zhaopin.com', path: '/' },
+          { name: 'at', value: 'at-r2-p14', domain: '.zhaopin.com', path: '/' }
+        ]
+      })
+
+      // Seed both candidates with Day 1 archived A and backdate BOTH profile.json & index.json to Day 1
+      for (const uid of ['12940001', '12940002']) {
+        const resA = await host.talentPoolStore.archiveVerifiedOriginalAttachment({
+          platform: 'zhilian',
+          accountId: 'default',
+          uid,
+          name: `候选人-${uid}`,
+          localPath: seedOldPdfA,
+          filename: `${attIdA}-oldA.pdf`,
+          attachmentId: attIdA
+        })
+        const profPath = path.join(path.dirname(path.dirname(resA.attachment.archivedPath!)), 'profile.json')
+        const profDoc = JSON.parse(await fs.readFile(profPath, 'utf8')) as {
+          attachment: { archivedAt: string; archivedVersions?: Array<{ archivedAt: string }> }
+        }
+        profDoc.attachment.archivedAt = day1Iso
+        for (const v of profDoc.attachment.archivedVersions ?? []) v.archivedAt = day1Iso
+        await fs.writeFile(profPath, JSON.stringify(profDoc, null, 2), 'utf8')
+        await host.inboxReconcileStore.markAttachmentVerified('zhilian', 'default', uid, shaA, day1Ms, {
+          attachmentId: attIdA
+        })
+      }
+      // Backdate TalentPool index archivedAt to Day 1
+      const idxPath = host.talentPoolStore.getIndexFilePath()
+      const idxDoc = JSON.parse(await fs.readFile(idxPath, 'utf8')) as {
+        entries: Record<string, { attachmentArchivedAt?: string; archivedVersions?: Array<{ archivedAt: string }> }>
+      }
+      for (const e of Object.values(idxDoc.entries)) {
+        e.attachmentArchivedAt = day1Iso
+        for (const v of e.archivedVersions ?? []) v.archivedAt = day1Iso
+      }
+      await fs.writeFile(idxPath, JSON.stringify(idxDoc, null, 2), 'utf8')
+
+      // Candidate 1: pending newer attachment B WITH explicit ID attIdB
+      await host.inboxReconcileStore.recordObservedThreads(
+        'zhilian',
+        'default',
+        [
+          {
+            uid: '12940001',
+            sessionId: 'sess-r2-p14-1',
+            origin: 'recruiterInitiated',
+            unreadCount: 1,
+            hasExplicitAttachmentCard: true,
+            attachmentIdText: attIdB,
+            lastMsgTimeMs: day2Ms,
+            lastSenderRole: 'candidate'
+          }
+        ],
+        day2Ms
+      )
+
+      // Candidate 2: ID-less newer pending attachment B (no attachmentIdText!)
+      await host.inboxReconcileStore.recordObservedThreads(
+        'zhilian',
+        'default',
+        [
+          {
+            uid: '12940002',
+            sessionId: 'sess-r2-p14-2',
+            origin: 'recruiterInitiated',
+            unreadCount: 1,
+            hasExplicitAttachmentCard: true,
+            lastMsgTimeMs: day2Ms,
+            lastSenderRole: 'candidate'
+          }
+        ],
+        day2Ms
+      )
+
+      // 1. Project inbox when live rows carry older archived attIdA -> pendingAttachmentCount MUST stay 2 (NEVER 0)!
+      const inboxRes = (await host.toolRegistry.invokeTool('recruit_channel_inbox', {
+        platform: 'zhilian',
+        mode: 'reconcile'
+      })) as {
+        ok: boolean
+        data: {
+          items: Array<{ uid?: string; attachmentState?: string; hasAttachmentHint?: boolean }>
+          reconcileSummary?: { pendingAttachmentCount?: number }
+        }
+      }
+      expect(inboxRes.ok).toBe(true)
+      expect(inboxRes.data.reconcileSummary?.pendingAttachmentCount).toBe(2)
+      for (const uid of ['12940001', '12940002']) {
+        const row = inboxRes.data.items.find((x) => x.uid === uid)
+        expect(row?.attachmentState).toBe('pending_download')
+        expect(row?.hasAttachmentHint).toBe(true)
+      }
+
+      // 2. Re-downloading old A via real CLI (e.g. --out bypassing 0-net dedup, returning historical SHA A)
+      // MUST NOT clear Candidate 2's ID-less pending attachment B!
+      const redlOldA = (await host.toolRegistry.invokeTool('recruit_channel_download', {
+        platform: 'zhilian',
+        uid: '12940002',
+        out: path.join(root, 'dl', 'forced-redl-old-A.pdf'),
+        input: { attachmentIdText: attIdA },
+        execute: true
+      })) as { ok: boolean }
+      expect(redlOldA.ok).toBe(true)
+
+      const th2After = await host.inboxReconcileStore.getThread('zhilian', 'default', '12940002')
+      expect(th2After?.attachmentState).toBe('pending_download')
+    } finally {
+      host.dispose()
+    }
+  })
+
+  it('R2-P1-5: cross-ticket same-category blockers NEVER share timers/cooldown AND stale older risk report NEVER borrows newer platform-stop stopHash', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-12-25T11:00:00.000Z'))
+    const workspace = await makeTempDir('item720-r2-p1-5-watcher-')
+    const stateRoot = path.join(workspace, 'state')
+    const botsDir = path.join(workspace, 'bots')
+    const bossDir = path.join(stateRoot, 'boss-operations')
+    await fs.mkdir(bossDir, { recursive: true })
+    await fs.mkdir(botsDir, { recursive: true })
+
+    const activeZpSession = 'session-zp-r2-p1-5'
+    await writeJson(path.join(botsDir, 'bots.json'), {
+      bots: [
+        { id: 'bot-zp', handle: 'zp', name: '招聘总控', role: 'primary', sessionId: activeZpSession },
+        { id: 'bot-boss', handle: 'boss', name: 'BOSS专员', role: 'bot', sessionId: 'session-boss-home' }
+      ]
+    })
+    await writeJson(path.join(botsDir, 'tickets.json'), {
+      version: 1,
+      tickets: [
+        {
+          id: 'tcapt0011',
+          title: 'BOSS寻聘任务1',
+          botId: 'bot-boss',
+          sessionId: 'ticket-tcapt0011',
+          requester: { kind: 'session', sessionId: activeZpSession, botId: 'bot-zp' },
+          origin: { threadKey: `panel:${activeZpSession}` },
+          createdAt: Date.now() - 30_000,
+          updatedAt: Date.now() - 10_000
+        },
+        {
+          id: 'tcapt0022',
+          title: 'BOSS寻聘任务2',
+          botId: 'bot-boss',
+          sessionId: 'ticket-tcapt0022',
+          requester: { kind: 'session', sessionId: activeZpSession, botId: 'bot-zp' },
+          origin: { threadKey: `panel:${activeZpSession}` },
+          createdAt: Date.now() - 25_000,
+          updatedAt: Date.now() - 10_000
+        },
+        {
+          id: 'tcapt0033',
+          title: 'BOSS寻聘任务3',
+          botId: 'bot-boss',
+          sessionId: 'ticket-tcapt0033',
+          requester: { kind: 'session', sessionId: activeZpSession, botId: 'bot-zp' },
+          origin: { threadKey: `panel:${activeZpSession}` },
+          createdAt: Date.now() - 20_000,
+          updatedAt: Date.now() - 10_000
+        },
+        {
+          id: 'tcapt0044',
+          title: 'BOSS寻聘任务4',
+          botId: 'bot-boss',
+          sessionId: 'ticket-tcapt0044',
+          requester: { kind: 'session', sessionId: activeZpSession, botId: 'bot-zp' },
+          origin: { threadKey: `panel:${activeZpSession}` },
+          createdAt: Date.now() - 15_000,
+          updatedAt: Date.now() - 10_000
+        },
+        {
+          id: 'toldrisk1',
+          title: 'BOSS旧风控任务',
+          botId: 'bot-boss',
+          sessionId: 'ticket-toldrisk1',
+          requester: { kind: 'session', sessionId: activeZpSession, botId: 'bot-zp' },
+          origin: { threadKey: `panel:${activeZpSession}` },
+          createdAt: Date.now() - 60_000,
+          updatedAt: Date.now() - 20_000
+        }
+      ]
+    })
+
+    const wakeups: Array<{ id: string; text: string }> = []
+    const fakeAgent: DshWakeableAgentLike = {
+      status: 'idle',
+      session: { id: activeZpSession },
+      followup: (msg) => {
+        const m = msg as { id?: string; content?: Array<{ text?: string }> }
+        wakeups.push({ id: String(m?.id ?? ''), text: String(m?.content?.[0]?.text ?? '') })
+      }
+    }
+
+    const configStore = new ConfigStore({ hrWorkspace: workspace })
+    const watcher = new SpecialistBlockerWatcher({
+      hrWorkspace: workspace,
+      platformStateRoot: stateRoot,
+      botsCacheDir: botsDir,
+      configStore,
+      getAgents: () => ({ get: (id: string) => (id === activeZpSession ? fakeAgent : undefined) }),
+      pollIntervalMs: 60_000,
+      healthyRouteWatchMs: 5_000,
+      graceWindowMs: 3_000,
+      cooldownMs: 30 * 60_000,
+      now: () => Date.now()
+    })
+
+    watcher.start()
+    await watcher.scanOnce()
+    try {
+      // Part 1a: Ticket 1 & Ticket 2 BOTH hit same-category CAPTCHA_REQUIRED on boss:default.
+      // Ticket 1 natively reports blocked -> MUST cancel ONLY Ticket 1's timer; Ticket 2 MUST STILL escalate!
+      watcher.observeToolOrCliBlocker({
+        platform: 'boss',
+        accountSlotId: 'default',
+        toolName: 'recruit_channel_search',
+        sessionId: 'ticket-tcapt0011',
+        errorCode: 'CAPTCHA_REQUIRED',
+        errorMessage: '任务1触发滑块验证码'
+      })
+      await vi.advanceTimersByTimeAsync(100)
+      watcher.observeToolOrCliBlocker({
+        platform: 'boss',
+        accountSlotId: 'default',
+        toolName: 'recruit_channel_search',
+        sessionId: 'ticket-tcapt0022',
+        errorCode: 'CAPTCHA_REQUIRED',
+        errorMessage: '任务2触发滑块验证码'
+      })
+      expect(watcher.getDiagnosticsSummary().pendingGraceTimersCount).toBe(2)
+
+      await vi.advanceTimersByTimeAsync(400)
+      watcher.observeSessionEvent(activeZpSession, {
+        type: 'user/message',
+        data: {
+          id: `bots:report:tcapt0011:0:${Date.now()}`,
+          content: [{ type: 'text', text: 'Report from @boss on task tcapt0011 (blocked): 任务1触发滑块验证码' }]
+        }
+      })
+      expect(watcher.getDiagnosticsSummary().pendingGraceTimersCount).toBe(1)
+
+      await vi.advanceTimersByTimeAsync(3_500)
+      expect(wakeups.some((w) => w.text.includes('tcapt0022'))).toBe(true)
+
+      // Part 1b: Ticket 3 & Ticket 4 BOTH hit CAPTCHA_REQUIRED without native reports ->
+      // independent per-ticket timers AND cooldowns -> BOTH escalate!
+      const before34 = wakeups.length
+      watcher.observeToolOrCliBlocker({
+        platform: 'boss',
+        accountSlotId: 'default',
+        toolName: 'recruit_channel_search',
+        sessionId: 'ticket-tcapt0033',
+        errorCode: 'CAPTCHA_REQUIRED',
+        errorMessage: '任务3触发滑块验证码'
+      })
+      await vi.advanceTimersByTimeAsync(100)
+      watcher.observeToolOrCliBlocker({
+        platform: 'boss',
+        accountSlotId: 'default',
+        toolName: 'recruit_channel_search',
+        sessionId: 'ticket-tcapt0044',
+        errorCode: 'CAPTCHA_REQUIRED',
+        errorMessage: '任务4触发滑块验证码'
+      })
+      await vi.advanceTimersByTimeAsync(3_500)
+      const after34 = wakeups.slice(before34)
+      expect(after34.some((w) => w.text.includes('tcapt0033'))).toBe(true)
+      expect(after34.some((w) => w.text.includes('tcapt0044'))).toBe(true)
+
+      // Part 2: Older delayed risk report (reportAtMs = T0) arriving AFTER a brand-new risk platform-stop.json (T1 = T0 + 10s)
+      // MUST NOT lazily borrow T1's stopHash and MUST NOT swallow the brand-new risk platform-stop.json alert!
+      const olderReportAtMs = Date.now()
+      await vi.advanceTimersByTimeAsync(10_000)
+      const freshStopAtMs = Date.now()
+      const beforeFreshStop = wakeups.length
+
+      await writeJson(path.join(bossDir, 'platform-stop.json'), {
+        stopped: true,
+        platform: 'boss',
+        code: 'BOSS_RISK_BLOCKED',
+        signal: 'BOSS_RISK_BLOCKED',
+        stopCategory: 'risk',
+        reason: '全新风控暂停事件',
+        eventId: 'evt-risk-fresh-r2-p1-5',
+        recordedAt: new Date(freshStopAtMs).toISOString()
+      })
+      await watcher.scanOnce()
+
+      // 500ms into grace window, delayed older risk report from olderReportAtMs arrives on @zp
+      await vi.advanceTimersByTimeAsync(500)
+      watcher.observeSessionEvent(activeZpSession, {
+        type: 'user/message',
+        data: {
+          id: `bots:report:toldrisk1:0:${olderReportAtMs}`,
+          content: [{ type: 'text', text: 'Report from @boss on task toldrisk1 (blocked): 旧风控滑块验证提示' }]
+        }
+      })
+
+      await vi.advanceTimersByTimeAsync(3_500)
+      const freshStopWakeups = wakeups.slice(beforeFreshStop)
+      expect(freshStopWakeups.length).toBeGreaterThanOrEqual(1)
+      expect(freshStopWakeups.some((w) => w.text.includes('风控') || w.text.includes('已自动暂停'))).toBe(true)
+    } finally {
+      watcher.dispose()
+    }
   })
 })

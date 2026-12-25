@@ -561,6 +561,7 @@ export class SpecialistBlockerWatcher {
       category: string
       epochCategory: string
       capturedEpoch: number
+      scheduledAtMs: number
       source?: 'platform_stop' | 'tool_or_cli' | 'write_lock'
       ticketId?: string | null
       errorCode?: string | null
@@ -592,9 +593,22 @@ export class SpecialistBlockerWatcher {
       eventId: string | null
       stopHash: string
       fileVersion: string
+      stopEventAtMs: number
+      observedAtMs: number
       supersededEventIds?: string[]
       supersededStopHashes?: string[]
     }
+  >()
+  /** Item #720 R2-P1-5: Per-slot bounded stop timeline so delayed older reports bind only to the stop active at their OWN timestamp and NEVER lazily borrow a newer platform-stop.json stopHash. */
+  private readonly stopHistoryBySlot = new Map<
+    string,
+    Array<{
+      stopHash: string
+      category: 'auth' | 'risk'
+      stopEventAtMs: number
+      observedAtMs: number
+      clearedAtMs: number | null
+    }>
   >()
   private readonly handledRecoveryIncidentIds = new Map<string, number>()
   private suppressedStaleGraceCount = 0
@@ -604,10 +618,16 @@ export class SpecialistBlockerWatcher {
   private readonly staleLockPresent = new Map<string, boolean>()
   private readonly ticketTransientErrorCount = new Map<string, number>()
   private readonly ticketTurnTrackers = new Map<string, TicketTurnTracker>()
-  /** Item #720 P1-4: Per-slot specialist report records scoped by (ticketId, category, stopHash) so an auth report NEVER swallows a new CAPTCHA/risk alert or fresh platform-stop.json! */
+  /** Item #720 P1-4 / R2-P1-5: Per-slot specialist report records scoped by (ticketId, category, reportAtMs, stopHash) so an auth or older report NEVER swallows a new CAPTCHA/risk alert or fresh platform-stop.json! */
   private readonly recentSpecialistReportsBySlot = new Map<
     string,
-    Array<{ atMs: number; ticketId: string; category: string; stopHash: string | null }>
+    Array<{
+      atMs: number
+      reportAtMs: number
+      ticketId: string
+      category: string
+      stopHash: string | null
+    }>
   >()
   private readonly recentPlatformActivityAt = new Map<string, number>()
   private readonly selfInjectedMessageIds = new Set<string>()
@@ -809,6 +829,9 @@ export class SpecialistBlockerWatcher {
         options?.preservePlatformCooldown === true && item.fingerprint.startsWith('platform:')
       if (!keepCooldown) {
         this.cooldownMap.delete(item.fingerprint)
+        if (item.ticketId) {
+          this.cooldownMap.delete(`${item.fingerprint}:ticket:${item.ticketId}`)
+        }
       }
       const watch = this.healthyWatches.get(id)
       if (watch) {
@@ -827,9 +850,19 @@ export class SpecialistBlockerWatcher {
   }
 
   private upsertActiveAlert(alert: BlockerAlertItem): void {
-    // Deduplicate existing unresolved alert with same fingerprint
+    // Deduplicate existing unresolved alert with same fingerprint,
+    // while preserving distinct per-ticket tool_blocker alerts on the same slot/category (Item #720 R2-P1-5).
     for (const [existingId, existing] of this.activeAlerts.entries()) {
       if (!existing.resolvedAt && existing.fingerprint === alert.fingerprint) {
+        if (
+          existing.source === 'tool_blocker' &&
+          alert.source === 'tool_blocker' &&
+          existing.ticketId &&
+          alert.ticketId &&
+          existing.ticketId !== alert.ticketId
+        ) {
+          continue
+        }
         this.activeAlerts.delete(existingId)
         this.alertStopMeta.delete(existingId)
       }
@@ -1014,6 +1047,7 @@ export class SpecialistBlockerWatcher {
     options: {
       healthyNativeRoute?: boolean
       extraNote?: string
+      cooldownKey?: string
       epochGuard?: { slotKey: string; category: string; capturedEpoch: number }
     } = {}
   ): Promise<void> {
@@ -1026,10 +1060,11 @@ export class SpecialistBlockerWatcher {
       this.suppressedStaleGraceCount += 1
       return
     }
-    if (this.isInCooldown(alert.fingerprint)) {
+    const cooldownKey = options.cooldownKey ?? alert.fingerprint
+    if (this.isInCooldown(cooldownKey)) {
       return
     }
-    this.markCooldown(alert.fingerprint)
+    this.markCooldown(cooldownKey)
 
     const escalationText = this.buildEscalationPrompt(alert, options.extraNote)
     const zpBot = this.resolveDispatcherBot()
@@ -1090,7 +1125,7 @@ export class SpecialistBlockerWatcher {
           atMs: notifiedMs,
           alertId: alert.alertId,
           source: alert.source,
-          stopHash: stopMeta?.stopHash ?? this.observedStopState.get(slotKey)?.stopHash ?? null
+          stopHash: stopMeta?.stopHash ?? null
         })
       }
     }
@@ -1152,9 +1187,145 @@ export class SpecialistBlockerWatcher {
     )
   }
 
+  private parseStopTimestampMs(parsed: Record<string, unknown> | null): number | null {
+    if (!parsed) return null
+    for (const field of ['observedAt', 'recordedAt', 'updatedAt', 'createdAt', 'timestamp', 'at'] as const) {
+      const val = parsed[field]
+      if (typeof val === 'number' && Number.isFinite(val) && val > 0) {
+        return Math.trunc(val)
+      }
+      if (typeof val === 'string' && val.trim()) {
+        const parsedMs = Date.parse(val.trim())
+        if (Number.isFinite(parsedMs) && parsedMs > 0) {
+          return Math.trunc(parsedMs)
+        }
+      }
+    }
+    return null
+  }
+
+  private recordObservedStopHistory(
+    slotKey: string,
+    entry: {
+      stopHash: string
+      category: 'auth' | 'risk'
+      stopEventAtMs: number
+      observedAtMs: number
+    }
+  ): void {
+    if (!entry.stopHash) return
+    const list = this.stopHistoryBySlot.get(slotKey) ?? []
+    const last = list.at(-1)
+    if (last && last.stopHash === entry.stopHash && last.clearedAtMs === null) {
+      return
+    }
+    for (const prev of list) {
+      if (prev.clearedAtMs === null) {
+        prev.clearedAtMs = Math.max(prev.stopEventAtMs, entry.stopEventAtMs)
+      }
+    }
+    list.push({
+      stopHash: entry.stopHash,
+      category: entry.category,
+      stopEventAtMs: entry.stopEventAtMs,
+      observedAtMs: entry.observedAtMs,
+      clearedAtMs: null
+    })
+    this.stopHistoryBySlot.set(slotKey, list.slice(-10))
+  }
+
+  private markStopHistoryCleared(slotKey: string, clearedAtMs: number): void {
+    const list = this.stopHistoryBySlot.get(slotKey)
+    if (!list) return
+    for (const prev of list) {
+      if (prev.clearedAtMs === null) {
+        prev.clearedAtMs = clearedAtMs
+      }
+    }
+  }
+
+  private resolveStopHashForReportAt(
+    slotKey: string,
+    reportCategory: string,
+    reportAtMs: number | null
+  ): string | null {
+    if (reportCategory !== 'auth' && reportCategory !== 'risk') return null
+    if (typeof reportAtMs !== 'number' || !Number.isFinite(reportAtMs) || reportAtMs <= 0) {
+      return null
+    }
+    const obsStop = this.observedStopState.get(slotKey)
+    if (
+      obsStop?.present &&
+      obsStop.category === reportCategory &&
+      obsStop.stopHash &&
+      reportAtMs >= obsStop.stopEventAtMs
+    ) {
+      return obsStop.stopHash
+    }
+    const history = this.stopHistoryBySlot.get(slotKey)
+    if (history && history.length > 0) {
+      for (let i = history.length - 1; i >= 0; i -= 1) {
+        const h = history[i]!
+        if (
+          h.category === reportCategory &&
+          reportAtMs >= h.stopEventAtMs &&
+          (h.clearedAtMs === null || reportAtMs < h.clearedAtMs)
+        ) {
+          return h.stopHash
+        }
+      }
+    }
+    return null
+  }
+
+  private deleteCooldownsForPrefix(prefix: string): void {
+    this.cooldownMap.delete(prefix)
+    const ticketPrefix = `${prefix}:ticket:`
+    for (const key of [...this.cooldownMap.keys()]) {
+      if (key.startsWith(ticketPrefix)) {
+        this.cooldownMap.delete(key)
+      }
+    }
+  }
+
+  private cancelGraceTimersByPrefix(
+    prefix: string,
+    shouldCancel?: (entry: {
+      timer: ReturnType<typeof setTimeout>
+      slotKey: string
+      category: string
+      epochCategory: string
+      capturedEpoch: number
+      scheduledAtMs: number
+      source?: 'platform_stop' | 'tool_or_cli' | 'write_lock'
+      ticketId?: string | null
+      errorCode?: string | null
+      isIndependentToolBlocker?: boolean
+      stopEventId?: string | null
+      stopHash?: string | null
+      supersededEventIds?: string[]
+      supersededStopHashes?: string[]
+    }) => boolean
+  ): void {
+    const dottedPrefix = `${prefix}:`
+    for (const [key, entry] of [...this.graceTimers.entries()]) {
+      if (key !== prefix && !key.startsWith(dottedPrefix)) continue
+      if (shouldCancel && !shouldCancel(entry)) continue
+      clearTimeout(entry.timer)
+      this.graceTimers.delete(key)
+      this.suppressedStaleGraceCount += 1
+    }
+  }
+
   private recordSpecialistReportForSlot(
     slotKey: string,
-    entry: { atMs: number; ticketId: string; category: string; stopHash: string | null }
+    entry: {
+      atMs: number
+      reportAtMs: number
+      ticketId: string
+      category: string
+      stopHash: string | null
+    }
   ): void {
     const list = (this.recentSpecialistReportsBySlot.get(slotKey) ?? []).filter(
       (r) => entry.atMs - r.atMs <= 5 * 60_000
@@ -1166,14 +1337,23 @@ export class SpecialistBlockerWatcher {
   private cancelMatchingToolGraceTimers(
     slotKey: string,
     ticketId: string,
-    reportCategory: string
+    reportCategory: string,
+    reportAtMs?: number | null
   ): void {
     for (const [gKey, gEntry] of [...this.graceTimers.entries()]) {
       if (gEntry.slotKey !== slotKey || gEntry.source !== 'tool_or_cli') continue
-      // Item #720 P1-4: NEVER let an auth/session report cancel a risk/CAPTCHA timer or another ticket's alert!
+      // Item #720 P1-4 / R2-P1-5: NEVER let an auth/session report, older report, or other ticket cancel this timer!
       if (gEntry.category !== reportCategory) continue
       if (gEntry.ticketId && gEntry.ticketId !== ticketId) continue
       if (gEntry.isIndependentToolBlocker && gEntry.ticketId !== ticketId) continue
+      if (
+        typeof reportAtMs === 'number' &&
+        Number.isFinite(reportAtMs) &&
+        reportAtMs > 0 &&
+        reportAtMs < gEntry.scheduledAtMs - 1_000
+      ) {
+        continue
+      }
       clearTimeout(gEntry.timer)
       this.graceTimers.delete(gKey)
     }
@@ -1187,6 +1367,7 @@ export class SpecialistBlockerWatcher {
       slotKey: string
       category: string
       epochCategory?: string
+      cooldownKey?: string
       source?: 'platform_stop' | 'tool_or_cli' | 'write_lock'
       ticketId?: string | null
       errorCode?: string | null
@@ -1194,6 +1375,7 @@ export class SpecialistBlockerWatcher {
       stopVerifySync?: () => boolean
       stopEventId?: string | null
       stopHash?: string | null
+      stopEventAtMs?: number | null
       supersededEventIds?: string[]
       supersededStopHashes?: string[]
     }
@@ -1229,23 +1411,29 @@ export class SpecialistBlockerWatcher {
           return
         }
       }
-      // Item #720 P1-4: Coalesce ONLY when a recent specialist report covers the EXACT same
-      // `(slotKey, category)` AND matching `ticketId` (for tool_or_cli) or matching `stopHash` (for platform_stop).
-      // An auth report from Ticket 1 MUST NEVER swallow a new CAPTCHA/risk alert or fresh platform-stop.json!
+      // Item #720 P1-4 / R2-P1-5: Coalesce ONLY when a specialist report's OWN event timestamp & stop version
+      // strictly match this exact `(slotKey, category)` AND (`ticketId` for tool_or_cli, or exact `stopHash` with
+      // `reportAtMs >= stopEventAtMs` for platform_stop). Older reports or cross-ticket reports NEVER swallow!
       if (platformKey) {
         const recentReports = this.recentSpecialistReportsBySlot.get(slotKey) ?? []
         const suppressedByMatchingReport = recentReports.some((r) => {
-          if (r.atMs < scheduledAt - 1_000) return false
           if (r.category !== category) return false
           if (source === 'platform_stop') {
-            return Boolean(meta?.stopHash && r.stopHash && r.stopHash === meta.stopHash)
+            if (!meta?.stopHash || !r.stopHash || r.stopHash !== meta.stopHash) {
+              return false
+            }
+            const stopFloorMs =
+              typeof meta.stopEventAtMs === 'number' && Number.isFinite(meta.stopEventAtMs)
+                ? meta.stopEventAtMs
+                : scheduledAt
+            return r.reportAtMs >= stopFloorMs
           }
           if (source === 'tool_or_cli') {
             if (meta?.ticketId && r.ticketId !== meta.ticketId) return false
             if (meta?.isIndependentToolBlocker && (!meta.ticketId || r.ticketId !== meta.ticketId)) {
               return false
             }
-            return true
+            return r.reportAtMs >= scheduledAt - 1_000
           }
           return false
         })
@@ -1272,6 +1460,7 @@ export class SpecialistBlockerWatcher {
       }
       void this.escalateAlert(alert, {
         healthyNativeRoute: false,
+        cooldownKey: meta?.cooldownKey,
         epochGuard: { slotKey, category: epochCategory, capturedEpoch }
       })
     }, this.graceWindowMs)
@@ -1282,6 +1471,7 @@ export class SpecialistBlockerWatcher {
       category,
       epochCategory,
       capturedEpoch,
+      scheduledAtMs: scheduledAt,
       source: meta?.source ?? 'platform_stop',
       ticketId: meta?.ticketId ?? null,
       errorCode: meta?.errorCode ?? null,
@@ -1372,11 +1562,19 @@ export class SpecialistBlockerWatcher {
     stopHash: string | null
     eventId: string | null
     fileVersion: string | null
+    parsedStopAtMs: number | null
   }> {
     try {
       const stat = await fs.lstat(stopPath)
       if (stat.isSymbolicLink() || !stat.isFile()) {
-        return { present: false, parsed: null, stopHash: null, eventId: null, fileVersion: null }
+        return {
+          present: false,
+          parsed: null,
+          stopHash: null,
+          eventId: null,
+          fileVersion: null,
+          parsedStopAtMs: null
+        }
       }
       const raw = await fs.readFile(stopPath, 'utf8')
       const stopHash = createHash('sha256').update(raw).digest('hex')
@@ -1392,9 +1590,17 @@ export class SpecialistBlockerWatcher {
       }
       const eventId =
         typeof parsed?.eventId === 'string' && parsed.eventId.trim() ? parsed.eventId.trim() : null
-      return { present: true, parsed, stopHash, eventId, fileVersion }
+      const parsedStopAtMs = this.parseStopTimestampMs(parsed)
+      return { present: true, parsed, stopHash, eventId, fileVersion, parsedStopAtMs }
     } catch {
-      return { present: false, parsed: null, stopHash: null, eventId: null, fileVersion: null }
+      return {
+        present: false,
+        parsed: null,
+        stopHash: null,
+        eventId: null,
+        fileVersion: null,
+        parsedStopAtMs: null
+      }
     }
   }
 
@@ -1520,13 +1726,23 @@ export class SpecialistBlockerWatcher {
         if (stop.present) {
           const classified = classifyStopReason(stop.parsed)
           const category: 'auth' | 'risk' = classified.isSessionExpiryOnly ? 'auth' : 'risk'
+          const baselineNowMs = this.now()
+          const stopEventAtMs = stop.parsedStopAtMs ?? baselineNowMs
           this.slotStopCategory.set(key, category)
           this.observedStopState.set(key, {
             present: true,
             category,
             eventId: stop.eventId,
             stopHash: stop.stopHash ?? '',
-            fileVersion: stop.fileVersion ?? ''
+            fileVersion: stop.fileVersion ?? '',
+            stopEventAtMs,
+            observedAtMs: baselineNowMs
+          })
+          this.recordObservedStopHistory(key, {
+            stopHash: stop.stopHash ?? '',
+            category,
+            stopEventAtMs,
+            observedAtMs: baselineNowMs
           })
         } else {
           this.slotStopCategory.delete(key)
@@ -1646,21 +1862,28 @@ export class SpecialistBlockerWatcher {
           }
           const reportSlotKey = `${plat ?? 'general'}:${boundAccountSlotId ?? DEFAULT_ACCOUNT_SLOT_ID}`
           const reportCategory = this.classifyBlockerCategoryFromText(`${last.text || ''} ${t.title || ''}`)
-          const observedSlotStop = this.observedStopState.get(reportSlotKey)
-          const reportStopHash =
-            observedSlotStop?.present && observedSlotStop.category === reportCategory
-              ? observedSlotStop.stopHash
-              : null
+          const reportOwnAtMs = last.at > 0 ? last.at : null
+          const reportStopHash = this.resolveStopHashForReportAt(
+            reportSlotKey,
+            reportCategory,
+            reportOwnAtMs
+          )
           if (plat) {
             this.recordSpecialistReportForSlot(reportSlotKey, {
               atMs: nowMs,
+              reportAtMs: reportOwnAtMs ?? nowMs,
               ticketId: t.id,
               category: reportCategory,
               stopHash: reportStopHash
             })
           }
           // Cancel ONLY matching (slotKey, category, ticketId) in-flight tool_blocker grace timers
-          this.cancelMatchingToolGraceTimers(reportSlotKey, t.id, reportCategory)
+          this.cancelMatchingToolGraceTimers(
+            reportSlotKey,
+            t.id,
+            reportCategory,
+            reportOwnAtMs
+          )
           const alert: BlockerAlertItem = {
             alertId: `blk_${randomUUID().replace(/-/g, '').slice(0, 12)}`,
             fingerprint: eventKey,
@@ -1697,9 +1920,7 @@ export class SpecialistBlockerWatcher {
             `${t.id}::${reportSlotKey}::${reportCategory}`
           )
           const sameStopOrNoStop =
-            !reportStopHash ||
-            !recentSameTicketSlotPush?.stopHash ||
-            recentSameTicketSlotPush.stopHash === reportStopHash
+            recentSameTicketSlotPush?.stopHash === reportStopHash
           if (
             !isQuestion &&
             recentSameTicketSlotPush &&
@@ -1888,17 +2109,8 @@ export class SpecialistBlockerWatcher {
         if (categoryChanged && prevObserved) {
           const superseded = prevObserved.category
           this.bumpIncidentEpoch(slotKey, superseded)
-          for (const key of [
-            `grace:stop:${slotKey}:${superseded}`,
-            `grace:tool:${slotKey}:${superseded}`
-          ]) {
-            const entry = this.graceTimers.get(key)
-            if (entry) {
-              clearTimeout(entry.timer)
-              this.graceTimers.delete(key)
-              this.suppressedStaleGraceCount += 1
-            }
-          }
+          this.cancelGraceTimersByPrefix(`grace:stop:${slotKey}:${superseded}`)
+          this.cancelGraceTimersByPrefix(`grace:tool:${slotKey}:${superseded}`)
           this.resolveAlertsMatching(
             (a) =>
               a.platform === slot.platform &&
@@ -1954,6 +2166,18 @@ export class SpecialistBlockerWatcher {
         const supersededEventIdsList = [...nextSupersededEventIds]
         const supersededStopHashesList = [...nextSupersededStopHashes]
 
+        const unchangedSameStop = Boolean(
+          wasStopPresent &&
+            prevObserved &&
+            !categoryChanged &&
+            !contentChanged &&
+            prevObserved.stopHash === (stop.stopHash ?? '')
+        )
+        const observedAtMs = unchangedSameStop ? prevObserved!.observedAtMs : nowMs
+        const stopEventAtMs = unchangedSameStop
+          ? prevObserved!.stopEventAtMs
+          : (stop.parsedStopAtMs ?? observedAtMs)
+
         this.slotStopCategory.set(slotKey, stopCategory)
         this.observedStopState.set(slotKey, {
           present: true,
@@ -1961,12 +2185,20 @@ export class SpecialistBlockerWatcher {
           eventId: stop.eventId,
           stopHash: stop.stopHash ?? '',
           fileVersion: stop.fileVersion ?? '',
+          stopEventAtMs,
+          observedAtMs,
           ...(supersededEventIdsList.length > 0
             ? { supersededEventIds: supersededEventIdsList }
             : {}),
           ...(supersededStopHashesList.length > 0
             ? { supersededStopHashes: supersededStopHashesList }
             : {})
+        })
+        this.recordObservedStopHistory(slotKey, {
+          stopHash: stop.stopHash ?? '',
+          category: stopCategory,
+          stopEventAtMs,
+          observedAtMs
         })
 
         if (sameCategoryReplaced) {
@@ -2034,6 +2266,7 @@ export class SpecialistBlockerWatcher {
               category: stopCategory,
               stopEventId: stop.eventId,
               stopHash: expectedStopHash,
+              stopEventAtMs,
               ...(supersededEventIdsList.length > 0
                 ? { supersededEventIds: supersededEventIdsList }
                 : {}),
@@ -2052,20 +2285,13 @@ export class SpecialistBlockerWatcher {
           prevObserved?.category ?? this.slotStopCategory.get(slotKey) ?? 'auth'
         this.slotStopCategory.delete(slotKey)
         this.observedStopState.delete(slotKey)
+        this.markStopHistoryCleared(slotKey, nowMs)
         this.bumpIncidentEpoch(slotKey, clearedCategory)
-        for (const key of [
-          `grace:stop:${slotKey}:${clearedCategory}`,
-          `grace:tool:${slotKey}:${clearedCategory}`
-        ]) {
-          const entry = this.graceTimers.get(key)
-          if (!entry) continue
-          if (entry.source === 'tool_or_cli' && entry.isIndependentToolBlocker) {
-            continue
-          }
-          clearTimeout(entry.timer)
-          this.graceTimers.delete(key)
-          this.suppressedStaleGraceCount += 1
-        }
+        this.cancelGraceTimersByPrefix(`grace:stop:${slotKey}:${clearedCategory}`)
+        this.cancelGraceTimersByPrefix(
+          `grace:tool:${slotKey}:${clearedCategory}`,
+          (entry) => !(entry.source === 'tool_or_cli' && entry.isIndependentToolBlocker)
+        )
         this.resolveAlertsMatching((a) => {
           if (a.platform !== slot.platform) return false
           if ((a.accountSlotId ?? DEFAULT_ACCOUNT_SLOT_ID) !== slot.accountId) return false
@@ -2293,12 +2519,16 @@ export class SpecialistBlockerWatcher {
         (codeGroup === 'auth' || codeGroup === 'risk') &&
         observedForSlot.category === codeGroup
     )
-    // A07 (P1): Separate timer keys between file-derived stop prompts (`grace:tool:...`) and
-    // independent tool/CLI blockers (`grace:tool-independent:...`) so an earlier `PLATFORM_PAUSED`
-    // prompt can NEVER occupy/deduplicate away a subsequent independent `CAPTCHA_REQUIRED` timer!
+    // A07 (P1) + Item #720 R2-P1-5: Separate timer keys between file-derived stop prompts (`grace:tool:...`)
+    // and independent tool/CLI blockers (`grace:tool-independent:...`), AND strictly scope per `ticketId`
+    // so two tickets hitting the same category on the same slot NEVER collide on a shared timer or cooldown!
+    const ticketId = ticketIdMatch?.[1] ?? null
+    const ticketSeg = ticketId ? `:${ticketId}` : ''
     const toolGraceKey = isIndependentToolBlocker
-      ? `grace:tool-independent:${slotKey}:${codeGroup}`
-      : `grace:tool:${slotKey}:${codeGroup}`
+      ? `grace:tool-independent:${slotKey}:${codeGroup}${ticketSeg}`
+      : `grace:tool:${slotKey}:${codeGroup}${ticketSeg}`
+    const toolCooldownKey =
+      isIndependentToolBlocker && ticketId ? `${fingerprint}:ticket:${ticketId}` : undefined
     this.scheduleGraceEscalation(
       toolGraceKey,
       inferredPlatform,
@@ -2319,7 +2549,7 @@ export class SpecialistBlockerWatcher {
             : inferredPlatform && inferredPlatform !== 'zhiyu'
               ? inferredPlatform
               : null),
-        ticketId: ticketIdMatch?.[1] ?? null,
+        ticketId,
         errorCode: detectedCode,
         title,
         summary: clipText(summaryText, 240),
@@ -2335,8 +2565,9 @@ export class SpecialistBlockerWatcher {
         slotKey,
         category: codeGroup,
         epochCategory: isIndependentToolBlocker ? `tool:${codeGroup}` : codeGroup,
+        cooldownKey: toolCooldownKey,
         source: 'tool_or_cli',
-        ticketId: ticketIdMatch?.[1] ?? null,
+        ticketId,
         errorCode: detectedCode,
         isIndependentToolBlocker,
         ...(boundStopMatchesCategory && observedForSlot
@@ -2539,16 +2770,24 @@ export class SpecialistBlockerWatcher {
             const slotKey = `${matchedBinding.platform}:${matchedBinding.accountSlotId ?? DEFAULT_ACCOUNT_SLOT_ID}`
             const reportText = extractTextFromMessageContent(data?.content ?? msgObj?.content)
             const nativeReportCategory = this.classifyBlockerCategoryFromText(reportText)
-            const obsStop = this.observedStopState.get(slotKey)
-            const nativeStopHash =
-              obsStop?.present && obsStop.category === nativeReportCategory ? obsStop.stopHash : null
+            const nativeStopHash = this.resolveStopHashForReportAt(
+              slotKey,
+              nativeReportCategory,
+              nativeReportAtMs
+            )
             this.recordSpecialistReportForSlot(slotKey, {
               atMs: nowMs,
+              reportAtMs: nativeReportAtMs,
               ticketId: nativeTicketId,
               category: nativeReportCategory,
               stopHash: nativeStopHash
             })
-            this.cancelMatchingToolGraceTimers(slotKey, nativeTicketId, nativeReportCategory)
+            this.cancelMatchingToolGraceTimers(
+              slotKey,
+              nativeTicketId,
+              nativeReportCategory,
+              nativeReportAtMs
+            )
           }
         }
         return
@@ -2876,13 +3115,11 @@ export class SpecialistBlockerWatcher {
       }
     }
 
-    const cancelTimer = (key: string, maxEpoch?: number | null) => {
-      const entry = this.graceTimers.get(key)
-      if (!entry) return
-      if (typeof maxEpoch === 'number' && entry.capturedEpoch > maxEpoch) return
-      clearTimeout(entry.timer)
-      this.graceTimers.delete(key)
-      this.suppressedStaleGraceCount += 1
+    const cancelTimer = (keyPrefix: string, maxEpoch?: number | null) => {
+      this.cancelGraceTimersByPrefix(keyPrefix, (entry) => {
+        if (typeof maxEpoch === 'number' && entry.capturedEpoch > maxEpoch) return false
+        return true
+      })
     }
 
     if (scope === 'session_stop') {
@@ -2892,6 +3129,7 @@ export class SpecialistBlockerWatcher {
         this.platformStopPresent.set(slotKey, false)
         this.slotStopCategory.delete(slotKey)
         this.observedStopState.delete(slotKey)
+        this.markStopHistoryCleared(slotKey, this.now())
       }
       const targetAuthEpoch =
         typeof options.authEpoch === 'number' ? options.authEpoch : this.getIncidentEpoch(slotKey, 'auth')
@@ -2907,7 +3145,7 @@ export class SpecialistBlockerWatcher {
           (a.source === 'platform_stop' || a.source === 'tool_blocker') &&
           a.fingerprint.endsWith(':auth')
       )
-      this.cooldownMap.delete(`platform:${slotKey}:incident:auth`)
+      this.deleteCooldownsForPrefix(`platform:${slotKey}:incident:auth`)
       this.cooldownMap.delete(`platform:${slotKey}:stop:session`)
       return
     }
@@ -2927,7 +3165,7 @@ export class SpecialistBlockerWatcher {
             (a.source === 'tool_blocker' && a.fingerprint.endsWith(':lock')))
       )
       this.cooldownMap.delete(`platform:${slotKey}:write_lock`)
-      this.cooldownMap.delete(`platform:${slotKey}:incident:lock`)
+      this.deleteCooldownsForPrefix(`platform:${slotKey}:incident:lock`)
       return
     }
 
@@ -3032,27 +3270,25 @@ export class SpecialistBlockerWatcher {
       )
       const preserveNewerStopState = hasLiveUnmatchedDiskStop || hasUnmatchedObservedStop
 
-      const cancelTimerIfCleared = (key: string) => {
-        const entry = this.graceTimers.get(key)
-        if (!entry) return
-        // A07 (P1): Independent tool/CLI blockers (e.g. CAPTCHA_REQUIRED) have an isolated
-        // `tool:${category}` epoch and MUST NEVER be cancelled by clearing a platform-stop file chain!
-        if (entry.source === 'tool_or_cli' && entry.isIndependentToolBlocker) {
-          return
-        }
-        if (preserveNewerStopState) {
-          if (!hasClearedVersionScope) return
-          if (!versionMatchesCleared(entry.stopEventId, entry.stopHash)) return
-        } else if (
-          hasClearedVersionScope &&
-          (entry.stopEventId || entry.stopHash) &&
-          !versionMatchesCleared(entry.stopEventId, entry.stopHash)
-        ) {
-          return
-        }
-        clearTimeout(entry.timer)
-        this.graceTimers.delete(key)
-        this.suppressedStaleGraceCount += 1
+      const cancelTimerIfCleared = (keyPrefix: string) => {
+        this.cancelGraceTimersByPrefix(keyPrefix, (entry) => {
+          // A07 (P1): Independent tool/CLI blockers (e.g. CAPTCHA_REQUIRED) have an isolated
+          // `tool:${category}` epoch and MUST NEVER be cancelled by clearing a platform-stop file chain!
+          if (entry.source === 'tool_or_cli' && entry.isIndependentToolBlocker) {
+            return false
+          }
+          if (preserveNewerStopState) {
+            if (!hasClearedVersionScope) return false
+            if (!versionMatchesCleared(entry.stopEventId, entry.stopHash)) return false
+          } else if (
+            hasClearedVersionScope &&
+            (entry.stopEventId || entry.stopHash) &&
+            !versionMatchesCleared(entry.stopEventId, entry.stopHash)
+          ) {
+            return false
+          }
+          return true
+        })
       }
 
       const categoriesToReset: ReadonlyArray<'auth' | 'risk'> =
@@ -3062,6 +3298,7 @@ export class SpecialistBlockerWatcher {
         this.platformStopPresent.set(slotKey, false)
         this.slotStopCategory.delete(slotKey)
         this.observedStopState.delete(slotKey)
+        this.markStopHistoryCleared(slotKey, this.now())
         for (const cat of categoriesToReset) {
           this.bumpIncidentEpoch(slotKey, cat)
           this.cooldownMap.delete(`platform:${slotKey}:incident:${cat}`)
@@ -3117,6 +3354,7 @@ export class SpecialistBlockerWatcher {
     this.platformStopPresent.set(slotKey, false)
     this.slotStopCategory.delete(slotKey)
     this.observedStopState.delete(slotKey)
+    this.markStopHistoryCleared(slotKey, this.now())
     this.staleLockPresent.set(slotKey, false)
     this.bumpIncidentEpoch(slotKey, 'auth')
     this.bumpIncidentEpoch(slotKey, 'risk')
@@ -3149,9 +3387,11 @@ export class SpecialistBlockerWatcher {
         (a.accountSlotId ?? DEFAULT_ACCOUNT_SLOT_ID) === slotId
     )
     this.cooldownMap.delete(`platform:${slotKey}:write_lock`)
-    this.cooldownMap.delete(`platform:${slotKey}:incident:lock`)
-    this.cooldownMap.delete(`platform:${slotKey}:incident:risk`)
-    this.cooldownMap.delete(`platform:${slotKey}:incident:auth`)
+    this.deleteCooldownsForPrefix(`platform:${slotKey}:incident:lock`)
+    this.deleteCooldownsForPrefix(`platform:${slotKey}:incident:risk`)
+    this.deleteCooldownsForPrefix(`platform:${slotKey}:incident:auth`)
+    this.deleteCooldownsForPrefix(`platform:${slotKey}:incident:quota`)
+    this.deleteCooldownsForPrefix(`platform:${slotKey}:incident:disambiguation`)
     this.cooldownMap.delete(`platform:${slotKey}:stop:risk`)
     this.cooldownMap.delete(`platform:${slotKey}:stop:session`)
   }

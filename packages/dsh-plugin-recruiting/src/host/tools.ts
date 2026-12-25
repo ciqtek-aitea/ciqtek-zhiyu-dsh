@@ -6774,20 +6774,45 @@ export function createRecruitingToolRegistry(
       cleanAccount,
       extraAliases
     )
-    let verifiedMeta = cleanHints
-      .map((h) => ledgerIndex.verifiedAttachmentMetaByUid?.get(h))
-      .find((m) => Boolean(m))
-    if (!verifiedMeta) {
-      for (const h of cleanHints) {
-        const canonical = ledgerIndex.resolveCanonicalUid(h, h)
-        if (canonical) {
-          verifiedMeta = ledgerIndex.verifiedAttachmentMetaByUid?.get(canonical)
-          if (verifiedMeta) break
+    const matchedMetasByCanonical = new Map<
+      string,
+      NonNullable<NonNullable<typeof ledgerIndex.verifiedAttachmentMetaByUid> extends ReadonlyMap<string, infer V> ? V : never>
+    >()
+    for (const h of cleanHints) {
+      const direct = ledgerIndex.verifiedAttachmentMetaByUid?.get(h)
+      if (direct) {
+        matchedMetasByCanonical.set(direct.canonicalUid, direct)
+        continue
+      }
+      const canonical = ledgerIndex.resolveCanonicalUid(h, h)
+      if (canonical) {
+        const byCanonical = ledgerIndex.verifiedAttachmentMetaByUid?.get(canonical)
+        if (byCanonical) {
+          matchedMetasByCanonical.set(byCanonical.canonicalUid, byCanonical)
         }
       }
     }
-    if (!verifiedMeta || !verifiedMeta.sha256) return none
-    if (verifiedMeta.accountId !== cleanAccount) return none
+    // Item #720 R2-P1-1: Refuse 0-network dedup whenever hints match 0 or >=2 distinct candidates!
+    if (matchedMetasByCanonical.size !== 1) return none
+    const verifiedMeta = [...matchedMetasByCanonical.values()][0]!
+    if (!verifiedMeta.sha256 || verifiedMeta.accountId !== cleanAccount) return none
+
+    // Item #720 R2-P1-1: EVERY caller identity hint MUST belong to the SAME candidate!
+    // Passing Candidate Y's `uid` together with Candidate X's `candidateRef` MUST NEVER return X's
+    // archived file or merge X's aliases onto Y!
+    const verifiedTokenSet = new Set<string>([verifiedMeta.canonicalUid, ...verifiedMeta.aliases])
+    for (const h of cleanHints) {
+      if (verifiedTokenSet.has(h)) continue
+      const resolvedCanon = ledgerIndex.resolveCanonicalUid(h, h)
+      const aliasedSlot = extraAliases.get(h)
+      const belongsToMatched = Boolean(
+        (resolvedCanon && verifiedTokenSet.has(resolvedCanon)) ||
+          (aliasedSlot && verifiedTokenSet.has(aliasedSlot))
+      )
+      if (!belongsToMatched) {
+        return none
+      }
+    }
 
     const candidateDetail = await effectiveTalentPoolStore
       .getTalentPoolCandidate(verifiedMeta.canonicalUid, params.platform, cleanAccount)
@@ -6802,9 +6827,8 @@ export function createRecruitingToolRegistry(
       return none
     }
 
-    const threadLookupTokens = [
-      ...new Set([...cleanHints, verifiedMeta.canonicalUid, ...verifiedMeta.aliases])
-    ]
+    // Never blind-append unverified caller hints into aliases or thread lookup!
+    const threadLookupTokens = [...verifiedTokenSet]
     let matchedThread = null as Awaited<ReturnType<typeof inboxReconcileStore.getThread>>
     for (const tok of threadLookupTokens) {
       const th = await inboxReconcileStore
@@ -6888,10 +6912,14 @@ export function createRecruitingToolRegistry(
         }
       }
     } else if (params.allowThreadTimestampMatch === true) {
-      // Positional (BOSS attachmentIndex) or bare download: require thread settled with NO newer messages!
+      // Item #720 R2-P1-2: Positional (BOSS attachmentIndex) or bare download MUST require positive
+      // proof that the thread is settled with NO newer or uninspected activity since archive time!
       const threadSettled =
         matchedThread?.attachmentState === 'downloaded_verified' &&
         matchedThread.lastSeenMsgTimeMs != null &&
+        matchedThread.lastHandledMsgTimeMs != null &&
+        matchedThread.lastSeenMsgTimeMs <= matchedThread.lastHandledMsgTimeMs &&
+        (matchedThread.replyTriageState === 'handled' || matchedThread.replyTriageState === 'none') &&
         (matchedThread.pendingAttachmentIds?.length ?? 0) === 0
       if (threadSettled && matchedThread?.lastSeenMsgTimeMs != null) {
         if (requestedIndex !== null) {
@@ -7480,6 +7508,18 @@ export function createRecruitingToolRegistry(
               threadByKey.set(th.uid, th)
               if (th.candidateRef) threadByKey.set(th.candidateRef, th)
             }
+            const observedConvThreads: Array<{
+              uid: string
+              candidateRef?: string | null
+              sessionId?: string | null
+              jobId?: string | null
+              unreadCount?: number
+              lastMsgTimeMs?: number | null
+              lastMessageText?: string | null
+              hasExplicitAttachmentCard?: boolean
+              pendingResumeAccept?: boolean
+              attachmentIdText?: string | null
+            }> = []
             const enrichRows = (rows: unknown[]) => {
               for (const rawRow of rows) {
                 const row = asPlainObject(rawRow)
@@ -7489,16 +7529,6 @@ export function createRecruitingToolRegistry(
                   readFirstNonEmptyString(asPlainObject(row.user), ['uid', 'userId'])
                 const rowRef =
                   readFirstNonEmptyString(row, ['candidateRef', 'resumeNumber', 'securityId']) ?? rowUid
-                const canonical = convLedger.resolveCanonicalUid(rowUid, rowRef)
-                const vMeta =
-                  (canonical ? convLedger.verifiedAttachmentMetaByUid?.get(canonical) : undefined) ??
-                  (rowUid ? convLedger.verifiedAttachmentMetaByUid?.get(rowUid) : undefined) ??
-                  (rowRef ? convLedger.verifiedAttachmentMetaByUid?.get(rowRef) : undefined)
-                const th =
-                  (rowUid ? threadByKey.get(rowUid) : undefined) ??
-                  (rowRef ? threadByKey.get(rowRef) : undefined) ??
-                  (canonical ? threadByKey.get(canonical) : undefined)
-                if (!vMeta && th?.attachmentState !== 'downloaded_verified') continue
                 const rawTime =
                   row.lastSendTime ??
                   row.lastMessageTime ??
@@ -7519,19 +7549,65 @@ export function createRecruitingToolRegistry(
                       ? Math.trunc(numTime * 1000)
                       : Math.trunc(numTime)
                     : null
+                const rowAttachmentId = readFirstNonEmptyString(row, [
+                  'attachmentIdText',
+                  'attachmentId',
+                  'attachmentMessageId'
+                ])
+                const rowHasExplicitCard =
+                  row.hasExplicitAttachmentCard === true || row.hasAttachmentCard === true
+                const rowPendingAcceptFlag = row.pendingResumeAccept === true
+                const rowUnreadCount =
+                  typeof row.unreadCount === 'number' && Number.isFinite(row.unreadCount)
+                    ? row.unreadCount
+                    : undefined
+                // Item #720 R2-P1-2: Persist observed conversation activity timestamps into InboxReconcileStore
+                // so a subsequent direct download (e.g. BOSS index 0) immediately sees next-day activity!
+                if (
+                  rowUid &&
+                  (rowMsgMs !== null ||
+                    (rowUnreadCount !== undefined && rowUnreadCount > 0) ||
+                    rowHasExplicitCard ||
+                    rowPendingAcceptFlag ||
+                    Boolean(rowAttachmentId))
+                ) {
+                  observedConvThreads.push({
+                    uid: rowUid,
+                    ...(rowRef && rowRef !== rowUid ? { candidateRef: rowRef } : {}),
+                    ...(readFirstNonEmptyString(row, ['sessionId', 'conversationId'])
+                      ? { sessionId: readFirstNonEmptyString(row, ['sessionId', 'conversationId']) }
+                      : {}),
+                    ...(readFirstNonEmptyString(row, ['jobNumber', 'jobId'])
+                      ? { jobId: readFirstNonEmptyString(row, ['jobNumber', 'jobId']) }
+                      : {}),
+                    ...(rowUnreadCount !== undefined ? { unreadCount: rowUnreadCount } : {}),
+                    ...(rowMsgMs !== null ? { lastMsgTimeMs: rowMsgMs } : {}),
+                    ...(readFirstNonEmptyString(row, ['lastMessage', 'lastMsg', 'lastText'])
+                      ? { lastMessageText: readFirstNonEmptyString(row, ['lastMessage', 'lastMsg', 'lastText']) }
+                      : {}),
+                    ...(rowHasExplicitCard ? { hasExplicitAttachmentCard: true } : {}),
+                    ...(rowPendingAcceptFlag ? { pendingResumeAccept: true } : {}),
+                    ...(rowAttachmentId ? { attachmentIdText: rowAttachmentId } : {})
+                  })
+                }
+                const canonical = convLedger.resolveCanonicalUid(rowUid, rowRef)
+                const vMeta =
+                  (canonical ? convLedger.verifiedAttachmentMetaByUid?.get(canonical) : undefined) ??
+                  (rowUid ? convLedger.verifiedAttachmentMetaByUid?.get(rowUid) : undefined) ??
+                  (rowRef ? convLedger.verifiedAttachmentMetaByUid?.get(rowRef) : undefined)
+                const th =
+                  (rowUid ? threadByKey.get(rowUid) : undefined) ??
+                  (rowRef ? threadByKey.get(rowRef) : undefined) ??
+                  (canonical ? threadByKey.get(canonical) : undefined)
+                if (!vMeta && th?.attachmentState !== 'downloaded_verified') continue
                 const knownIds = [
                   ...new Set([
                     ...(th?.downloadedAttachmentIds ?? []),
                     ...(vMeta?.attachmentIds ?? [])
                   ])
                 ]
-                const rowAttachmentId = readFirstNonEmptyString(row, [
-                  'attachmentIdText',
-                  'attachmentId',
-                  'attachmentMessageId'
-                ])
                 const rowPendingAccept =
-                  row.pendingResumeAccept === true || th?.attachmentState === 'pending_accept'
+                  rowPendingAcceptFlag || th?.attachmentState === 'pending_accept'
                 if (rowPendingAccept) continue
                 const rowHasUnarchivedPending = Boolean(
                   (th?.pendingAttachmentIds ?? []).some((id) => !knownIds.includes(id))
@@ -7541,8 +7617,6 @@ export function createRecruitingToolRegistry(
                 // Item #720 P1-2: A next-day/newer message after archivedAtMs MUST NOT be stamped
                 // `attachmentAlreadyArchived: true` unless its explicit attachmentId is already archived
                 // or history has already been checked at/after `rowMsgMs` without a new attachment card!
-                const rowHasExplicitCard =
-                  row.hasExplicitAttachmentCard === true || row.hasAttachmentCard === true
                 const rowCoveredByVerifiedHistoryCheck = Boolean(
                   th?.attachmentState === 'downloaded_verified' &&
                     !rowHasExplicitCard &&
@@ -7576,6 +7650,11 @@ export function createRecruitingToolRegistry(
                 if (Array.isArray(respData.list)) enrichRows(respData.list)
                 if (Array.isArray(respData.sessions)) enrichRows(respData.sessions)
               }
+            }
+            if (observedConvThreads.length > 0) {
+              await inboxReconcileStore
+                .recordObservedThreads(input.platform, resolved.accountId, observedConvThreads)
+                .catch(() => undefined)
             }
           } catch {
             // Non-fatal enrichment
@@ -8196,7 +8275,10 @@ export function createRecruitingToolRegistry(
                 verified: archivedRes.attachment.verified
               }
               if (archivedRes.attachment.verified) {
-                const verifyAliases = [
+                const preThreadForVerify = await inboxReconcileStore
+                  .getThread(input.platform, resolved.accountId, resolvedUid)
+                  .catch(() => null)
+                const rawCandidateAliases = [
                   archivedRes.uid,
                   input.uid,
                   input.candidateRef,
@@ -8205,6 +8287,82 @@ export function createRecruitingToolRegistry(
                   readFirstNonEmptyString(dataObj, ['uid', 'userId', 'candidateId']),
                   readFirstNonEmptyString(dataObj, ['resumeNumber', 'candidateRef', 'securityId'])
                 ].filter((v): v is string => Boolean(v))
+                // Item #720 R2-P1-1: Never merge an alias that already belongs to a DIFFERENT candidate
+                // (checking InboxReconcileStore aliases/threads AND TalentPool / SQLite ledger index)!
+                const postDownloadLedger = await inspectLocalCandidateLedger(
+                  input.platform,
+                  resolved.slot.workspaceDir || configStore.getHrWorkspace(),
+                  effectivePool,
+                  resolved.accountId
+                ).catch(() => null)
+                const isAliasOwnedByOtherCandidate = async (candTok: string): Promise<boolean> => {
+                  if (candTok === resolvedUid || candTok === archivedRes.uid) return false
+                  const existingAliased = await inboxReconcileStore
+                    .resolveAlias(input.platform, resolved.accountId, candTok)
+                    .catch(() => null)
+                  if (
+                    existingAliased &&
+                    existingAliased !== resolvedUid &&
+                    existingAliased !== archivedRes.uid
+                  ) {
+                    return true
+                  }
+                  const existingThread = await inboxReconcileStore
+                    .getThread(input.platform, resolved.accountId, candTok)
+                    .catch(() => null)
+                  if (
+                    existingThread &&
+                    existingThread.uid !== resolvedUid &&
+                    existingThread.uid !== archivedRes.uid
+                  ) {
+                    return true
+                  }
+                  const existingLedgerCanon =
+                    postDownloadLedger?.resolveCanonicalUid(candTok, candTok) ?? null
+                  if (
+                    existingLedgerCanon &&
+                    existingLedgerCanon !== candTok &&
+                    existingLedgerCanon !== resolvedUid &&
+                    existingLedgerCanon !== archivedRes.uid
+                  ) {
+                    return true
+                  }
+                  const existingLedgerMeta =
+                    postDownloadLedger?.verifiedAttachmentMetaByUid?.get(candTok)
+                  if (
+                    existingLedgerMeta &&
+                    existingLedgerMeta.canonicalUid !== resolvedUid &&
+                    existingLedgerMeta.canonicalUid !== archivedRes.uid
+                  ) {
+                    return true
+                  }
+                  const existingPool = await effectivePool
+                    .getTalentPoolCandidate(candTok, input.platform, resolved.accountId)
+                    .catch(() => null)
+                  if (
+                    existingPool &&
+                    existingPool.profile.uid !== resolvedUid &&
+                    existingPool.profile.uid !== archivedRes.uid
+                  ) {
+                    return true
+                  }
+                  return false
+                }
+                const verifyAliases: string[] = []
+                for (const candTok of [...new Set(rawCandidateAliases)]) {
+                  if (!(await isAliasOwnedByOtherCandidate(candTok))) {
+                    verifyAliases.push(candTok)
+                  }
+                }
+                const archivedAtMs = parseLooseTimestampMs(archivedRes.attachment.archivedAt)
+                // Item #720 R2-P1-4: Re-downloading an already-archived attachment A (same historical SHA
+                // or already-downloaded attachmentId) MUST NOT clear a newer ID-less pending attachment B!
+                const isHistoricalReplay =
+                  archivedRes.isNewAttachment === false ||
+                  Boolean(
+                    downloadedAttachmentId &&
+                      preThreadForVerify?.downloadedAttachmentIds?.includes(downloadedAttachmentId)
+                  )
                 await inboxReconcileStore
                   .markAttachmentVerified(
                     input.platform,
@@ -8212,7 +8370,12 @@ export function createRecruitingToolRegistry(
                     resolvedUid,
                     archivedRes.attachment.sha256,
                     undefined,
-                    { attachmentId: downloadedAttachmentId, aliases: verifyAliases }
+                    {
+                      attachmentId: downloadedAttachmentId,
+                      aliases: verifyAliases,
+                      archivedAtMs,
+                      isHistoricalReplay
+                    }
                   )
                   .catch(() => undefined)
                 recordRoundEvent(input.platform, resolved.accountId, {
