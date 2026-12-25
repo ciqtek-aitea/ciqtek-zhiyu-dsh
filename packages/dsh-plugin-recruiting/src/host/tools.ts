@@ -128,6 +128,7 @@ import {
 } from './services/channel-coordinator.js'
 import {
   evaluateAttachmentsPreGuard,
+  extractRawInboxRowIdentity,
   inspectLocalCandidateLedger,
   projectCompactSourcingOutput,
   type CompactCandidateCard
@@ -6559,33 +6560,60 @@ export function createRecruitingToolRegistry(
       }
       return root
     }
-    const ufUnion = (canonical: string, member: string): void => {
-      if (!canonical || !member) return
+
+    // 1. Authoritative TalentPoolStore candidate records FIRST: union EVERY explicitly linked ID on each candidate
+    const poolOwnerRootByToken = new Map<string, string>()
+    // Item #720 R6-P1-1: Track authoritative TalentPool owner per UF component root AND distinct thread UIDs
+    // per UF component root so NO reconcile alias or shared ref can EVER transitively merge two distinct
+    // TalentPool candidates OR two distinct IM threads!
+    const poolOwnerForUfRoot = new Map<string, string>()
+    const threadUidForUfRoot = new Map<string, string>()
+    const ufUnionSafe = (
+      canonical: string,
+      member: string,
+      opts?: { fromAuthoritativePool?: boolean }
+    ): boolean => {
+      if (!canonical || !member) return false
       knownTokens.add(canonical)
       knownTokens.add(member)
       const rCanon = ufFind(canonical)
       const rMem = ufFind(member)
-      if (rCanon !== rMem) {
-        ufParent.set(rMem, rCanon)
+      if (rCanon === rMem) return true
+      const poolCanon = poolOwnerForUfRoot.get(rCanon) ?? null
+      const poolMem = poolOwnerForUfRoot.get(rMem) ?? null
+      if (poolCanon && poolMem && poolCanon !== poolMem) {
+        return false
       }
+      if (!opts?.fromAuthoritativePool) {
+        const thCanon = threadUidForUfRoot.get(rCanon) ?? null
+        const thMem = threadUidForUfRoot.get(rMem) ?? null
+        if (thCanon && thMem && thCanon !== thMem) {
+          return false
+        }
+      }
+      ufParent.set(rMem, rCanon)
+      const mergedPool = poolCanon ?? poolMem
+      if (mergedPool) poolOwnerForUfRoot.set(rCanon, mergedPool)
+      const mergedThread = threadUidForUfRoot.get(rCanon) ?? threadUidForUfRoot.get(rMem) ?? null
+      if (mergedThread) threadUidForUfRoot.set(rCanon, mergedThread)
+      return true
     }
 
-    // 1. Authoritative TalentPoolStore candidate records FIRST: union EVERY explicitly linked ID on each candidate
-    const poolOwnerRootByToken = new Map<string, string>()
     const registerPoolRecordTokens = (canonicalUid: string, linked: ReadonlyArray<string | null | undefined>) => {
       const cleanCanon = canonicalUid.trim()
       if (!cleanCanon) return
       knownTokens.add(cleanCanon)
-      ufFind(cleanCanon)
       const canonRoot = ufFind(cleanCanon)
       poolOwnerRootByToken.set(cleanCanon, canonRoot)
+      poolOwnerForUfRoot.set(canonRoot, cleanCanon)
       for (const raw of linked) {
         const tok = typeof raw === 'string' ? raw.trim() : ''
         if (!tok || tok === cleanCanon) continue
         const existingPoolOwner = poolOwnerRootByToken.get(tok)
-        if (existingPoolOwner && ufFind(existingPoolOwner) !== canonRoot) continue
-        ufUnion(cleanCanon, tok)
-        poolOwnerRootByToken.set(tok, ufFind(cleanCanon))
+        if (existingPoolOwner && ufFind(existingPoolOwner) !== ufFind(cleanCanon)) continue
+        if (ufUnionSafe(cleanCanon, tok, { fromAuthoritativePool: true })) {
+          poolOwnerRootByToken.set(tok, ufFind(cleanCanon))
+        }
       }
     }
 
@@ -6605,25 +6633,40 @@ export function createRecruitingToolRegistry(
       registerPoolRecordTokens(uid, linked)
     }
 
-    // Helper: refuses to union two tokens that belong to two DIFFERENT authoritative TalentPool candidates
-    const canSafelyUnionWithPoolGuard = (a: string, b: string): boolean => {
-      const poolA = poolOwnerRootByToken.get(a)
-      const poolB = poolOwnerRootByToken.get(b)
-      if (poolA && poolB && ufFind(poolA) !== ufFind(poolB)) return false
-      return true
-    }
-
-    // 2. InboxReconcileStore persisted threads & aliases (respecting TalentPool boundaries!)
+    // 2. InboxReconcileStore persisted threads & aliases (strictly excluding refs shared across >1 distinct threads
+    //    AND forbidding transitive merges across distinct TalentPool candidates or distinct threads!)
     const threadByUid = new Map<string, (typeof slotThreads)[number]>()
+    const threadRefCounts = new Map<string, Set<string>>()
     for (const th of slotThreads) {
       threadByUid.set(th.uid, th)
       knownTokens.add(th.uid)
-      ufFind(th.uid)
-      if (th.candidateRef && th.candidateRef !== th.uid && canSafelyUnionWithPoolGuard(th.uid, th.candidateRef)) {
+      const thRoot = ufFind(th.uid)
+      if (!threadUidForUfRoot.has(thRoot)) {
+        threadUidForUfRoot.set(thRoot, th.uid)
+      }
+      if (th.candidateRef && th.candidateRef !== th.uid) {
+        let owners = threadRefCounts.get(th.candidateRef)
+        if (!owners) {
+          owners = new Set<string>()
+          threadRefCounts.set(th.candidateRef, owners)
+        }
+        owners.add(th.uid)
+      }
+    }
+    const ambiguousThreadRefs = new Set<string>()
+    for (const [refTok, owners] of threadRefCounts.entries()) {
+      if (owners.size > 1) ambiguousThreadRefs.add(refTok)
+    }
+    for (const th of slotThreads) {
+      if (
+        th.candidateRef &&
+        th.candidateRef !== th.uid &&
+        !ambiguousThreadRefs.has(th.candidateRef)
+      ) {
         const poolRef = poolOwnerRootByToken.get(th.candidateRef)
         const poolTh = poolOwnerRootByToken.get(th.uid)
         if (!poolRef || (poolTh && ufFind(poolRef) === ufFind(poolTh))) {
-          ufUnion(th.uid, th.candidateRef)
+          ufUnionSafe(th.uid, th.candidateRef)
         }
       }
     }
@@ -6631,16 +6674,14 @@ export function createRecruitingToolRegistry(
       if (!alias || !uid) continue
       knownTokens.add(uid)
       ufFind(uid)
-      if (alias === uid) continue
+      if (alias === uid || ambiguousThreadRefs.has(alias)) continue
       const poolAlias = poolOwnerRootByToken.get(alias)
       const poolUid = poolOwnerRootByToken.get(uid)
       if (poolAlias && (!poolUid || ufFind(poolAlias) !== ufFind(poolUid))) {
         // Authoritative TalentPool ownership of `alias` beats a stale/conflicting reconcile alias!
         continue
       }
-      if (canSafelyUnionWithPoolGuard(uid, alias)) {
-        ufUnion(uid, alias)
-      }
+      ufUnionSafe(uid, alias)
     }
 
     // 3. Persistent SQLite / TalentPool ledger index (built WITHOUT volatile runner cache)
@@ -6649,13 +6690,11 @@ export function createRecruitingToolRegistry(
         if (!alias || !uid) continue
         knownTokens.add(uid)
         ufFind(uid)
-        if (alias === uid) continue
+        if (alias === uid || ambiguousThreadRefs.has(alias)) continue
         const poolAlias = poolOwnerRootByToken.get(alias)
         const poolUid = poolOwnerRootByToken.get(uid)
         if (poolAlias && (!poolUid || ufFind(poolAlias) !== ufFind(poolUid))) continue
-        if (canSafelyUnionWithPoolGuard(uid, alias)) {
-          ufUnion(uid, alias)
-        }
+        ufUnionSafe(uid, alias)
       }
       for (const uid of [
         ...baseLedger.verifiedAttachmentUids,
@@ -8019,7 +8058,12 @@ export function createRecruitingToolRegistry(
             const threadByKey = new Map<string, (typeof slotThreads)[number]>()
             for (const th of slotThreads) {
               threadByKey.set(th.uid, th)
-              if (th.candidateRef) threadByKey.set(th.candidateRef, th)
+              if (
+                th.candidateRef &&
+                !convOwnership.isAliasConflictingWithTargetSync(th.candidateRef, th.uid).conflict
+              ) {
+                threadByKey.set(th.candidateRef, th)
+              }
             }
             const observedConvThreads: Array<{
               uid: string
@@ -8033,25 +8077,70 @@ export function createRecruitingToolRegistry(
               pendingResumeAccept?: boolean
               attachmentIdText?: string | null
             }> = []
-            const poisonedRunnerAliases: Array<{ alias: string; conflictingUid: string }> = []
+            const poisonedRunnerAliases: Array<{ alias: string; conflictingUid?: string }> = []
+            // Item #720 R6-P1-1 / R6-P1-3: Pre-scan ALL conversation rows in this batch (top-level + nested user/candidate)
+            // for same-batch ambiguous refs!
+            const convBatchRefOwners = new Map<string, Set<string>>()
+            const collectConvBatchRows = (rows: unknown[]) => {
+              for (const rawRow of rows) {
+                const row = asPlainObject(rawRow)
+                if (!row) continue
+                const rowIdentity = extractRawInboxRowIdentity(row)
+                const rowUid = rowIdentity.uid
+                if (!rowUid) continue
+                const rowRefs = [
+                  ...rowIdentity.allSecondaryRefs,
+                  ...[readFirstNonEmptyString(row, ['sessionId', 'conversationId'])].filter(
+                    (v): v is string => Boolean(v && v !== rowUid)
+                  )
+                ]
+                for (const val of rowRefs) {
+                  let owners = convBatchRefOwners.get(val)
+                  if (!owners) {
+                    owners = new Set<string>()
+                    convBatchRefOwners.set(val, owners)
+                  }
+                  owners.add(rowUid)
+                }
+              }
+            }
+            const ndObjForPreScan = asPlainObject(normalizedData)
+            if (ndObjForPreScan) {
+              if (Array.isArray(ndObjForPreScan.items)) collectConvBatchRows(ndObjForPreScan.items)
+              if (Array.isArray(ndObjForPreScan.conversations)) collectConvBatchRows(ndObjForPreScan.conversations)
+              if (Array.isArray(ndObjForPreScan.list)) collectConvBatchRows(ndObjForPreScan.list)
+              const preRespData = asPlainObject(asPlainObject(ndObjForPreScan.response)?.data)
+              if (preRespData) {
+                if (Array.isArray(preRespData.items)) collectConvBatchRows(preRespData.items)
+                if (Array.isArray(preRespData.list)) collectConvBatchRows(preRespData.list)
+                if (Array.isArray(preRespData.sessions)) collectConvBatchRows(preRespData.sessions)
+              }
+            }
+            const convBatchAmbiguousRefs = new Set<string>()
+            for (const [refTok, owners] of convBatchRefOwners.entries()) {
+              if (owners.size > 1) {
+                convBatchAmbiguousRefs.add(refTok)
+                threadByKey.delete(refTok)
+                poisonedRunnerAliases.push({ alias: refTok })
+              }
+            }
             const enrichRows = (rows: unknown[]) => {
               for (const rawRow of rows) {
                 const row = asPlainObject(rawRow)
                 if (!row) continue
-                const rowUid =
-                  readFirstNonEmptyString(row, ['uid', 'userId', 'userMasterId', 'geekId', 'candidateId']) ??
-                  readFirstNonEmptyString(asPlainObject(row.user), ['uid', 'userId'])
-                const rawRowRef =
-                  readFirstNonEmptyString(row, ['candidateRef', 'resumeNumber', 'resumeId', 'securityId']) ?? rowUid
-                // Item #720 R3-P1-1 / R4-P1-1: Check persistent ownership (TalentPoolStore + InboxReconcileStore)
-                // across ALL alias/ref fields on the row BEFORE any alias sync or volatile cache trust;
-                // strip conflicting refs & schedule cache eviction so volatile cache NEVER overrides TalentPool!
-                for (const refField of ['candidateRef', 'resumeNumber', 'resumeId', 'securityId'] as const) {
-                  const val = typeof row[refField] === 'string' ? row[refField].trim() : ''
+                const rowIdentity = extractRawInboxRowIdentity(row)
+                const rowUid = rowIdentity.uid
+                const rawRowRef = rowIdentity.candidateRef ?? rowUid
+                // Item #720 R3-P1-1 / R4-P1-1 / R6-P1-1 / R6-P1-3: Check persistent ownership AND batch ambiguity
+                // across ALL top-level and nested alias/ref fields BEFORE any alias sync or volatile cache trust!
+                for (const val of rowIdentity.allSecondaryRefs) {
                   if (val && rowUid && val !== rowUid) {
                     const fldCheck = convOwnership.isAliasConflictingWithTargetSync(val, rowUid)
-                    if (fldCheck.conflict) {
-                      poisonedRunnerAliases.push({ alias: val, conflictingUid: rowUid })
+                    if (fldCheck.conflict || convBatchAmbiguousRefs.has(val)) {
+                      poisonedRunnerAliases.push({
+                        alias: val,
+                        conflictingUid: convBatchAmbiguousRefs.has(val) ? undefined : rowUid
+                      })
                     }
                   }
                 }
@@ -8059,16 +8148,25 @@ export function createRecruitingToolRegistry(
                   rawRowRef && rowUid && rawRowRef !== rowUid
                     ? convOwnership.isAliasConflictingWithTargetSync(rawRowRef, rowUid)
                     : { conflict: false, owner: null }
-                const rowRefConflictsWithUid = refConflictCheck.conflict
+                const rowRefConflictsWithUid = Boolean(
+                  refConflictCheck.conflict || (rawRowRef && convBatchAmbiguousRefs.has(rawRowRef))
+                )
                 const rawRowSessionId = readFirstNonEmptyString(row, ['sessionId', 'conversationId'])
                 const sessConflictCheck =
                   rawRowSessionId && rowUid && rawRowSessionId !== rowUid
                     ? convOwnership.isAliasConflictingWithTargetSync(rawRowSessionId, rowUid)
                     : { conflict: false, owner: null }
-                if (sessConflictCheck.conflict && rawRowSessionId && rowUid) {
-                  poisonedRunnerAliases.push({ alias: rawRowSessionId, conflictingUid: rowUid })
+                const rowSessionBlocked = Boolean(
+                  sessConflictCheck.conflict ||
+                    (rawRowSessionId && convBatchAmbiguousRefs.has(rawRowSessionId))
+                )
+                if (rowSessionBlocked && rawRowSessionId && rowUid) {
+                  poisonedRunnerAliases.push({
+                    alias: rawRowSessionId,
+                    conflictingUid: convBatchAmbiguousRefs.has(rawRowSessionId) ? undefined : rowUid
+                  })
                 }
-                const safeRowSessionId = sessConflictCheck.conflict ? null : rawRowSessionId
+                const safeRowSessionId = rowSessionBlocked ? null : rawRowSessionId
                 const rowRef = rowRefConflictsWithUid ? rowUid : rawRowRef
                 // Item #720 R3-P1-2: Unified timestamp normalization across ALL conversation/summary fields
                 const rowMsgMs = extractConversationRowTimestampMs(row)
@@ -8186,7 +8284,17 @@ export function createRecruitingToolRegistry(
             }
             if (observedConvThreads.length > 0) {
               await inboxReconcileStore
-                .recordObservedThreads(input.platform, resolved.accountId, observedConvThreads)
+                .recordObservedThreads(
+                  input.platform,
+                  resolved.accountId,
+                  observedConvThreads,
+                  undefined,
+                  {
+                    isAliasAllowed: (alias, targetUid) =>
+                      !convBatchAmbiguousRefs.has(alias) &&
+                      !convOwnership.isAliasConflictingWithTargetSync(alias, targetUid).conflict
+                  }
+                )
                 .catch(() => undefined)
             }
           } catch {
@@ -8578,19 +8686,31 @@ export function createRecruitingToolRegistry(
           'sourceEvidence',
           'evidenceFile'
         ])
-        // Item #720 R3-P1-1: Hard-abort BEFORE 0-network dedup AND BEFORE CLI download whenever
-        // candidate identifiers (`uid`, `candidateRef`, `sourceEvidence`) conflict across distinct candidates!
+        const readAllIdHints = (
+          obj: Record<string, unknown>,
+          keys: readonly string[]
+        ): string[] => {
+          const out: string[] = []
+          for (const k of keys) {
+            const v = obj[k]
+            if (typeof v === 'string' && v.trim()) out.push(v.trim())
+            else if (typeof v === 'number' && Number.isSafeInteger(v)) out.push(String(v))
+          }
+          return out
+        }
+        // Item #720 R3-P1-1 / R6-P1-2: Hard-abort BEFORE 0-network dedup AND BEFORE CLI download whenever
+        // candidate identifiers (`uid`, numeric `input.userId`, `candidateRef`, `sourceEvidence`) conflict across distinct candidates!
         const identityConflict = await detectDownloadCandidateIdentityConflict({
           platform: input.platform,
           accountId: resolved.accountId,
           slot: resolved.slot,
           primaryUidHints: [
             input.uid,
-            readFirstNonEmptyString(rawInp, ['uid', 'userId', 'geekId'])
+            ...readAllIdHints(rawInp, ['uid', 'userId', 'userMasterId', 'geekId', 'candidateId'])
           ],
           secondaryRefHints: [
             input.candidateRef,
-            readFirstNonEmptyString(rawInp, ['candidateRef', 'resumeNumber', 'securityId'])
+            ...readAllIdHints(rawInp, ['candidateRef', 'resumeNumber', 'resumeId', 'securityId'])
           ],
           sourceEvidencePath: preDownloadSourceEvidence
         }).catch(() => ({ conflict: false, reason: null, linkedUids: [] as string[] }))
@@ -8632,12 +8752,15 @@ export function createRecruitingToolRegistry(
             uidHints: [
               input.uid,
               input.candidateRef,
-              readFirstNonEmptyString(rawInp, [
+              ...readAllIdHints(rawInp, [
                 'uid',
                 'userId',
+                'userMasterId',
                 'geekId',
+                'candidateId',
                 'candidateRef',
                 'resumeNumber',
+                'resumeId',
                 'securityId'
               ])
             ],
@@ -8760,10 +8883,10 @@ export function createRecruitingToolRegistry(
           const dataObj = asPlainObject(result.data)
           const resolvedUid =
             input.uid ??
-            readFirstNonEmptyString(rawInp, ['uid', 'userId', 'geekId']) ??
+            readAllIdHints(rawInp, ['uid', 'userId', 'userMasterId', 'geekId', 'candidateId'])[0] ??
             readFirstNonEmptyString(dataObj, ['uid', 'userId', 'candidateId']) ??
             input.candidateRef ??
-            readFirstNonEmptyString(rawInp, ['candidateRef', 'resumeNumber', 'securityId']) ??
+            readAllIdHints(rawInp, ['candidateRef', 'resumeNumber', 'resumeId', 'securityId'])[0] ??
             (downloaded ? path.basename(downloaded.localPath, path.extname(downloaded.localPath)) : null)
           const resolvedName =
             input.name ??

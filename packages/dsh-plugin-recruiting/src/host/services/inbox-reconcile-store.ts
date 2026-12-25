@@ -950,14 +950,21 @@ export class InboxReconcileStore {
     platform: PlatformId,
     accountId: string | null | undefined,
     items: readonly ObservedInboxThreadInput[],
-    nowMs?: number
+    nowMs?: number,
+    options?: {
+      isAliasAllowed?: (alias: string, targetUid: string) => boolean
+    }
   ): Promise<Map<string, InboxThreadReconcileRecord>> {
     return this.runSerializedMutation((state, defaultNowMs) => {
       const ts = nowMs ?? defaultNowMs
       const cleanAccount = normalizeAccountId(accountId)
       const updated = new Map<string, InboxThreadReconcileRecord>()
 
-      for (const item of items) {
+      // Item #720 R6-P1-1: Pre-scan the entire batch for ambiguous refs/aliases appearing on >1 distinct
+      // candidate UID so shared refs are NEVER written onto ANY thread or alias map (and any pre-existing
+      // alias/thread binding for an ambiguous ref is actively pruned!).
+      const batchRefOwners = new Map<string, Set<string>>()
+      const preResolvedItems = items.map((item) => {
         const rawUid = normalizeIdToken(item.uid)
         const rawRef = normalizeIdToken(item.candidateRef)
         const rawResume = normalizeIdToken(item.resumeNumber)
@@ -968,12 +975,52 @@ export class InboxReconcileStore {
           (rawResume ? state.aliases[buildInboxAliasKey(platform, cleanAccount, rawResume)]?.uid : null) ??
           rawRef ??
           rawResume
+        if (resolvedUid) {
+          for (const refTok of [rawRef, rawResume, rawSession]) {
+            if (!refTok || refTok === resolvedUid) continue
+            let owners = batchRefOwners.get(refTok)
+            if (!owners) {
+              owners = new Set<string>()
+              batchRefOwners.set(refTok, owners)
+            }
+            owners.add(resolvedUid)
+          }
+        }
+        return { item, rawUid, rawRef, rawResume, rawSession, resolvedUid }
+      })
+      const ambiguousBatchRefs = new Set<string>()
+      for (const [refTok, owners] of batchRefOwners.entries()) {
+        if (owners.size > 1) ambiguousBatchRefs.add(refTok)
+      }
+      if (ambiguousBatchRefs.size > 0) {
+        for (const amb of ambiguousBatchRefs) {
+          delete state.aliases[buildInboxAliasKey(platform, cleanAccount, amb)]
+        }
+        for (const [tKey, tRec] of Object.entries(state.threads)) {
+          if (tRec.platform !== platform || tRec.accountId !== cleanAccount) continue
+          if (tRec.candidateRef && ambiguousBatchRefs.has(tRec.candidateRef)) {
+            state.threads[tKey] = { ...tRec, candidateRef: null }
+          }
+        }
+      }
+
+      for (const { item, rawRef, rawResume, rawSession, resolvedUid } of preResolvedItems) {
         if (!resolvedUid) continue
 
-        for (const alias of [rawRef, rawResume, rawSession]) {
-          if (!alias || !this.canBindAliasToUid(state, platform, cleanAccount, alias, resolvedUid)) {
-            continue
-          }
+        const isSafeAliasForUid = (tok: string | null): tok is string =>
+          Boolean(
+            tok &&
+              !ambiguousBatchRefs.has(tok) &&
+              (!options?.isAliasAllowed || options.isAliasAllowed(tok, resolvedUid)) &&
+              (tok === resolvedUid ||
+                this.canBindAliasToUid(state, platform, cleanAccount, tok, resolvedUid))
+          )
+        const safeRef = isSafeAliasForUid(rawRef) ? rawRef : null
+        const safeResume = isSafeAliasForUid(rawResume) ? rawResume : null
+        const safeSession = isSafeAliasForUid(rawSession) ? rawSession : null
+
+        for (const alias of [safeRef, safeResume, safeSession]) {
+          if (!alias || alias === resolvedUid) continue
           state.aliases[buildInboxAliasKey(platform, cleanAccount, alias)] = {
             uid: resolvedUid,
             updatedAtMs: ts
@@ -1236,12 +1283,32 @@ export class InboxReconcileStore {
             : (prev?.pendingAttachmentFingerprint ?? null)
           : null
 
+        const prevRefAllowed = Boolean(
+          prev?.candidateRef &&
+            !ambiguousBatchRefs.has(prev.candidateRef) &&
+            (!options?.isAliasAllowed || options.isAliasAllowed(prev.candidateRef, resolvedUid)) &&
+            !(rawRef && !safeRef && prev.candidateRef === rawRef)
+        )
+        if (prev?.candidateRef && !prevRefAllowed) {
+          const staleAliasKey = buildInboxAliasKey(platform, cleanAccount, prev.candidateRef)
+          if (state.aliases[staleAliasKey]?.uid === resolvedUid) {
+            delete state.aliases[staleAliasKey]
+          }
+        }
+        const nextCandidateRef = safeRef ?? (prevRefAllowed ? (prev?.candidateRef ?? null) : null)
+        const prevSessionAllowed = Boolean(
+          prev?.sessionId &&
+            !ambiguousBatchRefs.has(prev.sessionId) &&
+            (!options?.isAliasAllowed || options.isAliasAllowed(prev.sessionId, resolvedUid))
+        )
+        const nextSessionId = safeSession ?? (prevSessionAllowed ? (prev?.sessionId ?? null) : null)
+
         const nextRec: InboxThreadReconcileRecord = {
           platform,
           accountId: cleanAccount,
           uid: resolvedUid,
-          ...(rawRef || prev?.candidateRef ? { candidateRef: rawRef ?? prev?.candidateRef ?? null } : {}),
-          ...(rawSession || prev?.sessionId ? { sessionId: rawSession ?? prev?.sessionId ?? null } : {}),
+          ...(nextCandidateRef ? { candidateRef: nextCandidateRef } : {}),
+          ...(nextSessionId ? { sessionId: nextSessionId } : {}),
           ...(normalizeIdToken(item.jobId) || prev?.jobId
             ? { jobId: normalizeIdToken(item.jobId) ?? prev?.jobId ?? null }
             : {}),
@@ -2032,7 +2099,11 @@ export class InboxReconcileStore {
     platform: PlatformId,
     accountId: string | null | undefined,
     verifiedEntries: readonly VerifiedLedgerAttachmentReconcileInput[],
-    nowMs?: number
+    nowMs?: number,
+    options?: {
+      /** Item #720 R6-P1-3: Authoritative persistent ownership validator (e.g. from TalentPoolStore) so stale persisted aliases pointing to a DIFFERENT candidate Y are pruned and NEVER followed onto Y's thread! */
+      isAliasAllowed?: (alias: string, targetUid: string) => boolean
+    }
   ): Promise<{ healedThreads: number; mergedOrphans: number }> {
     if (verifiedEntries.length === 0) return { healedThreads: 0, mergedOrphans: 0 }
     return this.runSerializedMutation((state, defaultNowMs) => {
@@ -2044,6 +2115,20 @@ export class InboxReconcileStore {
       let healedThreads = 0
       let mergedOrphans = 0
 
+      // Pre-index all authoritative canonical owners across this reconciliation batch
+      const batchCanonicalByToken = new Map<string, string>()
+      for (const entry of verifiedEntries) {
+        const canon = normalizeIdToken(entry.canonicalUid)
+        if (!canon) continue
+        batchCanonicalByToken.set(canon, canon)
+        for (const a of entry.aliases ?? []) {
+          const cleanA = normalizeIdToken(a)
+          if (cleanA && !batchCanonicalByToken.has(cleanA)) {
+            batchCanonicalByToken.set(cleanA, canon)
+          }
+        }
+      }
+
       for (const entry of verifiedEntries) {
         const allTokens = [
           ...new Set(
@@ -2053,6 +2138,8 @@ export class InboxReconcileStore {
           )
         ]
         if (allTokens.length === 0) continue
+        const authoritativeTokenSet = new Set<string>(allTokens)
+        const entryCanon = normalizeIdToken(entry.canonicalUid) ?? allTokens[0]!
 
         const matchedThreads: Array<{ uid: string; key: string; rec: InboxThreadReconcileRecord }> = []
         const seenUids = new Set<string>()
@@ -2064,8 +2151,32 @@ export class InboxReconcileStore {
           if (rec) matchedThreads.push({ uid: candUid, key: tKey, rec })
         }
         for (const tok of allTokens) {
-          const aliased = state.aliases[buildInboxAliasKey(platform, cleanAccount, tok)]?.uid ?? null
-          considerUid(aliased)
+          const aliasKey = buildInboxAliasKey(platform, cleanAccount, tok)
+          const aliased = state.aliases[aliasKey]?.uid ?? null
+          if (aliased) {
+            const rejectedByAuthoritativeOwner = Boolean(
+              (options?.isAliasAllowed && !options.isAliasAllowed(tok, aliased)) ||
+                (batchCanonicalByToken.get(aliased) &&
+                  batchCanonicalByToken.get(aliased) !== entryCanon) ||
+                (!authoritativeTokenSet.has(aliased) &&
+                  /^\d{5,}$/.test(entryCanon) &&
+                  /^\d{5,}$/.test(aliased) &&
+                  aliased !== entryCanon)
+            )
+            if (rejectedByAuthoritativeOwner) {
+              // Actively prune stale alias that conflicts with authoritative TalentPool ownership!
+              delete state.aliases[aliasKey]
+              const staleThread = state.threads[buildInboxThreadKey(platform, cleanAccount, aliased)]
+              if (staleThread && staleThread.candidateRef === tok) {
+                state.threads[buildInboxThreadKey(platform, cleanAccount, aliased)] = {
+                  ...staleThread,
+                  candidateRef: null
+                }
+              }
+            } else {
+              considerUid(aliased)
+            }
+          }
           considerUid(tok)
         }
         if (matchedThreads.length === 0) continue

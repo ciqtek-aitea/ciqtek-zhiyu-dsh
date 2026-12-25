@@ -6280,6 +6280,29 @@ export class NodeCliRunner {
 
   private indexZhilianConversations(data: Record<string, unknown>, sourceFile: string): number {
     const sessions = this.extractZhilianConversationSessions(data)
+    // Item #720 R6-P1-1: Never cache an ambiguous resumeNumber/sessionId appearing on >1 distinct UID in the same batch!
+    const batchRefOwners = new Map<string, Set<string>>()
+    for (const sess of sessions) {
+      const uidRaw = sess.userId ?? sess.uid ?? sess.userMasterId
+      const uid = uidRaw !== undefined && uidRaw !== null ? String(uidRaw).trim() : ''
+      if (!uid) continue
+      const sessionId = typeof sess.sessionId === 'string' ? sess.sessionId.trim() : ''
+      const resumeNumberRaw = sess.resumeNumber ?? sess.resumeId
+      const resumeNumber = typeof resumeNumberRaw === 'string' ? resumeNumberRaw.trim() : ''
+      for (const tok of [sessionId, resumeNumber]) {
+        if (!tok || tok === uid) continue
+        let owners = batchRefOwners.get(tok)
+        if (!owners) {
+          owners = new Set<string>()
+          batchRefOwners.set(tok, owners)
+        }
+        owners.add(uid)
+      }
+    }
+    const ambiguousBatchTokens = new Set<string>()
+    for (const [tok, owners] of batchRefOwners.entries()) {
+      if (owners.size > 1) ambiguousBatchTokens.add(tok)
+    }
     let indexed = 0
     for (let i = 0; i < sessions.length; i += 1) {
       const sess = sessions[i]
@@ -6304,10 +6327,18 @@ export class NodeCliRunner {
           ...(resumeLanguage ? { resumeLanguage } : {})
         }
         this.zhilianConversationCache.set(this.scopedCacheKey('zhilian', uid), entry)
-        if (sessionId && this.setZhilianAliasCacheGuarded(sessionId, uid)) {
+        if (
+          sessionId &&
+          !ambiguousBatchTokens.has(sessionId) &&
+          this.setZhilianAliasCacheGuarded(sessionId, uid)
+        ) {
           this.zhilianConversationCache.set(this.scopedCacheKey('zhilian', sessionId), entry)
         }
-        if (resumeNumber && this.setZhilianAliasCacheGuarded(resumeNumber, uid)) {
+        if (
+          resumeNumber &&
+          !ambiguousBatchTokens.has(resumeNumber) &&
+          this.setZhilianAliasCacheGuarded(resumeNumber, uid)
+        ) {
           this.zhilianConversationCache.set(this.scopedCacheKey('zhilian', resumeNumber), entry)
         }
         indexed += 1
@@ -6473,10 +6504,14 @@ export class NodeCliRunner {
     }
   }
 
-  private indexZhilianHistoryAttachmentOwners(
-    data: Record<string, unknown>,
-    trimmedUid: string
-  ): void {
+  /**
+   * Item #720 R6-P1-2: Unified Zhilian history message array extractor handling BOTH nested
+   * `response.data.messages`, `data.messages`, and top-level `messages` identically in default
+   * executor and test paths!
+   */
+  private extractZhilianHistoryMessages(
+    data: Record<string, unknown>
+  ): Array<Record<string, unknown>> {
     const resp =
       data.response && typeof data.response === 'object' && !Array.isArray(data.response)
         ? (data.response as Record<string, unknown>)
@@ -6485,11 +6520,25 @@ export class NodeCliRunner {
       resp?.data && typeof resp.data === 'object' && !Array.isArray(resp.data)
         ? (resp.data as Record<string, unknown>)
         : null
-    const messages = Array.isArray(respData?.messages)
-      ? (respData.messages as Array<Record<string, unknown>>)
-      : Array.isArray(data.messages)
-        ? (data.messages as Array<Record<string, unknown>>)
-        : []
+    const nestedData =
+      data.data && typeof data.data === 'object' && !Array.isArray(data.data)
+        ? (data.data as Record<string, unknown>)
+        : null
+    const rawList = Array.isArray(respData?.messages)
+      ? respData.messages
+      : Array.isArray(nestedData?.messages)
+        ? nestedData.messages
+        : Array.isArray(data.messages)
+          ? data.messages
+          : []
+    return rawList.filter((m): m is Record<string, unknown> => Boolean(m && typeof m === 'object' && !Array.isArray(m)))
+  }
+
+  private indexZhilianHistoryAttachmentOwners(
+    data: Record<string, unknown>,
+    trimmedUid: string
+  ): void {
+    const messages = this.extractZhilianHistoryMessages(data)
     for (const msg of messages) {
       if (!msg || typeof msg !== 'object') continue
       const directAttId = msg.attachmentIdText ?? msg.attachmentId
@@ -6606,18 +6655,18 @@ export class NodeCliRunner {
           }
         }
       }
-    } else if (kind === 'history' && respData && typeof respData === 'object') {
-      const messages = Array.isArray((respData as Record<string, unknown>).messages)
-        ? ((respData as Record<string, unknown>).messages as Array<Record<string, unknown>>)
-        : []
+    } else if (kind === 'history') {
+      const messages = this.extractZhilianHistoryMessages(data)
       if (meta?.uid) {
         const trimmedUid = String(meta.uid).trim()
-        this.zhilianHistoryCache.set(this.scopedCacheKey('zhilian', trimmedUid), {
-          historyFile: relFile,
-          messages,
-          cachedAt: Date.now()
-        })
-        this.indexZhilianHistoryAttachmentOwners(data, trimmedUid)
+        if (trimmedUid) {
+          this.zhilianHistoryCache.set(this.scopedCacheKey('zhilian', trimmedUid), {
+            historyFile: relFile,
+            messages,
+            cachedAt: Date.now()
+          })
+          this.indexZhilianHistoryAttachmentOwners(data, trimmedUid)
+        }
       }
     }
     return relFile
@@ -14063,30 +14112,47 @@ export class NodeCliRunner {
         }
       }
       const attachmentId = dlDistinctAtt[0] ?? ''
-      const callerUid =
-        params.uid?.trim() ||
-        (typeof raw.uid === 'string' && raw.uid.trim()) ||
-        (typeof raw.userId === 'string' && raw.userId.trim()) ||
-        ''
-      const callerRef =
-        params.candidateRef?.trim() ||
-        (typeof raw.candidateRef === 'string' && raw.candidateRef.trim()) ||
-        (typeof raw.resumeNumber === 'string' && raw.resumeNumber.trim()) ||
-        ''
-      // Item #720 R3-P1-1 / R5-P1-2: Fail closed before CLI if Zhilian attachment evidence or resumeNumber cache
-      // belongs to a DIFFERENT candidate than callerUid, while recognizing explicitly linked IDs of the SAME
-      // candidate (e.g. search UID `kxvQ*` ↔ numeric IM UID) passed via `linkedCandidateUids`!
-      const callerEquivalentUids = new Set<string>(
-        [
-          callerUid,
-          ...(params.linkedCandidateUids ?? []).map((u) => (typeof u === 'string' ? u.trim() : ''))
-        ].filter(Boolean)
+      const readDownloadIdToken = (val: unknown): string => {
+        if (typeof val === 'string') return val.trim()
+        if (typeof val === 'number' && Number.isSafeInteger(val)) return String(val)
+        return ''
+      }
+      const callerPrimaryUids = [
+        ...new Set(
+          [
+            readDownloadIdToken(params.uid),
+            readDownloadIdToken(raw.uid),
+            readDownloadIdToken(raw.userId),
+            readDownloadIdToken(raw.userMasterId),
+            readDownloadIdToken(raw.candidateId),
+            readDownloadIdToken(raw.geekId)
+          ].filter(Boolean)
+        )
+      ]
+      const callerRefs = [
+        ...new Set(
+          [
+            readDownloadIdToken(params.candidateRef),
+            readDownloadIdToken(raw.candidateRef),
+            readDownloadIdToken(raw.resumeNumber),
+            readDownloadIdToken(raw.resumeId),
+            readDownloadIdToken(raw.securityId)
+          ].filter(Boolean)
+        )
+      ]
+      const callerUid = callerPrimaryUids[0] ?? ''
+      // Item #720 R3-P1-1 / R5-P1-2 / R6-P1-2: Enforce warm-cache ownership against ALL provided
+      // identifiers (`uid`, numeric `input.userId`, `candidateRef`-only, `resumeNumber`, `attachmentId`),
+      // while allowing explicitly linked same-candidate IDs passed via `linkedCandidateUids`!
+      const trustedLinkedUids = new Set<string>(
+        (params.linkedCandidateUids ?? []).map((u) => readDownloadIdToken(u)).filter(Boolean)
       )
-      const cachedAttOwnerUid = attachmentId
-        ? this.zhilianAttachmentUidMap.get(this.scopedCacheKey('zhilian', attachmentId))
-        : undefined
-      if (cachedAttOwnerUid && callerUid && !callerEquivalentUids.has(cachedAttOwnerUid)) {
-        const msg = `候选人身份冲突：attachmentId=${attachmentId} 对应的智联附件证据归属候选人 ${cachedAttOwnerUid}，与当前目标 uid=${callerUid} 不一致，已阻断下载。`
+      const isTokenEquivalentToOwner = (tok: string, ownerUid: string): boolean => {
+        if (!tok || !ownerUid) return false
+        if (tok === ownerUid) return true
+        return trustedLinkedUids.has(tok) && trustedLinkedUids.has(ownerUid)
+      }
+      const buildIdentityConflictResult = (msg: string): CliExecutionResult<Record<string, unknown>> => {
         const signal = classifyPlatformSignal(
           'zhilian',
           `CANDIDATE_IDENTITY_CONFLICT: ${msg}`,
@@ -14108,30 +14174,61 @@ export class NodeCliRunner {
           subcommand: 'download'
         }
       }
-      const cachedRefOwnerUid = callerRef
-        ? this.zhilianResumeToUidCache.get(this.scopedCacheKey('zhilian', callerRef))
-        : undefined
-      if (cachedRefOwnerUid && callerUid && !callerEquivalentUids.has(cachedRefOwnerUid)) {
-        const msg = `候选人身份冲突：candidateRef=${callerRef} 归属候选人 ${cachedRefOwnerUid}，与当前目标 uid=${callerUid} 不一致，已阻断下载。`
-        const signal = classifyPlatformSignal(
-          'zhilian',
-          `CANDIDATE_IDENTITY_CONFLICT: ${msg}`,
-          1,
-          { ok: false, error: { code: 'CANDIDATE_IDENTITY_CONFLICT', message: msg } },
-          'download'
+      if (
+        callerPrimaryUids.length > 1 &&
+        callerPrimaryUids.some((p) => !isTokenEquivalentToOwner(p, callerUid))
+      ) {
+        return buildIdentityConflictResult(
+          `候选人身份冲突：download 同时传入了多个不一致的主标识（${callerPrimaryUids.join(' vs ')}），已阻断下载。`
         )
-        return {
-          ok: false,
-          exitCode: 1,
-          category: 'business_error',
-          data: { ok: false, error: { code: 'CANDIDATE_IDENTITY_CONFLICT', message: msg } },
-          errorCode: 'CANDIDATE_IDENTITY_CONFLICT',
-          errorMessage: msg,
-          rawStdout: '',
-          rawStderr: msg,
-          signal,
-          durationMs: 0,
-          subcommand: 'download'
+      }
+      const hasAnyCallerIdentity = callerPrimaryUids.length > 0 || callerRefs.length > 0
+      const cachedAttOwnerUid = attachmentId
+        ? this.zhilianAttachmentUidMap.get(this.scopedCacheKey('zhilian', attachmentId))
+        : undefined
+      if (cachedAttOwnerUid && hasAnyCallerIdentity) {
+        const primaryConflictUid = callerPrimaryUids.find(
+          (p) => !isTokenEquivalentToOwner(p, cachedAttOwnerUid)
+        )
+        if (primaryConflictUid) {
+          return buildIdentityConflictResult(
+            `候选人身份冲突：attachmentId=${attachmentId} 对应的智联附件证据归属候选人 ${cachedAttOwnerUid}，与当前目标 ${primaryConflictUid} 不一致，已阻断下载。`
+          )
+        }
+        if (callerPrimaryUids.length === 0) {
+          const refConflict = callerRefs.find((r) => {
+            if (isTokenEquivalentToOwner(r, cachedAttOwnerUid)) return false
+            const refOwner = this.zhilianResumeToUidCache.get(this.scopedCacheKey('zhilian', r))
+            if (refOwner && isTokenEquivalentToOwner(refOwner, cachedAttOwnerUid)) return false
+            return true
+          })
+          if (refConflict) {
+            return buildIdentityConflictResult(
+              `候选人身份冲突：attachmentId=${attachmentId} 对应的智联附件证据归属候选人 ${cachedAttOwnerUid}，与当前目标 candidateRef=${refConflict} 不一致，已阻断下载。`
+            )
+          }
+        }
+      }
+      for (const refTok of callerRefs) {
+        const cachedRefOwnerUid = this.zhilianResumeToUidCache.get(
+          this.scopedCacheKey('zhilian', refTok)
+        )
+        if (!cachedRefOwnerUid) continue
+        if (
+          callerPrimaryUids.length > 0 &&
+          callerPrimaryUids.some((p) => !isTokenEquivalentToOwner(cachedRefOwnerUid, p))
+        ) {
+          return buildIdentityConflictResult(
+            `候选人身份冲突：candidateRef=${refTok} 归属候选人 ${cachedRefOwnerUid}，与当前目标 uid=${callerUid} 不一致，已阻断下载。`
+          )
+        }
+        if (
+          cachedAttOwnerUid &&
+          !isTokenEquivalentToOwner(cachedRefOwnerUid, cachedAttOwnerUid)
+        ) {
+          return buildIdentityConflictResult(
+            `候选人身份冲突：candidateRef=${refTok} 归属候选人 ${cachedRefOwnerUid}，与 attachmentId=${attachmentId} 归属候选人 ${cachedAttOwnerUid} 不一致，已阻断下载。`
+          )
         }
       }
       const sourceEvidence =

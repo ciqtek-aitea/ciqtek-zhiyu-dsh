@@ -1781,6 +1781,104 @@ export function classifyZhilianCardPayload(rawObj: Record<string, unknown> | nul
   }
 }
 
+export interface ExtractedRawInboxIdentity {
+  uid: string | null
+  resumeNumber: string | null
+  securityId: string | null
+  candidateRef: string | null
+  allSecondaryRefs: string[]
+}
+
+/**
+ * Item #720 R6-P1-3: Single shared candidate identity & reference extractor covering BOTH top-level
+ * and nested `user` / `candidate` objects (e.g. `user.resumeNumber`), reused identically across
+ * `projectCompactInboxOutputDetailed` and `inbox-reconciler` sanitization/reconciliation.
+ */
+export function extractRawInboxRowIdentity(
+  rec: Record<string, unknown>
+): ExtractedRawInboxIdentity {
+  const rawUserObj = asRecord(rec.user)
+  const rawCandObj = asRecord(rec.candidate)
+  const userObj = rawUserObj ?? rawCandObj
+  const uid =
+    pickStr(rec, ['uid', 'userId', 'userMasterId', 'friendId', 'geekId', 'candidateId', 'id']) ??
+    pickStr(rawUserObj, ['uid', 'userId', 'userMasterId', 'geekId', 'candidateId', 'id']) ??
+    pickStr(rawCandObj, ['uid', 'userId', 'userMasterId', 'geekId', 'candidateId', 'id'])
+  const resumeNumber =
+    pickStr(rec, ['resumeNumber', 'resumeId', 'resId']) ??
+    pickStr(rawUserObj, ['resumeNumber', 'resumeId', 'resId']) ??
+    pickStr(rawCandObj, ['resumeNumber', 'resumeId', 'resId'])
+  const securityId =
+    pickStr(rec, ['securityId']) ??
+    pickStr(rawUserObj, ['securityId']) ??
+    pickStr(rawCandObj, ['securityId'])
+  const candidateRef =
+    pickStr(rec, ['candidateRef', 'securityId', 'resumeNumber']) ??
+    pickStr(userObj, ['candidateRef', 'securityId', 'resumeNumber']) ??
+    pickStr(rawCandObj, ['candidateRef', 'securityId', 'resumeNumber']) ??
+    securityId ??
+    resumeNumber ??
+    uid
+  const allSecondaryRefs = [
+    ...new Set(
+      [
+        pickStr(rec, ['candidateRef']),
+        pickStr(rec, ['resumeNumber']),
+        pickStr(rec, ['resumeId']),
+        pickStr(rec, ['resId']),
+        pickStr(rec, ['securityId']),
+        pickStr(rawUserObj, ['candidateRef']),
+        pickStr(rawUserObj, ['resumeNumber']),
+        pickStr(rawUserObj, ['resumeId']),
+        pickStr(rawUserObj, ['resId']),
+        pickStr(rawUserObj, ['securityId']),
+        pickStr(rawCandObj, ['candidateRef']),
+        pickStr(rawCandObj, ['resumeNumber']),
+        pickStr(rawCandObj, ['resumeId']),
+        pickStr(rawCandObj, ['resId']),
+        pickStr(rawCandObj, ['securityId'])
+      ].filter((v): v is string => Boolean(v && v !== uid))
+    )
+  ]
+  return { uid, resumeNumber, securityId, candidateRef, allSecondaryRefs }
+}
+
+export function stripConflictingRefsFromRawInboxRow(
+  rawRow: unknown,
+  shouldStripRef: (rowUid: string, refToken: string) => boolean
+): unknown {
+  const row = asRecord(rawRow)
+  if (!row) return rawRow
+  const { uid } = extractRawInboxRowIdentity(row)
+  if (!uid) return rawRow
+  let cloned: Record<string, unknown> | null = null
+  const REF_FIELDS = ['candidateRef', 'resumeNumber', 'resumeId', 'resId', 'securityId'] as const
+  for (const field of REF_FIELDS) {
+    const val = pickStr(row, [field])
+    if (val && val !== uid && shouldStripRef(uid, val)) {
+      if (!cloned) cloned = { ...row }
+      delete cloned[field]
+    }
+  }
+  for (const nestedKey of ['user', 'candidate'] as const) {
+    const nested = asRecord(row[nestedKey])
+    if (!nested) continue
+    let nestedCloned: Record<string, unknown> | null = null
+    for (const field of REF_FIELDS) {
+      const val = pickStr(nested, [field])
+      if (val && val !== uid && shouldStripRef(uid, val)) {
+        if (!nestedCloned) nestedCloned = { ...nested }
+        delete nestedCloned[field]
+      }
+    }
+    if (nestedCloned) {
+      if (!cloned) cloned = { ...row }
+      cloned[nestedKey] = nestedCloned
+    }
+  }
+  return cloned ?? rawRow
+}
+
 function isPendingInboxAttachment(item: CompactInboxItem): boolean {
   if (item.attachmentState === 'downloaded_verified') return false
   return Boolean(
@@ -1969,16 +2067,13 @@ export async function projectCompactInboxOutputDetailed(
     const userObj = asRecord(rec.user) ?? asRecord(rec.candidate)
     const jobObj = asRecord(rec.job)
     const convSummary = asRecord(rec.conversationSummary)
-    const uid =
-      pickStr(rec, ['uid', 'userId', 'friendId', 'geekId', 'candidateId', 'id']) ??
-      pickStr(userObj, ['uid', 'userId', 'id'])
-    const resumeNumber =
-      pickStr(rec, ['resumeNumber', 'resumeId', 'resId']) ??
-      pickStr(userObj, ['resumeNumber', 'resumeId'])
+    const extractedIdentity = extractRawInboxRowIdentity(rec)
+    const uid = extractedIdentity.uid
+    const resumeNumber = extractedIdentity.resumeNumber
     const resumeLanguage =
       pickStr(rec, ['resumeLanguage', 'language']) ??
       pickStr(userObj, ['resumeLanguage', 'language'])
-    const securityId = pickStr(rec, ['securityId'])
+    const securityId = extractedIdentity.securityId
     const encryptUid = pickStr(rec, ['encryptUid', 'encryptFriendId', 'encryptGeekId'])
     const friendSource = pickNum(rec, ['friendSource', 'geekSource'])
     const oppositeImId =
@@ -1990,11 +2085,7 @@ export async function projectCompactInboxOutputDetailed(
         : typeof convSummary?.hasChatSession === 'boolean'
           ? convSummary.hasChatSession
           : undefined
-    const candidateRef =
-      pickStr(rec, ['candidateRef', 'securityId', 'resumeNumber']) ??
-      securityId ??
-      resumeNumber ??
-      uid
+    const candidateRef = extractedIdentity.candidateRef
     const name = clampText(
       pickStr(rec, ['name', 'candidateName', 'userName', 'geekName']) ??
         pickStr(userObj, ['name', 'userName']),

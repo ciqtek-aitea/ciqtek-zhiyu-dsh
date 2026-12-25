@@ -8,8 +8,10 @@ import type {
 import { evaluateBossPendingResumeAccept } from '../../shared/boss-pending-resume-accept.js'
 import {
   classifyZhilianCardPayload,
+  extractRawInboxRowIdentity,
   inspectLocalCandidateLedger,
   projectCompactInboxOutputDetailed,
+  stripConflictingRefsFromRawInboxRow,
   type CandidateLedgerLookup,
   type CompactInboxItem,
   type CompactInboxProjectionResult,
@@ -1311,15 +1313,23 @@ export async function runUnifiedInboxReconcile(
     }
     return root
   }
-  const ufUnion = (canonical: string, member: string): void => {
-    if (!canonical || !member) return
+  const poolRootByToken = new Map<string, string>()
+  const poolOwnerForUfRoot = new Map<string, string>()
+  const ufUnionSafe = (canonical: string, member: string): boolean => {
+    if (!canonical || !member) return false
     persistentKnownTokens.add(canonical)
     persistentKnownTokens.add(member)
     const rCanon = ufFind(canonical)
     const rMem = ufFind(member)
-    if (rCanon !== rMem) ufParent.set(rMem, rCanon)
+    if (rCanon === rMem) return true
+    const poolCanon = poolOwnerForUfRoot.get(rCanon) ?? null
+    const poolMem = poolOwnerForUfRoot.get(rMem) ?? null
+    if (poolCanon && poolMem && poolCanon !== poolMem) return false
+    ufParent.set(rMem, rCanon)
+    const mergedPool = poolCanon ?? poolMem
+    if (mergedPool) poolOwnerForUfRoot.set(rCanon, mergedPool)
+    return true
   }
-  const poolRootByToken = new Map<string, string>()
   for (const item of poolListedForOwnership.items ?? []) {
     const uid = String(item.uid ?? '').trim()
     if (!uid) continue
@@ -1327,9 +1337,9 @@ export async function runUnifiedInboxReconcile(
     if (itemAcc !== accountId) continue
     const rec = item as unknown as Record<string, unknown>
     persistentKnownTokens.add(uid)
-    ufFind(uid)
     const root = ufFind(uid)
     poolRootByToken.set(uid, root)
+    poolOwnerForUfRoot.set(root, uid)
     const linked = [
       typeof item.candidateRef === 'string' ? item.candidateRef : null,
       typeof item.candidateId === 'string' ? item.candidateId : null,
@@ -1341,9 +1351,10 @@ export async function runUnifiedInboxReconcile(
       const tok = typeof rawTok === 'string' ? rawTok.trim() : ''
       if (!tok || tok === uid) continue
       const existingPoolOwner = poolRootByToken.get(tok)
-      if (existingPoolOwner && ufFind(existingPoolOwner) !== root) continue
-      ufUnion(uid, tok)
-      poolRootByToken.set(tok, ufFind(uid))
+      if (existingPoolOwner && ufFind(existingPoolOwner) !== ufFind(uid)) continue
+      if (ufUnionSafe(uid, tok)) {
+        poolRootByToken.set(tok, ufFind(uid))
+      }
     }
   }
   for (const [alias, uid] of persistentBaseLedger.aliasToUid.entries()) {
@@ -1354,7 +1365,7 @@ export async function runUnifiedInboxReconcile(
     const poolA = poolRootByToken.get(alias)
     const poolU = poolRootByToken.get(uid)
     if (poolA && (!poolU || ufFind(poolA) !== ufFind(poolU))) continue
-    ufUnion(uid, alias)
+    ufUnionSafe(uid, alias)
   }
   for (const uid of [
     ...persistentBaseLedger.verifiedAttachmentUids,
@@ -1411,38 +1422,75 @@ export async function runUnifiedInboxReconcile(
     }
   }
 
-  // Strip conflicting alias fields from raw inbox rows BEFORE projection & ledger reconciliation
-  const sanitizeRawInboxRowArray = (rows: unknown[]): unknown[] =>
-    rows.map((rawRow) => {
-      if (!rawRow || typeof rawRow !== 'object' || Array.isArray(rawRow)) return rawRow
-      const row = rawRow as Record<string, unknown>
-      const rowUidRaw = row.uid ?? row.userId ?? row.userMasterId ?? row.geekId ?? row.candidateId
-      const rowUid =
-        typeof rowUidRaw === 'string'
-          ? rowUidRaw.trim()
-          : typeof rowUidRaw === 'number' && Number.isSafeInteger(rowUidRaw)
-            ? String(rowUidRaw)
-            : ''
-      if (!rowUid) return rawRow
-      let cloned: Record<string, unknown> | null = null
-      for (const field of ['candidateRef', 'resumeNumber', 'resumeId', 'securityId'] as const) {
-        const val = typeof row[field] === 'string' ? row[field].trim() : ''
-        if (val && isAliasConflictingWithPersistentOwner(val, rowUid)) {
-          if (!cloned) cloned = { ...row }
-          delete cloned[field]
-          if (platform === 'zhilian' && typeof cliRunner.evictZhilianSlotAlias === 'function') {
-            cliRunner.evictZhilianSlotAlias(val, rowUid)
+  // Item #720 R6-P1-1 & R6-P1-3: Collect same-batch ambiguous refs across ALL top-level and nested
+  // `user`/`candidate` fields using the shared `extractRawInboxRowIdentity` helper, then strip BOTH
+  // ownership-conflicting refs AND same-batch ambiguous refs BEFORE projection & archive reconciliation!
+  const collectBatchAmbiguousRefs = (rawPayload: Record<string, unknown>): Set<string> => {
+    const refOwners = new Map<string, Set<string>>()
+    const scanArr = (arr: unknown[]) => {
+      for (const rawRow of arr) {
+        if (!rawRow || typeof rawRow !== 'object' || Array.isArray(rawRow)) continue
+        const { uid, allSecondaryRefs } = extractRawInboxRowIdentity(rawRow as Record<string, unknown>)
+        if (!uid) continue
+        for (const refTok of allSecondaryRefs) {
+          let owners = refOwners.get(refTok)
+          if (!owners) {
+            owners = new Set<string>()
+            refOwners.set(refTok, owners)
           }
+          owners.add(uid)
         }
       }
-      return cloned ?? rawRow
-    })
+    }
+    for (const key of ['items', 'conversations', 'conversationSummaries', 'list', 'sessions', 'rows'] as const) {
+      if (Array.isArray(rawPayload[key])) scanArr(rawPayload[key] as unknown[])
+    }
+    const resp =
+      rawPayload.response && typeof rawPayload.response === 'object' && !Array.isArray(rawPayload.response)
+        ? (rawPayload.response as Record<string, unknown>)
+        : null
+    const respData =
+      resp?.data && typeof resp.data === 'object' && !Array.isArray(resp.data)
+        ? (resp.data as Record<string, unknown>)
+        : null
+    if (respData) {
+      for (const key of ['items', 'conversations', 'list', 'sessions', 'rows'] as const) {
+        if (Array.isArray(respData[key])) scanArr(respData[key] as unknown[])
+      }
+    }
+    const ambiguous = new Set<string>()
+    for (const [refTok, owners] of refOwners.entries()) {
+      if (owners.size > 1) ambiguous.add(refTok)
+    }
+    return ambiguous
+  }
+  const batchAmbiguousInboxRefs = collectBatchAmbiguousRefs(rawDataForProjection)
+  for (const amb of batchAmbiguousInboxRefs) {
+    storedAliases.delete(amb)
+    if (platform === 'zhilian' && typeof cliRunner.evictZhilianSlotAlias === 'function') {
+      cliRunner.evictZhilianSlotAlias(amb)
+    }
+  }
+
+  // Strip conflicting & batch-ambiguous alias fields from raw inbox rows (top-level + nested user/candidate)
+  // BEFORE projection & ledger reconciliation using the shared helper from compact-card-projector!
+  const sanitizeRawInboxRowArray = (rows: unknown[]): unknown[] =>
+    rows.map((rawRow) =>
+      stripConflictingRefsFromRawInboxRow(rawRow, (rowUid, val) => {
+        const shouldStrip =
+          batchAmbiguousInboxRefs.has(val) || isAliasConflictingWithPersistentOwner(val, rowUid)
+        if (shouldStrip && platform === 'zhilian' && typeof cliRunner.evictZhilianSlotAlias === 'function') {
+          cliRunner.evictZhilianSlotAlias(val, batchAmbiguousInboxRefs.has(val) ? undefined : rowUid)
+        }
+        return shouldStrip
+      })
+    )
 
   const sanitizeRawProjectionPayload = (
     rawPayload: Record<string, unknown>
   ): Record<string, unknown> => {
     const next: Record<string, unknown> = { ...rawPayload }
-    for (const key of ['items', 'conversations', 'list', 'sessions'] as const) {
+    for (const key of ['items', 'conversations', 'conversationSummaries', 'list', 'sessions', 'rows'] as const) {
       if (Array.isArray(next[key])) {
         next[key] = sanitizeRawInboxRowArray(next[key] as unknown[])
       }
@@ -1453,7 +1501,7 @@ export async function runUnifiedInboxReconcile(
         : null
     if (resp && resp.data && typeof resp.data === 'object' && !Array.isArray(resp.data)) {
       const respData = { ...(resp.data as Record<string, unknown>) }
-      for (const key of ['items', 'list', 'sessions'] as const) {
+      for (const key of ['items', 'conversations', 'list', 'sessions', 'rows'] as const) {
         if (Array.isArray(respData[key])) {
           respData[key] = sanitizeRawInboxRowArray(respData[key] as unknown[])
         }
@@ -1501,7 +1549,12 @@ export async function runUnifiedInboxReconcile(
         platform,
         accountId,
         [...uniqueEntriesByCanonical.values()],
-        nowMs
+        nowMs,
+        {
+          isAliasAllowed: (alias, targetUid) =>
+            !batchAmbiguousInboxRefs.has(alias) &&
+            !isAliasConflictingWithPersistentOwner(alias, targetUid)
+        }
       )
       .catch(() => undefined)
   }
@@ -1510,7 +1563,13 @@ export async function runUnifiedInboxReconcile(
   const existingThreadMap = new Map<string, InboxThreadReconcileRecord>()
   for (const t of existingThreadsList) {
     existingThreadMap.set(t.uid, t)
-    if (t.candidateRef) existingThreadMap.set(t.candidateRef, t)
+    if (
+      t.candidateRef &&
+      !batchAmbiguousInboxRefs.has(t.candidateRef) &&
+      !isAliasConflictingWithPersistentOwner(t.candidateRef, t.uid)
+    ) {
+      existingThreadMap.set(t.candidateRef, t)
+    }
   }
 
   const effectiveTargetJobIds =
@@ -1611,7 +1670,12 @@ export async function runUnifiedInboxReconcile(
     platform,
     accountId,
     observedInputs,
-    nowMs
+    nowMs,
+    {
+      isAliasAllowed: (alias, targetUid) =>
+        !batchAmbiguousInboxRefs.has(alias) &&
+        !isAliasConflictingWithPersistentOwner(alias, targetUid)
+    }
   )
   if (!isPartialRawData && !hasTopPendingEvidence) {
     await reconcileStore.recordReconcileRun(platform, accountId, { didAllTabSweep, nowMs })
@@ -1633,7 +1697,13 @@ export async function runUnifiedInboxReconcile(
   const mergedThreadStates = new Map<string, InboxThreadReconcileRecord>(existingThreadMap)
   for (const [uid, rec] of updatedThreadMap.entries()) {
     mergedThreadStates.set(uid, rec)
-    if (rec.candidateRef) mergedThreadStates.set(rec.candidateRef, rec)
+    if (
+      rec.candidateRef &&
+      !batchAmbiguousInboxRefs.has(rec.candidateRef) &&
+      !isAliasConflictingWithPersistentOwner(rec.candidateRef, rec.uid)
+    ) {
+      mergedThreadStates.set(rec.candidateRef, rec)
+    }
   }
 
   // Re-surface any HR-read-cleared pending threads from InboxReconcileStore that weren't returned by unread-only sweep
