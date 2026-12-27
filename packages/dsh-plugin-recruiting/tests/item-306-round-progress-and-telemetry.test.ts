@@ -88,7 +88,7 @@ describe('Item #306 Module 4: Product-level round progress tracker & zero-PII ef
     expect(z1.exitReason).toBe('all_streams_exhausted')
     expect(z1.progressBanner).toContain('词池已全部翻底')
 
-    // Time budget test
+    // Pure goal-driven contract (Item #764): exceeding 20m or 60m MUST NEVER declare targetMet or exit!
     tracker.recordEvent('liepin', 'default', 'sess-c', {
       kind: 'sourcing_page',
       streamKey: 'recommend',
@@ -96,9 +96,16 @@ describe('Item #306 Module 4: Product-level round progress tracker & zero-PII ef
       exhausted: false
     })
     nowMs += 21 * 60_000
-    const lpSnap = tracker.getSnapshot('liepin', 'default', 'sess-c')
-    expect(lpSnap?.targetMet).toBe(true)
-    expect(lpSnap?.exitReason).toBe('time_budget_reached')
+    const lpSnap21 = tracker.getSnapshot('liepin', 'default', 'sess-c')
+    expect(lpSnap21?.targetMet).toBe(false)
+    expect(lpSnap21?.exitReason).toBe('in_progress')
+    expect(lpSnap21?.progressBanner).not.toContain('本轮达标')
+    expect(lpSnap21?.progressBanner).not.toContain('20分钟')
+    nowMs += 45 * 60_000
+    const lpSnap66 = tracker.getSnapshot('liepin', 'default', 'sess-c')
+    expect(lpSnap66?.targetMet).toBe(false)
+    expect(lpSnap66?.exitReason).toBe('in_progress')
+    expect(lpSnap66?.progressBanner).toContain('[本轮进度:')
   })
 
   it('serves GET /api/recruiting/telemetry/rounds and surfaces round_efficiency_telemetry in diagnostics', async () => {

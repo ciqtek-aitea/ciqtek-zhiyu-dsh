@@ -448,11 +448,12 @@ describe('Item #530 Pillars 1–3 Regression Suite (T-530-01 .. T-530-13)', () =
     expect(hydrated.data?.echoSec).toBe(authSec)
   })
 
-  it('T-530-07: blocks outbound BOSS request-attachment / accept-attachment / greet on 224 vs 230 securityId conflict with 0 CLI calls', async () => {
+  it('T-530-07: authoritatively overrides drifted same-uid BOSS securityId while still hard-blocking cross-candidate conflict with 0 CLI calls', async () => {
     const dir = await makeTempDir('dsh-530-t07-')
     const authSec224 = makeOpaqueToken('write_conflict', 224)
+    const authSecOther = makeOpaqueToken('other_candidate', 224)
     const dirty230 = `${authSec224}BAD999`
-    let writeExecCount = 0
+    const observedWriteSecIds: string[] = []
 
     const runner = new NodeCliRunner({
       recruitingSkillsPath: path.join(dir, 'skills'),
@@ -463,42 +464,63 @@ describe('Item #530 Pillars 1–3 Regression Suite (T-530-01 .. T-530-13)', () =
             exitCode: 0,
             stdout: JSON.stringify({
               ok: true,
-              data: { conversations: [{ uid: '50088001', securityId: authSec224, friendSource: 0 }] }
+              data: {
+                conversations: [
+                  { uid: '50088001', securityId: authSec224, friendSource: 0 },
+                  { uid: '50088002', securityId: authSecOther, friendSource: 0 }
+                ]
+              }
             }),
             stderr: ''
           }
         }
-        writeExecCount += 1
+        const inpIdx = args.indexOf('--input')
+        if (inpIdx >= 0) {
+          const body = JSON.parse(await fs.readFile(args[inpIdx + 1]!, 'utf8')) as {
+            candidate?: { securityId?: string }
+            securityId?: string
+          }
+          observedWriteSecIds.push(String(body.candidate?.securityId ?? body.securityId ?? ''))
+        }
         return { exitCode: 0, stdout: JSON.stringify({ ok: true, data: {} }), stderr: '' }
       }
     })
 
     await runner.channelConversations('boss', {})
 
+    // Same-candidate uid + drifted securityId -> host authoritatively overrides with authSec224
     const reqRes = await runner.channelRequestAttachment('boss', {
       execute: true,
-      requestId: 'req-conflict-1',
+      requestId: 'req-override-1',
       input: { uid: '50088001', securityId: dirty230 }
     })
-    expect(reqRes.ok).toBe(false)
-    expect(reqRes.errorCode).toBe('BOSS_SECURITY_ID_CONFLICT')
+    expect(reqRes.ok).toBe(true)
 
     const accRes = await runner.channelAcceptAttachment('boss', {
       execute: true,
-      requestId: 'acc-conflict-1',
+      requestId: 'acc-override-1',
       input: { uid: '50088001', securityId: dirty230 }
     })
-    expect(accRes.ok).toBe(false)
-    expect(accRes.errorCode).toBe('BOSS_SECURITY_ID_CONFLICT')
+    expect(accRes.ok).toBe(true)
 
     const greetRes = await runner.channelGreet('boss', {
       execute: true,
-      requestId: 'greet-conflict-1',
+      requestId: 'greet-override-1',
       input: { candidate: { uid: '50088001', securityId: dirty230 }, template: '您好' }
     })
-    expect(greetRes.ok).toBe(false)
-    expect(greetRes.errorCode).toBe('BOSS_SECURITY_ID_CONFLICT')
-    expect(writeExecCount).toBe(0)
+    expect(greetRes.ok).toBe(true)
+    expect(observedWriteSecIds).toEqual([authSec224, authSec224, authSec224])
+
+    // Cross-candidate uid mismatch (Person B passing Person A's securityId) -> STILL hard-blocked!
+    const crossCountBefore = observedWriteSecIds.length
+    const crossGreet = await runner.channelGreet('boss', {
+      execute: true,
+      requestId: 'greet-cross-1',
+      input: { candidate: { uid: '50088002', securityId: authSec224 }, template: '您好' }
+    })
+    expect(crossGreet.ok).toBe(false)
+    expect(crossGreet.errorCode).toBe('BOSS_SECURITY_ID_CONFLICT')
+    expect(observedWriteSecIds.length).toBe(crossCountBefore)
   })
 
   it('T-530-08: tightens isPartialReadSuccess so single-entity empty resume is NEVER ok=true and renderChannelResumeCompact NEVER prints 已读取', async () => {

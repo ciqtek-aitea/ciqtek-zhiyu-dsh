@@ -2618,6 +2618,63 @@ export function evaluateDisabledPlatformGuard(
   return null
 }
 
+const RECRUITING_SHELL_SLEEP_RE =
+  /(?:(?:^|[;&|\n`($])\s*(?:\/(?:usr\/)?bin\/)?sleep\s+(?:\d|\.\d)|\btime\.sleep\s*\(|\bsetTimeout\s*\([^)]*,\s*\d{4,}\s*\))/i
+
+const RECRUITING_SHELL_SPILL_OR_ROUND_PATH_RE =
+  /(?:(?:^|[\s"'`=:/\\])dsh-spill(?:[/\\._-][^\s"'`;&|]*)?|\.workbench[/\\]rounds(?:[/\\][^\s"'`;&|]*)?)/i
+
+export const RECRUITING_SHELL_SLEEP_FORBIDDEN_CODE = 'RECRUITING_SHELL_SLEEP_FORBIDDEN' as const
+export const RECRUITING_SHELL_SPILL_OR_ROUND_READ_FORBIDDEN_CODE =
+  'RECRUITING_SHELL_SPILL_OR_ROUND_READ_FORBIDDEN' as const
+
+/**
+ * Item #764 P1-1 #5: Hard-blocks recruiting specialist / dispatcher sessions (`@boss*`, `@zhilian*`,
+ * `@liepin*`, `@job51*`, `@zp`) from running `bash sleep` or reading `dsh-spill` / `.workbench/rounds/`
+ * files via Shell (eliminating wasted wait time & token burn).
+ * Strictly NEVER affects `@xs` (commission) or normal development / non-recruiting sessions.
+ */
+export function evaluateRecruitingSpecialistShellHygieneGuard(
+  toolName: string,
+  args: Record<string, unknown> | unknown,
+  options: { isRecruitingAgentSession: boolean }
+): PreExecuteGuardDecision | null {
+  if (!options.isRecruitingAgentSession) return null
+  const cleanToolName = (toolName || '').trim()
+  if (!isShellLikeTool(cleanToolName)) return null
+
+  const argStrings: string[] = []
+  collectInspectableStrings(args, argStrings)
+  const joined = argStrings.join('\n')
+  if (!joined) return null
+
+  if (RECRUITING_SHELL_SLEEP_RE.test(joined)) {
+    return {
+      allowed: false,
+      code: RECRUITING_SHELL_SLEEP_FORBIDDEN_CODE,
+      reason:
+        '招聘专员会话禁止执行 Shell `sleep` 空等（会白烧时间与 Token）；原生招聘工具已内置合规节拍与冷却机制，请直接按工具结果推进或结束本轮。',
+      remediation:
+        '请停止使用 bash sleep，直接调用原生招聘工具（recruit_channel_* / recruit_calibration_* / recruit_round_save_review）推进。',
+      acquiredLock: false
+    }
+  }
+
+  if (RECRUITING_SHELL_SPILL_OR_ROUND_PATH_RE.test(joined)) {
+    return {
+      allowed: false,
+      code: RECRUITING_SHELL_SPILL_OR_ROUND_READ_FORBIDDEN_CODE,
+      reason:
+        '招聘专员会话禁止通过 Shell 读取或拆解 `dsh-spill` 与 `.workbench/rounds/` 内部文件；请直接使用原生招聘工具获取结构化分页与审阅结果。',
+      remediation:
+        '请改用 recruit_channel_recommend/search（配合 localOffset/batchToken 零网络续评）、recruit_calibration_get 或 recruit_local_ledger_summary。',
+      acquiredLock: false
+    }
+  }
+
+  return null
+}
+
 /**
  * Synchronous hard-redline guard (used by DSH monotonic `ctx.tools.guard` and Gate 1/2 of `tools/pre-execute`).
  * Preserves the 2 non-negotiable redlines:

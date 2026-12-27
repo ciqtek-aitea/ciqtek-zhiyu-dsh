@@ -53,6 +53,7 @@ import {
   evaluateClearDeadLockAccessGuard,
   evaluateDisabledPlatformGuard,
   evaluatePreExecuteGuard,
+  evaluateRecruitingSpecialistShellHygieneGuard,
   evaluateSyncHardGuard,
   extractCurrentHumanTurnTextFromExec,
   extractDirectUserMessageTextFromEvent,
@@ -82,6 +83,11 @@ import {
   extractLiveJobMetadata,
   type CalibrationTruthJobEntry
 } from './services/job-prompt-store.js'
+import {
+  buildJobPromptMissingHighRiskAlert,
+  JOB_PROMPT_MISSING_HIGH_RISK_CODE
+} from './services/candidate-hard-redline.js'
+import { formatJobRotationHintLine } from './services/job-rotation-store.js'
 import type { DshSessionControllerLike } from './services/specialist-blocker-watcher.js'
 import type { SourcingActivityHandle } from './services/capture-batch-store.js'
 import type { BeisenWorkflowGroup } from './services/beisen-service.js'
@@ -465,6 +471,10 @@ export interface BuildCalibrationTruthSectionOptions {
   readonly accountLabel?: string | null
   readonly maxChars?: number
   readonly maxJobs?: number
+  /** When true and `entries` is empty, emit an explicit `JOB_PROMPT_MISSING_HIGH_RISK` pre-search alert. */
+  readonly emitEmptyCalibrationAlert?: boolean
+  /** Optional multi-job LRU rotation hint appended within the calibration truth budget. */
+  readonly jobRotationHint?: string | null
 }
 
 /**
@@ -476,17 +486,25 @@ export function buildCalibrationTruthSection(
   options: BuildCalibrationTruthSectionOptions
 ): string | null {
   const { entries } = options
-  if (!entries || entries.length === 0) return null
-
-  const maxChars = Math.max(800, options.maxChars ?? CALIBRATION_TRUTH_MAX_CHARS)
-  const maxJobs = Math.max(1, options.maxJobs ?? CALIBRATION_TRUTH_MAX_JOBS)
-  const disabledSet = new Set<PlatformId>(normalizeDisabledPlatforms(options.disabledPlatforms))
-  const enabledPlatforms = getEnabledPlatforms([...disabledSet])
   const targetPlatform = options.targetPlatform ?? 'all'
   const scopeLabel =
     targetPlatform === 'all'
       ? '全平台在招岗'
       : `${PLATFORM_DISPLAY_LABELS[targetPlatform]}${options.accountLabel ? ` · ${options.accountLabel}` : ''}`
+  if (!entries || entries.length === 0) {
+    if (options.emitEmptyCalibrationAlert !== true) return null
+    const alert = buildJobPromptMissingHighRiskAlert(targetPlatform, null, scopeLabel)
+    return [
+      `## 校准台在招岗真源快照（${scopeLabel} · ${JOB_PROMPT_MISSING_HIGH_RISK_CODE}）`,
+      alert.message,
+      ...(options.jobRotationHint ? [options.jobRotationHint] : [])
+    ].join('\n')
+  }
+
+  const maxChars = Math.max(800, options.maxChars ?? CALIBRATION_TRUTH_MAX_CHARS)
+  const maxJobs = Math.max(1, options.maxJobs ?? CALIBRATION_TRUTH_MAX_JOBS)
+  const disabledSet = new Set<PlatformId>(normalizeDisabledPlatforms(options.disabledPlatforms))
+  const enabledPlatforms = getEnabledPlatforms([...disabledSet])
 
   const header = [
     `## 校准台在招岗真源快照（${scopeLabel} · 搜前生效，自动覆盖定时/历史旧口径）`,
@@ -580,13 +598,19 @@ export function buildCalibrationTruthSection(
     return lines.join('\n')
   })
 
+  const rotationLine = options.jobRotationHint?.trim() || ''
   const assemble = (blocks: readonly string[], extraOmitted = 0): string => {
     const totalOmitted = overflowCount + extraOmitted
     const effFooter =
       totalOmitted > 0
         ? `（另有 ${totalOmitted} 个在招岗已配置校准台，按需调 \`recruit_job_prompt_get\` 查阅）`
         : ''
-    return [header, ...blocks, ...(effFooter ? [effFooter] : [])].join('\n')
+    return [
+      header,
+      ...blocks,
+      ...(effFooter ? [effFooter] : []),
+      ...(rotationLine ? [rotationLine] : [])
+    ].join('\n')
   }
 
   let output = assemble(renderedBlocks)
@@ -1927,6 +1951,8 @@ export const JOB_PROMPT_GET_OUTPUT_SCHEMA: DshValueSchemaSpec = {
     },
     count: { type: 'integer', required: true },
     totalConfiguredCount: { type: 'integer' },
+    warningCode: { type: 'string' },
+    jobPromptMissingAlert: { type: 'json' },
     availableJobs: {
       type: 'array',
       items: {
@@ -2576,6 +2602,10 @@ function formatLosslessJobPromptGetResult(res: JobPromptGetToolResult): DshJsonV
     count: Math.trunc(res.count),
     ...(typeof res.totalConfiguredCount === 'number' && Number.isFinite(res.totalConfiguredCount)
       ? { totalConfiguredCount: Math.trunc(res.totalConfiguredCount) }
+      : {}),
+    ...(res.warningCode ? { warningCode: res.warningCode } : {}),
+    ...(res.jobPromptMissingAlert
+      ? { jobPromptMissingAlert: toLosslessJson(res.jobPromptMissingAlert) }
       : {}),
     ...(Array.isArray(res.availableJobs)
       ? {
@@ -5490,7 +5520,11 @@ export function projectRecruitingSourcingOutput(
       'progressBanner',
       'sourcingProgress',
       'sortMode',
-      'complementarySort'
+      'complementarySort',
+      'jobPromptMissingAlert',
+      'zhilianSearchAuditWarnings',
+      'jobRotationQueue',
+      'jobRotationHint'
     ] as const) {
       if (dataObj[ledgerKey] !== undefined && projectedData[ledgerKey] === undefined) {
         projectedData[ledgerKey] = toLosslessJson(dataObj[ledgerKey])
@@ -13314,6 +13348,30 @@ export async function apply(
           if (scheduledBriefingDecision.normalizedTo && argObj) {
             argObj.to = scheduledBriefingDecision.normalizedTo
           }
+          // Item #764 P1-1 #5: Hard-block recruiting specialist / dispatcher Shell `sleep` & spill/round reads
+          const isRecruitingShellAgent =
+            isDispatcherForReceiptGuard ||
+            briefingRole === 'boss' ||
+            briefingRole === 'zhilian' ||
+            briefingRole === 'liepin' ||
+            briefingRole === '51job'
+          const shellHygieneDecision = evaluateRecruitingSpecialistShellHygieneGuard(
+            exec.name,
+            argObj,
+            { isRecruitingAgentSession: isRecruitingShellAgent }
+          )
+          if (shellHygieneDecision) {
+            return {
+              reason: shellHygieneDecision.remediation
+                ? `${shellHygieneDecision.reason}（${shellHygieneDecision.remediation}）`
+                : shellHygieneDecision.reason,
+              info: {
+                name: 'RecruitingPolicyError',
+                code: shellHygieneDecision.code,
+                reason: shellHygieneDecision.reason
+              }
+            }
+          }
         }
         const blocked = evaluateSyncHardGuard(exec.name, exec.arguments)
         if (!blocked) return undefined
@@ -13840,6 +13898,41 @@ export async function apply(
                   name: 'RecruitingPolicyError',
                   code: specialistReceiptPreDecision.code,
                   reason: specialistReceiptPreDecision.reason
+                }
+              }
+            }
+            // Item #764 P1-1 #5: Hard-block recruiting specialist / dispatcher Shell `sleep` & spill/round reads
+            const preExecBot = execSessionIdForGuard
+              ? domainResolver.resolveBotForSession(execSessionIdForGuard)
+              : null
+            const preExecBinding = host.accountBotService.getBindingByBotSync(preExecBot)
+            const preExecRole = resolveRecruitingToolRole({
+              botHandle: preExecBot?.handle ?? null,
+              boundPlatform: preExecBinding?.platform ?? null,
+              isDispatcher: isDispatcherPreExec,
+              isCommission: false
+            })
+            const isRecruitingPreExecAgent =
+              isDispatcherPreExec ||
+              preExecRole === 'boss' ||
+              preExecRole === 'zhilian' ||
+              preExecRole === 'liepin' ||
+              preExecRole === '51job'
+            const preShellHygieneDecision = evaluateRecruitingSpecialistShellHygieneGuard(
+              exec.name,
+              argObj,
+              { isRecruitingAgentSession: isRecruitingPreExecAgent }
+            )
+            if (preShellHygieneDecision) {
+              return {
+                kind: 'deny',
+                reason: preShellHygieneDecision.remediation
+                  ? `${preShellHygieneDecision.reason}（${preShellHygieneDecision.remediation}）`
+                  : preShellHygieneDecision.reason,
+                info: {
+                  name: 'RecruitingPolicyError',
+                  code: preShellHygieneDecision.code,
+                  reason: preShellHygieneDecision.reason
                 }
               }
             }
@@ -15513,10 +15606,29 @@ export async function apply(
               disabledPlatforms,
               multiAccountPlatforms
             })
+            let jobRotationHint: string | null = null
+            if (truthPlatform !== 'all') {
+              const rotationJobs = activeEntries
+                .filter((e) => Boolean(e.jobId || e.jobKey))
+                .map((e) => ({
+                  jobId: e.jobId || e.jobKey,
+                  jobTitle: e.jobTitle
+                }))
+              if (rotationJobs.length > 1) {
+                const queue = host.jobRotationStore.getRotationQueueSync(
+                  truthPlatform,
+                  targetAccountId ?? DEFAULT_ACCOUNT_SLOT_ID,
+                  rotationJobs
+                )
+                jobRotationHint = formatJobRotationHintLine(queue)
+              }
+            }
             calibrationTruthText = buildCalibrationTruthSection({
               entries: activeEntries,
               targetPlatform: truthPlatform,
               disabledPlatforms,
+              emitEmptyCalibrationAlert: true,
+              jobRotationHint,
               accountLabel:
                 truthPlatform !== 'all' &&
                 targetAccountId &&

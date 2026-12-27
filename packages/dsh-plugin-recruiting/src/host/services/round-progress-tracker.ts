@@ -11,16 +11,27 @@ export const DEFAULT_ROUND_TARGET_GREETS: Readonly<Record<PlatformId, number>> =
   '51job': 8
 })
 
-export const DEFAULT_ROUND_TIME_BUDGET_MINUTES = 20
-
-export const DEFAULT_INBOX_RECONCILE_FRESH_MS = 20 * 60_000
+/**
+ * Legacy constant kept solely for backward-compatible optional caller signatures.
+ * Same-round inbox reconcile no longer expires mid-round (goal-driven execution).
+ */
+export const DEFAULT_INBOX_RECONCILE_FRESH_MS = Number.POSITIVE_INFINITY
 
 export type RoundExitReason =
   | 'in_progress'
   | 'target_greets_reached'
-  | 'time_budget_reached'
   | 'all_streams_exhausted'
   | 'outbound_reserve_reached'
+
+export interface RoundJobProgressItem {
+  jobId: string
+  jobTitle?: string
+  targetGreets: number
+  greetsSucceeded: number
+  resumesRead: number
+  pagesScanned: number
+  exhausted: boolean
+}
 
 export interface RoundDeliveryContext {
   deliveryId?: string | null
@@ -35,9 +46,11 @@ export interface RoundProgressSnapshot {
   accountId: string
   sessionId: string
   startedAt: string
+  /** Neutral wall-clock elapsed minutes (observational only; NEVER triggers round exit). */
   elapsedMinutes: number
+  /** Neutral sourcing-only elapsed minutes decoupled from inbox/history/download time. */
+  sourcingElapsedMinutes: number
   targetGreets: number
-  timeBudgetMinutes: number
   pagesScanned: number
   freshCards: number
   visibleCards: number
@@ -50,6 +63,8 @@ export interface RoundProgressSnapshot {
   streamsExhausted: number
   totalStreamsObserved: number
   allStreamsExhausted: boolean
+  /** Per-job progress breakdown within the current round (prevents multi-job starvation). */
+  jobProgress: RoundJobProgressItem[]
   inboxReconciledAtMs: number | null
   pendingAttachmentsRemaining: number
   pendingRepliesRemaining: number
@@ -109,9 +124,21 @@ export interface RoundProgressTrackerOptions {
   workbenchDir: string
   now?: () => number
   targetGreetsByPlatform?: Partial<Record<PlatformId, number>>
+  /** @deprecated Ignored — rounds are strictly goal-driven with no arbitrary time cap. */
   timeBudgetMinutes?: number
-  /** Auto-start a fresh round if an existing round has been idle longer than this (default 25m). */
+  /** Auto-start a fresh round if an existing delivery-less round has been idle longer than this (default 25m). */
   roundIdleResetMs?: number
+}
+
+interface ActiveJobProgressState {
+  jobId: string
+  jobTitle?: string
+  targetGreets: number
+  greetsSucceeded: number
+  resumesRead: number
+  pagesScanned: number
+  observedStreams: Map<string, boolean>
+  plannedStreams: Set<string>
 }
 
 interface ActiveRoundState {
@@ -121,9 +148,9 @@ interface ActiveRoundState {
   accountId: string
   sessionId: string
   startedAtMs: number
+  sourcingStartedAtMs: number | null
   lastEventAtMs: number
   targetGreets: number
-  timeBudgetMinutes: number
   pagesScanned: number
   freshCards: number
   visibleCards: number
@@ -134,6 +161,8 @@ interface ActiveRoundState {
   zhiyuPushed: number
   invalidAttachBlocked: number
   observedStreams: Map<string, boolean>
+  /** Per-job progress map keyed by normalized jobId (prevents job-1 from starving job-2..N). */
+  jobs: Map<string, ActiveJobProgressState>
   /** A06: Independent per-page unshown backlog so a new page never clears an earlier page's backlog! */
   unshownByPage: Map<string, number>
   /** A06: Total fresh cards captured for each page so remaining unshown count derives from exact delivered index coverage. */
@@ -161,6 +190,9 @@ export type RoundProgressEvent =
   | {
       kind: 'sourcing_page'
       streamKey?: string
+      jobId?: string | null
+      jobTitle?: string | null
+      jobTargetGreets?: number
       /** Opaque page/batch identifier keeping each page's unshown backlog independent (A06). */
       pageId?: string
       /** Zero-based window offset for deduplicating repeated localContinuation calls (A06). */
@@ -174,8 +206,12 @@ export type RoundProgressEvent =
       /** Optional planned complementary streams (e.g. complementary sort) required before all_streams_exhausted. */
       plannedStreams?: readonly string[]
     }
-  | { kind: 'resume_read' }
-  | { kind: 'greet_succeeded' }
+  | {
+      kind: 'register_jobs'
+      jobs: ReadonlyArray<{ jobId: string; jobTitle?: string | null; targetGreets?: number }>
+    }
+  | { kind: 'resume_read'; jobId?: string | null; jobTitle?: string | null; jobTargetGreets?: number }
+  | { kind: 'greet_succeeded'; jobId?: string | null; jobTitle?: string | null; jobTargetGreets?: number }
   | { kind: 'attachment_downloaded' }
   | { kind: 'zhiyu_pushed'; count?: number }
   | { kind: 'invalid_attach_blocked' }
@@ -247,13 +283,11 @@ function makeRoundId(platform: PlatformId, startedAtMs: number, accountId = 'def
 function exitReasonLabelZh(reason: RoundExitReason): string {
   switch (reason) {
     case 'target_greets_reached':
-      return '已达本轮打招呼目标'
-    case 'time_budget_reached':
-      return '已满本轮20分钟时间预算'
+      return '已达本轮全部目标岗位打招呼目标'
     case 'all_streams_exhausted':
       return '当前寻源词池已全部翻底'
     case 'outbound_reserve_reached':
-      return '已达外发预留水位线，剩余额度留给收件与附件收割'
+      return '已达平台真实安全/外发预留水位线，剩余额度留给收件与附件收割'
     default:
       return '进行中'
   }
@@ -261,7 +295,7 @@ function exitReasonLabelZh(reason: RoundExitReason): string {
 
 export function formatRoundProgressBanner(snapshot: Omit<RoundProgressSnapshot, 'progressBanner'>): string {
   const elapsed = snapshot.elapsedMinutes.toFixed(1)
-  const budget = snapshot.timeBudgetMinutes.toFixed(1)
+  const sourcingElapsed = snapshot.sourcingElapsedMinutes.toFixed(1)
   const unreadState: InboxUnreadState = snapshot.inboxUnreadState ?? 'verified'
   const isDegradedInbox =
     unreadState === 'unverified_fallback' || unreadState === 'partial_unread'
@@ -293,8 +327,30 @@ export function formatRoundProgressBanner(snapshot: Omit<RoundProgressSnapshot, 
     snapshot.unshownFreshCards > 0
       ? ` · 待评估未展示新卡 ${snapshot.unshownFreshCards}`
       : ''
+  const jobProgressList = snapshot.jobProgress ?? []
+  const perJobPart =
+    jobProgressList.length > 0
+      ? ` · 分岗进度: ${jobProgressList
+          .slice(0, 5)
+          .map((j) => {
+            const label = (j.jobTitle || j.jobId).slice(0, 14)
+            const suffix = j.exhausted && j.greetsSucceeded < j.targetGreets ? '(已见底)' : ''
+            return `${label} ${j.greetsSucceeded}/${j.targetGreets}${suffix}`
+          })
+          .join(' | ')}${jobProgressList.length > 5 ? ` 等${jobProgressList.length}岗` : ''}`
+      : ''
+  const effectiveTargetGreets =
+    jobProgressList.length > 1
+      ? jobProgressList.reduce((sum, j) => sum + j.targetGreets, 0)
+      : jobProgressList.length === 1
+        ? jobProgressList[0]!.targetGreets
+        : snapshot.targetGreets
+  const timingPart =
+    snapshot.sourcingElapsedMinutes > 0 && snapshot.sourcingElapsedMinutes + 0.5 < snapshot.elapsedMinutes
+      ? `已运行 ${elapsed}m(寻源 ${sourcingElapsed}m)`
+      : `已运行 ${elapsed}m`
   if (snapshot.targetMet) {
-    return `[本轮达标: ${inboxPart}已打招呼 ${snapshot.greetsSucceeded}/${snapshot.targetGreets} · 已读简历 ${snapshot.resumesRead}${unshownPart} · 已耗时 ${elapsed}/${budget}m · 退出原因: ${exitReasonLabelZh(snapshot.exitReason)} · 可落盘并结束本轮向 @zp 汇报]`
+    return `[本轮达标: ${inboxPart}已打招呼 ${snapshot.greetsSucceeded}/${effectiveTargetGreets} · 已读简历 ${snapshot.resumesRead}${perJobPart}${unshownPart} · ${timingPart} · 退出原因: ${exitReasonLabelZh(snapshot.exitReason)} · 可落盘并结束本轮向 @zp 汇报]`
   }
   const highStepCheckpointHint =
     snapshot.pagesScanned >= 12 && snapshot.resumesRead >= 5
@@ -303,8 +359,8 @@ export function formatRoundProgressBanner(snapshot: Omit<RoundProgressSnapshot, 
   const trailingGuidance =
     snapshot.inboxReconciledAtMs !== null && isDegradedInbox && pendingChecks > 0
       ? '请先对 recommendedHistoryChecks 与置顶候选人逐个调 recruit_channel_history 排查附件与回复，严禁跳过直接打招呼'
-      : `目标未达标，请继续翻页/换词/串行切岗，勿提前结束${highStepCheckpointHint}`
-  return `[本轮进度: ${inboxPart}已打招呼 ${snapshot.greetsSucceeded}/${snapshot.targetGreets} · 已读简历 ${snapshot.resumesRead}${unshownPart} · 已耗时 ${elapsed}/${budget}m · ${trailingGuidance}]`
+      : `目标未达标（纯目标驱动无时间上限），请继续翻页/换词/串行切岗，勿提前结束${highStepCheckpointHint}`
+  return `[本轮进度: ${inboxPart}已打招呼 ${snapshot.greetsSucceeded}/${effectiveTargetGreets} · 已读简历 ${snapshot.resumesRead}${perJobPart}${unshownPart} · ${timingPart} · ${trailingGuidance}]`
 }
 
 /**
@@ -316,7 +372,6 @@ export class RoundProgressTracker {
   private readonly workbenchDir: string
   private readonly now: () => number
   private readonly targetGreetsByPlatform: Record<PlatformId, number>
-  private readonly timeBudgetMinutes: number
   private readonly roundIdleResetMs: number
   private readonly activeRounds = new Map<string, ActiveRoundState>()
   private readonly sessionDeliveries = new Map<
@@ -345,7 +400,6 @@ export class RoundProgressTracker {
       ...DEFAULT_ROUND_TARGET_GREETS,
       ...(options.targetGreetsByPlatform ?? {})
     }
-    this.timeBudgetMinutes = Math.max(1, options.timeBudgetMinutes ?? DEFAULT_ROUND_TIME_BUDGET_MINUTES)
     this.roundIdleResetMs = Math.max(60_000, options.roundIdleResetMs ?? DEFAULT_ROUND_IDLE_RESET_MS)
   }
 
@@ -619,9 +673,9 @@ export class RoundProgressTracker {
         accountId: accountId || 'default',
         sessionId: cleanSession,
         startedAtMs: lateStartMs,
+        sourcingStartedAtMs: null,
         lastEventAtMs: nowMs,
         targetGreets: this.targetGreetsByPlatform[platform] ?? 10,
-        timeBudgetMinutes: this.timeBudgetMinutes,
         pagesScanned: 0,
         freshCards: 0,
         visibleCards: 0,
@@ -632,6 +686,7 @@ export class RoundProgressTracker {
         zhiyuPushed: 0,
         invalidAttachBlocked: 0,
         observedStreams: new Map<string, boolean>(),
+        jobs: new Map<string, ActiveJobProgressState>(),
         unshownByPage: new Map<string, number>(),
         pageFreshTotalByPage: new Map<string, number>(),
         deliveredIndicesByPage: new Map<string, Set<number>>(),
@@ -686,9 +741,9 @@ export class RoundProgressTracker {
       accountId: accountId || 'default',
       sessionId: cleanSession,
       startedAtMs: startMs,
+      sourcingStartedAtMs: null,
       lastEventAtMs: nowMs,
       targetGreets: this.targetGreetsByPlatform[platform] ?? 10,
-      timeBudgetMinutes: this.timeBudgetMinutes,
       pagesScanned: 0,
       freshCards: 0,
       visibleCards: 0,
@@ -699,6 +754,7 @@ export class RoundProgressTracker {
       zhiyuPushed: 0,
       invalidAttachBlocked: 0,
       observedStreams: new Map<string, boolean>(),
+      jobs: new Map<string, ActiveJobProgressState>(),
       unshownByPage: new Map<string, number>(),
       pageFreshTotalByPage: new Map<string, number>(),
       deliveredIndicesByPage: new Map<string, Set<number>>(),
@@ -720,9 +776,54 @@ export class RoundProgressTracker {
     return { state: fresh, isLateDetached: false }
   }
 
+  private ensureJobState(
+    state: ActiveRoundState,
+    jobId?: string | null,
+    jobTitle?: string | null,
+    jobTargetGreets?: number
+  ): ActiveJobProgressState | null {
+    const cleanJobId = typeof jobId === 'string' ? jobId.trim() : ''
+    if (!cleanJobId) return null
+    const cleanTitle = typeof jobTitle === 'string' && jobTitle.trim() ? jobTitle.trim() : undefined
+    let entry = state.jobs.get(cleanJobId)
+    if (!entry) {
+      const target =
+        typeof jobTargetGreets === 'number' && Number.isFinite(jobTargetGreets) && jobTargetGreets >= 1
+          ? Math.trunc(jobTargetGreets)
+          : state.targetGreets
+      entry = {
+        jobId: cleanJobId,
+        ...(cleanTitle ? { jobTitle: cleanTitle } : {}),
+        targetGreets: target,
+        greetsSucceeded: 0,
+        resumesRead: 0,
+        pagesScanned: 0,
+        observedStreams: new Map<string, boolean>(),
+        plannedStreams: new Set<string>()
+      }
+      state.jobs.set(cleanJobId, entry)
+    } else {
+      if (cleanTitle && !entry.jobTitle) {
+        entry.jobTitle = cleanTitle
+      }
+      if (
+        typeof jobTargetGreets === 'number' &&
+        Number.isFinite(jobTargetGreets) &&
+        jobTargetGreets >= 1
+      ) {
+        entry.targetGreets = Math.trunc(jobTargetGreets)
+      }
+    }
+    return entry
+  }
+
   private toSnapshot(state: ActiveRoundState): RoundProgressSnapshot {
     const nowMs = this.now()
     const elapsedMinutes = Math.max(0, Math.round(((nowMs - state.startedAtMs) / 60_000) * 10) / 10)
+    const sourcingElapsedMinutes =
+      state.sourcingStartedAtMs !== null
+        ? Math.max(0, Math.round(((nowMs - state.sourcingStartedAtMs) / 60_000) * 10) / 10)
+        : 0
     const totalStreamsObserved = state.observedStreams.size
     let streamsExhausted = 0
     for (const exhausted of state.observedStreams.values()) {
@@ -742,13 +843,57 @@ export class RoundProgressTracker {
       state.unshownFreshCards === 0 &&
       !hasUncoveredPlannedStream
 
+    const jobProgress: RoundJobProgressItem[] = [...state.jobs.values()].map((j) => {
+      const obsSize = j.observedStreams.size
+      let obsExh = 0
+      for (const ex of j.observedStreams.values()) {
+        if (ex) obsExh += 1
+      }
+      let jobUncoveredPlanned = false
+      for (const p of j.plannedStreams) {
+        if (j.observedStreams.get(p) !== true) {
+          jobUncoveredPlanned = true
+          break
+        }
+      }
+      const jobExhausted =
+        obsSize > 0 && obsExh === obsSize && !jobUncoveredPlanned && state.unshownFreshCards === 0
+      return {
+        jobId: j.jobId,
+        ...(j.jobTitle ? { jobTitle: j.jobTitle } : {}),
+        targetGreets: j.targetGreets,
+        greetsSucceeded: j.greetsSucceeded,
+        resumesRead: j.resumesRead,
+        pagesScanned: j.pagesScanned,
+        exhausted: jobExhausted
+      }
+    })
+
+    // Strictly goal-driven exit evaluation — ZERO arbitrary time-budget termination!
     let exitReason: RoundExitReason = 'in_progress'
     if (state.outboundReserveReached) {
       exitReason = 'outbound_reserve_reached'
+    } else if (jobProgress.length > 1) {
+      const allJobsHitGreet = jobProgress.every((j) => j.greetsSucceeded >= j.targetGreets)
+      const allJobsSettled = jobProgress.every(
+        (j) => j.greetsSucceeded >= j.targetGreets || j.exhausted
+      )
+      const anyJobHitGreet = jobProgress.some((j) => j.greetsSucceeded >= j.targetGreets)
+      const allJobsExhausted = jobProgress.every((j) => j.exhausted)
+      if (allJobsHitGreet || (allJobsSettled && anyJobHitGreet && state.unshownFreshCards === 0)) {
+        exitReason = 'target_greets_reached'
+      } else if (allStreamsExhausted && allJobsExhausted) {
+        exitReason = 'all_streams_exhausted'
+      }
+    } else if (jobProgress.length === 1) {
+      const onlyJob = jobProgress[0]!
+      if (state.greetsSucceeded >= onlyJob.targetGreets) {
+        exitReason = 'target_greets_reached'
+      } else if (allStreamsExhausted) {
+        exitReason = 'all_streams_exhausted'
+      }
     } else if (state.greetsSucceeded >= state.targetGreets) {
       exitReason = 'target_greets_reached'
-    } else if (elapsedMinutes >= state.timeBudgetMinutes) {
-      exitReason = 'time_budget_reached'
     } else if (allStreamsExhausted) {
       exitReason = 'all_streams_exhausted'
     }
@@ -763,8 +908,8 @@ export class RoundProgressTracker {
       sessionId: state.sessionId,
       startedAt: new Date(state.startedAtMs).toISOString(),
       elapsedMinutes,
+      sourcingElapsedMinutes,
       targetGreets: state.targetGreets,
-      timeBudgetMinutes: state.timeBudgetMinutes,
       pagesScanned: state.pagesScanned,
       freshCards: state.freshCards,
       visibleCards: state.visibleCards,
@@ -777,6 +922,7 @@ export class RoundProgressTracker {
       streamsExhausted,
       totalStreamsObserved,
       allStreamsExhausted,
+      jobProgress,
       inboxReconciledAtMs: state.inboxReconciledAtMs,
       pendingAttachmentsRemaining: state.pendingAttachmentsRemaining,
       pendingRepliesRemaining: state.pendingRepliesRemaining,
@@ -810,7 +956,22 @@ export class RoundProgressTracker {
     state.lastEventAtMs = this.now()
 
     switch (event.kind) {
+      case 'register_jobs': {
+        for (const job of event.jobs) {
+          this.ensureJobState(state, job.jobId, job.jobTitle, job.targetGreets)
+        }
+        break
+      }
       case 'sourcing_page': {
+        if (state.sourcingStartedAtMs === null) {
+          state.sourcingStartedAtMs = state.lastEventAtMs
+        }
+        const jobState = this.ensureJobState(
+          state,
+          event.jobId,
+          event.jobTitle,
+          event.jobTargetGreets
+        )
         const streamKey = event.streamKey?.trim() || '__default_stream__'
         const pageFresh = Math.max(0, Math.trunc(event.freshCards ?? 0))
         const pageVisible =
@@ -902,21 +1063,53 @@ export class RoundProgressTracker {
         // ONLY and MUST NEVER downgrade an already-exhausted stream back to `false`.
         if (event.streamKey && !event.localContinuation) {
           state.observedStreams.set(event.streamKey, event.exhausted === true)
+          if (jobState) {
+            jobState.pagesScanned += 1
+            jobState.observedStreams.set(event.streamKey, event.exhausted === true)
+          }
+        } else if (!event.localContinuation && jobState) {
+          jobState.pagesScanned += 1
+          jobState.observedStreams.set(streamKey, event.exhausted === true)
         }
         if (Array.isArray(event.plannedStreams)) {
           for (const planned of event.plannedStreams) {
             const p = planned.trim()
-            if (p) state.plannedStreams.add(p)
+            if (p) {
+              state.plannedStreams.add(p)
+              jobState?.plannedStreams.add(p)
+            }
           }
         }
         break
       }
-      case 'resume_read':
+      case 'resume_read': {
+        if (state.sourcingStartedAtMs === null) {
+          state.sourcingStartedAtMs = state.lastEventAtMs
+        }
         state.resumesRead += 1
+        const jobState = this.ensureJobState(
+          state,
+          event.jobId,
+          event.jobTitle,
+          event.jobTargetGreets
+        )
+        if (jobState) jobState.resumesRead += 1
         break
-      case 'greet_succeeded':
+      }
+      case 'greet_succeeded': {
+        if (state.sourcingStartedAtMs === null) {
+          state.sourcingStartedAtMs = state.lastEventAtMs
+        }
         state.greetsSucceeded += 1
+        const jobState = this.ensureJobState(
+          state,
+          event.jobId,
+          event.jobTitle,
+          event.jobTargetGreets
+        )
+        if (jobState) jobState.greetsSucceeded += 1
         break
+      }
       case 'attachment_downloaded':
         state.attachmentsDownloaded += 1
         state.pendingAttachmentsRemaining = Math.max(0, state.pendingAttachmentsRemaining - 1)
@@ -978,19 +1171,32 @@ export class RoundProgressTracker {
 
   /**
    * Returns true if `(platform, accountId, sessionId)` has completed an inbox reconciliation
-   * within `freshWindowMs` (default 20 minutes). Strictly scoped by platform + accountId + sessionId.
+   * in the CURRENT active round/delivery.
+   *
+   * Strictly goal-driven: once reconciled in an active round/delivery, freshness NEVER expires
+   * mid-round (whether the round runs 25m, 60m, or 90m+); a new round/delivery or abandoned
+   * delivery-less idle session still requires a fresh inbox reconcile first.
    */
   isInboxReconcileFresh(
     platform: PlatformId,
     accountId: string,
     sessionId: string,
-    freshWindowMs = DEFAULT_INBOX_RECONCILE_FRESH_MS
+    freshWindowMs?: number
   ): boolean {
     const state = this.activeRounds.get(roundKey(platform, accountId, sessionId))
     if (!state || state.inboxReconciledAtMs === null) return false
     const nowMs = this.now()
-    if (nowMs - state.lastEventAtMs > this.roundIdleResetMs) return false
-    return nowMs - state.inboxReconciledAtMs <= freshWindowMs
+    if (state.deliveryId === null && nowMs - state.lastEventAtMs > this.roundIdleResetMs) {
+      return false
+    }
+    if (
+      typeof freshWindowMs === 'number' &&
+      Number.isFinite(freshWindowMs) &&
+      freshWindowMs > 0
+    ) {
+      return nowMs - state.inboxReconciledAtMs <= freshWindowMs
+    }
+    return true
   }
 
   listActiveSnapshots(): RoundProgressSnapshot[] {

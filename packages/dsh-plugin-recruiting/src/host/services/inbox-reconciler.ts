@@ -1132,12 +1132,13 @@ export async function runUnifiedInboxReconcile(
         let mergedRows = unreadRows
         let allTabData: Record<string, unknown> | null = null
         let allTabFailedOrPartial = false
+        // Genuine communication failure / incomplete review signals ONLY — benign page-1 `hasMore: true`
+        // (e.g. >30 historical chats in `tab: "全部"`) MUST NOT poison reconcile completion or keep banner `收件未清`!
         const isZhilianRespIncomplete = (d: Record<string, unknown> | null | undefined): boolean =>
           Boolean(
             !d ||
               d.complete === false ||
               d.partial === true ||
-              d.hasMore === true ||
               d.code === 'COMMUNICATION_REVIEW_REQUIRED' ||
               (Array.isArray(d.pendingEvidence) && d.pendingEvidence.length > 0)
           )
@@ -1178,7 +1179,7 @@ export async function runUnifiedInboxReconcile(
           items: mergedRows,
           complete: !combinedIncomplete,
           ...(combinedIncomplete ? { partial: true } : {}),
-          ...(primaryResult.data.hasMore === true || allTabData?.hasMore === true
+          ...(primaryIncomplete && primaryResult.data.hasMore === true
             ? { hasMore: true }
             : {}),
           ...(combinedPendingEvidence.length > 0

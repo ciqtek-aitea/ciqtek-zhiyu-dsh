@@ -79,6 +79,7 @@ import {
   RoundProgressTracker,
   type RoundProgressTrackerOptions
 } from './services/round-progress-tracker.js'
+import { JobRotationStore } from './services/job-rotation-store.js'
 import {
   InboxReconcileStore,
   type InboxReconcileStoreOptions
@@ -157,6 +158,8 @@ export * from './services/compact-card-projector.js'
 export * from './services/inbox-reconcile-store.js'
 export * from './services/inbox-reconciler.js'
 export * from './services/round-progress-tracker.js'
+export * from './services/candidate-hard-redline.js'
+export * from './services/job-rotation-store.js'
 export * from './services/round-hygiene-supervisor.js'
 export * from './services/local-ledger-aggregator.js'
 export * from './services/calibration-manage-service.js'
@@ -261,6 +264,7 @@ export interface RecruitingHostPlugin {
   readonly botVisibilityReconciler: BotVisibilityReconciler
   readonly accountBotService: AccountBotService
   readonly roundProgressTracker: RoundProgressTracker
+  readonly jobRotationStore: JobRotationStore
   readonly inboxReconcileStore: InboxReconcileStore
   readonly roundHygieneSupervisor: RoundHygieneSupervisor
   readonly coldStartTurnWatchdog: ColdStartTurnWatchdog
@@ -595,6 +599,10 @@ export function createRecruitingHostPlugin(
     workbenchDir: configStore.getWorkbenchDir(),
     ...(options.roundProgressOptions ?? {})
   })
+  const jobRotationStore = new JobRotationStore({
+    workbenchDir: configStore.getWorkbenchDir(),
+    now: options.now
+  })
   const inboxReconcileStore = new InboxReconcileStore({
     workbenchDir: configStore.getWorkbenchDir(),
     ...(options.inboxReconcileOptions ?? {})
@@ -685,6 +693,7 @@ export function createRecruitingHostPlugin(
     zhiyuPushService,
     autoZhiyuPushService,
     roundProgressTracker,
+    jobRotationStore,
     inboxReconcileStore,
     enforceInboxFirstOnScheduledTurns: options.enforceInboxFirstOnScheduledTurns,
     onlineExportSoftTimeoutMs: options.onlineExportSoftTimeoutMs,
@@ -768,6 +777,7 @@ export function createRecruitingHostPlugin(
     botVisibilityReconciler,
     accountBotService,
     roundProgressTracker,
+    jobRotationStore,
     inboxReconcileStore,
     roundHygieneSupervisor,
     coldStartTurnWatchdog,

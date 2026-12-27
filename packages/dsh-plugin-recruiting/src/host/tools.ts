@@ -147,6 +147,17 @@ import {
   type RoundProgressSnapshot
 } from './services/round-progress-tracker.js'
 import {
+  buildJobPromptMissingHighRiskAlert,
+  CANDIDATE_HARD_REDLINE_VIOLATION_CODE,
+  evaluateCandidateGreetHardRedlines,
+  findReviewDecisionContradictions,
+  JOB_PROMPT_MISSING_HIGH_RISK_CODE,
+  parseJobPromptHardRedlines,
+  REVIEW_DECISION_CONTRADICTION_CODE,
+  type JobPromptMissingHighRiskAlert
+} from './services/candidate-hard-redline.js'
+import { formatJobRotationHintLine, JobRotationStore } from './services/job-rotation-store.js'
+import {
   assembleJobPromptForPlatform,
   extractLiveJobMetadata,
   extractLivePlatformJobs,
@@ -161,6 +172,7 @@ import {
   normalizeZhilianChannelInput,
   resolveAndValidateZhilianSearchControls,
   validateNormalizedZhilianSearchFilters,
+  validateZhilianSearchKeywordGuard,
   type CliExecutionResult,
   type NodeCliRunner
 } from './services/node-cli-runner.js'
@@ -262,6 +274,7 @@ export interface RecruitingToolsDependencies {
   zhiyuPushService?: ZhiyuPushService
   autoZhiyuPushService?: AutoZhiyuPushService
   roundProgressTracker?: RoundProgressTracker
+  jobRotationStore?: JobRotationStore
   inboxReconcileStore?: InboxReconcileStore
   enforceInboxFirstOnScheduledTurns?: boolean
   roundHygieneSupervisor?: RoundHygieneSupervisor
@@ -1073,6 +1086,8 @@ export interface JobPromptGetToolResult {
   items: JobPromptRecord[]
   count: number
   totalConfiguredCount?: number
+  warningCode?: typeof JOB_PROMPT_MISSING_HIGH_RISK_CODE
+  jobPromptMissingAlert?: JobPromptMissingHighRiskAlert
   availableJobs?: Array<{
     jobKey: string
     jobId: string
@@ -1766,6 +1781,11 @@ async function attachPromptToPlatformCandidatePayload(
   const scopedPlatformKeywords: PlatformKeywordsMap | undefined =
     rawPlatKws && rawPlatKws.length > 0 ? { [platform]: [...rawPlatKws] } : undefined
 
+  const missingPromptAlert =
+    resolved.hasPrompt && resolved.matched
+      ? null
+      : buildJobPromptMissingHighRiskAlert(platform, cleanJobId, titleHint)
+
   const jobPromptBlock =
     resolved.hasPrompt && resolved.matched
       ? {
@@ -1791,7 +1811,9 @@ async function attachPromptToPlatformCandidatePayload(
           jobTitle: titleHint ?? null,
           prompt: null,
           updatedAt: null,
-          notice: '当前岗位尚未配置「岗位提示词」，请仅依据岗位要求与简历客观事实进行筛选。'
+          warningCode: JOB_PROMPT_MISSING_HIGH_RISK_CODE,
+          highRiskAlert: missingPromptAlert!.message,
+          notice: missingPromptAlert!.message
         }
 
   const calibrationKeywordNotice =
@@ -1807,6 +1829,7 @@ async function attachPromptToPlatformCandidatePayload(
     ...root,
     platform,
     jobPrompt: jobPromptBlock,
+    ...(missingPromptAlert ? { jobPromptMissingAlert: missingPromptAlert } : {}),
     ...(calibrationKeywordNotice ? { calibrationKeywordNotice } : {})
   }
 }
@@ -2435,6 +2458,9 @@ export function createRecruitingToolRegistry(
   // index coverage bound to `(platform, accountId, sessionId, mode, jobKey, queryHash)`).
   // Multiple fetched pages for the same query coexist independently; archiving earlier windows
   // into TalentPoolStore NEVER shifts indices or drops candidates!
+  const jobRotationStore =
+    deps.jobRotationStore ?? new JobRotationStore({ workbenchDir: configStore.getWorkbenchDir() })
+
   interface CachedSourcingBatch {
     batchToken: string
     platform: PlatformId
@@ -2442,6 +2468,8 @@ export function createRecruitingToolRegistry(
     sessionId: string
     mode: 'recommend' | 'search'
     jobKey: string
+    keyword?: string
+    sort?: string
     queryHash: string
     scopeKeys: Set<string>
     rawData: Record<string, unknown>
@@ -2454,7 +2482,7 @@ export function createRecruitingToolRegistry(
     plannedStreams?: string[]
     savedAtMs: number
   }
-  const MAX_SOURCING_BATCH_CACHE = 80
+  const MAX_SOURCING_BATCH_CACHE = 300
   const sourcingBatchCache = new Map<string, CachedSourcingBatch>()
   const setCachedSourcingBatch = (entry: CachedSourcingBatch): void => {
     if (sourcingBatchCache.has(entry.batchToken)) {
@@ -2469,7 +2497,17 @@ export function createRecruitingToolRegistry(
   }
   const resolveCachedSourcingBatch = (
     scopeKey: string,
-    requestedBatchToken?: string
+    requestedBatchToken?: string,
+    matchContext?: {
+      platform: PlatformId
+      accountId: string
+      sessionId: string
+      mode: 'recommend' | 'search'
+      jobKey?: string
+      explicitKeyword?: string
+      explicitSort?: string
+      hasExplicitFilters?: boolean
+    }
   ):
     | { kind: 'hit'; batch: CachedSourcingBatch }
     | { kind: 'expired' }
@@ -2477,10 +2515,36 @@ export function createRecruitingToolRegistry(
     const cleanToken = typeof requestedBatchToken === 'string' ? requestedBatchToken.trim() : ''
     if (cleanToken) {
       const exact = sourcingBatchCache.get(cleanToken)
-      if (!exact || !exact.scopeKeys.has(scopeKey)) {
+      if (!exact) {
         return { kind: 'expired' }
       }
-      return { kind: 'hit', batch: exact }
+      if (exact.scopeKeys.has(scopeKey)) {
+        return { kind: 'hit', batch: exact }
+      }
+      // Item #764 P1-1 #3: Reduce false `LOCAL_BATCH_CACHE_EXPIRED` when caller passes an explicit
+      // valid `batchToken` on the same (platform, accountId, sessionId, mode) and simply omits
+      // transient pagination/control fields or filters without introducing any conflicting filter/job/keyword/sort!
+      if (
+        matchContext &&
+        exact.platform === matchContext.platform &&
+        exact.accountId === matchContext.accountId &&
+        exact.sessionId === matchContext.sessionId &&
+        exact.mode === matchContext.mode &&
+        !matchContext.hasExplicitFilters
+      ) {
+        const jobCompatible =
+          !matchContext.jobKey || !exact.jobKey || matchContext.jobKey === exact.jobKey
+        const kwCompatible =
+          !matchContext.explicitKeyword ||
+          !exact.keyword ||
+          matchContext.explicitKeyword === exact.keyword
+        const sortCompatible =
+          !matchContext.explicitSort || !exact.sort || matchContext.explicitSort === exact.sort
+        if (jobCompatible && kwCompatible && sortCompatible) {
+          return { kind: 'hit', batch: exact }
+        }
+      }
+      return { kind: 'expired' }
     }
     const matching: CachedSourcingBatch[] = []
     for (const entry of sourcingBatchCache.values()) {
@@ -2491,6 +2555,28 @@ export function createRecruitingToolRegistry(
       return { kind: 'ambiguous', availableBatchTokens: matching.map((b) => b.batchToken) }
     }
     return { kind: 'hit', batch: matching[0]! }
+  }
+  const omitTransientRecommendControlFields = (
+    inp: Record<string, unknown> | null | undefined
+  ): Record<string, unknown> | undefined => {
+    if (!inp) return undefined
+    const copy: Record<string, unknown> = {}
+    for (const [k, v] of Object.entries(inp)) {
+      if (
+        k === 'resume' ||
+        k === 'pageNo' ||
+        k === 'startPage' ||
+        k === 'limit' ||
+        k === 'maxPages' ||
+        k === 'localOffset' ||
+        k === 'batchToken' ||
+        k === 'continuation'
+      ) {
+        continue
+      }
+      copy[k] = v
+    }
+    return Object.keys(copy).length > 0 ? copy : undefined
   }
   const omitRawSortFromFiltersForHash = (
     filtersObj: Record<string, unknown> | null | undefined
@@ -2561,8 +2647,21 @@ export function createRecruitingToolRegistry(
     scopeKey: string
     localOffset: number
     batchToken?: string
+    sessionId?: string
+    explicitKeyword?: string
+    explicitSort?: string
+    hasExplicitFilters?: boolean
   }): Promise<Record<string, unknown>> => {
-    const lookup = resolveCachedSourcingBatch(params.scopeKey, params.batchToken)
+    const lookup = resolveCachedSourcingBatch(params.scopeKey, params.batchToken, {
+      platform: params.platform,
+      accountId: params.resolved.accountId,
+      sessionId: params.sessionId ?? getAmbientSessionKey(),
+      mode: params.mode,
+      jobKey: params.jobId,
+      explicitKeyword: params.explicitKeyword,
+      explicitSort: params.explicitSort,
+      hasExplicitFilters: params.hasExplicitFilters
+    })
     if (lookup.kind === 'expired') {
       const modeZh = params.mode === 'recommend' ? '推荐' : '搜索'
       return formatAccountCliToolResult(
@@ -4766,6 +4865,52 @@ export function createRecruitingToolRegistry(
           }
         }
 
+        // Item #764 P0-3 #3: Forbid contradictory review saves (`greeted=true` or `score>=75` marked `decision="reject"`)
+        const existingByUid = new Map<string, ReviewCandidate>()
+        if (existingRound) {
+          for (const ex of existingRound.candidates) {
+            existingByUid.set(ex.uid, ex)
+          }
+        }
+        const consistencyCheckItems = await Promise.all(
+          dedupedBatch.map(async (cand) => {
+            let isGreeted = Boolean(
+              (cand as unknown as Record<string, unknown>).greeted === true ||
+                (existingByUid.get(cand.uid) as unknown as Record<string, unknown> | undefined)
+                  ?.greeted === true
+            )
+            if (!isGreeted && cand.decision === 'reject' && talentPoolStore) {
+              const poolDetail = await talentPoolStore
+                .getTalentPoolCandidate(cand.uid, input.platform, resolvedReviewAccountId)
+                .catch(() => null)
+              if (poolDetail?.profile?.greeted === true) {
+                isGreeted = true
+              }
+            }
+            return {
+              uid: cand.uid,
+              name: cand.name,
+              decision: cand.decision,
+              score: cand.score,
+              greeted: isGreeted
+            }
+          })
+        )
+        const decisionContradictions = findReviewDecisionContradictions(consistencyCheckItems)
+        if (decisionContradictions.length > 0) {
+          throw new PreExecuteGuardBlockedError({
+            allowed: false,
+            code: REVIEW_DECISION_CONTRADICTION_CODE,
+            reason: `落盘决策自相矛盾（${REVIEW_DECISION_CONTRADICTION_CODE}）：${decisionContradictions
+              .map((c) => c.reason)
+              .join('；')}。禁止将已打招呼（greeted=true）或高评分（score>=75）候选人标为 decision="reject"，请修正为 recommend/review（或核实低分与未打招呼状态）后重新落盘。`,
+            remediation:
+              '请将高分（>=75）或已打招呼候选人的 decision 更正为 recommend 或 review 后重试 recruit_round_save_review。',
+            acquiredLock: false,
+            platform: input.platform
+          })
+        }
+
         const resolvedAuditPrompt = await jobPromptStore
           .resolveForJob({
             platform: input.platform,
@@ -5149,6 +5294,13 @@ export function createRecruitingToolRegistry(
           accountId: resolvedAccountId
         })
         const singleItems = input.includeAll === true ? configuredItems : []
+        const missingAlert = !resolved.hasPrompt
+          ? buildJobPromptMissingHighRiskAlert(
+              effectivePlatform ?? 'all',
+              input.jobId,
+              input.jobTitle
+            )
+          : null
         return {
           ok: true,
           hasPrompt: resolved.hasPrompt,
@@ -5156,6 +5308,12 @@ export function createRecruitingToolRegistry(
           items: singleItems,
           count: input.includeAll === true ? singleItems.length : resolved.matched ? 1 : 0,
           totalConfiguredCount: configuredItems.length,
+          ...(missingAlert
+            ? {
+                warningCode: JOB_PROMPT_MISSING_HIGH_RISK_CODE,
+                jobPromptMissingAlert: missingAlert
+              }
+            : {}),
           ...(!resolved.matched && input.includeAll !== true && configuredItems.length > 0
             ? {
                 availableJobs: configuredItems.map((j) => ({
@@ -5175,6 +5333,10 @@ export function createRecruitingToolRegistry(
           ...(resolvedAccountId ? { resolvedAccountId } : {})
         }
       }
+      const emptyAllAlert =
+        configuredItems.length === 0
+          ? buildJobPromptMissingHighRiskAlert(effectivePlatform ?? 'all', null, null)
+          : null
       return {
         ok: true,
         hasPrompt: configuredItems.length > 0,
@@ -5182,6 +5344,12 @@ export function createRecruitingToolRegistry(
         items: configuredItems,
         count: configuredItems.length,
         totalConfiguredCount: configuredItems.length,
+        ...(emptyAllAlert
+          ? {
+              warningCode: JOB_PROMPT_MISSING_HIGH_RISK_CODE,
+              jobPromptMissingAlert: emptyAllAlert
+            }
+          : {}),
         ...(effectivePlatform ? { effectivePlatform } : {}),
         ...(resolvedAccountId ? { resolvedAccountId } : {})
       }
@@ -5310,7 +5478,27 @@ export function createRecruitingToolRegistry(
           resolved.accountId,
           optionalRoleKeyMap
         ).catch(() => result.data)
-        return formatAccountCliToolResult({ ...result, data: enrichedData }, resolved)
+        const rotationQueue =
+          liveJobs.length > 1
+            ? jobRotationStore.getRotationQueueSync(
+                input.platform,
+                resolved.accountId,
+                liveJobs
+                  .filter((j): j is typeof j & { jobId: string } => typeof j.jobId === 'string' && j.jobId.trim().length > 0)
+                  .map((j) => ({ jobId: j.jobId, jobTitle: j.jobTitle }))
+              )
+            : []
+        const rotationHint = formatJobRotationHintLine(rotationQueue)
+        const enrichedObj = asPlainObject(enrichedData)
+        const finalJobsData =
+          enrichedObj && rotationQueue.length > 1
+            ? {
+                ...enrichedObj,
+                jobRotationQueue: rotationQueue,
+                ...(rotationHint ? { jobRotationHint: rotationHint } : {})
+              }
+            : enrichedData
+        return formatAccountCliToolResult({ ...result, data: finalJobsData }, resolved)
       }
       return formatAccountCliToolResult(result, resolved)
     }
@@ -5411,9 +5599,10 @@ export function createRecruitingToolRegistry(
             })()
           : undefined
       const activeSessionKey = getAmbientSessionKey()
+      const cleanRecommendInputForHash = omitTransientRecommendControlFields(mergedRecommendInput)
       const recQueryHash = computeBatchQueryHash({
         jobId: input.jobId,
-        input: mergedRecommendInput
+        input: cleanRecommendInputForHash
       })
       const recommendBatchScopeKey = `${input.platform}::${resolved.accountId}::${activeSessionKey}::recommend::${input.jobId}::${recQueryHash}`
       // A06: Local continuation MUST execute FIRST right after account+session resolution —
@@ -5426,7 +5615,9 @@ export function createRecruitingToolRegistry(
           jobId: input.jobId,
           scopeKey: recommendBatchScopeKey,
           localOffset: input.localOffset,
-          batchToken: input.batchToken
+          batchToken: input.batchToken,
+          sessionId: activeSessionKey,
+          hasExplicitFilters: Boolean(cleanRecommendInputForHash)
         })
       }
       const inboxGuard = await evaluateInboxBeforeSourcingGuard(input.platform, resolved.accountId)
@@ -5533,9 +5724,20 @@ export function createRecruitingToolRegistry(
             streamKey,
             savedAtMs: Date.now()
           })
+          await jobRotationStore
+            .recordJobActivity({
+              platform: input.platform,
+              accountId: resolved.accountId,
+              jobId: input.jobId,
+              jobTitle: discoveredTitle,
+              kind: 'sourcing'
+            })
+            .catch(() => undefined)
           const roundProgress = recordRoundEvent(input.platform, resolved.accountId, {
             kind: 'sourcing_page',
             streamKey,
+            jobId: input.jobId,
+            jobTitle: discoveredTitle,
             pageId: batchToken,
             windowOffset: 0,
             freshCards: compact.freshCount,
@@ -5549,6 +5751,9 @@ export function createRecruitingToolRegistry(
               data: withFreshCardsCompatAlias(
                 {
                   ...compact,
+                  ...(rawObj.jobPromptMissingAlert
+                    ? { jobPromptMissingAlert: rawObj.jobPromptMissingAlert }
+                    : {}),
                   roundProgress,
                   progressBanner: roundProgress.progressBanner,
                   ...(inboxGuard.warning ? { inboxGuardWarning: inboxGuard.warning } : {})
@@ -5734,15 +5939,38 @@ export function createRecruitingToolRegistry(
         readFirstNonEmptyString(effectiveRawInput, ['keyword', 'keywords', 'query', 'q']) ||
         ''
       const activeSessionKey = getAmbientSessionKey()
+      const preSearchHashFilters = omitRawSortFromFiltersForHash(preInputFiltersObj)
       const preSearchQueryHash = computeBatchQueryHash({
         keyword: preSearchKeyword,
         sort: preSearchSort,
-        filters: omitRawSortFromFiltersForHash(preInputFiltersObj)
+        filters: preSearchHashFilters
       })
       const preSearchBatchScopeKey = `${input.platform}::${resolved.accountId}::${activeSessionKey}::search::${effectiveInputJobId ?? ''}::${preSearchQueryHash}`
       // A06: Local continuation MUST execute FIRST right after account+session resolution —
       // BEFORE inbox guard AND BEFORE BOSS paid-search policy / quota checks (0 quota & 0 platform calls)!
       if (typeof effectiveLocalOffsetParam === 'number' && effectiveLocalOffsetParam > 0 && !input.schemaOnly) {
+        const callerHadExplicitFilters = Boolean(
+          effectiveRawInput &&
+            Object.keys(effectiveRawInput).some(
+              (k) =>
+                ![
+                  'jobId',
+                  'jobNumber',
+                  'keyword',
+                  'keywords',
+                  'query',
+                  'q',
+                  'sort',
+                  '排序',
+                  'resume',
+                  'localOffset',
+                  'batchToken',
+                  'pageNo',
+                  'pageSize',
+                  'limit'
+                ].includes(k)
+            )
+        )
         return executeLocalBatchContinuation({
           platform: input.platform,
           mode: 'search',
@@ -5750,8 +5978,44 @@ export function createRecruitingToolRegistry(
           jobId: effectiveInputJobId,
           scopeKey: preSearchBatchScopeKey,
           localOffset: effectiveLocalOffsetParam,
-          batchToken: effectiveBatchTokenParam
+          batchToken: effectiveBatchTokenParam,
+          sessionId: activeSessionKey,
+          explicitKeyword: preSearchKeyword || undefined,
+          explicitSort: preRawSortVal ? preSearchSort : undefined,
+          hasExplicitFilters: callerHadExplicitFilters
         })
+      }
+
+      // Item #764 P1-1 #4: Zhilian search keyword hard validation (0-HTTP block on pure generic job-title/meta words
+      // like "系统工程师"/"工程师"/"经理" or overly long multi-word concatenations)
+      if (input.platform === 'zhilian' && input.schemaOnly !== true && preSearchKeyword) {
+        const kwGuard = validateZhilianSearchKeywordGuard(preSearchKeyword)
+        if (!kwGuard.ok) {
+          return formatAccountCliToolResult(
+            {
+              ok: false,
+              exitCode: 1,
+              category: 'business_error',
+              data: { ok: false, errorCode: kwGuard.code, details: kwGuard.details },
+              errorCode: kwGuard.code,
+              errorMessage: kwGuard.message,
+              rawStdout: '',
+              rawStderr: kwGuard.message,
+              signal: {
+                exitCode: 1,
+                category: 'business_error',
+                kind: 'business_error',
+                isRiskBlocked: false,
+                isAuthLost: false,
+                retryable: false,
+                code: kwGuard.code,
+                chineseReason: kwGuard.message
+              },
+              durationMs: 0
+            },
+            resolved
+          )
+        }
       }
       const inboxGuard =
         input.schemaOnly === true
@@ -6046,6 +6310,8 @@ export function createRecruitingToolRegistry(
             sessionId: activeSessionKey,
             mode: 'search',
             jobKey: effectiveSearchJobId,
+            keyword: effectiveSearchKeyword,
+            sort: effectiveSearchSort,
             queryHash: postSearchQueryHash,
             scopeKeys: batchScopeKeys,
             rawData: rawObj,
@@ -6058,9 +6324,22 @@ export function createRecruitingToolRegistry(
             ...(plannedStreams.length > 0 ? { plannedStreams } : {}),
             savedAtMs: Date.now()
           })
+          if (effectiveSearchJobId) {
+            await jobRotationStore
+              .recordJobActivity({
+                platform: input.platform,
+                accountId: resolved.accountId,
+                jobId: effectiveSearchJobId,
+                jobTitle: discoveredTitle ?? effectiveSearchTitle,
+                kind: 'sourcing'
+              })
+              .catch(() => undefined)
+          }
           const roundProgress = recordRoundEvent(input.platform, resolved.accountId, {
             kind: 'sourcing_page',
             streamKey,
+            jobId: effectiveSearchJobId || null,
+            jobTitle: discoveredTitle ?? effectiveSearchTitle,
             pageId: batchToken,
             windowOffset: 0,
             freshCards: compact.freshCount,
@@ -6069,12 +6348,45 @@ export function createRecruitingToolRegistry(
             exhausted: compact.hardExhausted === true,
             ...(plannedStreams.length > 0 ? { plannedStreams } : {})
           })
+          // Item #764 P1-1 #4: Zhilian search audit warnings (non-empty expectedCityIds city lock + dual-sort completion reminder)
+          const zhilianSearchAuditWarnings: Array<{ code: string; message: string }> = []
+          if (input.platform === 'zhilian') {
+            const rawCityIds = inputFiltersObj?.expectedCityIds
+            const hasCityLock = Array.isArray(rawCityIds) && rawCityIds.length > 0
+            const matchedPromptText =
+              typeof asPlainObject(rawObj.jobPrompt)?.prompt === 'string'
+                ? String(asPlainObject(rawObj.jobPrompt)?.prompt)
+                : null
+            const jobRedlines = parseJobPromptHardRedlines(
+              matchedPromptText,
+              discoveredTitle ?? effectiveSearchTitle
+            )
+            if (hasCityLock && !jobRedlines.requiresCityRestriction) {
+              zhilianSearchAuditWarnings.push({
+                code: 'ZHILIAN_CITY_LOCK_WARNING',
+                message: `【纠偏提示】当前智联搜索锁定了意向城市（expectedCityIds=${JSON.stringify(rawCityIds)}），而岗位画像未要求限城，极易漏掉全国/跨城对口候选人；除非岗位明确限城，否则请改传 expectedCityIds: []（全国）。`
+              })
+            }
+            if (effectiveSearchKeyword && compSort && compSort !== effectiveSearchSort) {
+              const compLabel = compSort === 'COMPLEX' ? '综合排序(COMPLEX)' : '匹配优先(RELEVANCE)'
+              zhilianSearchAuditWarnings.push({
+                code: 'ZHILIAN_DUAL_SORT_REMINDER',
+                message: `智联「匹配优先」与「综合排序」召回池高度互补；当前关键词「${effectiveSearchKeyword}」翻底后请补跑「${compLabel}」去重，避免漏掉约 40% 对口人选。`
+              })
+            }
+          }
           return formatAccountCliToolResult(
             {
               ...result,
               data: withFreshCardsCompatAlias(
                 {
                   ...compact,
+                  ...(rawObj.jobPromptMissingAlert
+                    ? { jobPromptMissingAlert: rawObj.jobPromptMissingAlert }
+                    : {}),
+                  ...(zhilianSearchAuditWarnings.length > 0
+                    ? { zhilianSearchAuditWarnings }
+                    : {}),
                   roundProgress,
                   progressBanner: roundProgress.progressBanner,
                   ...(inboxGuard.warning ? { inboxGuardWarning: inboxGuard.warning } : {})
@@ -6496,7 +6808,9 @@ export function createRecruitingToolRegistry(
           }
           const roundProgress = resumeValidity.valid
             ? recordRoundEvent(input.platform, resolved.accountId, {
-                kind: 'resume_read'
+                kind: 'resume_read',
+                jobId: authoritativeJobKey,
+                jobTitle: authoritativeJobTitle
               })
             : null
           const enrichedWithProgress =
@@ -6510,7 +6824,109 @@ export function createRecruitingToolRegistry(
               : enriched
           return formatAccountCliToolResult({ ...result, data: enrichedWithProgress }, resolved)
         }
+        // Item #764 P0-2: Read-only `recruit_channel_resume` MUST NEVER be mis-killed by outbound reserve!
+        // 1) If upstream CLI returned OUTBOUND_RESERVE_BUDGET_REACHED or *_SAFETY_BUDGET_REACHED and the
+        //    candidate's verified full online resume is already archived locally in TalentPoolStore,
+        //    seamlessly serve the local verified archive without failing or terminating the round!
+        // 2) NEVER call `enrichOutboundReserveIfTriggered` on read-only resume (do not mark round outbound_reserve_reached).
+        const isResumeReserveOrSafetyBlock =
+          typeof result.errorCode === 'string' &&
+          (/OUTBOUND_RESERVE_BUDGET_REACHED$/i.test(result.errorCode) ||
+            /_SAFETY_BUDGET_REACHED$/i.test(result.errorCode))
+        if (isResumeReserveOrSafetyBlock && talentPoolStore) {
+          const fallbackKeys = [preUidHint, preCandidateRef].filter(
+            (v): v is string => typeof v === 'string' && v.trim().length > 0
+          )
+          for (const fk of fallbackKeys) {
+            const localResume = await talentPoolStore
+              .readOriginalResume(fk, input.platform, resolved.accountId)
+              .catch(() => null)
+            if (localResume && localResume.charCount > 0 && localResume.fullText.trim().length > 0) {
+              const roundProgress = recordRoundEvent(input.platform, resolved.accountId, {
+                kind: 'resume_read',
+                jobId: resolvedJobKey,
+                jobTitle: resolvedJobTitleHint
+              })
+              roundProgressTracker.recordActionOutcome('primary_succeeded')
+              return formatAccountCliToolResult(
+                {
+                  ok: true,
+                  exitCode: 0,
+                  category: 'success',
+                  data: {
+                    platform: input.platform,
+                    uid: localResume.uid,
+                    candidateRef: localResume.candidateRef ?? preCandidateRef ?? localResume.uid,
+                    ...(localResume.structured.baseInfo.name
+                      ? { candidateName: localResume.structured.baseInfo.name }
+                      : {}),
+                    fullText: localResume.fullText,
+                    resumeText: localResume.fullText,
+                    structured: localResume.structured,
+                    servedFromLocalArchiveFallback: true,
+                    bypassedBudgetCode: result.errorCode,
+                    archivedOriginalResume: {
+                      archived: true,
+                      platform: localResume.platform,
+                      uid: localResume.uid,
+                      charCount: localResume.charCount,
+                      sha256: localResume.responseSha256,
+                      archivedAt: localResume.archivedAt
+                    },
+                    roundProgress,
+                    progressBanner: roundProgress.progressBanner
+                  },
+                  errorCode: null,
+                  errorMessage: null,
+                  rawStdout: '',
+                  rawStderr: '',
+                  signal: {
+                    exitCode: 0,
+                    category: 'success',
+                    kind: 'none',
+                    isRiskBlocked: false,
+                    isAuthLost: false,
+                    retryable: false,
+                    code: 'LOCAL_ARCHIVE_FALLBACK_OK',
+                    chineseReason: '已从本地留痕人才库命中完整在线简历，绕开外发预留拦截'
+                  },
+                  durationMs: result.durationMs
+                },
+                resolved
+              )
+            }
+          }
+        }
         roundProgressTracker.recordActionOutcome('primary_failed')
+        if (result.errorCode === 'ZHILIAN_RESUME_COMPANY_ACCESS_DENIED') {
+          return formatAccountCliToolResult(
+            {
+              ...result,
+              data: {
+                ...(asPlainObject(result.data) ?? {}),
+                skipCandidate: true,
+                accountBlocked: false,
+                errorCode: 'ZHILIAN_RESUME_COMPANY_ACCESS_DENIED'
+              }
+            },
+            resolved
+          )
+        }
+        if (isResumeReserveOrSafetyBlock) {
+          return formatAccountCliToolResult(
+            {
+              ...result,
+              data: {
+                ...(asPlainObject(result.data) ?? {}),
+                isReadOnlyResumeReserveBlock: /OUTBOUND_RESERVE_BUDGET_REACHED$/i.test(
+                  result.errorCode ?? ''
+                ),
+                doNotEndRound: /OUTBOUND_RESERVE_BUDGET_REACHED$/i.test(result.errorCode ?? '')
+              }
+            },
+            resolved
+          )
+        }
         return formatAccountCliToolResult(result, resolved)
       } finally {
         activity?.finishIfEphemeral()
@@ -7878,10 +8294,11 @@ export function createRecruitingToolRegistry(
             if (item.resumeNumber) slotInbox.set(item.resumeNumber, meta)
             if (item.conversationId) slotInbox.set(item.conversationId, meta)
           }
+          // Item #764 P0-1: Benign pagination `hasMore` on a completed reconcile (e.g. Zhilian >30 old chats)
+          // MUST NOT keep `inboxReconciledAtMs === null` / `收件未清`; only genuine incomplete/review flags block freshness!
           const isPartialOrIncompleteInbox = Boolean(
             reconcileOutcome.projected.partial === true ||
               reconcileOutcome.projected.complete === false ||
-              reconcileOutcome.projected.hasMore === true ||
               reconcileOutcome.projected.reviewCode === 'COMMUNICATION_REVIEW_REQUIRED' ||
               reconcileOutcome.projected.requiresOriginalRequestReview === true ||
               (reconcileOutcome.projected.verifySessionUids?.length ?? 0) > 0 ||
@@ -10339,16 +10756,17 @@ export function createRecruitingToolRegistry(
         }
 
         const effectivePool = talentPoolStore ?? new TalentPoolStore({ configStore })
+        const matchedCandidateRefsForRedline: string[] = []
         for (const group of candidateGroups) {
-          let matchedAnyAlias = false
+          let matchedRef: string | null = null
           for (const ref of group) {
             const check = await effectivePool.hasVerifiedFullOnlineResume(input.platform, ref)
             if (check.hasFullResume) {
-              matchedAnyAlias = true
+              matchedRef = ref
               break
             }
           }
-          if (!matchedAnyAlias) {
+          if (!matchedRef) {
             throw new PreExecuteGuardBlockedError({
               allowed: false,
               code: errorCode,
@@ -10356,6 +10774,111 @@ export function createRecruitingToolRegistry(
               acquiredLock: false,
               platform: input.platform
             })
+          }
+          matchedCandidateRefsForRedline.push(matchedRef)
+        }
+
+        // Item #764 P0-3 #1 & #2: Deterministic code-level hard-redline gate BEFORE network greet!
+        // Checks: (1) <200 effective chars empty-shell resume with no work/project experience;
+        // (2) explicit age upper bound in jobPrompt; (3) explicit resigned-only rule;
+        // (4) explicit social-only exclude-student/fresh-grad rule (campus/unregistered jobs untouched!).
+        const preGreetCandObj = asPlainObject(effectiveInput?.candidate)
+        const preGreetJobId =
+          readFirstNonEmptyString(effectiveInput, ['jobId', 'jobNumber', 'encryptJobId']) ??
+          readFirstNonEmptyString(preGreetCandObj, ['encryptJobId', 'jobId', 'jobNumber']) ??
+          null
+        const preGreetJobTitle = extractJobTitleHint(effectiveInput) ?? null
+        const resolvedGreetPrompt = await jobPromptStore
+          .resolveForJob({
+            platform: input.platform,
+            accountId: resolved.accountId,
+            jobId: preGreetJobId,
+            jobTitle: preGreetJobTitle
+          })
+          .catch(() => ({ hasPrompt: false, matched: null }))
+
+        for (const ref of matchedCandidateRefsForRedline) {
+          const detail = await effectivePool
+            .getTalentPoolCandidate(ref, input.platform, resolved.accountId)
+            .catch(() => null)
+          const archivedResume =
+            detail?.originalResume ??
+            (await effectivePool
+              .readOriginalResume(ref, input.platform, resolved.accountId)
+              .catch(() => null))
+          if (!archivedResume) continue
+          const hasVerifiedOrigAtt = Boolean(
+            detail?.profile?.attachment?.kind === 'original_attachment' &&
+              detail?.profile?.attachment?.verified === true
+          )
+          const redlineEval = evaluateCandidateGreetHardRedlines({
+            resume: archivedResume,
+            jobPromptText: resolvedGreetPrompt.matched?.prompt ?? null,
+            jobTitle: resolvedGreetPrompt.matched?.jobTitle ?? preGreetJobTitle,
+            hasVerifiedOriginalAttachment: hasVerifiedOrigAtt
+          })
+          if (!redlineEval.allowed) {
+            const msg = redlineEval.message!
+            return formatAccountCliToolResult(
+              {
+                ok: false,
+                exitCode: 1,
+                category: 'business_error',
+                data: {
+                  ok: false,
+                  retryable: false,
+                  platform: input.platform,
+                  candidateRef: ref,
+                  errorCode: CANDIDATE_HARD_REDLINE_VIOLATION_CODE,
+                  violations: redlineEval.violations,
+                  facts: redlineEval.facts,
+                  rules: redlineEval.rules
+                },
+                errorCode: CANDIDATE_HARD_REDLINE_VIOLATION_CODE,
+                errorMessage: msg,
+                rawStdout: '',
+                rawStderr: msg,
+                signal: {
+                  exitCode: 1,
+                  category: 'business_error',
+                  kind: 'business_error',
+                  isRiskBlocked: false,
+                  isAuthLost: false,
+                  retryable: false,
+                  code: CANDIDATE_HARD_REDLINE_VIOLATION_CODE,
+                  chineseReason: msg
+                },
+                durationMs: 0
+              },
+              resolved
+            )
+          }
+          // Item #764 P1-1 #3: Hydrate Zhilian cross-round archived greet recovery metadata if sourceFile/sourceIndex omitted
+          if (
+            input.platform === 'zhilian' &&
+            effectiveInput &&
+            !effectiveInput.sourceFile &&
+            !effectiveInput._archivedGreetRecovery
+          ) {
+            const zlMeta = detail?.profile?.contactMeta?.zhilian
+            const recUid =
+              (zlMeta?.userId && /^\d+$/.test(zlMeta.userId) ? zlMeta.userId : null) ??
+              (archivedResume.uid && /^\d+$/.test(archivedResume.uid) ? archivedResume.uid : null)
+            const recResNo =
+              (zlMeta?.resumeNumber && !/^\d+$/.test(zlMeta.resumeNumber)
+                ? zlMeta.resumeNumber
+                : null) ??
+              (archivedResume.candidateRef && !/^\d+$/.test(archivedResume.candidateRef)
+                ? archivedResume.candidateRef
+                : null)
+            const recJobNo = preGreetJobId ?? zlMeta?.jobNumber ?? archivedResume.jobId ?? null
+            if (recUid && recResNo && recJobNo) {
+              effectiveInput._archivedGreetRecovery = {
+                uid: recUid,
+                resumeNumber: recResNo,
+                jobNumber: recJobNo
+              }
+            }
           }
         }
       }
@@ -10564,10 +11087,25 @@ export function createRecruitingToolRegistry(
           greetAutoPushResult &&
             (greetAutoPushResult.attempted || greetAutoPushResult.doNotCallZhiyuPushAgain)
         )
+        if (resolvedGreetJobKey) {
+          await jobRotationStore
+            .recordJobActivity({
+              platform: input.platform,
+              accountId: resolved.accountId,
+              jobId: resolvedGreetJobKey,
+              jobTitle: resolvedGreetJobTitle,
+              kind: 'greet'
+            })
+            .catch(() => undefined)
+        }
         const roundProgress = recordRoundEvent(
           input.platform,
           resolved.accountId,
-          { kind: 'greet_succeeded' },
+          {
+            kind: 'greet_succeeded',
+            jobId: resolvedGreetJobKey,
+            jobTitle: resolvedGreetJobTitle
+          },
           greetInvokeOpts
         )
         const baseObj = asPlainObject(result.data)

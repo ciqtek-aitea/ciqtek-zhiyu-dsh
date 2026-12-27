@@ -2818,6 +2818,84 @@ export function classifyLiepinSignal(
           ? 'FIFTYONEJOB'
           : 'LIEPIN'
   const upperPayloadCode = (payloadCode ?? '').trim().toUpperCase()
+  const normSubcommand = (subcommand ?? '').trim().toLowerCase().split(/\s+/)[0] || ''
+  const isSingleResumeSubcommand = normSubcommand === 'resume'
+  const payloadDataObj =
+    payload?.data && typeof payload.data === 'object' && !Array.isArray(payload.data)
+      ? (payload.data as Record<string, unknown>)
+      : null
+
+  // Item #764 P1-1 #1: When CLI exited 0 with explicit structured `ok: true` and ZERO error fields,
+  // NEVER scan candidate resume body / conversation prose in raw stdout with RISK_PATTERNS or AUTH_LOST_PATTERNS!
+  // (Prevents a 10,389-char BOSS resume containing words like "验证码"/"安全验证"/"风控拦截" from triggering
+  // a false `LIEPIN_RISK_BLOCKED` 8-hour outage!)
+  const isCleanStructuredSuccess =
+    exitCode === 0 &&
+    payload?.ok === true &&
+    !upperPayloadCode &&
+    !payload?.error &&
+    payloadDataObj?.ok !== false
+  if (isCleanStructuredSuccess) {
+    if (isSingleResumeSubcommand) {
+      const resumeCheck = payloadDataObj
+        ? inspectSingleResumePayloadValidity(resolvedPlatform, payloadDataObj)
+        : null
+      if (!payloadDataObj || (!resumeCheck?.valid && !resumeCheck?.isPreview)) {
+        const resolvedResumeErrCode = resumeCheck?.reason || 'RESUME_BODY_EMPTY'
+        return {
+          exitCode: 2,
+          category: 'business_error',
+          kind: 'business_error',
+          isRiskBlocked: false,
+          isAuthLost: false,
+          retryable: false,
+          code: resolvedResumeErrCode,
+          chineseReason:
+            '在线简历正文读取不完整或为空（未获取有效简历字段），已阻止按成功归档，请核对候选人凭证或刷新列表后重试。',
+          remediation:
+            '请勿基于空正文继续研判或沉淀经验记忆；请核对候选人最新 uid / securityId / resumeNumber 或重新翻页刷新上下文后重试读取。'
+        }
+      }
+    }
+    return {
+      exitCode: 0,
+      category: 'success',
+      kind: 'none',
+      isRiskBlocked: false,
+      isAuthLost: false,
+      code: 'OK',
+      chineseReason: '操作成功'
+    }
+  }
+
+  // Item #764 P1-1 #3: Zhilian enterprise-entity businessCode=400 ("当前公司无法查看该简历") on resume/detail
+  // is a single-candidate permission restriction — NEVER treat as risk, auth loss, or account-wide outage!
+  const isZhilianCompanyResumeAccessDenied =
+    resolvedPlatform === 'zhilian' &&
+    (String(errorMeta?.businessCode ?? '') === '400' ||
+      /businessCode["']?\s*[:=]\s*400\b|\bbizCode=400\b/i.test(inspectText)) &&
+    (isSingleResumeSubcommand ||
+      errorMeta?.endpoint === 'resume/detail' ||
+      /resume\/detail/i.test(inspectText)) &&
+    /当前公司无法查看|无法查看该简历|暂无权限查看|无权查看该简历|简历已隐藏|简历已删除|简历不存在/i.test(
+      inspectText
+    )
+  if (isZhilianCompanyResumeAccessDenied) {
+    return {
+      exitCode: exitCode === 0 ? 1 : exitCode,
+      category: 'business_error',
+      kind: 'business_error',
+      isRiskBlocked: false,
+      isAuthLost: false,
+      retryable: false,
+      code: 'ZHILIAN_RESUME_COMPANY_ACCESS_DENIED',
+      chineseReason:
+        '当前企业主体无权查看该候选人简历（businessCode=400，属单人权限限制，非风控/非系统异常，严禁触发整号熔断），请直接跳过该候选人继续评估下一位。',
+      remediation:
+        '直接跳过该候选人继续下一位即可，无需重试该简历，也无需暂停账号或中断本轮。'
+    }
+  }
+
   const normScope = (errorMeta?.scope ?? '').trim().toLowerCase()
   const fallbackCandidateLimitCode =
     !upperPayloadCode && !/\bACCOUNT_ON_HOLD\b/i.test(inspectText)
@@ -2889,6 +2967,7 @@ export function classifyLiepinSignal(
   if (matchedProtectiveCooldownCode) {
     const cooldownUntilLabel = errorMeta?.cooldownUntil?.trim() || ''
     const isOutboundReserve = /OUTBOUND_RESERVE_BUDGET_REACHED$/i.test(matchedProtectiveCooldownCode)
+    const isReadOnlyResumeReserve = isOutboundReserve && isSingleResumeSubcommand
     const isBudget = /_SAFETY_BUDGET_REACHED$/i.test(matchedProtectiveCooldownCode)
     const isCircuit = /_ERROR_CIRCUIT_OPEN$/i.test(matchedProtectiveCooldownCode)
     const quotaTag =
@@ -2898,27 +2977,31 @@ export function classifyLiepinSignal(
       errorMeta?.limit !== null
         ? `（${errorMeta.window ? `${errorMeta.window} ` : ''}${errorMeta.observed}/${errorMeta.limit}）`
         : ''
-    const baseChinese = isOutboundReserve
-      ? `已达外发防封预留水位线${quotaTag}${cooldownUntilLabel ? `，暂停新寻源/打招呼至 ${cooldownUntilLabel}` : '，已暂停本窗口新寻源/打招呼'}，剩余额度专属预留给收件箱与附件简历下载（非风控，本轮可正常收尾）。`
-      : isBudget
-        ? `已触发防封安全限流保护${quotaTag}${cooldownUntilLabel ? `，自动暂停至 ${cooldownUntilLabel}` : '，已自动暂停本窗口访问'}（保护账号安全，非封号，到期自动恢复）。`
-        : isCircuit
-          ? `已触发连续错误保护熔断${quotaTag}${cooldownUntilLabel ? `，自动暂停至 ${cooldownUntilLabel}` : '，已自动进入冷却期'}（防止连续报错风暴触发风控，到期自动恢复）。`
-          : `已触发连续超时冷静保护${quotaTag}${cooldownUntilLabel ? `，自动暂停至 ${cooldownUntilLabel}` : '，已自动进入冷静期'}（防止网络抖动或高频脉冲撞墙，到期自动恢复）。`
+    const baseChinese = isReadOnlyResumeReserve
+      ? `上游 CLI 10 分钟外发预留水位线暂时拦截了只读拉取简历${quotaTag}${cooldownUntilLabel ? `（预计 ${cooldownUntilLabel} 窗口释放）` : ''}（非风控、非日上限，请勿因此提前结束本轮）。`
+      : isOutboundReserve
+        ? `已达外发防封预留水位线${quotaTag}${cooldownUntilLabel ? `，暂停新寻源/打招呼至 ${cooldownUntilLabel}` : '，已暂停本窗口新寻源/打招呼'}，剩余额度专属预留给收件箱与附件简历下载（非风控，本轮可正常收尾）。`
+        : isBudget
+          ? `已触发防封安全限流保护${quotaTag}${cooldownUntilLabel ? `，自动暂停至 ${cooldownUntilLabel}` : '，已自动暂停本窗口访问'}（保护账号安全，非封号，到期自动恢复）。`
+          : isCircuit
+            ? `已触发连续错误保护熔断${quotaTag}${cooldownUntilLabel ? `，自动暂停至 ${cooldownUntilLabel}` : '，已自动进入冷却期'}（防止连续报错风暴触发风控，到期自动恢复）。`
+            : `已触发连续超时冷静保护${quotaTag}${cooldownUntilLabel ? `，自动暂停至 ${cooldownUntilLabel}` : '，已自动进入冷静期'}（防止网络抖动或高频脉冲撞墙，到期自动恢复）。`
     return {
       exitCode: exitCode === 0 ? 1 : exitCode,
       category: 'business_error',
       kind: 'business_error',
       isRiskBlocked: false,
       isAuthLost: false,
-      retryable: false,
+      retryable: isReadOnlyResumeReserve,
       code: matchedProtectiveCooldownCode,
       chineseReason: baseChinese,
-      remediation: isOutboundReserve
-        ? '当前为收件预留保护（非风控），收件箱/聊天历史/附件下载仍可正常执行；新打招呼与寻源待窗口恢复后继续。'
-        : cooldownUntilLabel
-          ? `当前为防封主动限流/冷静保护，无需人工解封；请等待至 ${cooldownUntilLabel} 后再继续。`
-          : '当前为防封主动限流/冷静保护，无需人工解封；请等待冷静期结束后自动恢复。'
+      remediation: isReadOnlyResumeReserve
+        ? '只读读简历不消耗外发触达名额；如本地人才库已归档可自动回退使用，否则可先处理其他候选人或待短窗口释放后继续读取，切勿误判风控或早退。'
+        : isOutboundReserve
+          ? '当前为收件预留保护（非风控），收件箱/聊天历史/附件下载仍可正常执行；新打招呼与寻源待窗口恢复后继续。'
+          : cooldownUntilLabel
+            ? `当前为防封主动限流/冷静保护，无需人工解封；请等待至 ${cooldownUntilLabel} 后再继续。`
+            : '当前为防封主动限流/冷静保护，无需人工解封；请等待冷静期结束后自动恢复。'
     }
   }
 
@@ -2995,9 +3078,30 @@ export function classifyLiepinSignal(
       /\b(ZHILIAN_RISK_BLOCKED|ZHILIAN_RATE_LIMITED|BOSS_RISK_CONFIRMATION_REQUIRED|BOSS_RATE_LIMITED|FIFTYONEJOB_RISK_BLOCKED|LIEPIN_RISK_BLOCKED|LIEPIN_REJECTED|LIEPIN_RATE_LIMITED(?:_429)?)\b/i.exec(
         inspectText
       )
+    const explicitRiskCodeRaw = explicitRiskCodeMatch?.[1]?.toUpperCase() ?? null
+    // Item #764 P1-1 #1: Non-Liepin platforms (BOSS/Zhilian/51job) MUST NEVER emit LIEPIN_* fallback codes!
+    const safeExplicitRiskCode =
+      explicitRiskCodeRaw &&
+      (resolvedPlatform === 'liepin' || !explicitRiskCodeRaw.startsWith('LIEPIN_'))
+        ? explicitRiskCodeRaw
+        : null
+    const safePayloadRiskCode =
+      payloadCode && (resolvedPlatform === 'liepin' || !payloadCode.toUpperCase().startsWith('LIEPIN_'))
+        ? payloadCode
+        : null
+    const platformDefaultRiskCode =
+      resolvedPlatform === 'boss'
+        ? 'BOSS_RISK_CONFIRMATION_REQUIRED'
+        : `${platCodePrefix}_RISK_BLOCKED`
+    const platformDefaultRateLimitCode =
+      resolvedPlatform === 'liepin'
+        ? 'LIEPIN_RATE_LIMITED_429'
+        : `${platCodePrefix}_RATE_LIMITED`
+    const platformDefaultForbiddenCode = `${platCodePrefix}_FORBIDDEN_403`
     const isPlatformStopped = Boolean(explicitPlatformPauseMatch)
     const isLiepinRejected =
-      upperPayloadCode === 'LIEPIN_REJECTED' || /\bLIEPIN_REJECTED\b/i.test(inspectText)
+      resolvedPlatform === 'liepin' &&
+      (upperPayloadCode === 'LIEPIN_REJECTED' || /\bLIEPIN_REJECTED\b/i.test(inspectText))
     const is429 = /\b429\b|RATE_LIMIT|频率|频繁/i.test(inspectText)
     const is403 = /\b403\b/.test(inspectText)
     const isSecIntercept =
@@ -3007,15 +3111,15 @@ export function classifyLiepinSignal(
       )
     const code = explicitPlatformPauseMatch
       ? explicitPlatformPauseMatch[1].toUpperCase()
-      : explicitRiskCodeMatch
-        ? explicitRiskCodeMatch[1].toUpperCase()
+      : safeExplicitRiskCode
+        ? safeExplicitRiskCode
         : isSecIntercept
-          ? payloadCode || 'LIEPIN_RISK_BLOCKED'
+          ? safePayloadRiskCode || platformDefaultRiskCode
           : is429
-            ? payloadCode || 'LIEPIN_RATE_LIMITED_429'
+            ? safePayloadRiskCode || platformDefaultRateLimitCode
             : is403
-              ? payloadCode || 'LIEPIN_FORBIDDEN_403'
-              : payloadCode || 'LIEPIN_RISK_BLOCKED'
+              ? safePayloadRiskCode || platformDefaultForbiddenCode
+              : safePayloadRiskCode || platformDefaultRiskCode
     const diagParts: string[] = []
     if (errorMeta?.httpStatus !== undefined && errorMeta.httpStatus !== null) {
       diagParts.push(`HTTP=${errorMeta.httpStatus}`)
@@ -3035,14 +3139,14 @@ export function classifyLiepinSignal(
     }
     const diagSuffix = diagParts.length > 0 ? ` [${diagParts.join(', ')}]` : ''
     const chineseReason = isPlatformStopped
-      ? `${payloadMessage?.trim() || `检测到猎聘全局平台急停记录（${code}），已暂停 AI 协议工具，请人工核查后解除。`}${diagSuffix}`
+      ? `${payloadMessage?.trim() || `检测到${platLabel}全局平台急停记录（${code}），已暂停 AI 协议工具，请人工核查后解除。`}${diagSuffix}`
       : isLiepinRejected
         ? `检测到猎聘疑似风控/安全拒绝（LIEPIN_REJECTED），已保守暂停 AI 协议工具并解锁官方页；请先在独立浏览器或官方 App 核验账号状态并等待充分冷却，切勿立即重试。${diagSuffix}`
         : isSecIntercept
-          ? `检测到猎聘风控或安全验证，已自动暂停 AI 协议工具并解锁猎聘官方页，请前往猎聘工作区完成验证。${diagSuffix}`
+          ? `检测到${platLabel}风控或安全验证，已自动暂停 AI 协议工具并解锁${platLabel}官方页，请前往${platLabel}工作区完成验证。${diagSuffix}`
           : is429
-            ? `猎聘触发频率限制（429），已自动暂停 AI 协议工具并解锁猎聘官方页，请稍后前往猎聘工作区确认状态。${diagSuffix}`
-            : `猎聘返回访问受限（403/风控），已自动暂停 AI 协议工具并解锁猎聘官方页，请前往猎聘工作区核查。${diagSuffix}`
+            ? `${platLabel}触发频率限制（429），已自动暂停 AI 协议工具并解锁${platLabel}官方页，请稍后前往${platLabel}工作区确认状态。${diagSuffix}`
+            : `${platLabel}返回访问受限（403/风控），已自动暂停 AI 协议工具并解锁${platLabel}官方页，请前往${platLabel}工作区核查。${diagSuffix}`
     return {
       exitCode: exitCode === 0 ? 3 : exitCode,
       category: 'risk_blocked',
@@ -3058,12 +3162,6 @@ export function classifyLiepinSignal(
   // `status: "partial"` / `RESULT_INCOMPLETE` alongside full valid `data` when more pages remain.
   // Single-entity `resume` reads MUST NEVER be folded into `ok: true` when exitCode=2, `data.ok === false`,
   // `status === "partial"`, or the resume body is empty/incomplete!
-  const normSubcommand = (subcommand ?? '').trim().toLowerCase().split(/\s+/)[0] || ''
-  const isSingleResumeSubcommand = normSubcommand === 'resume'
-  const payloadDataObj =
-    payload?.data && typeof payload.data === 'object' && !Array.isArray(payload.data)
-      ? (payload.data as Record<string, unknown>)
-      : null
   const payloadErrorDetails =
     payload?.error &&
     typeof payload.error === 'object' &&
@@ -4281,6 +4379,94 @@ const ZHILIAN_KEYWORD_META_NOISE = new Set([
   '西安'
 ])
 
+const ZHILIAN_KEYWORD_PURE_GENERIC_TITLE_BLOCKLIST = new Set([
+  '系统工程师',
+  '工程师',
+  '高级工程师',
+  '资深工程师',
+  '研发工程师',
+  '开发工程师',
+  '软件工程师',
+  '硬件工程师',
+  '技术工程师',
+  '测试工程师',
+  '经理',
+  '技术经理',
+  '研发经理',
+  '项目经理',
+  '产品经理',
+  '主管',
+  '总监',
+  '专员',
+  '技术员',
+  '技术人员',
+  '研究员',
+  '研发',
+  '开发',
+  '技术',
+  '岗位',
+  '职位',
+  '硕士',
+  '博士',
+  '本科',
+  '大专',
+  '应届',
+  '应届生',
+  '应届毕业生',
+  '校招',
+  '社招'
+])
+
+export const ZHILIAN_SEARCH_KEYWORD_INVALID_CODE = 'ZHILIAN_SEARCH_KEYWORD_INVALID' as const
+
+/**
+ * Item #764 P1-1 #4: Hard guard on Zhilian search keywords at 0-HTTP:
+ * 1. Rejects pure generic job-title / meta words (e.g. "系统工程师", "工程师", "经理", "硕士")
+ *    that flood search with unrelated noise;
+ * 2. Rejects overly long multi-word concatenated queries (>= 4 space/delimiter tokens or > 20 chars
+ *    with multiple words) that destroy Zhilian search precision.
+ */
+export function validateZhilianSearchKeywordGuard(rawKeyword?: string | null):
+  | { ok: true }
+  | {
+      ok: false
+      code: typeof ZHILIAN_SEARCH_KEYWORD_INVALID_CODE
+      message: string
+      details: { keyword: string; reason: 'pure_generic_meta_word' | 'overly_long_multi_word'; tokenCount: number }
+    } {
+  const trimmed = String(rawKeyword ?? '').trim()
+  if (!trimmed) return { ok: true }
+
+  const normalizedSingle = trimmed.replace(/\s+/g, '')
+  if (
+    ZHILIAN_KEYWORD_PURE_GENERIC_TITLE_BLOCKLIST.has(normalizedSingle) ||
+    ZHILIAN_KEYWORD_META_NOISE.has(normalizedSingle) ||
+    /^(?:20)?2[4-9]届(?:硕|博|本|硕士|博士|本科|应届|应届生)?$/.test(normalizedSingle)
+  ) {
+    return {
+      ok: false,
+      code: ZHILIAN_SEARCH_KEYWORD_INVALID_CODE,
+      message: `智联搜索规范拦截（${ZHILIAN_SEARCH_KEYWORD_INVALID_CODE}）：关键词「${trimmed}」属于纯职位泛词或学历/届别元词，命中噪声极高；请改用 1 个具体专业技术或特殊经验短词（2–6 字，如「低温」「超导」「核磁」「STM32」「五轴」），学历/届别请放入 filters。`,
+      details: { keyword: trimmed, reason: 'pure_generic_meta_word', tokenCount: 1 }
+    }
+  }
+
+  const tokens = trimmed
+    .split(/(?:[\s、，,；;|]+|\s+\+\s+)+/)
+    .map((t) => t.trim())
+    .filter(Boolean)
+  if (tokens.length >= 4 || (tokens.length >= 2 && trimmed.length > 20)) {
+    return {
+      ok: false,
+      code: ZHILIAN_SEARCH_KEYWORD_INVALID_CODE,
+      message: `智联搜索规范拦截（${ZHILIAN_SEARCH_KEYWORD_INVALID_CODE}）：关键词「${trimmed}」包含过多拼接词（${tokens.length} 词 / ${trimmed.length} 字），智联会做宽泛拆词导致召回严重失真；每次 search 严格只传 1 个独立短词，多词请拆为多轮单短词搜索。`,
+      details: { keyword: trimmed, reason: 'overly_long_multi_word', tokenCount: tokens.length }
+    }
+  }
+
+  return { ok: true }
+}
+
 const ZHILIAN_KEYWORD_GENERIC_ROLE_FILLERS = new Set([
   '工程师',
   '研发',
@@ -5026,9 +5212,9 @@ export function classifyPlatformSignal(
   }
 }
 
-const ZHILIAN_SOURCING_CACHE_MAX_ENTRIES = 1000
+const ZHILIAN_SOURCING_CACHE_MAX_ENTRIES = 5000
 const ZHILIAN_SOURCING_CACHE_TTL_MS = 30 * 24 * 60 * 60 * 1000
-const ZHILIAN_ARTIFACT_RECOVERY_MAX_FILES = 120
+const ZHILIAN_ARTIFACT_RECOVERY_MAX_FILES = 400
 const ZHILIAN_ARTIFACT_RECOVERY_MAX_BYTES = 16 * 1024 * 1024
 
 interface ZhilianSourcingCacheEntry {
@@ -6033,6 +6219,23 @@ export class NodeCliRunner {
     const candidateDirs = isSharedSecondaryWorkspace
       ? [artifactAbsDir]
       : [artifactAbsDir, runsAbsDir]
+
+    // Item #764 P1-1 #3: Also scan 1-level-deep run subdirectories under `runs/` (e.g. `runs/<roundId>/recommend.json`)
+    // so cross-round follow-up greets reliably recover sourcing files created in prior rounds!
+    if (!isSharedSecondaryWorkspace) {
+      try {
+        const runDirents = await fs.readdir(runsAbsDir, { withFileTypes: true })
+        for (const ent of runDirents) {
+          if (!ent.isDirectory() || ent.name.startsWith('.')) continue
+          const subPath = path.join(runsAbsDir, ent.name)
+          if (subPath !== artifactAbsDir) {
+            candidateDirs.push(subPath)
+          }
+        }
+      } catch {
+        // runsAbsDir may not exist yet
+      }
+    }
 
     const discoveredFiles: Array<{
       absPath: string
@@ -7869,6 +8072,22 @@ export class NodeCliRunner {
           numericUid
         }
       }
+      // Item #764 P1-1 #2: Authoritative host-cache override for SAME-CANDIDATE BOSS write actions!
+      // Cross-candidate conflicts were already hard-blocked at Step 1 (`conflictingHit.uid !== numericUid`).
+      // When the caller provided the exact `numericUid` matching our authoritative cache record for that
+      // SAME candidate (`chosenHit.uid === numericUid`), prefer the host's fresh authoritative `securityId`
+      // over a model-copied token that may have drifted by 1+ bytes or been truncated (0 cross-person risk!).
+      if (numericUid && chosenHit?.uid === numericUid) {
+        return {
+          ok: true,
+          securityId: authoritativeSec,
+          source: 'host_cache_corrected',
+          cachedRecord,
+          callerLen: callerToken.length,
+          authoritativeLen: authoritativeSec.length,
+          numericUid
+        }
+      }
       return {
         ok: false,
         errorCode: 'BOSS_SECURITY_ID_CONFLICT',
@@ -8009,8 +8228,15 @@ export class NodeCliRunner {
           existingCand?.candidateRef,
           out.candidateRef
         ])
-        if (securityId) mergedCand.securityId = securityId
-        else delete mergedCand.securityId
+        if (securityId) {
+          mergedCand.securityId = securityId
+          // Never leave a stale conflicting `security_id` alias alongside authoritative `securityId`
+          if ('security_id' in mergedCand && mergedCand.security_id !== securityId) {
+            delete mergedCand.security_id
+          }
+        } else {
+          delete mergedCand.securityId
+        }
 
         const rawCachedSub = isPlainRecord(cachedCand?.raw) ? cachedCand.raw : null
         const rawCachedGeekCard = isPlainRecord(rawCachedSub?.geekCard)
@@ -8661,6 +8887,11 @@ export class NodeCliRunner {
           Number.isInteger(rawInput.sourceIndex) &&
           rawInput.sourceIndex >= 0)
       if (sourceExists && reviewExists && explicitIdxValid) {
+        if ('_archivedGreetRecovery' in rawInput) {
+          const { _archivedGreetRecovery: _stripRecovery, ...cleanRaw } = rawInput
+          void _stripRecovery
+          return { ok: true, payload: cleanRaw }
+        }
         return { ok: true, payload: rawInput }
       }
       if (!sourceExists) {
@@ -8906,6 +9137,114 @@ export class NodeCliRunner {
               if (recovered.uid) uid = recovered.uid
             }
             cacheMutated = false // recoverZhilianSourcingContextFromDisk already persisted
+          }
+        }
+
+        // 1d. Cross-round archived-resume recovery fallback (Item #764 P1-1 #3):
+        // ONLY runs when `tools.ts` attached a verified `_archivedGreetRecovery` backed by a real
+        // slot-scoped archived online resume in TalentPoolStore (NEVER from raw unverified caller args!).
+        if (
+          (!sourceFile || sourceIndex < 0 || !jobNumber) &&
+          isPlainRecord(rawInput._archivedGreetRecovery)
+        ) {
+          const archivedCtx = rawInput._archivedGreetRecovery as Record<string, unknown>
+          const recUid = String(archivedCtx.uid ?? '').trim()
+          const recResumeNum = String(archivedCtx.resumeNumber ?? '').trim()
+          const recJobNum = String(archivedCtx.jobNumber ?? jobNumber ?? '').trim()
+          let recAccountId = String(archivedCtx.accountId ?? '').trim()
+          if (!recAccountId) {
+            try {
+              const cfgRaw = await fs.readFile(
+                path.join(targetWs, '招聘配置', 'zhilian', '当前配置.json'),
+                'utf8'
+              )
+              const cfgParsed = JSON.parse(cfgRaw) as Record<string, unknown>
+              const accObj = isPlainRecord(cfgParsed.account) ? cfgParsed.account : null
+              recAccountId = String(
+                cfgParsed.accountId ?? accObj?.expectedUserId ?? accObj?.userId ?? ''
+              ).trim()
+            } catch {
+              // ignore missing config
+            }
+          }
+          if (!recAccountId) {
+            const whoRes = await this.channelWhoami('zhilian', workspaceDir).catch(() => null)
+            const ident =
+              whoRes?.data?.identity && typeof whoRes.data.identity === 'object'
+                ? (whoRes.data.identity as Record<string, unknown>)
+                : null
+            recAccountId = String(
+              ident?.userId ?? whoRes?.data?.accountId ?? whoRes?.data?.userId ?? ''
+            ).trim()
+          }
+          if (
+            recUid &&
+            /^\d+$/.test(recUid) &&
+            recResumeNum &&
+            !/^\d+$/.test(recResumeNum) &&
+            recJobNum &&
+            recAccountId
+          ) {
+            const artifactRelDir = this.zhilianArtifactRelDir(targetWs)
+            const artifactAbsDir = path.join(targetWs, artifactRelDir)
+            const hashKey = createHash('sha256')
+              .update(`${slotKey}:${recJobNum}:${recUid}:${recResumeNum}`)
+              .digest('hex')
+              .slice(0, 12)
+            const synthRel = path.join(artifactRelDir, `recommend-recovered-${hashKey}.json`)
+            const synthAbs = path.join(targetWs, synthRel)
+            const synthCand: Record<string, unknown> = {
+              userMasterId: recUid,
+              userId: recUid,
+              resumeNumber: recResumeNum,
+              jobNumber: recJobNum,
+              language: String(archivedCtx?.resumeLanguage || '1'),
+              resumeLanguage: String(archivedCtx?.resumeLanguage || '1'),
+              ...(typeof archivedCtx?.resumeK === 'string' && archivedCtx.resumeK
+                ? { k: archivedCtx.resumeK, resumeK: archivedCtx.resumeK }
+                : {}),
+              ...(typeof archivedCtx?.resumeT === 'string' && archivedCtx.resumeT
+                ? { t: archivedCtx.resumeT, resumeT: archivedCtx.resumeT }
+                : {}),
+              ...(typeof archivedCtx?.resumeVersion === 'string' && archivedCtx.resumeVersion
+                ? { resumeVersion: archivedCtx.resumeVersion }
+                : {})
+            }
+            const synthPayload = {
+              api: 'recommend',
+              recoveredFromArchive: true,
+              identity: { userId: recAccountId },
+              request: { scope: { jobNumber: recJobNum } },
+              response: { data: { list: [synthCand] } }
+            }
+            try {
+              await fs.mkdir(artifactAbsDir, { recursive: true, mode: 0o700 })
+              await fs.writeFile(synthAbs, `${JSON.stringify(synthPayload, null, 2)}\n`, {
+                encoding: 'utf8',
+                mode: 0o600
+              })
+              sourceFile = synthRel
+              sourceIndex = 0
+              jobNumber = recJobNum
+              uid = recUid
+              const recoveredEntry: ZhilianSourcingCacheEntry = {
+                sourceFile: synthRel,
+                sourceIndex: 0,
+                jobNumber: recJobNum,
+                api: 'recommend',
+                uid: recUid,
+                resumeNumber: recResumeNum,
+                updatedAt: new Date().toISOString()
+              }
+              this.zhilianSourcingCache.set(this.scopedCacheKey('zhilian', recUid), recoveredEntry)
+              this.zhilianSourcingCache.set(
+                this.scopedCacheKey('zhilian', recResumeNum),
+                recoveredEntry
+              )
+              await this.persistZhilianSourcingDiskCache(workspaceDir)
+            } catch {
+              // Fall through cleanly to ZHILIAN_GREET_CONTEXT_MISSING if disk write fails
+            }
           }
         }
 
@@ -15263,8 +15602,20 @@ export class NodeCliRunner {
           }
           // Propagate authoritative verified securityId into write input BEFORE hydrateBossWriteInput
           if (writeTokenCheck.securityId) {
-            if (existingCand) existingCand.securityId = writeTokenCheck.securityId
-            else normalizedWriteInput.securityId = writeTokenCheck.securityId
+            if (existingCand) {
+              existingCand.securityId = writeTokenCheck.securityId
+              if ('security_id' in existingCand && existingCand.security_id !== writeTokenCheck.securityId) {
+                delete existingCand.security_id
+              }
+            } else {
+              normalizedWriteInput.securityId = writeTokenCheck.securityId
+              if (
+                'security_id' in normalizedWriteInput &&
+                normalizedWriteInput.security_id !== writeTokenCheck.securityId
+              ) {
+                delete normalizedWriteInput.security_id
+              }
+            }
           }
         }
       }

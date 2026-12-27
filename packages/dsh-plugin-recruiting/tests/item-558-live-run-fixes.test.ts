@@ -1161,31 +1161,56 @@ describe('Item #558 P2-1..P2-6 + BOSS slot binding, handledEvidence & spaces in 
       '2026-12-22 07:09 (北京时间 UTC+8)'
     )
 
-    // P2-4: 756-char securityId preserved verbatim without truncation; 508-char truncated mismatch blocked!
+    // P2-4 + Item #764 P1-1 #2: 756-char securityId preserved verbatim without truncation;
+    // same-uid truncated/drifted securityId is authoritatively overridden by host cache (while cross-uid still hard-blocks!)
     const sec756 = `${'a'.repeat(300)}~${'b'.repeat(455)}`
+    const sec756Other = `${'c'.repeat(300)}~${'d'.repeat(455)}`
     expect(sec756.length).toBe(756)
+    let observedGreetSecId = ''
     const secRunner = new NodeCliRunner({
       recruitingSkillsPath: BUNDLED_SKILLS_ROOT,
       hrWorkspace: dir,
-      executor: async () => ({
-        exitCode: 0,
-        stdout: JSON.stringify({
-          ok: true,
-          data: {
-            items: [{ uid: '77712345', securityId: sec756, jobId: 'job-1', name: '张*' }]
+      executor: async ({ args }) => {
+        if (args.includes('greet')) {
+          const inpIdx = args.indexOf('--input')
+          if (inpIdx >= 0) {
+            const body = JSON.parse(await fs.readFile(args[inpIdx + 1]!, 'utf8')) as {
+              candidate?: { securityId?: string }
+            }
+            observedGreetSecId = String(body.candidate?.securityId ?? '')
           }
-        }),
-        stderr: ''
-      })
+          return { exitCode: 0, stdout: JSON.stringify({ ok: true, data: { greeted: true } }), stderr: '' }
+        }
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            ok: true,
+            data: {
+              items: [
+                { uid: '77712345', securityId: sec756, jobId: 'job-1', name: '张*' },
+                { uid: '77799999', securityId: sec756Other, jobId: 'job-1', name: '李*' }
+              ]
+            }
+          }),
+          stderr: ''
+        }
+      }
     })
     await secRunner.channelRecommend('boss', { jobId: 'job-1' })
     const truncated508 = sec756.slice(0, 508)
-    const conflictGreet = await secRunner.channelGreet('boss', {
+    const overrideGreet = await secRunner.channelGreet('boss', {
       execute: true,
       input: { candidate: { uid: '77712345', securityId: truncated508 }, greetingText: '您好，看到您有相关经验方便聊聊吗？' }
     })
-    expect(conflictGreet.ok).toBe(false)
-    expect(conflictGreet.errorCode).toBe('BOSS_SECURITY_ID_CONFLICT')
+    expect(overrideGreet.ok).toBe(true)
+    expect(observedGreetSecId).toBe(sec756)
+
+    const crossUidGreet = await secRunner.channelGreet('boss', {
+      execute: true,
+      input: { candidate: { uid: '77799999', securityId: sec756 }, greetingText: '您好，看到您有相关经验方便聊聊吗？' }
+    })
+    expect(crossUidGreet.ok).toBe(false)
+    expect(crossUidGreet.errorCode).toBe('BOSS_SECURITY_ID_CONFLICT')
 
     // P2-6: Redacted roleToolDiagnostics on authenticated /api/recruiting/health & /recruiting-mobile/health
     const rawSid = 'session-secret-raw-id-999888777'

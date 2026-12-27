@@ -186,7 +186,7 @@ description: 智联招聘（zhilian）27 原生工具与 recruit-zhilian CLI 精
   - `recruit_channel_search` / `recommend` / `inbox` 已内建紧凑预去重卡片投影（模型侧主数组为 `items`，已处理样本置于 `processedSampleItems`；若 `unshownFreshCount > 0` 可传 `localOffset: nextLocalOffset` 零网络续评，严禁调用 `bash python3` 拆文件解析）；
   - **严禁对尚未打招呼/未建会话的陌生人调用 `recruit_channel_attachments`**（宿主机已内置零网络预检拦截，未建聊或 25 分钟内无新来信将自动 0ms 跳过，仅必要人工复核传 `force: true`）；
   - `recruit_channel_inbox` 默认 `mode: "reconcile"` 统一对账（定时回合须先对账再寻源，否则触发 `INBOX_RECONCILE_REQUIRED_FIRST` 软门禁；需传统全量扫描显式传 `mode: "full"`）；`recruit_channel_whoami` 自动 120 秒内零耗时复用已核身份（需强制重验传 `forceFresh: true`），每轮最多调 1 次；
-  - 严格跟随工具返回的 `roundProgress` 与 `[本轮进度]` / `[本轮达标]` 提示条推进，未达标时继续翻页、换单一短词或串行切岗（保持全国不限 + 三通道互补，严禁在单城高重叠切片空转），直到达成目标打招呼数、20 分钟预算或词池硬见底后再汇报。
+  - 严格跟随工具返回的 `roundProgress` 与 `[本轮进度]` / `[本轮达标]` 提示条推进（纯目标驱动、无 20 分钟时间上限），未达标时继续翻页、换单一短词或串行切岗（保持全国不限 + 三通道互补，严禁在单城高重叠切片空转），直到达成全部目标岗位打招呼数、词池硬见底或触及平台真实安全上限/风控停机后再汇报。
 - **`UNSUPPORTED_FILTER_FIELD` / `UNKNOWN_INPUT_FIELD`**：筛选字段非法时 `UNSUPPORTED_FILTER_FIELD` 会直接回显非法字段名（`unsupportedFields`）及白名单（`allowedFields`），`UNKNOWN_INPUT_FIELD` 表示顶层输入键不在允许集合内；遇任一错误立刻调用 `recruit_channel_search({ platform: "zhilian", schemaOnly: true })` 对照白名单修正，严禁继续盲试。
 - **退出码 4 / 历史不明跳过（`CANDIDATE_PRIOR_ACTION_UNKNOWN_SKIP`）**：绝不换 `requestId` 重发打扰该候选人，**直接跳过该候选人继续处理下一位**，无需停整轮、无需上报 `blocked`，不影响本账号后续任务。
 - **知遇推送**：专员不直接持有 `recruit_zhiyu_push`；所有候选人先完成原件下载核验并落盘「校准台」（定稿自动推由宿主机执行），如需手工推知遇请带齐 `uid`/账号/原件状态/面试官与 HR 确认原话转交 `@zp` 执行。
