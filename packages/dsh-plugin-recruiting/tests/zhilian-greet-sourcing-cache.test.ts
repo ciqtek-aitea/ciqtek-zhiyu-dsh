@@ -875,10 +875,10 @@ describe('Zhilian greet sourcing cache persistence, disk recovery, and contract 
     expect(await readCalls()).toHaveLength(0)
   })
 
-  it('9. Item #419 Track B: sets budget.baselineAt exactly to quotaRes.data.fetchedAt (page-channel-v2 and partial-scenes fallback)', async () => {
+  it('9. Item #419 Track B: sets budget.baselineAt exactly to quotaRes.data.fetchedAt (source-channel-v3 and partial-scenes fallback)', async () => {
     for (const { label, fetchedAt, partialScenes } of [
       {
-        label: 'page-channel-v2',
+        label: 'source-channel-v3',
         fetchedAt: '2026-12-18T06:37:24.867Z',
         partialScenes: false
       },
@@ -925,10 +925,12 @@ describe('Zhilian greet sourcing cache persistence, disk recovery, and contract 
       expect(roundBudgetRel).toBeTruthy()
       const budgetJson = JSON.parse(
         await fs.readFile(path.join(ws, roundBudgetRel), 'utf8')
-      ) as { baselineAt?: string; accountingMode?: string }
+      ) as { baselineAt?: string; accountingMode?: string; runId?: string; contactLedgerFile?: string }
       expect(budgetJson.baselineAt).toBe(fetchedAt)
       if (!partialScenes) {
-        expect(budgetJson.accountingMode).toBe('page-channel-v2')
+        expect(budgetJson.accountingMode).toBe('source-channel-v3')
+        expect(budgetJson.contactLedgerFile).toBeTruthy()
+        expect(`req_419b_${label}`.startsWith(`${budgetJson.runId}-`)).toBe(true)
       }
     }
   })

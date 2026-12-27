@@ -9587,7 +9587,8 @@ export class NodeCliRunner {
             ? (quotaRes.data as Record<string, unknown>).items
             : []
       ) as Array<{ scene?: string; total?: number; used?: number; unused?: number }>
-      const runId = `dsh-${new Date().toISOString().slice(0, 10).replace(/-/g, '')}`
+      const datePart = new Date().toISOString().slice(0, 10).replace(/-/g, '')
+      const defaultRunId = `dsh-${datePart}`
       roundBudgetRel = path.join(actionRelDir, `budget-${token}.json`)
       const byScene = new Map(scenes.map((s) => [String(s.scene ?? ''), s]))
       const recNames = [
@@ -9637,33 +9638,108 @@ export class NodeCliRunner {
         union: sumPool(unionNames)
       }
       const communicationUnitCap = Math.min(60, Math.floor(channels.union.total * fraction))
-      const channelCaps = {
-        recommend: Math.min(60, Math.floor(channels.recommend.total * fraction)),
-        search: Math.min(60, Math.floor(channels.search.total * fraction))
+      const v3ChannelCaps = {
+        recommend: Math.floor(channels.recommend.total * fraction),
+        search: Math.floor(channels.search.total * fraction)
       }
-      const budgetPayload = hasAllCommScenes
-        ? {
-            platform: 'zhilian',
-            accountId,
-            runId,
-            baselineAt,
-            fraction,
-            baseline: scenes,
-            accountingMode: 'page-channel-v2',
-            channels,
-            channelCaps,
-            communicationUnitCap,
-            sceneCaps: {},
-            reportToWorkbench: true
+      const v2ChannelCaps = {
+        recommend: Math.min(60, v3ChannelCaps.recommend),
+        search: Math.min(60, v3ChannelCaps.search)
+      }
+      // Item #771 P0: Switch from `page-channel-v2` (whose `checkChannels` cross-checks BOTH
+      // recommend & search caps regardless of `source`, falsely blocking `source="recommend"`
+      // with `ROUND_BUDGET_LIMIT` whenever `search=0, talent>0`) to `source-channel-v3`
+      // (`checkSourceChannels` checks ONLY the active `source` channel while preserving full
+      // coin & receipt verification). Bind `runId` strictly to `effectiveRequestId` (`requestId`
+      // must start with `${runId}-`) and verify zero prior ledger collision for that prefix.
+      const isExistingSearchCard = rawInput.paymentMode === 'existing-search-card'
+      const existingAccountGreetRequestIds: string[] = []
+      if (hasAllCommScenes && !isExistingSearchCard) {
+        try {
+          const ledgerRaw = await fs.readFile(contactLedgerAbs, 'utf8')
+          const ledgerParsed = JSON.parse(ledgerRaw) as {
+            records?: Array<{ accountId?: unknown; action?: unknown; requestId?: unknown }>
           }
-        : {
-            platform: 'zhilian',
-            accountId,
-            runId,
-            fraction,
-            baseline: scenes,
-            baselineAt
+          if (Array.isArray(ledgerParsed.records)) {
+            for (const rec of ledgerParsed.records) {
+              if (
+                String(rec?.accountId ?? '') === accountId &&
+                rec?.action === 'greet' &&
+                typeof rec?.requestId === 'string' &&
+                rec.requestId.trim()
+              ) {
+                existingAccountGreetRequestIds.push(rec.requestId.trim())
+              }
+            }
           }
+        } catch {
+          // Empty or freshly initialized ledger -> no colliding prior greet records
+        }
+      }
+      let v3RunId: string | null = null
+      if (hasAllCommScenes && !isExistingSearchCard) {
+        const cleanReqId = typeof effectiveRequestId === 'string' ? effectiveRequestId.trim() : ''
+        if (!cleanReqId) {
+          v3RunId = `${defaultRunId}-${randomUUID().replace(/-/g, '').slice(0, 8)}`
+        } else {
+          const lastDashIdx = cleanReqId.lastIndexOf('-')
+          if (lastDashIdx > 0 && lastDashIdx < cleanReqId.length - 1) {
+            const candidateRunId = cleanReqId.slice(0, lastDashIdx)
+            const hasCollision = existingAccountGreetRequestIds.some((rid) =>
+              rid.startsWith(`${candidateRunId}-`)
+            )
+            if (!hasCollision) {
+              v3RunId = candidateRunId
+            }
+          }
+        }
+      }
+      const canUseLegacyV2Fallback =
+        hasAllCommScenes &&
+        !isExistingSearchCard &&
+        v2ChannelCaps.recommend >= 15 &&
+        v2ChannelCaps.search >= 15 &&
+        channels.recommend.remaining >= 15 &&
+        channels.search.remaining >= 15
+      const budgetPayload =
+        hasAllCommScenes && !isExistingSearchCard && v3RunId
+          ? {
+              platform: 'zhilian',
+              accountId,
+              runId: v3RunId,
+              baselineAt,
+              fraction,
+              baseline: scenes,
+              accountingMode: 'source-channel-v3',
+              channels,
+              channelCaps: v3ChannelCaps,
+              contactLedgerFile: contactLedgerRel,
+              sceneCaps: {},
+              reportToWorkbench: true
+            }
+          : canUseLegacyV2Fallback
+            ? {
+                platform: 'zhilian',
+                accountId,
+                runId: defaultRunId,
+                baselineAt,
+                fraction,
+                baseline: scenes,
+                accountingMode: 'page-channel-v2',
+                channels,
+                channelCaps: v2ChannelCaps,
+                communicationUnitCap,
+                sceneCaps: {},
+                reportToWorkbench: true
+              }
+            : {
+                platform: 'zhilian',
+                accountId,
+                runId: defaultRunId,
+                fraction,
+                baseline: scenes,
+                baselineAt
+              }
       await fs.writeFile(
         path.join(targetWs, roundBudgetRel),
         `${JSON.stringify(budgetPayload, null, 2)}\n`,
@@ -13927,17 +14003,89 @@ export class NodeCliRunner {
             // Keep stdout summary if saved/report file isn't readable (e.g. mocked executor in tests)
           }
         }
-        const zlPagTrunc = Boolean(
-          (res.signal?.partialCategory === 'paginated_truncation' ||
-            String(mergedData.truncationCategory ?? mergedData.category ?? '')
-              .trim()
-              .toLowerCase() === 'paginated_truncation' ||
-            mergedData.paginatedTruncation === true) &&
-            mergedData.code !== 'COMMUNICATION_REVIEW_REQUIRED' &&
-            !(Array.isArray(mergedData.pendingEvidence) && mergedData.pendingEvidence.length > 0)
+        const mergedItems = Array.isArray(mergedData.items) ? mergedData.items : []
+        const hasZhilianItemIssueOrNullUnread = mergedItems.some((rawRow) => {
+          if (!rawRow || typeof rawRow !== 'object') return false
+          const rec = rawRow as Record<string, unknown>
+          return Boolean(
+            rec.unreadCount === null ||
+              (typeof rec.unreadCount === 'number' && rec.unreadCount < 0) ||
+              rec.sessionConflict === true ||
+              rec.reviewAction === 'VERIFY_SESSION' ||
+              rec.verifyAttachment === true ||
+              rec.reviewAction === 'VERIFY_ATTACHMENT' ||
+              rec.reviewAction === 'VERIFY_ORIGINAL_REQUEST' ||
+              (Array.isArray(rec.pendingEvidence) && rec.pendingEvidence.length > 0)
+          )
+        })
+        const mergedTruncCat = String(mergedData.truncationCategory ?? mergedData.category ?? '')
+          .trim()
+          .toLowerCase()
+        const hasNextPageByOrigin = Boolean(
+          mergedData.nextPageByOrigin &&
+            typeof mergedData.nextPageByOrigin === 'object' &&
+            !Array.isArray(mergedData.nextPageByOrigin) &&
+            Object.keys(mergedData.nextPageByOrigin as Record<string, unknown>).length > 0
         )
+        const hasPositivePagesFetched =
+          typeof mergedData.pagesFetched === 'number' &&
+          Number.isFinite(mergedData.pagesFetched) &&
+          mergedData.pagesFetched > 0
+        const hasZeroPagesFetched =
+          typeof mergedData.pagesFetched === 'number' && mergedData.pagesFetched === 0
+        const hasZhilianDegradedOrFailure = Boolean(
+          mergedData.ok === false ||
+            mergedData.nonAuthFailure === true ||
+            hasZeroPagesFetched ||
+            res.signal?.isAuthLost ||
+            res.signal?.isRiskBlocked ||
+            res.errorCode === 'READ_INCOMPLETE' ||
+            res.signal?.code === 'READ_INCOMPLETE' ||
+            res.errorCode === 'COMMUNICATION_REVIEW_REQUIRED' ||
+            mergedData.code === 'COMMUNICATION_REVIEW_REQUIRED' ||
+            mergedData.code === 'READ_INCOMPLETE' ||
+            mergedData.requiresOriginalRequestReview === true ||
+            mergedData.reviewAction === 'VERIFY_ORIGINAL_REQUEST' ||
+            mergedData.nextAction === 'VERIFY_ORIGINAL_REQUEST' ||
+            (Array.isArray(mergedData.pendingEvidence) && mergedData.pendingEvidence.length > 0) ||
+            (typeof mergedData.unknownUnreadSessions === 'number' &&
+              mergedData.unknownUnreadSessions > 0) ||
+            mergedData.partialUnread === true ||
+            mergedData.unreadState === 'unverified_fallback' ||
+            mergedData.unreadState === 'partial_unread' ||
+            (typeof mergedData.nativeUnreadFallbackReason === 'string' &&
+              mergedData.nativeUnreadFallbackReason.trim().length > 0) ||
+            mergedTruncCat === 'partial_read_incomplete' ||
+            hasZhilianItemIssueOrNullUnread
+        )
+        // Item #771 P1: Upstream `recruit-zhilian inbox` (`dispatch.mjs:1424-1447`) returns
+        // `status: 'partial'`, `error.code: 'INBOX_INCOMPLETE'` on normal page-cap/watermark
+        // pagination truncation without `paginatedTruncation: true` or `category: 'paginated_truncation'`.
+        // Classify as benign pagination truncation ONLY when zero auth/network/review/unverified
+        // errors occurred AND positive pagination/list evidence exists.
+        const zlPagTrunc = Boolean(
+          !hasZhilianDegradedOrFailure &&
+            (res.signal?.partialCategory === 'paginated_truncation' ||
+              mergedTruncCat === 'paginated_truncation' ||
+              mergedData.paginatedTruncation === true ||
+              mergedData.hasMore === true ||
+              hasNextPageByOrigin ||
+              mergedData.stoppedAtWatermark === true ||
+              ((res.errorCode === 'INBOX_INCOMPLETE' || res.signal?.code === 'PARTIAL_OK') &&
+                (hasPositivePagesFetched || mergedItems.length > 0)))
+        )
+        const finalNormalizedRes: CliExecutionResult<Record<string, unknown>> =
+          zlPagTrunc && normalizedRes.signal && !normalizedRes.signal.partialCategory
+            ? {
+                ...normalizedRes,
+                signal: {
+                  ...normalizedRes.signal,
+                  partialCategory: 'paginated_truncation'
+                }
+              }
+            : normalizedRes
         return {
-          ...normalizedRes,
+          ...finalNormalizedRes,
           data: {
             ...mergedData,
             ...(isPartialZhilianInbox ? { partialInbox: true, complete: false } : {}),
@@ -15079,7 +15227,13 @@ export class NodeCliRunner {
     const protectedWrite = params.execute === true && subcommand !== 'mark-read'
     const explicitId = params.requestId?.trim() ||
       (protectedWrite && typeof params.input?.requestId === 'string' ? params.input.requestId.trim() : '')
-    let effectiveRequestId = explicitId || (params.execute === true ? `req_${randomUUID()}` : undefined)
+    const defaultAutoRequestId =
+      params.execute === true
+        ? platform === 'zhilian' && subcommand === 'greet'
+          ? `dsh-${new Date().toISOString().slice(0, 10).replace(/-/g, '')}-${randomUUID().replace(/-/g, '').slice(0, 8)}-${randomUUID().replace(/-/g, '').slice(0, 8)}`
+          : `req_${randomUUID()}`
+        : undefined
+    let effectiveRequestId = explicitId || defaultAutoRequestId
     let retriedFromRequestId: string | null = null
 
     if (platform === 'zhilian' && protectedWrite && explicitId) {

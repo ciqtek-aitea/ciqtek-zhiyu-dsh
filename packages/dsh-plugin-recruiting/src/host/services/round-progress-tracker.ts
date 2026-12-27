@@ -406,6 +406,7 @@ export class RoundProgressTracker {
   private readonly roundIdleResetMs: number
   private readonly activeRounds = new Map<string, ActiveRoundState>()
   private readonly jobAliasToCanonicalBySlot = new Map<string, Map<string, string>>()
+  private readonly jobTitleByCanonicalBySlot = new Map<string, Map<string, string>>()
   private readonly ambiguousJobTitlesBySlot = new Map<string, Set<string>>()
   private readonly sessionDeliveries = new Map<
     string,
@@ -826,20 +827,86 @@ export class RoundProgressTracker {
     return cur
   }
 
+  private rememberSlotJobTitle(
+    slotScope: string,
+    canonicalId: string,
+    jobTitle?: string | null
+  ): void {
+    const cleanId = canonicalId.trim()
+    const cleanTitle = typeof jobTitle === 'string' && jobTitle.trim() ? jobTitle.trim() : ''
+    if (!cleanId || !cleanTitle) return
+    let titleMap = this.jobTitleByCanonicalBySlot.get(slotScope)
+    if (!titleMap) {
+      titleMap = new Map<string, string>()
+      this.jobTitleByCanonicalBySlot.set(slotScope, titleMap)
+    }
+    const root = this.resolveSlotJobAliasRoot(slotScope, cleanId)
+    titleMap.set(root, cleanTitle)
+    if (root !== cleanId) {
+      titleMap.delete(cleanId)
+    }
+  }
+
+  private lookupSlotJobTitle(slotScope: string, ids: readonly string[]): string | undefined {
+    const titleMap = this.jobTitleByCanonicalBySlot.get(slotScope)
+    if (!titleMap) return undefined
+    for (const rawId of ids) {
+      const cleanId = rawId.trim()
+      if (!cleanId) continue
+      const root = this.resolveSlotJobAliasRoot(slotScope, cleanId)
+      const hit = titleMap.get(root) ?? titleMap.get(cleanId)
+      if (hit) return hit
+    }
+    return undefined
+  }
+
+  lookupKnownJobTitle(
+    platform: PlatformId,
+    accountId: string | null | undefined,
+    ...ids: Array<string | null | undefined>
+  ): string | null {
+    const cleanIds = collectDistinctJobIds(ids[0], ids.slice(1))
+    if (cleanIds.length === 0) return null
+    const slotScope = this.makeJobSlotScopeKey(platform, accountId)
+    const fromCache = this.lookupSlotJobTitle(slotScope, cleanIds)
+    if (fromCache) return fromCache
+    for (const st of this.activeRounds.values()) {
+      if (this.makeJobSlotScopeKey(st.platform, st.accountId) !== slotScope) continue
+      for (const id of cleanIds) {
+        const root = this.resolveSlotJobAliasRoot(slotScope, id)
+        const hit = st.jobs.get(root)?.jobTitle ?? st.jobs.get(id)?.jobTitle
+        if (hit) return hit
+      }
+    }
+    return null
+  }
+
   private linkSlotJobAliases(slotScope: string, canonicalId: string, aliasIds: readonly string[]): void {
     let aliasMap = this.jobAliasToCanonicalBySlot.get(slotScope)
     if (!aliasMap) {
       aliasMap = new Map<string, string>()
       this.jobAliasToCanonicalBySlot.set(slotScope, aliasMap)
     }
+    const titleMap = this.jobTitleByCanonicalBySlot.get(slotScope)
+    let inheritedTitle = titleMap?.get(canonicalId)
     for (const rawAlias of aliasIds) {
       const alias = rawAlias.trim()
       if (!alias || alias === canonicalId) continue
       const prevRoot = this.resolveSlotJobAliasRoot(slotScope, alias)
+      if (!inheritedTitle && titleMap) {
+        inheritedTitle = titleMap.get(prevRoot) ?? titleMap.get(alias)
+      }
       aliasMap.set(alias, canonicalId)
       if (prevRoot && prevRoot !== canonicalId && prevRoot !== alias) {
         aliasMap.set(prevRoot, canonicalId)
       }
+      if (titleMap) {
+        titleMap.delete(alias)
+        if (prevRoot && prevRoot !== canonicalId) titleMap.delete(prevRoot)
+      }
+    }
+    if (inheritedTitle && titleMap) {
+      titleMap.set(canonicalId, inheritedTitle)
     }
     for (const [k, v] of [...aliasMap.entries()]) {
       if (k === canonicalId) {
@@ -888,6 +955,9 @@ export class RoundProgressTracker {
     }
     if (!target.jobTitle && source.jobTitle) {
       target.jobTitle = source.jobTitle
+    }
+    if (target.jobTitle) {
+      this.rememberSlotJobTitle(slotScope, targetKey, target.jobTitle)
     }
     target.greetsSucceeded += source.greetsSucceeded
     target.resumesRead += source.resumesRead
@@ -969,6 +1039,9 @@ export class RoundProgressTracker {
         ids[0]!
       this.linkSlotJobAliases(slotScope, existingInActive, [...ids, ...roots])
       const cleanTitle = typeof g.jobTitle === 'string' && g.jobTitle.trim() ? g.jobTitle.trim() : ''
+      if (cleanTitle) {
+        this.rememberSlotJobTitle(slotScope, existingInActive, cleanTitle)
+      }
       for (const st of matchingRounds) {
         for (const candidate of new Set([...ids, ...roots])) {
           if (candidate !== existingInActive && st.jobs.has(candidate)) {
@@ -997,11 +1070,14 @@ export class RoundProgressTracker {
     const cleanJobId = allIds[0] ?? ''
     if (!cleanJobId) return null
     const slotScope = this.makeJobSlotScopeKey(state.platform, state.accountId)
-    const cleanTitle = typeof jobTitle === 'string' && jobTitle.trim() ? jobTitle.trim() : undefined
-    const normTitle = normalizeCanonicalJobTitle(cleanTitle)
+    const explicitCleanTitle =
+      typeof jobTitle === 'string' && jobTitle.trim() ? jobTitle.trim() : undefined
 
     // Priority 1: Resolve via explicit alias mapping (numeric jobId <-> encryptJobId / linkedPlatformJobIds)
     const resolvedRoots = allIds.map((id) => this.resolveSlotJobAliasRoot(slotScope, id))
+    const cleanTitle =
+      explicitCleanTitle ?? this.lookupSlotJobTitle(slotScope, [...resolvedRoots, ...allIds])
+    const normTitle = normalizeCanonicalJobTitle(cleanTitle)
     let canonicalKey =
       resolvedRoots.find((r) => state.jobs.has(r)) ??
       allIds.find((id) => state.jobs.has(id)) ??
@@ -1024,6 +1100,9 @@ export class RoundProgressTracker {
 
     // Link all companion IDs to canonicalKey and merge any pre-existing duplicate keys in state.jobs
     this.linkSlotJobAliases(slotScope, canonicalKey, [...allIds, ...resolvedRoots])
+    if (cleanTitle) {
+      this.rememberSlotJobTitle(slotScope, canonicalKey, cleanTitle)
+    }
     for (const candidate of new Set([...allIds, ...resolvedRoots])) {
       if (candidate !== canonicalKey && state.jobs.has(candidate)) {
         this.mergeRoundJobEntries(state, slotScope, canonicalKey, candidate)

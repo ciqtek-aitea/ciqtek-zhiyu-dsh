@@ -1140,7 +1140,9 @@ export async function runUnifiedInboxReconcile(
             const rec = asRecord(rawRow)
             if (
               rec &&
-              (rec.sessionConflict === true ||
+              (rec.unreadCount === null ||
+                (typeof rec.unreadCount === 'number' && rec.unreadCount < 0) ||
+                rec.sessionConflict === true ||
                 rec.reviewAction === 'VERIFY_SESSION' ||
                 rec.verifyAttachment === true ||
                 rec.reviewAction === 'VERIFY_ATTACHMENT' ||
@@ -1159,9 +1161,16 @@ export async function runUnifiedInboxReconcile(
           if (!res.ok || !d) return true
           const cat = String(d.truncationCategory ?? d.category ?? '').trim().toLowerCase()
           const code = String(d.code ?? d.reviewCode ?? '').trim()
+          const respObj = asRecord(d.response)
+          const hasBadHttpOrBizCode =
+            respObj !== null &&
+            typeof respObj.code === 'number' &&
+            Number.isFinite(respObj.code) &&
+            respObj.code !== 200
           return Boolean(
             d.ok === false ||
               d.nonAuthFailure === true ||
+              hasBadHttpOrBizCode ||
               res.signal?.isAuthLost ||
               res.signal?.isRiskBlocked ||
               res.errorCode === 'READ_INCOMPLETE' ||
@@ -1188,12 +1197,59 @@ export async function runUnifiedInboxReconcile(
         ): boolean => {
           if (!d || isZhilianRespGenuineFailureOrReview(res, d)) return false
           const cat = String(d.truncationCategory ?? d.category ?? '').trim().toLowerCase()
+          const hasNextPageByOrigin = Boolean(
+            d.nextPageByOrigin &&
+              typeof d.nextPageByOrigin === 'object' &&
+              !Array.isArray(d.nextPageByOrigin) &&
+              Object.keys(d.nextPageByOrigin as Record<string, unknown>).length > 0
+          )
+          const hasPositivePagesFetched =
+            typeof d.pagesFetched === 'number' &&
+            Number.isFinite(d.pagesFetched) &&
+            d.pagesFetched > 0
+          if (typeof d.pagesFetched === 'number' && d.pagesFetched === 0) return false
+          const respObj = asRecord(d.response)
+          const hasValidConversationListShape = Boolean(
+            d.api === 'conversations' ||
+              Array.isArray(d.conversationSummaries) ||
+              Array.isArray(d.items) ||
+              Array.isArray(respObj?.data)
+          )
+          const rows = extractRawConversationArray(d)
+          // Item #771 P1:
+          // 1) Upstream `recruit-zhilian conversations` (`api.mjs:127`) ALWAYS sets `complete: false`
+          //    on every single-page response with `exitCode: 0, ok: true` and NO `hasMore`/`PARTIAL_OK`.
+          // 2) Upstream `recruit-zhilian inbox` (`dispatch.mjs:1424-1447`) returns `status: 'partial'`
+          //    + `error.code: 'INBOX_INCOMPLETE'` on normal page/watermark cap without setting
+          //    `paginatedTruncation: true`.
+          // Accept BOTH as benign pagination ONLY when zero genuine failure/review/degraded signals exist
+          // and a valid list/pagination payload was actually read.
+          const isNormalSinglePageConversations = Boolean(
+            res.exitCode === 0 &&
+              d.complete === false &&
+              d.partial !== true &&
+              d.partialInbox !== true &&
+              hasValidConversationListShape
+          )
+          const isBenignInboxIncompletePagination = Boolean(
+            (res.signal?.code === 'PARTIAL_OK' ||
+              res.errorCode === 'INBOX_INCOMPLETE' ||
+              String(d.code ?? '').trim() === 'INBOX_INCOMPLETE') &&
+              (hasPositivePagesFetched ||
+                hasNextPageByOrigin ||
+                d.stoppedAtWatermark === true ||
+                d.hasMore === true ||
+                rows.length > 0)
+          )
           return Boolean(
             cat === 'paginated_truncation' ||
               d.paginatedTruncation === true ||
               d.hasMore === true ||
-              res.signal?.code === 'PARTIAL_OK' ||
-              res.signal?.partialCategory === 'paginated_truncation'
+              hasNextPageByOrigin ||
+              d.stoppedAtWatermark === true ||
+              res.signal?.partialCategory === 'paginated_truncation' ||
+              isNormalSinglePageConversations ||
+              isBenignInboxIncompletePagination
           )
         }
         const isZhilianRespIncomplete = (
@@ -1691,7 +1747,17 @@ export async function runUnifiedInboxReconcile(
       (initialPass.projected.verifyAttachmentUids?.length ?? 0) === 0 &&
       (initialPass.projected.paginatedTruncation === true ||
         initialPass.projected.truncationCategory === 'paginated_truncation' ||
-        primaryResult.signal?.partialCategory === 'paginated_truncation')
+        primaryResult.signal?.partialCategory === 'paginated_truncation' ||
+        (platform === 'zhilian' &&
+          initialPass.projected.pagesFetched !== 0 &&
+          (initialPass.projected.hasMore === true ||
+            Boolean(
+              initialPass.projected.nextPageByOrigin &&
+                Object.keys(initialPass.projected.nextPageByOrigin).length > 0
+            ) ||
+            initialPass.projected.stoppedAtWatermark === true ||
+            (typeof initialPass.projected.pagesFetched === 'number' &&
+              initialPass.projected.pagesFetched > 0))))
   )
   const hasTopPendingEvidence =
     Array.isArray(rawDataForProjection.pendingEvidence) &&

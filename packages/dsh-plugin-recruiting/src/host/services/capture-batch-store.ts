@@ -900,13 +900,24 @@ export class CaptureBatchStore {
     this.jobTitleCache.set(`${platform}:${cleanId}`, cleanTitle)
   }
 
+  lookupJobTitle(
+    platform: PlatformId,
+    ...jobKeys: Array<string | null | undefined>
+  ): string | null {
+    for (const rawKey of jobKeys) {
+      const cleanKey = normalizeOptionalString(rawKey)
+      if (!cleanKey) continue
+      const hit = this.jobTitleCache.get(`${platform}:${cleanKey}`)
+      if (hit) return hit
+    }
+    return null
+  }
+
   private lookupRememberedJobTitle(
     platform: PlatformId,
     jobKey: string | null | undefined
   ): string | null {
-    const cleanKey = normalizeOptionalString(jobKey)
-    if (!cleanKey) return null
-    return this.jobTitleCache.get(`${platform}:${cleanKey}`) ?? null
+    return this.lookupJobTitle(platform, jobKey)
   }
 
   private toLiveKey(

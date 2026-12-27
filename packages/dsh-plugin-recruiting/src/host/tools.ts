@@ -161,6 +161,7 @@ import {
 import {
   collectDistinctJobIds,
   formatJobRotationHintLine,
+  isNumericEncryptedJobIdPair,
   JobRotationStore
 } from './services/job-rotation-store.js'
 import {
@@ -2907,6 +2908,89 @@ export function createRecruitingToolRegistry(
           }
         : undefined
     )
+  }
+  const resolveKnownJobContextForSlot = async (
+    platform: PlatformId,
+    accountId: string,
+    rawJobIds: ReadonlyArray<string | null | undefined>,
+    explicitTitleHint?: string | null
+  ): Promise<{ jobTitle: string | null; aliasJobIds: string[] }> => {
+    const cleanIds = collectDistinctJobIds(rawJobIds[0], rawJobIds.slice(1))
+    let resolvedTitle =
+      typeof explicitTitleHint === 'string' && explicitTitleHint.trim()
+        ? explicitTitleHint.trim()
+        : null
+    const aliasSet = new Set<string>(cleanIds)
+    const persistedMeta =
+      cleanIds.length > 0
+        ? jobRotationStore.lookupKnownJobMetaSync(platform, accountId, ...cleanIds)
+        : null
+    if (persistedMeta) {
+      for (const id of persistedMeta.aliasJobIds) aliasSet.add(id)
+      if (!resolvedTitle && persistedMeta.jobTitle) {
+        resolvedTitle = persistedMeta.jobTitle
+      }
+    }
+    const expandedIds = [...aliasSet]
+    if (!resolvedTitle && expandedIds.length > 0) {
+      resolvedTitle = roundProgressTracker.lookupKnownJobTitle(platform, accountId, ...expandedIds)
+    }
+    if (!resolvedTitle && captureBatchStore && expandedIds.length > 0) {
+      resolvedTitle = captureBatchStore.lookupJobTitle(platform, ...expandedIds)
+    }
+    if (!resolvedTitle && expandedIds.length > 0) {
+      const idLookup = new Set(expandedIds)
+      const normalizedSlotAcc = accountId.trim() || 'default'
+      const [promptItems, archivedItems] = await Promise.all([
+        jobPromptStore.list(platform, accountId).catch(() => []),
+        jobPromptStore.listArchivedJobs(platform).catch(() => [])
+      ])
+      const matchedPrompt = promptItems.find(
+        (item) =>
+          item.platform === platform &&
+          ((item.jobId && idLookup.has(item.jobId)) || idLookup.has(item.jobKey)) &&
+          typeof item.jobTitle === 'string' &&
+          item.jobTitle.trim().length > 0
+      )
+      if (matchedPrompt) {
+        resolvedTitle = matchedPrompt.jobTitle.trim()
+        if (matchedPrompt.jobId) aliasSet.add(matchedPrompt.jobId)
+      } else {
+        const matchedArchived = archivedItems.find(
+          (arch) =>
+            arch.platform === platform &&
+            (arch.accountId?.trim() || 'default') === normalizedSlotAcc &&
+            ((arch.jobId && idLookup.has(arch.jobId)) || idLookup.has(arch.jobKey)) &&
+            typeof arch.jobTitle === 'string' &&
+            arch.jobTitle.trim().length > 0
+        )
+        if (matchedArchived) {
+          resolvedTitle = matchedArchived.jobTitle.trim()
+          if (matchedArchived.jobId) aliasSet.add(matchedArchived.jobId)
+        }
+      }
+    }
+    const finalAliasIds = [...aliasSet]
+    // Hydrate tracker & batch title cache before creating any slot (prevents anonymous duplicate slots
+    // even after process restarts when persisted JobRotationStore/JobPromptStore already knows the job).
+    if (finalAliasIds.length > 0 && (finalAliasIds.length > 1 || resolvedTitle)) {
+      roundProgressTracker.registerJobAliases(platform, accountId, [
+        {
+          jobId: finalAliasIds[0]!,
+          aliasJobIds: finalAliasIds.slice(1),
+          ...(resolvedTitle ? { jobTitle: resolvedTitle } : {})
+        }
+      ])
+      if (resolvedTitle && captureBatchStore) {
+        for (const id of finalAliasIds) {
+          captureBatchStore.rememberJobTitle(platform, id, resolvedTitle)
+        }
+      }
+    }
+    return {
+      jobTitle: resolvedTitle,
+      aliasJobIds: finalAliasIds
+    }
   }
   const zhilianExportQuotaStore = new ZhilianExportQuotaStore({
     workbenchDir: configStore.getWorkbenchDir()
@@ -5777,7 +5861,21 @@ export function createRecruitingToolRegistry(
             mergedRecommendInput,
             resolved.accountId
           ).catch(() => result.data)
-          const discoveredTitle = extractJobTitleHint(enrichedData) ?? extractJobTitleHint(result.data)
+          const rawObj = asPlainObject(enrichedData) ?? {}
+          const baseRecAliasJobIds = collectDistinctJobIds(
+            input.jobId,
+            readFirstNonEmptyString(mergedRecommendInput, ['jobId', 'jobNumber', 'encryptJobId']),
+            readFirstNonEmptyString(rawObj, ['jobId', 'jobNumber', 'encryptJobId', 'positionId']),
+            readFirstNonEmptyString(asPlainObject(rawObj.jobPrompt), ['jobId', 'encryptJobId'])
+          )
+          const knownRecJobCtx = await resolveKnownJobContextForSlot(
+            input.platform,
+            resolved.accountId,
+            baseRecAliasJobIds,
+            extractJobTitleHint(enrichedData) ?? extractJobTitleHint(result.data)
+          )
+          const discoveredTitle = knownRecJobCtx.jobTitle
+          const recAliasJobIds = knownRecJobCtx.aliasJobIds
           captureBatchStore?.rememberSourcingChannelsFromPayload(
             input.platform,
             enrichedData,
@@ -5791,7 +5889,6 @@ export function createRecruitingToolRegistry(
               jobTitle: discoveredTitle
             })
           }
-          const rawObj = asPlainObject(enrichedData) ?? {}
           const ledgerIndex = await inspectLocalCandidateLedger(
             input.platform,
             resolved.slot.workspaceDir,
@@ -5840,12 +5937,6 @@ export function createRecruitingToolRegistry(
             streamKey,
             savedAtMs: Date.now()
           })
-          const recAliasJobIds = collectDistinctJobIds(
-            input.jobId,
-            readFirstNonEmptyString(mergedRecommendInput, ['jobId', 'jobNumber', 'encryptJobId']),
-            readFirstNonEmptyString(rawObj, ['jobId', 'jobNumber', 'encryptJobId', 'positionId']),
-            readFirstNonEmptyString(asPlainObject(rawObj.jobPrompt), ['jobId', 'encryptJobId'])
-          )
           await jobRotationStore
             .recordJobActivity({
               platform: input.platform,
@@ -6503,13 +6594,21 @@ export function createRecruitingToolRegistry(
             ...(plannedStreams.length > 0 ? { plannedStreams } : {}),
             savedAtMs: Date.now()
           })
-          const searchAliasJobIds = collectDistinctJobIds(
+          const baseSearchAliasJobIds = collectDistinctJobIds(
             effectiveSearchJobId,
             effectiveInputJobId,
             readFirstNonEmptyString(effectiveRawInput, ['jobId', 'jobNumber', 'encryptJobId']),
             readFirstNonEmptyString(rawObj, ['jobId', 'jobNumber', 'encryptJobId', 'positionId']),
             readFirstNonEmptyString(asPlainObject(rawObj.jobPrompt), ['jobId', 'encryptJobId'])
           )
+          const knownSearchJobCtx = await resolveKnownJobContextForSlot(
+            input.platform,
+            resolved.accountId,
+            baseSearchAliasJobIds,
+            discoveredTitle ?? effectiveSearchTitle
+          )
+          const searchAliasJobIds = knownSearchJobCtx.aliasJobIds
+          const resolvedSearchTitle = knownSearchJobCtx.jobTitle
           if (effectiveSearchJobId) {
             await jobRotationStore
               .recordJobActivity({
@@ -6517,7 +6616,7 @@ export function createRecruitingToolRegistry(
                 accountId: resolved.accountId,
                 jobId: effectiveSearchJobId,
                 aliasJobIds: searchAliasJobIds,
-                jobTitle: discoveredTitle ?? effectiveSearchTitle,
+                jobTitle: resolvedSearchTitle,
                 kind: 'sourcing'
               })
               .catch(() => undefined)
@@ -6527,7 +6626,7 @@ export function createRecruitingToolRegistry(
             streamKey,
             jobId: effectiveSearchJobId || null,
             aliasJobIds: searchAliasJobIds,
-            jobTitle: discoveredTitle ?? effectiveSearchTitle,
+            jobTitle: resolvedSearchTitle,
             pageId: batchToken,
             windowOffset: 0,
             freshCards: compact.freshCount,
@@ -6994,21 +7093,39 @@ export function createRecruitingToolRegistry(
               roundProgressTracker.recordActionOutcome('side_effect_online_export_failed')
             }
           }
-          const resumeAliasJobIds = collectDistinctJobIds(
+          const cachedResumeJobKeyForAlias =
+            slotCachedJobHint?.jobKey &&
+            (!authoritativeJobKey ||
+              slotCachedJobHint.jobKey === authoritativeJobKey ||
+              isNumericEncryptedJobIdPair(authoritativeJobKey, slotCachedJobHint.jobKey))
+              ? slotCachedJobHint.jobKey
+              : null
+          const baseResumeAliasJobIds = collectDistinctJobIds(
             authoritativeJobKey,
+            cachedResumeJobKeyForAlias,
+            readFirstNonEmptyString(resolvedCandObj, ['encryptJobId', 'jobId', 'jobNumber']),
             readFirstNonEmptyString(rawInp, ['jobId']),
             readFirstNonEmptyString(rawInp, ['encryptJobId']),
             readFirstNonEmptyString(rawInp, ['jobNumber']),
             readFirstNonEmptyString(resDataObj, ['jobId']),
             readFirstNonEmptyString(resDataObj, ['encryptJobId']),
-            readFirstNonEmptyString(resDataObj, ['jobNumber'])
+            readFirstNonEmptyString(resDataObj, ['jobNumber']),
+            readFirstNonEmptyString(bossResumeObj, ['encryptJobId', 'jobId'])
           )
+          const knownResumeJobCtx = await resolveKnownJobContextForSlot(
+            input.platform,
+            resolved.accountId,
+            baseResumeAliasJobIds,
+            authoritativeJobTitle
+          )
+          const resumeAliasJobIds = knownResumeJobCtx.aliasJobIds
+          const finalResumeJobTitle = knownResumeJobCtx.jobTitle
           const roundProgress = resumeValidity.valid
             ? recordRoundEvent(input.platform, resolved.accountId, {
                 kind: 'resume_read',
                 jobId: authoritativeJobKey,
                 aliasJobIds: resumeAliasJobIds,
-                jobTitle: authoritativeJobTitle
+                jobTitle: finalResumeJobTitle
               })
             : null
           const enrichedWithProgress =
@@ -7040,10 +7157,17 @@ export function createRecruitingToolRegistry(
               .readOriginalResume(fk, input.platform, resolved.accountId)
               .catch(() => null)
             if (localResume && localResume.charCount > 0 && localResume.fullText.trim().length > 0) {
+              const fallbackJobCtx = await resolveKnownJobContextForSlot(
+                input.platform,
+                resolved.accountId,
+                collectDistinctJobIds(resolvedJobKey, localResume.jobId),
+                resolvedJobTitleHint
+              )
               const roundProgress = recordRoundEvent(input.platform, resolved.accountId, {
                 kind: 'resume_read',
-                jobId: resolvedJobKey,
-                jobTitle: resolvedJobTitleHint
+                jobId: resolvedJobKey ?? localResume.jobId ?? null,
+                aliasJobIds: fallbackJobCtx.aliasJobIds,
+                jobTitle: fallbackJobCtx.jobTitle
               })
               roundProgressTracker.recordActionOutcome('primary_succeeded')
               return formatAccountCliToolResult(
@@ -8520,6 +8644,16 @@ export function createRecruitingToolRegistry(
               proj.truncationCategory === 'partial_read_incomplete' ||
               proj.nonAuthFailure === true
           )
+          const hasZhilianPaginationEvidence = Boolean(
+            input.platform === 'zhilian' &&
+              proj.pagesFetched !== 0 &&
+              (proj.hasMore === true ||
+                Boolean(
+                  proj.nextPageByOrigin && Object.keys(proj.nextPageByOrigin).length > 0
+                ) ||
+                proj.stoppedAtWatermark === true ||
+                (typeof proj.pagesFetched === 'number' && proj.pagesFetched > 0))
+          )
           const isBenignPaginatedTruncation = Boolean(
             result.ok &&
               !hasGenuineReviewOrEvidenceIssue &&
@@ -8529,7 +8663,8 @@ export function createRecruitingToolRegistry(
               (proj.paginatedTruncation === true ||
                 proj.truncationCategory === 'paginated_truncation' ||
                 result.signal?.partialCategory === 'paginated_truncation' ||
-                (result.signal?.code === 'PARTIAL_OK' && proj.hasMore === true))
+                (result.signal?.code === 'PARTIAL_OK' && proj.hasMore === true) ||
+                hasZhilianPaginationEvidence)
           )
           const isPartialOrIncompleteInbox = Boolean(
             hasGenuineReviewOrEvidenceIssue ||
@@ -11319,11 +11454,23 @@ export function createRecruitingToolRegistry(
           greetAutoPushResult &&
             (greetAutoPushResult.attempted || greetAutoPushResult.doNotCallZhiyuPushAgain)
         )
-        const greetAliasJobIds = collectDistinctJobIds(
+        const safeCachedGreetJobKey =
+          finalJobCtx.jobKey &&
+          (!resolvedGreetJobKey ||
+            finalJobCtx.jobKey === resolvedGreetJobKey ||
+            isNumericEncryptedJobIdPair(resolvedGreetJobKey, finalJobCtx.jobKey))
+            ? finalJobCtx.jobKey
+            : null
+        const baseGreetAliasJobIds = collectDistinctJobIds(
           resolvedGreetJobKey,
           greetJobId,
-          finalJobCtx.jobKey,
-          greetedEntry?.latestJobKey,
+          safeCachedGreetJobKey,
+          greetedEntry?.latestJobKey &&
+            (!resolvedGreetJobKey ||
+              greetedEntry.latestJobKey === resolvedGreetJobKey ||
+              isNumericEncryptedJobIdPair(resolvedGreetJobKey, greetedEntry.latestJobKey))
+            ? greetedEntry.latestJobKey
+            : null,
           readFirstNonEmptyString(effectiveInput, ['jobId']),
           readFirstNonEmptyString(effectiveInput, ['encryptJobId']),
           readFirstNonEmptyString(effectiveInput, ['jobNumber']),
@@ -11332,6 +11479,14 @@ export function createRecruitingToolRegistry(
           readFirstNonEmptyString(resData, ['jobId']),
           readFirstNonEmptyString(resData, ['encryptJobId'])
         )
+        const knownGreetJobCtx = await resolveKnownJobContextForSlot(
+          input.platform,
+          resolved.accountId,
+          baseGreetAliasJobIds,
+          resolvedGreetJobTitle
+        )
+        const greetAliasJobIds = knownGreetJobCtx.aliasJobIds
+        const finalGreetJobTitle = knownGreetJobCtx.jobTitle
         if (resolvedGreetJobKey) {
           await jobRotationStore
             .recordJobActivity({
@@ -11339,7 +11494,7 @@ export function createRecruitingToolRegistry(
               accountId: resolved.accountId,
               jobId: resolvedGreetJobKey,
               aliasJobIds: greetAliasJobIds,
-              jobTitle: resolvedGreetJobTitle,
+              jobTitle: finalGreetJobTitle,
               kind: 'greet'
             })
             .catch(() => undefined)
@@ -11351,7 +11506,7 @@ export function createRecruitingToolRegistry(
             kind: 'greet_succeeded',
             jobId: resolvedGreetJobKey,
             aliasJobIds: greetAliasJobIds,
-            jobTitle: resolvedGreetJobTitle
+            jobTitle: finalGreetJobTitle
           },
           greetInvokeOpts
         )

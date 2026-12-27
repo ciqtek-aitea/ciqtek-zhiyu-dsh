@@ -38,6 +38,8 @@ interface PersistedJobRotationFile {
   slots: Record<string, Record<string, JobRotationEntry>>
   /** Optional slot-scoped alias map (`${platform}::${accountId}` -> aliasJobId -> canonicalJobId). */
   aliases?: Record<string, Record<string, string>>
+  /** Optional slot-scoped canonical job title catalog (`${platform}::${accountId}` -> canonicalJobId -> jobTitle). */
+  titles?: Record<string, Record<string, string>>
   /** Optional slot-scoped normalized titles known to belong to >=2 distinct active jobs. */
   ambiguousTitles?: Record<string, string[]>
 }
@@ -159,6 +161,7 @@ export class JobRotationStore {
       updatedAt: new Date(this.now()).toISOString(),
       slots: {},
       aliases: {},
+      titles: {},
       ambiguousTitles: {}
     }
   }
@@ -174,6 +177,7 @@ export class JobRotationStore {
           updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date(this.now()).toISOString(),
           slots: parsed.slots,
           aliases: parsed.aliases && typeof parsed.aliases === 'object' ? parsed.aliases : {},
+          titles: parsed.titles && typeof parsed.titles === 'object' ? parsed.titles : {},
           ambiguousTitles:
             parsed.ambiguousTitles && typeof parsed.ambiguousTitles === 'object'
               ? parsed.ambiguousTitles
@@ -242,6 +246,92 @@ export class JobRotationStore {
     return changed
   }
 
+  private rememberTitleInSlot(
+    state: PersistedJobRotationFile,
+    slotKey: string,
+    canonicalId: string,
+    jobTitle?: string | null
+  ): boolean {
+    const cleanId = canonicalId.trim()
+    const cleanTitle = typeof jobTitle === 'string' && jobTitle.trim() ? jobTitle.trim() : ''
+    if (!cleanId || !cleanTitle) return false
+    if (!state.titles) state.titles = {}
+    const titleMap = (state.titles[slotKey] ??= {})
+    const aliasMap = state.aliases?.[slotKey] ?? {}
+    const root = this.resolveAliasRoot(aliasMap, cleanId)
+    let changed = false
+    if (titleMap[root] !== cleanTitle) {
+      titleMap[root] = cleanTitle
+      changed = true
+    }
+    if (root !== cleanId && titleMap[cleanId] !== undefined) {
+      delete titleMap[cleanId]
+      changed = true
+    }
+    return changed
+  }
+
+  private lookupTitleInSlot(
+    state: PersistedJobRotationFile,
+    slotKey: string,
+    ids: readonly string[]
+  ): string | undefined {
+    const slotMap = state.slots[slotKey] ?? {}
+    const aliasMap = state.aliases?.[slotKey] ?? {}
+    const titleMap = state.titles?.[slotKey] ?? {}
+    for (const rawId of ids) {
+      const cleanId = rawId.trim()
+      if (!cleanId) continue
+      const root = this.resolveAliasRoot(aliasMap, cleanId)
+      const hit =
+        slotMap[root]?.jobTitle ??
+        slotMap[cleanId]?.jobTitle ??
+        titleMap[root] ??
+        titleMap[cleanId]
+      if (hit && hit.trim()) return hit.trim()
+    }
+    return undefined
+  }
+
+  /**
+   * Synchronously looks up persisted canonical job metadata (`jobTitle` + all known companion
+   * `aliasJobIds`, e.g. BOSS numeric <-> encryptJobId) for a `(platform, accountId)` slot.
+   */
+  lookupKnownJobMetaSync(
+    platform: PlatformId,
+    accountId: string | null | undefined,
+    ...ids: Array<string | null | undefined>
+  ): { canonicalJobId: string; aliasJobIds: string[]; jobTitle: string | null } | null {
+    const cleanIds = collectDistinctJobIds(ids[0], ids.slice(1))
+    if (cleanIds.length === 0) return null
+    const state = this.ensureLoadedSync()
+    const slotKey = makeSlotKey(platform, accountId)
+    const slotMap = state.slots[slotKey] ?? {}
+    const aliasMap = state.aliases?.[slotKey] ?? {}
+    const titleMap = state.titles?.[slotKey] ?? {}
+    const roots = cleanIds.map((id) => this.resolveAliasRoot(aliasMap, id))
+    const canonicalJobId =
+      roots.find((r) => Boolean(slotMap[r] || titleMap[r])) ??
+      cleanIds.find((id) => Boolean(slotMap[id] || titleMap[id])) ??
+      roots[0] ??
+      cleanIds[0]!
+    const aliasSet = new Set<string>([canonicalJobId, ...cleanIds, ...roots])
+    for (const [alias, target] of Object.entries(aliasMap)) {
+      if (this.resolveAliasRoot(aliasMap, target) === canonicalJobId) {
+        aliasSet.add(alias)
+      }
+    }
+    const jobTitle = this.lookupTitleInSlot(state, slotKey, [...aliasSet]) ?? null
+    if (!jobTitle && aliasSet.size <= cleanIds.length && !slotMap[canonicalJobId]) {
+      return null
+    }
+    return {
+      canonicalJobId,
+      aliasJobIds: [...aliasSet],
+      jobTitle
+    }
+  }
+
   private mergeSlotEntries(
     state: PersistedJobRotationFile,
     slotKey: string,
@@ -261,9 +351,15 @@ export class JobRotationStore {
       slotMap[targetKey] = { ...source, jobId: targetKey }
       delete slotMap[sourceKey]
       this.linkAliasesInSlot(state, slotKey, targetKey, [sourceKey])
+      if (source.jobTitle) {
+        this.rememberTitleInSlot(state, slotKey, targetKey, source.jobTitle)
+      }
       return true
     }
-    const mergedTitle = target.jobTitle || source.jobTitle
+    const mergedTitle =
+      target.jobTitle ||
+      source.jobTitle ||
+      this.lookupTitleInSlot(state, slotKey, [targetKey, sourceKey])
     const mergedLastGreetAtMs =
       target.lastGreetAtMs !== undefined && source.lastGreetAtMs !== undefined
         ? Math.max(target.lastGreetAtMs, source.lastGreetAtMs)
@@ -278,6 +374,9 @@ export class JobRotationStore {
     }
     delete slotMap[sourceKey]
     this.linkAliasesInSlot(state, slotKey, targetKey, [sourceKey])
+    if (mergedTitle) {
+      this.rememberTitleInSlot(state, slotKey, targetKey, mergedTitle)
+    }
     return true
   }
 
@@ -408,9 +507,14 @@ export class JobRotationStore {
         }
       }
       const cleanTitle = typeof g.jobTitle === 'string' && g.jobTitle.trim() ? g.jobTitle.trim() : ''
-      if (cleanTitle && slotMap[existingRoot] && !slotMap[existingRoot]!.jobTitle) {
-        slotMap[existingRoot]!.jobTitle = cleanTitle
-        changed = true
+      if (cleanTitle) {
+        if (this.rememberTitleInSlot(state, slotKey, existingRoot, cleanTitle)) {
+          changed = true
+        }
+        if (slotMap[existingRoot] && !slotMap[existingRoot]!.jobTitle) {
+          slotMap[existingRoot]!.jobTitle = cleanTitle
+          changed = true
+        }
       }
     }
 
@@ -505,7 +609,11 @@ export class JobRotationStore {
 
     const nowMs = this.now()
     const existing = slotMap[canonicalKey]
-    const finalTitle = cleanTitle ?? existing?.jobTitle
+    const finalTitle =
+      cleanTitle ?? existing?.jobTitle ?? this.lookupTitleInSlot(state, slotKey, [canonicalKey, ...allIds])
+    if (finalTitle) {
+      this.rememberTitleInSlot(state, slotKey, canonicalKey, finalTitle)
+    }
     const next: JobRotationEntry = {
       jobId: canonicalKey,
       ...(finalTitle ? { jobTitle: finalTitle } : {}),
