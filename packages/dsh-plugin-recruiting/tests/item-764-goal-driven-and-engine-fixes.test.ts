@@ -1,6 +1,9 @@
+import { createHash } from 'node:crypto'
+import fsSync from 'node:fs'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { afterEach, describe, expect, it } from 'vitest'
 import { createRecruitingHostPlugin } from '../src/host/index.js'
 import { buildCalibrationTruthSection } from '../src/host/dsh-plugin.js'
@@ -971,4 +974,109 @@ describe('Item #764: Goal-driven engine (no 20m time cap), Zhilian reconcile, ha
       host.dispose()
     }
   })
+
+  const BUNDLED_SKILLS_ROOT = path.resolve(import.meta.dirname, '..', 'vendor', 'recruiting-skills')
+  const HAS_BUNDLED_6FBD23E = fsSync.existsSync(
+    path.join(BUNDLED_SKILLS_ROOT, 'cli-bundle-manifest.json')
+  )
+
+  it.skipIf(!HAS_BUNDLED_6FBD23E)(
+    'Bundled vendor/recruiting-skills@6fbd23e9460e parity: exempts non-Liepin read-only resume from outbound reserve and Zhilian entity-400 from circuit breaker with verified SHA-256 digests',
+    async () => {
+      const manifest = JSON.parse(
+        await fs.readFile(path.join(BUNDLED_SKILLS_ROOT, 'cli-bundle-manifest.json'), 'utf8')
+      ) as { commitSha?: string; lockHash?: string }
+      expect(manifest.commitSha).toBe('6fbd23e9460e')
+
+      const safetyBudgetPath = path.join(
+        BUNDLED_SKILLS_ROOT,
+        'packages',
+        'recruiting-core',
+        'safety-budget.mjs'
+      )
+      const zhilianScriptPath = path.join(
+        BUNDLED_SKILLS_ROOT,
+        'packages',
+        'zhilian',
+        'scripts',
+        'zhilian.mjs'
+      )
+      const shaOf = async (p: string) =>
+        createHash('sha256')
+          .update(await fs.readFile(p))
+          .digest('hex')
+      expect(await shaOf(safetyBudgetPath)).toBe(
+        '586252d1f078ff789f5d82880d25627c1861e5c0705bca263dd464c151cc0b7a'
+      )
+      expect(await shaOf(zhilianScriptPath)).toBe(
+        'f8d4f8076892d160bbf6c328e96bc89e004d55850ea5e1fec7ffc05388efc880'
+      )
+
+      // Live import bundled safety-budget.mjs: Zhilian read-only resume is exempt from 10m outbound reserve (32/40),
+      // while search/greet remain gated and Liepin resume stays untouched!
+      const safetyMod = (await import(pathToFileURL(safetyBudgetPath).href)) as {
+        DEFAULT_ZHILIAN_SAFETY_LIMITS: Record<string, unknown>
+        DEFAULT_LIEPIN_SAFETY_LIMITS: Record<string, unknown>
+        checkOutboundReserveBudget: (
+          state: Record<string, unknown>,
+          opts: Record<string, unknown>
+        ) => { ok: boolean; reserved: boolean }
+      }
+      const nowMs = Date.parse('2026-12-27T03:00:00Z')
+      const stateAtReserve = {
+        safetyBudget: {
+          httpTimestamps: Array.from({ length: 32 }, (_, i) => nowMs - (i + 1) * 1000)
+        }
+      }
+      expect(
+        safetyMod.checkOutboundReserveBudget(stateAtReserve, {
+          action: 'resume',
+          request: 'resume',
+          pathname: 'resume/detail',
+          nowMs,
+          limits: safetyMod.DEFAULT_ZHILIAN_SAFETY_LIMITS,
+          codePrefix: 'ZHILIAN'
+        })
+      ).toEqual({ ok: true, reserved: false })
+
+      expect(() =>
+        safetyMod.checkOutboundReserveBudget(stateAtReserve, {
+          action: 'search',
+          pathname: 'talent/search/list',
+          nowMs,
+          limits: safetyMod.DEFAULT_ZHILIAN_SAFETY_LIMITS,
+          codePrefix: 'ZHILIAN'
+        })
+      ).toThrow(/OUTBOUND_RESERVE_BUDGET_REACHED|外发预留水位线/)
+
+      expect(() =>
+        safetyMod.checkOutboundReserveBudget(stateAtReserve, {
+          action: 'resume',
+          request: 'resume',
+          pathname: 'resume/detail',
+          nowMs,
+          limits: safetyMod.DEFAULT_LIEPIN_SAFETY_LIMITS,
+          codePrefix: 'LIEPIN'
+        })
+      ).toThrow(/OUTBOUND_RESERVE_BUDGET_REACHED|外发预留水位线/)
+
+      // Live import bundled zhilian.mjs: enterprise-entity 400 on resume/detail does NOT trip resumeDetail400 circuit!
+      const zhilianMod = (await import(pathToFileURL(zhilianScriptPath).href)) as {
+        classifyZhilianEndpointError: (
+          pathname: string,
+          httpStatus: number | null,
+          businessCode: number | null,
+          businessMessage?: string
+        ) => string | null
+        isZhilianResumeEntityPermissionError: (msg: string) => boolean
+      }
+      expect(zhilianMod.isZhilianResumeEntityPermissionError('当前公司无法查看该简历')).toBe(true)
+      expect(
+        zhilianMod.classifyZhilianEndpointError('resume/detail', 200, 400, '当前公司无法查看该简历')
+      ).toBeNull()
+      expect(
+        zhilianMod.classifyZhilianEndpointError('resume/detail', 200, 400, '非法参数异常')
+      ).toBe('resumeDetail400')
+    }
+  )
 })

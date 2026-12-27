@@ -1255,13 +1255,13 @@ const HAS_BUNDLED_ZHILIAN_CLI = fsSync.existsSync(
 )
 
 describe.skipIf(!HAS_BUNDLED_ZHILIAN_CLI)(
-  'Item #640 Real Bundled Vendor Integration (recruiting-skills@f52a1341e1c2, zero external network)',
+  'Item #640 Real Bundled Vendor Integration (recruiting-skills@f52a1341e1c2 / 6fbd23e9460e, zero external network)',
   () => {
     it('verifies bundled manifest SHA, NIM p2p-<uid> history scope fix, and real recruit-zhilian offline CLI execution', async () => {
       const manifest = JSON.parse(
         await fs.readFile(path.join(BUNDLED_SKILLS_ROOT, 'cli-bundle-manifest.json'), 'utf8')
       ) as { commitSha?: string }
-      expect(manifest.commitSha).toBe('f52a1341e1c2')
+      expect(['f52a1341e1c2', '6fbd23e9460e']).toContain(manifest.commitSha)
 
       // Verify Worker 1 NIM history scope helpers are present and live inside bundled vendor/
       const imMessagesMod = (await import(
