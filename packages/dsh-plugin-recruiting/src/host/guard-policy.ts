@@ -2622,16 +2622,60 @@ const RECRUITING_SHELL_SLEEP_RE =
   /(?:(?:^|[;&|\n`($])\s*(?:\/(?:usr\/)?bin\/)?sleep\s+(?:\d|\.\d)|\btime\.sleep\s*\(|\bsetTimeout\s*\([^)]*,\s*\d{4,}\s*\))/i
 
 const RECRUITING_SHELL_SPILL_OR_ROUND_PATH_RE =
-  /(?:(?:^|[\s"'`=:/\\])dsh-spill(?:[/\\._-][^\s"'`;&|]*)?|\.workbench[/\\]rounds(?:[/\\][^\s"'`;&|]*)?)/i
+  /(?:(?:^|[\s"'`=:/\\(,])dsh[-_]spill(?:$|[\s"'`;&|),/\\._*-])|(?:^|[\s"'`=:/\\(,])\.workbench(?:$|[\s"'`;&|),/\\*])|(?:^|[\s"'`=:/\\(,*])review[-_]candidates(?:$|[\s"'`;&|),/\\._*-])|(?:^|[\s"'`=:/\\(,*])talent[-_]pool(?:$|[\s"'`;&|),/\\*])|招聘档案|(?:^|[\s"'`=:/\\(,*])(?:[a-z0-9_.*-]*-ledger|zhilian[a-z0-9_.*-]*|boss[a-z0-9_.*-]*|liepin[a-z0-9_.*-]*|51job[a-z0-9_.*-]*|job51[a-z0-9_.*-]*)\.sqlite|(?:^|[\s"'`=:/\\(,*])(?:\*\*[/\\])?rounds[/\\](?:\*\*|[^\s"'`;&|]*\.json))/i
+
+const RECRUITING_SHELL_WORKBENCH_ROOT_RE = /(?:^|[\s"'`=:/\\(,*])zhiyu[-_]workbench(?:$|[\s"'`;&|),/\\*])/i
+const RECRUITING_SHELL_WORKBENCH_SUBTARGET_RE =
+  /(?:(?:^|[\s"'`=:/\\(,*])(?:rounds|batches|talent[-_]pool|review[-_]candidates|ledger)(?:$|[\s"'`;&|),/\\*])|\.sqlite|\b(?:glob|rglob|os\.walk|listdir|scandir|sqlite3)\b)/i
+const RECRUITING_SHELL_SQLITE3_DIRECT_RE = /\bsqlite3\b/i
+const RECRUITING_SHELL_SQLITE3_TARGET_RE =
+  /(?:\.sqlite|\b(?:ledger|zhilian|boss|liepin|51job|job51|zhiyu[-_]workbench|rounds|batches|talent[-_]pool)\b|招聘档案|\.workbench)/i
+const RECRUITING_SHELL_PATH_JOIN_ROUND_OR_BATCH_RE =
+  /\b(?:os\.path\.join|path\.join|Path)\s*\([^)\n]*(?:["']rounds["']|["']batches["'])[^)\n]*(?:\.json|review|workbench|job-rotation|capture)/i
+
+function normalizeShellConcatForGuard(text: string): string {
+  let out = text.replace(/\\([A-Za-z0-9_.-])/g, '$1')
+  for (let pass = 0; pass < 4; pass += 1) {
+    const next = out
+      .replace(/(["'])([^"'\n]{0,120})\1\s*(?:\+\s*)?\1([^"'\n]{0,120})\1/g, '$1$2$3$1')
+      .replace(/""|''/g, '')
+    if (next === out) break
+    out = next
+  }
+  return out
+}
+
+function detectRecruitingShellInternalStoreRead(rawText: string): boolean {
+  const candidates = [rawText, normalizeShellConcatForGuard(rawText)]
+  for (const text of candidates) {
+    if (RECRUITING_SHELL_SPILL_OR_ROUND_PATH_RE.test(text)) return true
+    if (
+      RECRUITING_SHELL_WORKBENCH_ROOT_RE.test(text) &&
+      RECRUITING_SHELL_WORKBENCH_SUBTARGET_RE.test(text)
+    ) {
+      return true
+    }
+    if (
+      RECRUITING_SHELL_SQLITE3_DIRECT_RE.test(text) &&
+      RECRUITING_SHELL_SQLITE3_TARGET_RE.test(text)
+    ) {
+      return true
+    }
+    if (RECRUITING_SHELL_PATH_JOIN_ROUND_OR_BATCH_RE.test(text)) return true
+  }
+  return false
+}
 
 export const RECRUITING_SHELL_SLEEP_FORBIDDEN_CODE = 'RECRUITING_SHELL_SLEEP_FORBIDDEN' as const
 export const RECRUITING_SHELL_SPILL_OR_ROUND_READ_FORBIDDEN_CODE =
   'RECRUITING_SHELL_SPILL_OR_ROUND_READ_FORBIDDEN' as const
 
 /**
- * Item #764 P1-1 #5: Hard-blocks recruiting specialist / dispatcher sessions (`@boss*`, `@zhilian*`,
- * `@liepin*`, `@job51*`, `@zp`) from running `bash sleep` or reading `dsh-spill` / `.workbench/rounds/`
- * files via Shell (eliminating wasted wait time & token burn).
+ * Item #764 P1-1 #5 + Item #766 Bug 4: Hard-blocks recruiting specialist / dispatcher sessions
+ * (`@boss*`, `@zhilian*`, `@liepin*`, `@job51*`, `@zp`) from running `bash sleep` or reading/traversing
+ * internal workbench/spill/ledger/archive files (`.workbench`, `dsh-spill`, `review-candidates`,
+ * `*-ledger.sqlite`, `招聘档案`, `zhiyu-workbench` `rounds`/`batches`/`talent-pool`, including Python
+ * string-splitting / `os.path.join` / direct `sqlite3` reads).
  * Strictly NEVER affects `@xs` (commission) or normal development / non-recruiting sessions.
  */
 export function evaluateRecruitingSpecialistShellHygieneGuard(
@@ -2660,14 +2704,14 @@ export function evaluateRecruitingSpecialistShellHygieneGuard(
     }
   }
 
-  if (RECRUITING_SHELL_SPILL_OR_ROUND_PATH_RE.test(joined)) {
+  if (detectRecruitingShellInternalStoreRead(joined)) {
     return {
       allowed: false,
       code: RECRUITING_SHELL_SPILL_OR_ROUND_READ_FORBIDDEN_CODE,
       reason:
-        '招聘专员会话禁止通过 Shell 读取或拆解 `dsh-spill` 与 `.workbench/rounds/` 内部文件；请直接使用原生招聘工具获取结构化分页与审阅结果。',
+        '招聘专员会话禁止通过 Shell/Python/sqlite3 直接读取或遍历内部留痕目录与数据库（`.workbench` / `dsh-spill` / `review-candidates` / `*-ledger.sqlite` / `招聘档案` / `zhiyu-workbench` 下 `rounds`/`batches`/`talent-pool`）；请直接使用原生招聘工具。',
       remediation:
-        '请改用 recruit_channel_recommend/search（配合 localOffset/batchToken 零网络续评）、recruit_calibration_get 或 recruit_local_ledger_summary。',
+        '请改用原生工具：recruit_channel_recommend/search（配合 localOffset/batchToken 零网络续评）、recruit_calibration_get、recruit_local_ledger_summary 或 recruit_talent_pool_list。',
       acquiredLock: false
     }
   }

@@ -2571,6 +2571,183 @@ export function extractBossQuotaChannels(data: unknown): BossQuotaChannelsExtrac
   }
 }
 
+export interface ZhilianQuotaScenesExtraction {
+  hasZhilianScenes: boolean
+  searchChatRemaining: number | null
+  freelyChatRemaining: number | null
+  talentRemaining: number | null
+  chatRemaining: number | null
+  aiProxyChatRemaining: number | null
+  registrationShareRewardRemaining: number | null
+  freeTalentWhiteRemaining: number | null
+}
+
+function parseNonNegativeQuotaInt(value: unknown): number | null {
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return Math.max(0, Math.trunc(value))
+  }
+  if (typeof value === 'string' && value.trim() !== '' && Number.isFinite(Number(value))) {
+    return Math.max(0, Math.trunc(Number(value)))
+  }
+  return null
+}
+
+function parseZhilianSceneRemaining(raw: unknown): number | null {
+  const direct = parseNonNegativeQuotaInt(raw)
+  if (direct !== null) return direct
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const rec = raw as Record<string, unknown>
+  const unused = parseNonNegativeQuotaInt(rec.unused)
+  if (unused !== null) return unused
+  const remaining = parseNonNegativeQuotaInt(rec.remaining)
+  if (remaining !== null) return remaining
+  const total = parseNonNegativeQuotaInt(rec.total)
+  const used = parseNonNegativeQuotaInt(rec.used)
+  if (total !== null && used !== null) {
+    return Math.max(0, total - used)
+  }
+  return null
+}
+
+export function extractZhilianQuotaScenes(data: unknown): ZhilianQuotaScenesExtraction {
+  const empty: ZhilianQuotaScenesExtraction = {
+    hasZhilianScenes: false,
+    searchChatRemaining: null,
+    freelyChatRemaining: null,
+    talentRemaining: null,
+    chatRemaining: null,
+    aiProxyChatRemaining: null,
+    registrationShareRewardRemaining: null,
+    freeTalentWhiteRemaining: null
+  }
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return empty
+  const obj = data as Record<string, unknown>
+  const nestedData =
+    obj.data && typeof obj.data === 'object' && !Array.isArray(obj.data)
+      ? (obj.data as Record<string, unknown>)
+      : null
+  const nestedResponse =
+    obj.response && typeof obj.response === 'object' && !Array.isArray(obj.response)
+      ? (obj.response as Record<string, unknown>)
+      : null
+  const nestedRespData =
+    nestedResponse?.data &&
+    typeof nestedResponse.data === 'object' &&
+    !Array.isArray(nestedResponse.data)
+      ? (nestedResponse.data as Record<string, unknown>)
+      : null
+  const nestedQuota =
+    obj.quota && typeof obj.quota === 'object' && !Array.isArray(obj.quota)
+      ? (obj.quota as Record<string, unknown>)
+      : null
+
+  const out: ZhilianQuotaScenesExtraction = { ...empty }
+  const assignScene = (rawKey: string, val: unknown): void => {
+    const key = rawKey.trim()
+    if (!key) return
+    const parsed = parseZhilianSceneRemaining(val)
+    if (parsed === null) return
+    switch (key) {
+      case 'searchChat':
+      case 'searchChatRemaining':
+        out.searchChatRemaining = parsed
+        out.hasZhilianScenes = true
+        break
+      case 'freelyChat':
+      case 'freelyChatRemaining':
+        out.freelyChatRemaining = parsed
+        out.hasZhilianScenes = true
+        break
+      case 'talent':
+      case 'talentRemaining':
+        out.talentRemaining = parsed
+        out.hasZhilianScenes = true
+        break
+      case 'chat':
+        out.chatRemaining = parsed
+        out.hasZhilianScenes = true
+        break
+      case 'aiProxyChat':
+        out.aiProxyChatRemaining = parsed
+        out.hasZhilianScenes = true
+        break
+      case 'registrationShareReward':
+        out.registrationShareRewardRemaining = parsed
+        out.hasZhilianScenes = true
+        break
+      case 'freeTalentWhite':
+        out.freeTalentWhiteRemaining = parsed
+        out.hasZhilianScenes = true
+        break
+      default:
+        break
+    }
+  }
+
+  const candidateArrays = [
+    obj.scenes,
+    obj.items,
+    nestedData?.scenes,
+    nestedData?.items,
+    nestedRespData?.scenes,
+    nestedRespData?.items,
+    nestedQuota?.scenes,
+    nestedQuota?.items
+  ]
+  for (const arr of candidateArrays) {
+    if (!Array.isArray(arr)) continue
+    for (const entry of arr) {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue
+      const rec = entry as Record<string, unknown>
+      const sceneName = typeof rec.scene === 'string' ? rec.scene.trim() : ''
+      if (!sceneName) continue
+      assignScene(sceneName, rec)
+    }
+    if (out.hasZhilianScenes) return out
+  }
+
+  const candidateMaps = [
+    obj.scenes && !Array.isArray(obj.scenes) && typeof obj.scenes === 'object'
+      ? (obj.scenes as Record<string, unknown>)
+      : null,
+    obj.byScene && !Array.isArray(obj.byScene) && typeof obj.byScene === 'object'
+      ? (obj.byScene as Record<string, unknown>)
+      : null,
+    nestedData?.scenes && !Array.isArray(nestedData.scenes) && typeof nestedData.scenes === 'object'
+      ? (nestedData.scenes as Record<string, unknown>)
+      : null,
+    nestedQuota,
+    nestedData,
+    obj
+  ]
+  for (const mapObj of candidateMaps) {
+    if (!mapObj) continue
+    for (const k of [
+      'searchChat',
+      'freelyChat',
+      'talent',
+      'chat',
+      'aiProxyChat',
+      'registrationShareReward',
+      'freeTalentWhite',
+      'freelyChatRemaining',
+      'talentRemaining'
+    ]) {
+      if (k in mapObj) {
+        assignScene(k, mapObj[k])
+      }
+    }
+    if (out.hasZhilianScenes) {
+      if (out.searchChatRemaining === null && 'searchChatRemaining' in mapObj) {
+        assignScene('searchChatRemaining', mapObj.searchChatRemaining)
+      }
+      return out
+    }
+  }
+
+  return out
+}
+
 export interface BossWorkspacePaidSearchInspection {
   configExists: boolean
   unsafePath: boolean
@@ -2874,6 +3051,9 @@ export function buildQuotaSummary(
   if (!quotaRes?.ok || !quotaRes.data) return null
   const data = quotaRes.data
   const bossChannels = extractBossQuotaChannels(data)
+  const zhilianScenes = bossChannels.hasChannels
+    ? null
+    : extractZhilianQuotaScenes(data)
   const chatCredits =
     typeof data.chatCredits === 'number'
       ? data.chatCredits
@@ -2886,9 +3066,11 @@ export function buildQuotaSummary(
       ? data.summary.trim()
       : bossChannels.hasChannels
         ? `沟通余 ${bossChannels.communicationRemaining ?? '-'} / 搜索畅聊卡 ${bossChannels.searchChatRemaining ?? '-'} 张`
-        : chatCredits !== null || resumeViewCredits !== null
-          ? `开聊点 ${chatCredits ?? '-'} / 简历查看 ${resumeViewCredits ?? '-'}`
-          : null
+        : zhilianScenes?.hasZhilianScenes
+          ? `推荐池 ${zhilianScenes.talentRemaining ?? '-'} / 搜索开聊 ${zhilianScenes.searchChatRemaining ?? '-'} / 畅聊 ${zhilianScenes.freelyChatRemaining ?? '-'}`
+          : chatCredits !== null || resumeViewCredits !== null
+            ? `开聊点 ${chatCredits ?? '-'} / 简历查看 ${resumeViewCredits ?? '-'}`
+            : null
   return {
     chatCredits,
     resumeViewCredits,
@@ -2898,7 +3080,13 @@ export function buildQuotaSummary(
           communicationRemaining: bossChannels.communicationRemaining,
           searchChatRemaining: bossChannels.searchChatRemaining
         }
-      : {}),
+      : zhilianScenes?.hasZhilianScenes
+        ? {
+            searchChatRemaining: zhilianScenes.searchChatRemaining,
+            freelyChatRemaining: zhilianScenes.freelyChatRemaining,
+            talentRemaining: zhilianScenes.talentRemaining
+          }
+        : {}),
     rawSummary,
     checkedAt: new Date().toISOString()
   }

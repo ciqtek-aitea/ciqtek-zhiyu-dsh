@@ -5,6 +5,14 @@ import path from 'node:path'
 import { DEFAULT_ACCOUNT_SLOT_ID } from '../../shared/channels.js'
 import type { PlatformId } from '../../shared/types.js'
 
+export interface JobAliasGroupInput {
+  jobId?: string | null
+  encryptJobId?: string | null
+  aliasJobIds?: ReadonlyArray<string | null | undefined>
+  linkedPlatformJobIds?: ReadonlyArray<string | null | undefined>
+  jobTitle?: string | null
+}
+
 export interface JobRotationEntry {
   jobId: string
   jobTitle?: string
@@ -28,9 +36,97 @@ interface PersistedJobRotationFile {
   updatedAt: string
   /** Keyed by `${platform}::${accountId}` -> jobId -> JobRotationEntry */
   slots: Record<string, Record<string, JobRotationEntry>>
+  /** Optional slot-scoped alias map (`${platform}::${accountId}` -> aliasJobId -> canonicalJobId). */
+  aliases?: Record<string, Record<string, string>>
+  /** Optional slot-scoped normalized titles known to belong to >=2 distinct active jobs. */
+  ambiguousTitles?: Record<string, string[]>
 }
 
 const MAX_JOBS_PER_SLOT = 120
+
+export function normalizeCanonicalJobTitle(title?: string | null): string {
+  if (typeof title !== 'string') return ''
+  return title.trim().replace(/\s+/g, ' ').toLowerCase()
+}
+
+export function isPureNumericJobId(id: string): boolean {
+  return /^\d+$/.test(id.trim())
+}
+
+export function isNumericEncryptedJobIdPair(a: string, b: string): boolean {
+  const ca = a.trim()
+  const cb = b.trim()
+  if (!ca || !cb || ca === cb) return false
+  return isPureNumericJobId(ca) !== isPureNumericJobId(cb)
+}
+
+export function collectDistinctJobIds(
+  primary?: string | null,
+  ...extras: Array<string | null | undefined | ReadonlyArray<string | null | undefined>>
+): string[] {
+  const seen = new Set<string>()
+  const out: string[] = []
+  const push = (val: string | null | undefined): void => {
+    if (typeof val !== 'string') return
+    const clean = val.trim()
+    if (!clean || seen.has(clean)) return
+    seen.add(clean)
+    out.push(clean)
+  }
+  push(primary)
+  for (const item of extras) {
+    if (Array.isArray(item)) {
+      for (const v of item) push(v)
+    } else {
+      push(item as string | null | undefined)
+    }
+  }
+  return out
+}
+
+export function computeAmbiguousTitlesFromGroups(
+  groups: ReadonlyArray<JobAliasGroupInput>
+): Set<string> {
+  // Collapse overlapping alias groups first so duplicate mentions of the same job never look ambiguous.
+  const collapsed: Array<{ ids: Set<string>; normTitle: string }> = []
+  for (const g of groups) {
+    const ids = collectDistinctJobIds(
+      g.jobId,
+      g.encryptJobId,
+      g.aliasJobIds,
+      g.linkedPlatformJobIds
+    )
+    const normTitle = normalizeCanonicalJobTitle(g.jobTitle)
+    if (ids.length === 0 || !normTitle) continue
+    const matchingIndices: number[] = []
+    for (let i = 0; i < collapsed.length; i += 1) {
+      const existing = collapsed[i]!
+      if (ids.some((id) => existing.ids.has(id))) {
+        matchingIndices.push(i)
+      }
+    }
+    if (matchingIndices.length === 0) {
+      collapsed.push({ ids: new Set(ids), normTitle })
+    } else {
+      const primary = collapsed[matchingIndices[0]!]!
+      for (const id of ids) primary.ids.add(id)
+      for (let k = matchingIndices.length - 1; k >= 1; k -= 1) {
+        const extra = collapsed[matchingIndices[k]!]!
+        for (const id of extra.ids) primary.ids.add(id)
+        collapsed.splice(matchingIndices[k]!, 1)
+      }
+    }
+  }
+  const countsByTitle = new Map<string, number>()
+  for (const item of collapsed) {
+    countsByTitle.set(item.normTitle, (countsByTitle.get(item.normTitle) ?? 0) + 1)
+  }
+  const ambiguous = new Set<string>()
+  for (const [normTitle, count] of countsByTitle.entries()) {
+    if (count >= 2) ambiguous.add(normTitle)
+  }
+  return ambiguous
+}
 
 function makeSlotKey(platform: PlatformId, accountId?: string | null): string {
   const cleanAcc = typeof accountId === 'string' && accountId.trim() ? accountId.trim() : DEFAULT_ACCOUNT_SLOT_ID
@@ -61,7 +157,9 @@ export class JobRotationStore {
     return {
       schemaVersion: 1,
       updatedAt: new Date(this.now()).toISOString(),
-      slots: {}
+      slots: {},
+      aliases: {},
+      ambiguousTitles: {}
     }
   }
 
@@ -74,7 +172,12 @@ export class JobRotationStore {
         this.cache = {
           schemaVersion: 1,
           updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date(this.now()).toISOString(),
-          slots: parsed.slots
+          slots: parsed.slots,
+          aliases: parsed.aliases && typeof parsed.aliases === 'object' ? parsed.aliases : {},
+          ambiguousTitles:
+            parsed.ambiguousTitles && typeof parsed.ambiguousTitles === 'object'
+              ? parsed.ambiguousTitles
+              : {}
         }
         this.loadedFromDisk = true
         return this.cache
@@ -85,6 +188,252 @@ export class JobRotationStore {
     this.cache = this.emptyState()
     this.loadedFromDisk = true
     return this.cache
+  }
+
+  private resolveAliasRoot(aliasMap: Record<string, string>, rawId: string): string {
+    let cur = rawId.trim()
+    const visited = new Set<string>()
+    while (cur && aliasMap[cur] && !visited.has(cur)) {
+      visited.add(cur)
+      cur = aliasMap[cur]!
+    }
+    return cur
+  }
+
+  private linkAliasesInSlot(
+    state: PersistedJobRotationFile,
+    slotKey: string,
+    canonicalId: string,
+    aliasIds: readonly string[]
+  ): boolean {
+    if (!state.aliases) state.aliases = {}
+    let aliasMap = state.aliases[slotKey]
+    if (!aliasMap) {
+      aliasMap = {}
+      state.aliases[slotKey] = aliasMap
+    }
+    let changed = false
+    for (const rawAlias of aliasIds) {
+      const alias = rawAlias.trim()
+      if (!alias || alias === canonicalId) continue
+      const prevRoot = this.resolveAliasRoot(aliasMap, alias)
+      if (prevRoot !== canonicalId) {
+        aliasMap[alias] = canonicalId
+        changed = true
+      }
+      if (prevRoot && prevRoot !== canonicalId && prevRoot !== alias) {
+        aliasMap[prevRoot] = canonicalId
+        changed = true
+      }
+    }
+    // Flatten pointers that pointed to merged aliases
+    for (const [k, v] of Object.entries(aliasMap)) {
+      if (k === canonicalId) {
+        delete aliasMap[k]
+        changed = true
+        continue
+      }
+      const root = this.resolveAliasRoot(aliasMap, v)
+      if (root !== v) {
+        aliasMap[k] = root
+        changed = true
+      }
+    }
+    return changed
+  }
+
+  private mergeSlotEntries(
+    state: PersistedJobRotationFile,
+    slotKey: string,
+    targetKey: string,
+    sourceKey: string
+  ): boolean {
+    if (!targetKey || !sourceKey || targetKey === sourceKey) return false
+    const slotMap = state.slots[slotKey]
+    if (!slotMap) return false
+    const target = slotMap[targetKey]
+    const source = slotMap[sourceKey]
+    if (!source) {
+      this.linkAliasesInSlot(state, slotKey, targetKey, [sourceKey])
+      return false
+    }
+    if (!target) {
+      slotMap[targetKey] = { ...source, jobId: targetKey }
+      delete slotMap[sourceKey]
+      this.linkAliasesInSlot(state, slotKey, targetKey, [sourceKey])
+      return true
+    }
+    const mergedTitle = target.jobTitle || source.jobTitle
+    const mergedLastGreetAtMs =
+      target.lastGreetAtMs !== undefined && source.lastGreetAtMs !== undefined
+        ? Math.max(target.lastGreetAtMs, source.lastGreetAtMs)
+        : target.lastGreetAtMs ?? source.lastGreetAtMs
+    slotMap[targetKey] = {
+      jobId: targetKey,
+      ...(mergedTitle ? { jobTitle: mergedTitle } : {}),
+      lastRunAtMs: Math.max(target.lastRunAtMs, source.lastRunAtMs),
+      ...(mergedLastGreetAtMs !== undefined ? { lastGreetAtMs: mergedLastGreetAtMs } : {}),
+      runCount: target.runCount + source.runCount,
+      totalGreets: target.totalGreets + source.totalGreets
+    }
+    delete slotMap[sourceKey]
+    this.linkAliasesInSlot(state, slotKey, targetKey, [sourceKey])
+    return true
+  }
+
+  private getSlotAmbiguousTitleSet(
+    state: PersistedJobRotationFile,
+    slotKey: string,
+    extraAmbiguous?: ReadonlySet<string>
+  ): Set<string> {
+    const out = new Set<string>(state.ambiguousTitles?.[slotKey] ?? [])
+    if (extraAmbiguous) {
+      for (const t of extraAmbiguous) out.add(t)
+    }
+    const slotMap = state.slots[slotKey] ?? {}
+    const numericCountByTitle = new Map<string, number>()
+    const nonNumericCountByTitle = new Map<string, number>()
+    for (const [k, entry] of Object.entries(slotMap)) {
+      const nt = normalizeCanonicalJobTitle(entry.jobTitle)
+      if (!nt) continue
+      if (isPureNumericJobId(k)) {
+        numericCountByTitle.set(nt, (numericCountByTitle.get(nt) ?? 0) + 1)
+      } else {
+        nonNumericCountByTitle.set(nt, (nonNumericCountByTitle.get(nt) ?? 0) + 1)
+      }
+    }
+    for (const [nt, cnt] of numericCountByTitle.entries()) {
+      if (cnt >= 2) out.add(nt)
+    }
+    for (const [nt, cnt] of nonNumericCountByTitle.entries()) {
+      if (cnt >= 2) out.add(nt)
+    }
+    return out
+  }
+
+  private coalesceSlotEntries(
+    state: PersistedJobRotationFile,
+    slotKey: string,
+    extraAmbiguous?: ReadonlySet<string>
+  ): boolean {
+    const slotMap = state.slots[slotKey]
+    if (!slotMap) return false
+    const aliasMap = state.aliases?.[slotKey] ?? {}
+    let changed = false
+
+    // Pass 1: Merge any entries whose keys map to another canonical key via explicit aliasMap
+    for (const key of Object.keys(slotMap)) {
+      const root = this.resolveAliasRoot(aliasMap, key)
+      if (root && root !== key) {
+        if (this.mergeSlotEntries(state, slotKey, root, key)) {
+          changed = true
+        }
+      }
+    }
+
+    // Pass 2: Merge unique pure-numeric vs non-numeric pairs sharing the exact same non-ambiguous normalized title
+    const ambiguous = this.getSlotAmbiguousTitleSet(state, slotKey, extraAmbiguous)
+    const keysByTitle = new Map<string, string[]>()
+    for (const [key, entry] of Object.entries(slotMap)) {
+      const nt = normalizeCanonicalJobTitle(entry.jobTitle)
+      if (!nt || ambiguous.has(nt)) continue
+      const list = keysByTitle.get(nt) ?? []
+      list.push(key)
+      keysByTitle.set(nt, list)
+    }
+    for (const keys of keysByTitle.values()) {
+      if (keys.length !== 2) continue
+      const [first, second] = keys
+      if (first && second && isNumericEncryptedJobIdPair(first, second)) {
+        if (this.mergeSlotEntries(state, slotKey, first, second)) {
+          changed = true
+        }
+      }
+    }
+    return changed
+  }
+
+  registerJobAliasesSync(
+    platform: PlatformId,
+    accountId: string | null | undefined,
+    groups: ReadonlyArray<JobAliasGroupInput>,
+    options?: { replaceSlotSnapshot?: boolean }
+  ): boolean {
+    if (!groups || groups.length === 0) return false
+    const state = this.ensureLoadedSync()
+    const slotKey = makeSlotKey(platform, accountId)
+    if (!state.aliases) state.aliases = {}
+    if (!state.ambiguousTitles) state.ambiguousTitles = {}
+    const slotMap = state.slots[slotKey] ?? {}
+    const aliasMap = (state.aliases[slotKey] ??= {})
+    let changed = false
+
+    const newlyAmbiguous = computeAmbiguousTitlesFromGroups(groups)
+    const existingAmbiguous = new Set<string>(
+      options?.replaceSlotSnapshot ? [] : state.ambiguousTitles[slotKey] ?? []
+    )
+    for (const t of newlyAmbiguous) existingAmbiguous.add(t)
+    const nextAmbiguousList = [...existingAmbiguous].sort()
+    const prevAmbiguousList = state.ambiguousTitles[slotKey] ?? []
+    if (
+      nextAmbiguousList.length !== prevAmbiguousList.length ||
+      nextAmbiguousList.some((v, i) => v !== prevAmbiguousList[i])
+    ) {
+      state.ambiguousTitles[slotKey] = nextAmbiguousList
+      changed = true
+    }
+
+    for (const g of groups) {
+      const ids = collectDistinctJobIds(
+        g.jobId,
+        g.encryptJobId,
+        g.aliasJobIds,
+        g.linkedPlatformJobIds
+      )
+      if (ids.length === 0) continue
+      const roots = ids.map((id) => this.resolveAliasRoot(aliasMap, id))
+      const existingRoot =
+        roots.find((r) => Boolean(slotMap[r])) ??
+        ids.find((id) => Boolean(slotMap[id])) ??
+        roots[0] ??
+        ids[0]!
+      if (this.linkAliasesInSlot(state, slotKey, existingRoot, [...ids, ...roots])) {
+        changed = true
+      }
+      for (const candidate of new Set([...ids, ...roots])) {
+        if (candidate !== existingRoot && slotMap[candidate]) {
+          if (this.mergeSlotEntries(state, slotKey, existingRoot, candidate)) {
+            changed = true
+          }
+        }
+      }
+      const cleanTitle = typeof g.jobTitle === 'string' && g.jobTitle.trim() ? g.jobTitle.trim() : ''
+      if (cleanTitle && slotMap[existingRoot] && !slotMap[existingRoot]!.jobTitle) {
+        slotMap[existingRoot]!.jobTitle = cleanTitle
+        changed = true
+      }
+    }
+
+    if (this.coalesceSlotEntries(state, slotKey, existingAmbiguous)) {
+      changed = true
+    }
+    if (changed) {
+      state.updatedAt = new Date(this.now()).toISOString()
+      this.cache = state
+    }
+    return changed
+  }
+
+  async registerJobAliases(
+    platform: PlatformId,
+    accountId: string | null | undefined,
+    groups: ReadonlyArray<JobAliasGroupInput>,
+    options?: { replaceSlotSnapshot?: boolean }
+  ): Promise<void> {
+    const changed = this.registerJobAliasesSync(platform, accountId, groups, options)
+    if (changed && this.cache) {
+      await this.persist(this.cache).catch(() => undefined)
+    }
   }
 
   private async persist(state: PersistedJobRotationFile): Promise<void> {
@@ -100,10 +449,13 @@ export class JobRotationStore {
     platform: PlatformId
     accountId?: string | null
     jobId?: string | null
+    encryptJobId?: string | null
+    aliasJobIds?: ReadonlyArray<string | null | undefined>
     jobTitle?: string | null
     kind: 'sourcing' | 'greet'
   }): Promise<void> {
-    const cleanJobId = typeof params.jobId === 'string' ? params.jobId.trim() : ''
+    const allIds = collectDistinctJobIds(params.jobId, params.encryptJobId, params.aliasJobIds)
+    const cleanJobId = allIds[0] ?? ''
     if (!cleanJobId) return
     const state = this.ensureLoadedSync()
     const slotKey = makeSlotKey(params.platform, params.accountId)
@@ -112,15 +464,51 @@ export class JobRotationStore {
       slotMap = {}
       state.slots[slotKey] = slotMap
     }
-    const nowMs = this.now()
-    const existing = slotMap[cleanJobId]
+    if (!state.aliases) state.aliases = {}
+    const aliasMap = (state.aliases[slotKey] ??= {})
     const cleanTitle =
-      typeof params.jobTitle === 'string' && params.jobTitle.trim()
-        ? params.jobTitle.trim()
-        : existing?.jobTitle
+      typeof params.jobTitle === 'string' && params.jobTitle.trim() ? params.jobTitle.trim() : undefined
+    const normTitle = normalizeCanonicalJobTitle(cleanTitle)
+
+    // Priority 1: Explicit alias mapping
+    const resolvedRoots = allIds.map((id) => this.resolveAliasRoot(aliasMap, id))
+    let canonicalKey =
+      resolvedRoots.find((r) => Boolean(slotMap[r])) ??
+      allIds.find((id) => Boolean(slotMap[id])) ??
+      resolvedRoots[0] ??
+      cleanJobId
+
+    // Priority 2: Numeric-vs-encrypted ID pair with identical non-ambiguous normalized title
+    if (!slotMap[canonicalKey] && normTitle) {
+      const ambiguous = this.getSlotAmbiguousTitleSet(state, slotKey)
+      if (!ambiguous.has(normTitle)) {
+        const matches = Object.entries(slotMap)
+          .filter(
+            ([existingKey, entry]) =>
+              normalizeCanonicalJobTitle(entry.jobTitle) === normTitle &&
+              allIds.some((id) => isNumericEncryptedJobIdPair(existingKey, id))
+          )
+          .map(([existingKey]) => existingKey)
+        if (matches.length === 1) {
+          canonicalKey = matches[0]!
+        }
+      }
+    }
+
+    // Link all companion IDs and merge any pre-existing duplicate entries among them
+    this.linkAliasesInSlot(state, slotKey, canonicalKey, [...allIds, ...resolvedRoots])
+    for (const id of new Set([...allIds, ...resolvedRoots])) {
+      if (id !== canonicalKey && slotMap[id]) {
+        this.mergeSlotEntries(state, slotKey, canonicalKey, id)
+      }
+    }
+
+    const nowMs = this.now()
+    const existing = slotMap[canonicalKey]
+    const finalTitle = cleanTitle ?? existing?.jobTitle
     const next: JobRotationEntry = {
-      jobId: cleanJobId,
-      ...(cleanTitle ? { jobTitle: cleanTitle } : {}),
+      jobId: canonicalKey,
+      ...(finalTitle ? { jobTitle: finalTitle } : {}),
       lastRunAtMs: nowMs,
       ...(params.kind === 'greet'
         ? { lastGreetAtMs: nowMs }
@@ -130,7 +518,8 @@ export class JobRotationStore {
       runCount: (existing?.runCount ?? 0) + (params.kind === 'sourcing' ? 1 : 0),
       totalGreets: (existing?.totalGreets ?? 0) + (params.kind === 'greet' ? 1 : 0)
     }
-    slotMap[cleanJobId] = next
+    slotMap[canonicalKey] = next
+    this.coalesceSlotEntries(state, slotKey)
 
     // Bound slot map size by dropping oldest entries beyond MAX_JOBS_PER_SLOT
     const keys = Object.keys(slotMap)
@@ -152,26 +541,90 @@ export class JobRotationStore {
   getRotationQueueSync(
     platform: PlatformId,
     accountId: string | null | undefined,
-    activeJobs: ReadonlyArray<{ jobId: string; jobTitle?: string | null }>
+    activeJobs: ReadonlyArray<{
+      jobId: string
+      encryptJobId?: string | null
+      aliasJobIds?: ReadonlyArray<string | null | undefined>
+      linkedPlatformJobIds?: ReadonlyArray<string | null | undefined>
+      jobTitle?: string | null
+    }>
   ): JobRotationQueueItem[] {
     if (!activeJobs || activeJobs.length === 0) return []
     const state = this.ensureLoadedSync()
-    const slotMap = state.slots[makeSlotKey(platform, accountId)] ?? {}
-    const seen = new Set<string>()
+    const slotKey = makeSlotKey(platform, accountId)
+    const activeAmbiguous = computeAmbiguousTitlesFromGroups(activeJobs)
+    this.coalesceSlotEntries(state, slotKey, activeAmbiguous)
+    const slotMap = state.slots[slotKey] ?? {}
+    const aliasMap = state.aliases?.[slotKey] ?? {}
+    const combinedAmbiguous = this.getSlotAmbiguousTitleSet(state, slotKey, activeAmbiguous)
+
+    const seenCanonical = new Set<string>()
+    const seenNonAmbiguousTitleToKey = new Map<string, string>()
     const items: JobRotationQueueItem[] = []
     for (let idx = 0; idx < activeJobs.length; idx += 1) {
       const raw = activeJobs[idx]!
-      const jobId = raw.jobId.trim()
-      if (!jobId || seen.has(jobId)) continue
-      seen.add(jobId)
-      const hist = slotMap[jobId]
-      const lastRunAtMs = hist?.lastRunAtMs ?? 0
+      const allIds = collectDistinctJobIds(
+        raw.jobId,
+        raw.encryptJobId,
+        raw.aliasJobIds,
+        raw.linkedPlatformJobIds
+      )
+      const primaryId = allIds[0]
+      if (!primaryId) continue
+      const normTitle = normalizeCanonicalJobTitle(raw.jobTitle)
+
+      // Determine canonical key across explicit aliases & non-ambiguous numeric-vs-encrypted title pairs
+      const roots = allIds.map((id) => this.resolveAliasRoot(aliasMap, id))
+      let canonicalId =
+        roots.find((r) => seenCanonical.has(r) || Boolean(slotMap[r])) ??
+        allIds.find((id) => seenCanonical.has(id) || Boolean(slotMap[id])) ??
+        roots[0] ??
+        primaryId
+
+      if (normTitle && !combinedAmbiguous.has(normTitle)) {
+        const priorSeenKey = seenNonAmbiguousTitleToKey.get(normTitle)
+        if (priorSeenKey && allIds.some((id) => isNumericEncryptedJobIdPair(priorSeenKey, id))) {
+          canonicalId = priorSeenKey
+        } else if (!slotMap[canonicalId]) {
+          const histMatch = Object.entries(slotMap)
+            .filter(
+              ([k, e]) =>
+                normalizeCanonicalJobTitle(e.jobTitle) === normTitle &&
+                allIds.some((id) => isNumericEncryptedJobIdPair(k, id))
+            )
+            .map(([k]) => k)
+          if (histMatch.length === 1) {
+            canonicalId = histMatch[0]!
+          }
+        }
+      }
+
+      if (seenCanonical.has(canonicalId)) continue
+      seenCanonical.add(canonicalId)
+      if (normTitle && !combinedAmbiguous.has(normTitle)) {
+        seenNonAmbiguousTitleToKey.set(normTitle, canonicalId)
+      }
+
+      // Aggregate historical stats across canonicalId + all companion aliases if any remained split
+      const histKeys = new Set<string>([canonicalId, ...allIds, ...roots])
+      let lastRunAtMs = 0
+      let runCount = 0
+      let totalGreets = 0
+      let histTitle: string | undefined
+      for (const hk of histKeys) {
+        const h = slotMap[hk]
+        if (!h) continue
+        if (h.lastRunAtMs > lastRunAtMs) lastRunAtMs = h.lastRunAtMs
+        runCount += h.runCount
+        totalGreets += h.totalGreets
+        if (!histTitle && h.jobTitle) histTitle = h.jobTitle
+      }
       items.push({
-        jobId,
-        jobTitle: raw.jobTitle?.trim() || hist?.jobTitle || jobId,
+        jobId: primaryId,
+        jobTitle: raw.jobTitle?.trim() || histTitle || primaryId,
         lastRunAtMs,
-        runCount: hist?.runCount ?? 0,
-        totalGreets: hist?.totalGreets ?? 0,
+        runCount,
+        totalGreets,
         neverRun: lastRunAtMs === 0
       })
     }

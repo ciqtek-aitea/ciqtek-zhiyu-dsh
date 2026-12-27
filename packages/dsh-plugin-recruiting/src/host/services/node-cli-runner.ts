@@ -791,6 +791,7 @@ export interface LiepinSignalClassification {
   code: string
   chineseReason: string
   remediation?: string
+  partialCategory?: 'paginated_truncation' | null
   lockDetails?: CliLockDetails
 }
 
@@ -3162,19 +3163,24 @@ export function classifyLiepinSignal(
   // `status: "partial"` / `RESULT_INCOMPLETE` alongside full valid `data` when more pages remain.
   // Single-entity `resume` reads MUST NEVER be folded into `ok: true` when exitCode=2, `data.ok === false`,
   // `status === "partial"`, or the resume body is empty/incomplete!
+  const payloadErrorObj =
+    payload?.error && typeof payload.error === 'object' && !Array.isArray(payload.error)
+      ? (payload.error as Record<string, unknown>)
+      : null
   const payloadErrorDetails =
-    payload?.error &&
-    typeof payload.error === 'object' &&
-    !Array.isArray(payload.error) &&
-    (payload.error as Record<string, unknown>).details &&
-    typeof (payload.error as Record<string, unknown>).details === 'object' &&
-    !Array.isArray((payload.error as Record<string, unknown>).details)
-      ? ((payload.error as Record<string, unknown>).details as Record<string, unknown>)
+    payloadErrorObj?.details &&
+    typeof payloadErrorObj.details === 'object' &&
+    !Array.isArray(payloadErrorObj.details)
+      ? (payloadErrorObj.details as Record<string, unknown>)
       : null
   const upstreamErrorCategory =
-    typeof payloadErrorDetails?.category === 'string'
+    typeof payloadErrorDetails?.category === 'string' && payloadErrorDetails.category.trim()
       ? payloadErrorDetails.category.trim().toLowerCase()
-      : ''
+      : typeof payloadErrorObj?.category === 'string' && payloadErrorObj.category.trim()
+        ? payloadErrorObj.category.trim().toLowerCase()
+        : typeof payloadDataObj?.category === 'string' && payloadDataObj.category.trim()
+          ? payloadDataObj.category.trim().toLowerCase()
+          : ''
   const upstreamAuthFailure = payloadErrorDetails?.authFailure === true
   const upstreamNonAuthFailure =
     payloadErrorDetails?.nonAuthFailure === true ||
@@ -3264,6 +3270,9 @@ export function classifyLiepinSignal(
       isRiskBlocked: false,
       isAuthLost: false,
       code: 'PARTIAL_OK',
+      ...(upstreamErrorCategory === 'paginated_truncation'
+        ? { partialCategory: 'paginated_truncation' as const }
+        : {}),
       chineseReason: '已按上限返回当前页结果（可继续翻页）'
     }
   }
@@ -5566,6 +5575,10 @@ export class NodeCliRunner {
   private readonly lastCliActivityAt = new Map<PlatformId, number>()
   private readonly activeCliCounts = new Map<PlatformId, number>()
   private readonly lastInboxBaselineAt = new Map<string, number>()
+  private readonly lastChannelQuotaByScope = new Map<
+    string,
+    { res: CliExecutionResult<LiepinQuotaData>; atMs: number }
+  >()
   private readonly defaultTimeoutMs: number
   private readonly explicitMaxTimeoutMs?: number
   private readonly gracefulKillMs: number
@@ -11519,10 +11532,32 @@ export class NodeCliRunner {
     if (platform === '51job' && options.candidateRef) {
       args.push('--candidate-ref', options.candidateRef)
     }
-    return this.runChannelCommand<LiepinQuotaData>(platform, args, {
+    const res = await this.runChannelCommand<LiepinQuotaData>(platform, args, {
       workspaceDir: options.workspaceDir,
       timeoutMs: this.resolvePlatformTimeoutMs(platform, 180_000)
     })
+    if (res.ok && res.data) {
+      const targetWs = this.resolveEffectiveWorkspaceDir(platform, options.workspaceDir)
+      const activeSlotKey = this.resolveActiveSlotKey(platform)
+      const entry = { res, atMs: Date.now() }
+      this.lastChannelQuotaByScope.set(`${activeSlotKey}::${targetWs}`, entry)
+      this.lastChannelQuotaByScope.set(activeSlotKey, entry)
+    }
+    return res
+  }
+
+  getLastChannelQuota(
+    platform: PlatformId,
+    workspaceDir?: string,
+    slotKey?: ChannelSlotKey
+  ): { res: CliExecutionResult<LiepinQuotaData>; atMs: number } | null {
+    const effectiveSlotKey = slotKey ?? this.resolveActiveSlotKey(platform)
+    const targetWs = this.resolveEffectiveWorkspaceDir(platform, workspaceDir)
+    return (
+      this.lastChannelQuotaByScope.get(`${effectiveSlotKey}::${targetWs}`) ??
+      this.lastChannelQuotaByScope.get(effectiveSlotKey) ??
+      null
+    )
   }
 
   private buildOnlineJobsTimeoutOptions(explicitTimeoutMs?: number): {
@@ -13629,6 +13664,30 @@ export class NodeCliRunner {
           if (res.ok && !isPartialBossInbox) {
             this.lastInboxBaselineAt.set(this.scopedCacheKey('boss', targetWs), Date.now())
           }
+          const isBossPaginatedTruncation = (payloadObj?: Record<string, unknown> | null): boolean => {
+            const cat = String(
+              payloadObj?.truncationCategory ?? payloadObj?.category ?? res.data?.category ?? ''
+            )
+              .trim()
+              .toLowerCase()
+            const hasDegradedUnread = Boolean(
+              (typeof payloadObj?.unknownUnreadSessions === 'number' &&
+                payloadObj.unknownUnreadSessions > 0) ||
+                (typeof res.data?.unknownUnreadSessions === 'number' &&
+                  res.data.unknownUnreadSessions > 0) ||
+                payloadObj?.partialUnread === true ||
+                res.data?.partialUnread === true ||
+                Boolean(payloadObj?.nativeUnreadFallbackReason) ||
+                Boolean(res.data?.nativeUnreadFallbackReason)
+            )
+            if (hasDegradedUnread) return false
+            return Boolean(
+              res.signal?.partialCategory === 'paginated_truncation' ||
+                cat === 'paginated_truncation' ||
+                payloadObj?.paginatedTruncation === true ||
+                res.data?.paginatedTruncation === true
+            )
+          }
           const normalizedRes: CliExecutionResult<Record<string, unknown>> = !res.ok && isPartialBossInbox
             ? {
                 ...res,
@@ -13643,7 +13702,13 @@ export class NodeCliRunner {
                   isRiskBlocked: false,
                   isAuthLost: false,
                   code: 'PARTIAL_OK',
-                  chineseReason: '已返回部分收件快照（存在未核验未读计数会话）'
+                  ...(res.signal?.partialCategory === 'paginated_truncation'
+                    ? { partialCategory: 'paginated_truncation' as const }
+                    : {}),
+                  chineseReason:
+                    res.signal?.partialCategory === 'paginated_truncation'
+                      ? '已按当轮分页上限完成收件快照对账'
+                      : '已返回部分收件快照（存在未核验未读计数会话）'
                 }
               }
             : res
@@ -13658,12 +13723,16 @@ export class NodeCliRunner {
                   : typeof res.data?.incremental === 'boolean'
                     ? res.data.incremental
                     : usedIncremental
+              const bossPagTrunc = isBossPaginatedTruncation(snapshot)
               return {
                 ...normalizedRes,
                 data: {
                   ...(res.data ?? {}),
                   ...snapshot,
                   ...(isPartialBossInbox ? { partialInbox: true, complete: false } : {}),
+                  ...(bossPagTrunc
+                    ? { paginatedTruncation: true, truncationCategory: 'paginated_truncation' }
+                    : {}),
                   incremental: effectiveIncremental
                 }
               }
@@ -13673,11 +13742,15 @@ export class NodeCliRunner {
           }
           if (res.data && typeof res.data === 'object') {
             this.indexBossInboxSnapshot(res.data, params.workspaceDir)
+            const bossPagTrunc = isBossPaginatedTruncation(res.data)
             return {
               ...normalizedRes,
               data: {
                 ...res.data,
                 ...(isPartialBossInbox ? { partialInbox: true, complete: false } : {}),
+                ...(bossPagTrunc
+                  ? { paginatedTruncation: true, truncationCategory: 'paginated_truncation' }
+                  : {}),
                 incremental:
                   typeof res.data.incremental === 'boolean' ? res.data.incremental : usedIncremental
               }
@@ -13854,11 +13927,23 @@ export class NodeCliRunner {
             // Keep stdout summary if saved/report file isn't readable (e.g. mocked executor in tests)
           }
         }
+        const zlPagTrunc = Boolean(
+          (res.signal?.partialCategory === 'paginated_truncation' ||
+            String(mergedData.truncationCategory ?? mergedData.category ?? '')
+              .trim()
+              .toLowerCase() === 'paginated_truncation' ||
+            mergedData.paginatedTruncation === true) &&
+            mergedData.code !== 'COMMUNICATION_REVIEW_REQUIRED' &&
+            !(Array.isArray(mergedData.pendingEvidence) && mergedData.pendingEvidence.length > 0)
+        )
         return {
           ...normalizedRes,
           data: {
             ...mergedData,
             ...(isPartialZhilianInbox ? { partialInbox: true, complete: false } : {}),
+            ...(zlPagTrunc
+              ? { paginatedTruncation: true, truncationCategory: 'paginated_truncation' }
+              : {}),
             incremental:
               typeof mergedData.incremental === 'boolean' ? mergedData.incremental : usedIncremental
           }
@@ -14013,6 +14098,17 @@ export class NodeCliRunner {
             workspaceDir: params.workspaceDir
           })
     if (res.ok && action === 'list') {
+      if (
+        res.data &&
+        typeof res.data === 'object' &&
+        res.signal?.partialCategory === 'paginated_truncation'
+      ) {
+        res.data = {
+          ...res.data,
+          paginatedTruncation: true,
+          truncationCategory: 'paginated_truncation'
+        }
+      }
       await this.persistZhilianArtifact(params.workspaceDir, 'conversations', res.data)
     }
     return res

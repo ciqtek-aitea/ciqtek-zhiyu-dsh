@@ -171,6 +171,8 @@ export interface ResolveJobPromptQuery {
 export interface LiveJobDiscoveryItem {
   platform?: JobPromptPlatform
   jobId?: string | null
+  encryptJobId?: string | null
+  aliasJobIds?: string[]
   jobTitle: string
   accountId?: string | null
   accountLabel?: string | null
@@ -653,6 +655,41 @@ export function extractLivePlatformJobs(
       'job_id',
       'positionId'
     ])
+    const encryptJobId = pickNonEmptyString(obj, [
+      'encryptJobId',
+      'encryptPositionId',
+      'eJobId'
+    ])
+    const aliasIdSet = new Set<string>()
+    for (const k of [
+      'jobId',
+      'encryptJobId',
+      'encryptPositionId',
+      'eJobId',
+      'jobNumber',
+      'id',
+      'ejobId',
+      'job_id',
+      'positionId'
+    ]) {
+      const val = obj[k]
+      if (typeof val === 'string' && val.trim()) aliasIdSet.add(val.trim())
+      else if (typeof val === 'number' && Number.isFinite(val)) aliasIdSet.add(String(val))
+    }
+    if (Array.isArray(obj.linkedPlatformJobIds)) {
+      for (const linked of obj.linkedPlatformJobIds) {
+        if (typeof linked === 'string' && linked.trim()) aliasIdSet.add(linked.trim())
+      }
+    } else if (obj.linkedPlatformJobIds && typeof obj.linkedPlatformJobIds === 'object') {
+      const byPlat = (obj.linkedPlatformJobIds as Record<string, unknown>)[platform]
+      if (Array.isArray(byPlat)) {
+        for (const linked of byPlat) {
+          if (typeof linked === 'string' && linked.trim()) aliasIdSet.add(linked.trim())
+        }
+      }
+    }
+    if (jobId) aliasIdSet.delete(jobId)
+    const aliasJobIds = [...aliasIdSet]
     const jobTitle = pickNonEmptyString(obj, [
       'jobTitle',
       'jobName',
@@ -668,6 +705,8 @@ export function extractLivePlatformJobs(
     out.push({
       platform,
       jobId: jobId ?? null,
+      ...(encryptJobId ? { encryptJobId } : {}),
+      ...(aliasJobIds.length > 0 ? { aliasJobIds } : {}),
       jobTitle,
       recruitmentType: meta.recruitmentType,
       jobTypeCode: meta.jobTypeCode,

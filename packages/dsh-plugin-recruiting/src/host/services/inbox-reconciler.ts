@@ -1132,16 +1132,84 @@ export async function runUnifiedInboxReconcile(
         let mergedRows = unreadRows
         let allTabData: Record<string, unknown> | null = null
         let allTabFailedOrPartial = false
-        // Genuine communication failure / incomplete review signals ONLY — benign page-1 `hasMore: true`
-        // (e.g. >30 historical chats in `tab: "全部"`) MUST NOT poison reconcile completion or keep banner `收件未清`!
-        const isZhilianRespIncomplete = (d: Record<string, unknown> | null | undefined): boolean =>
-          Boolean(
-            !d ||
-              d.complete === false ||
-              d.partial === true ||
-              d.code === 'COMMUNICATION_REVIEW_REQUIRED' ||
-              (Array.isArray(d.pendingEvidence) && d.pendingEvidence.length > 0)
+        // Item #766: Distinguish benign pagination truncation (e.g. Zhilian `tab:"全部"` >30 historical chats
+        // returning `ok: true`, `PARTIAL_OK` / `hasMore: true` / `paginated_truncation`, with verified unreadState
+        // and zero network/auth/review errors) from genuine reconcile failures or degraded/review states!
+        const hasZhilianItemReviewIssue = (d: Record<string, unknown>): boolean => {
+          for (const rawRow of extractRawConversationArray(d)) {
+            const rec = asRecord(rawRow)
+            if (
+              rec &&
+              (rec.sessionConflict === true ||
+                rec.reviewAction === 'VERIFY_SESSION' ||
+                rec.verifyAttachment === true ||
+                rec.reviewAction === 'VERIFY_ATTACHMENT' ||
+                rec.reviewAction === 'VERIFY_ORIGINAL_REQUEST' ||
+                (Array.isArray(rec.pendingEvidence) && rec.pendingEvidence.length > 0))
+            ) {
+              return true
+            }
+          }
+          return false
+        }
+        const isZhilianRespGenuineFailureOrReview = (
+          res: CliExecutionResult<Record<string, unknown>>,
+          d: Record<string, unknown> | null | undefined
+        ): boolean => {
+          if (!res.ok || !d) return true
+          const cat = String(d.truncationCategory ?? d.category ?? '').trim().toLowerCase()
+          const code = String(d.code ?? d.reviewCode ?? '').trim()
+          return Boolean(
+            d.ok === false ||
+              d.nonAuthFailure === true ||
+              res.signal?.isAuthLost ||
+              res.signal?.isRiskBlocked ||
+              res.errorCode === 'READ_INCOMPLETE' ||
+              res.signal?.code === 'READ_INCOMPLETE' ||
+              code === 'READ_INCOMPLETE' ||
+              code === 'COMMUNICATION_REVIEW_REQUIRED' ||
+              d.requiresOriginalRequestReview === true ||
+              d.reviewAction === 'VERIFY_ORIGINAL_REQUEST' ||
+              d.nextAction === 'VERIFY_ORIGINAL_REQUEST' ||
+              (Array.isArray(d.pendingEvidence) && d.pendingEvidence.length > 0) ||
+              (typeof d.unknownUnreadSessions === 'number' && d.unknownUnreadSessions > 0) ||
+              d.partialUnread === true ||
+              d.unreadState === 'unverified_fallback' ||
+              d.unreadState === 'partial_unread' ||
+              (typeof d.nativeUnreadFallbackReason === 'string' &&
+                d.nativeUnreadFallbackReason.trim().length > 0) ||
+              cat === 'partial_read_incomplete' ||
+              hasZhilianItemReviewIssue(d)
           )
+        }
+        const isZhilianBenignPaginationTruncation = (
+          res: CliExecutionResult<Record<string, unknown>>,
+          d: Record<string, unknown> | null | undefined
+        ): boolean => {
+          if (!d || isZhilianRespGenuineFailureOrReview(res, d)) return false
+          const cat = String(d.truncationCategory ?? d.category ?? '').trim().toLowerCase()
+          return Boolean(
+            cat === 'paginated_truncation' ||
+              d.paginatedTruncation === true ||
+              d.hasMore === true ||
+              res.signal?.code === 'PARTIAL_OK' ||
+              res.signal?.partialCategory === 'paginated_truncation'
+          )
+        }
+        const isZhilianRespIncomplete = (
+          res: CliExecutionResult<Record<string, unknown>>,
+          d: Record<string, unknown> | null | undefined
+        ): boolean => {
+          if (isZhilianRespGenuineFailureOrReview(res, d)) return true
+          if (!d) return true
+          const hasPartialFlag = d.complete === false || d.partial === true || d.partialInbox === true
+          if (!hasPartialFlag) return false
+          return !isZhilianBenignPaginationTruncation(res, d)
+        }
+        let sawBenignPaginatedTruncation = isZhilianBenignPaginationTruncation(
+          primaryResult,
+          primaryResult.data
+        )
         const shouldAllTabSweep =
           !slotMeta.lastAllTabSweepAtMs ||
           nowMs - slotMeta.lastAllTabSweepAtMs >= ZHILIAN_ALL_TAB_INTERVAL_MS
@@ -1154,7 +1222,10 @@ export async function runUnifiedInboxReconcile(
           })
           if (allTabRes.ok && allTabRes.data) {
             allTabData = allTabRes.data
-            allTabFailedOrPartial = isZhilianRespIncomplete(allTabRes.data)
+            allTabFailedOrPartial = isZhilianRespIncomplete(allTabRes, allTabRes.data)
+            if (isZhilianBenignPaginationTruncation(allTabRes, allTabRes.data)) {
+              sawBenignPaginatedTruncation = true
+            }
             didAllTabSweep = !allTabFailedOrPartial
             mergedRows = mergeZhilianConversationRows(
               unreadRows,
@@ -1164,7 +1235,7 @@ export async function runUnifiedInboxReconcile(
             allTabFailedOrPartial = true
           }
         }
-        const primaryIncomplete = isZhilianRespIncomplete(primaryResult.data)
+        const primaryIncomplete = isZhilianRespIncomplete(primaryResult, primaryResult.data)
         const combinedIncomplete = primaryIncomplete || allTabFailedOrPartial
         const combinedPendingEvidence = [
           ...(Array.isArray(primaryResult.data.pendingEvidence)
@@ -1174,11 +1245,19 @@ export async function runUnifiedInboxReconcile(
             ? (allTabData.pendingEvidence as unknown[])
             : [])
         ]
+        const basePrimaryData = { ...primaryResult.data }
+        if (!combinedIncomplete) {
+          delete basePrimaryData.partial
+          delete basePrimaryData.partialInbox
+        }
         rawDataForProjection = {
-          ...primaryResult.data,
+          ...basePrimaryData,
           items: mergedRows,
           complete: !combinedIncomplete,
           ...(combinedIncomplete ? { partial: true } : {}),
+          ...(!combinedIncomplete && sawBenignPaginatedTruncation
+            ? { paginatedTruncation: true, truncationCategory: 'paginated_truncation' }
+            : {}),
           ...(primaryIncomplete && primaryResult.data.hasMore === true
             ? { hasMore: true }
             : {}),
@@ -1601,6 +1680,19 @@ export async function runUnifiedInboxReconcile(
       rawDataForProjection.partialInbox === true ||
       rawDataForProjection.complete === false
   )
+  const isBenignPaginatedRawData = Boolean(
+    primaryResult.ok &&
+      initialPass.projected.unreadState === 'verified' &&
+      rawDataForProjection.nonAuthFailure !== true &&
+      rawDataForProjection.ok !== false &&
+      initialPass.projected.reviewCode !== 'COMMUNICATION_REVIEW_REQUIRED' &&
+      initialPass.projected.requiresOriginalRequestReview !== true &&
+      (initialPass.projected.verifySessionUids?.length ?? 0) === 0 &&
+      (initialPass.projected.verifyAttachmentUids?.length ?? 0) === 0 &&
+      (initialPass.projected.paginatedTruncation === true ||
+        initialPass.projected.truncationCategory === 'paginated_truncation' ||
+        primaryResult.signal?.partialCategory === 'paginated_truncation')
+  )
   const hasTopPendingEvidence =
     Array.isArray(rawDataForProjection.pendingEvidence) &&
     rawDataForProjection.pendingEvidence.length > 0
@@ -1678,7 +1770,7 @@ export async function runUnifiedInboxReconcile(
         !isAliasConflictingWithPersistentOwner(alias, targetUid)
     }
   )
-  if (!isPartialRawData && !hasTopPendingEvidence) {
+  if ((!isPartialRawData || isBenignPaginatedRawData) && !hasTopPendingEvidence) {
     await reconcileStore.recordReconcileRun(platform, accountId, { didAllTabSweep, nowMs })
   }
 

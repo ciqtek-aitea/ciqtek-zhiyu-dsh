@@ -287,6 +287,10 @@ export interface CompactInboxProjectionResult {
   fallbackReason?: string
   complete?: boolean
   hasMore?: boolean
+  /** Item #766: Explicit benign pagination cap indicator (distinct from auth/network/review failures). */
+  paginatedTruncation?: boolean
+  truncationCategory?: string
+  nonAuthFailure?: boolean
   nextPageByOrigin?: Record<string, number>
   newOrChangedSessionIds?: string[]
   resolvedFilters?: unknown
@@ -2811,6 +2815,44 @@ export async function projectCompactInboxOutputDetailed(
         ? `当前为联系人降级回退快照，存在 ${unknownUnreadSessions} 条未核验未读计数会话${fallbackReason ? `（原因：${fallbackReason}）` : ''}，严禁误判为 0 未读或收件已清；请优先对 recommendedHistoryChecks 及顶部我发起/候选人主动会话逐个调用 recruit_channel_history 核查。`
         : undefined
 
+  const rawTruncationCat =
+    typeof rawData.truncationCategory === 'string' && rawData.truncationCategory.trim()
+      ? rawData.truncationCategory.trim().toLowerCase()
+      : typeof rawData.category === 'string' && rawData.category.trim()
+        ? rawData.category.trim().toLowerCase()
+        : ''
+  const hasVerifySessionItems = allItems.some(
+    (it) => it.sessionConflict === true || it.reviewAction === 'VERIFY_SESSION'
+  )
+  const hasVerifyAttachmentItems = allItems.some((it) => it.reviewAction === 'VERIFY_ATTACHMENT')
+  const hasVerifyOriginalRequest =
+    allItems.some((it) => it.reviewAction === 'VERIFY_ORIGINAL_REQUEST') ||
+    rawData.reviewAction === 'VERIFY_ORIGINAL_REQUEST' ||
+    rawData.nextAction === 'VERIFY_ORIGINAL_REQUEST'
+  const hasPendingEvidence = Array.isArray(rawData.pendingEvidence) && rawData.pendingEvidence.length > 0
+  const resolvedReviewCode =
+    typeof rawData.code === 'string' && rawData.code.trim()
+      ? rawData.code.trim()
+      : typeof rawData.reviewCode === 'string' && rawData.reviewCode.trim()
+        ? rawData.reviewCode.trim()
+        : ''
+  const hasExplicitFailureOrReview = Boolean(
+    rawData.ok === false ||
+      rawData.nonAuthFailure === true ||
+      rawTruncationCat === 'partial_read_incomplete' ||
+      resolvedReviewCode === 'COMMUNICATION_REVIEW_REQUIRED' ||
+      resolvedReviewCode === 'READ_INCOMPLETE' ||
+      hasVerifySessionItems ||
+      hasVerifyAttachmentItems ||
+      hasVerifyOriginalRequest ||
+      hasPendingEvidence
+  )
+  const isBenignPaginatedTruncation = Boolean(
+    !hasExplicitFailureOrReview &&
+      unreadState === 'verified' &&
+      (rawData.paginatedTruncation === true || rawTruncationCat === 'paginated_truncation')
+  )
+
   const projected: CompactInboxProjectionResult = {
     platform,
     ...(mode ? { mode } : {}),
@@ -2856,15 +2898,14 @@ export async function projectCompactInboxOutputDetailed(
     ...(rawData.partial === true || rawData.partialInbox === true || rawData.complete === false
       ? { partial: true }
       : {}),
-    ...(typeof rawData.code === 'string' && rawData.code.trim()
-      ? { reviewCode: rawData.code.trim() }
-      : typeof rawData.reviewCode === 'string' && rawData.reviewCode.trim()
-        ? { reviewCode: rawData.reviewCode.trim() }
-        : {}),
+    ...(isBenignPaginatedTruncation ? { paginatedTruncation: true } : {}),
+    ...(rawTruncationCat ? { truncationCategory: rawTruncationCat } : {}),
+    ...(rawData.nonAuthFailure === true ? { nonAuthFailure: true } : {}),
+    ...(resolvedReviewCode ? { reviewCode: resolvedReviewCode } : {}),
     ...(typeof rawData.report === 'string' && rawData.report.trim()
       ? { reportPath: rawData.report.trim() }
       : {}),
-    ...(allItems.some((it) => it.sessionConflict === true || it.reviewAction === 'VERIFY_SESSION')
+    ...(hasVerifySessionItems
       ? {
           verifySessionUids: allItems
             .filter((it) => it.sessionConflict === true || it.reviewAction === 'VERIFY_SESSION')
@@ -2873,7 +2914,7 @@ export async function projectCompactInboxOutputDetailed(
             .slice(0, 50)
         }
       : {}),
-    ...(allItems.some((it) => it.reviewAction === 'VERIFY_ATTACHMENT')
+    ...(hasVerifyAttachmentItems
       ? {
           verifyAttachmentUids: allItems
             .filter((it) => it.reviewAction === 'VERIFY_ATTACHMENT')
@@ -2882,9 +2923,7 @@ export async function projectCompactInboxOutputDetailed(
             .slice(0, 50)
         }
       : {}),
-    ...(allItems.some((it) => it.reviewAction === 'VERIFY_ORIGINAL_REQUEST') ||
-    rawData.reviewAction === 'VERIFY_ORIGINAL_REQUEST' ||
-    rawData.nextAction === 'VERIFY_ORIGINAL_REQUEST'
+    ...(hasVerifyOriginalRequest
       ? {
           requiresOriginalRequestReview: true,
           verifyOriginalRequestUids: allItems
@@ -2894,9 +2933,9 @@ export async function projectCompactInboxOutputDetailed(
             .slice(0, 50)
         }
       : {}),
-    ...(Array.isArray(rawData.pendingEvidence) && rawData.pendingEvidence.length > 0
+    ...(hasPendingEvidence
       ? {
-          pendingEvidenceCount: rawData.pendingEvidence.length,
+          pendingEvidenceCount: (rawData.pendingEvidence as unknown[]).length,
           pendingEvidence: (rawData.pendingEvidence as Record<string, unknown>[]).slice(0, 20)
         }
       : {}),

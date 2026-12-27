@@ -51,6 +51,7 @@ import {
   type CandidateDecision,
   type CandidateFollowUpHandle,
   type ChannelAccountSlotStatusView,
+  type ChannelSlotKey,
   type CrossJobBacklogNotice,
   type JobPromptPlatform,
   type JobPromptRecord,
@@ -122,6 +123,7 @@ import { CaptureBatchStore } from './services/capture-batch-store.js'
 import {
   computeSlotAiReadiness,
   extractBossQuotaChannels,
+  extractZhilianQuotaScenes,
   inspectPlatformStopFile,
   type BossWorkspacePaidSearchInspection,
   type ChannelSessionCoordinator
@@ -156,7 +158,11 @@ import {
   REVIEW_DECISION_CONTRADICTION_CODE,
   type JobPromptMissingHighRiskAlert
 } from './services/candidate-hard-redline.js'
-import { formatJobRotationHintLine, JobRotationStore } from './services/job-rotation-store.js'
+import {
+  collectDistinctJobIds,
+  formatJobRotationHintLine,
+  JobRotationStore
+} from './services/job-rotation-store.js'
 import {
   assembleJobPromptForPlatform,
   extractLiveJobMetadata,
@@ -3729,6 +3735,82 @@ export function createRecruitingToolRegistry(
   const lastAttachmentCheckedBySlot = new Map<string, Map<string, number>>()
 
   const BOSS_QUOTA_CACHE_FRESH_MS = 10 * 60_000
+  const ZHILIAN_QUOTA_CACHE_FRESH_MS = 6 * 60 * 60_000
+  const ZHILIAN_SEARCH_CHAT_QUOTA_EXHAUSTED_CODE = 'ZHILIAN_SEARCH_CHAT_QUOTA_EXHAUSTED'
+
+  const isSameLocalCalendarDay = (aMs: number, bMs: number): boolean => {
+    const da = new Date(aMs)
+    const db = new Date(bMs)
+    return (
+      da.getFullYear() === db.getFullYear() &&
+      da.getMonth() === db.getMonth() &&
+      da.getDate() === db.getDate()
+    )
+  }
+
+  const resolveFreshZhilianQuotaForSlot = (
+    slotKey: ChannelSlotKey,
+    workspaceDir?: string
+  ): {
+    searchChatRemaining: number | null
+    freelyChatRemaining: number | null
+    talentRemaining: number | null
+    checkedAt: string
+  } | null => {
+    const nowMs = Date.now()
+    const latestRunnerQuota =
+      typeof cliRunner.getLastChannelQuota === 'function'
+        ? cliRunner.getLastChannelQuota('zhilian', workspaceDir, slotKey)
+        : null
+    let summary = coordinator.getStatus(slotKey).quotaSummary
+    if (latestRunnerQuota?.res?.ok && latestRunnerQuota.res.data) {
+      const summaryCheckedMs = summary?.checkedAt ? Date.parse(summary.checkedAt) : Number.NaN
+      const runnerIsNewer =
+        !Number.isFinite(summaryCheckedMs) || latestRunnerQuota.atMs > summaryCheckedMs
+      const summaryMissingZhilian =
+        summary?.searchChatRemaining === undefined &&
+        summary?.freelyChatRemaining === undefined &&
+        summary?.talentRemaining === undefined
+      if (runnerIsNewer || summaryMissingZhilian) {
+        coordinator.recordQuotaSummary(slotKey, latestRunnerQuota.res)
+        summary = coordinator.getStatus(slotKey).quotaSummary
+      }
+    }
+    if (!summary) return null
+    const checkedMs = summary.checkedAt ? Date.parse(summary.checkedAt) : Number.NaN
+    if (
+      !Number.isFinite(checkedMs) ||
+      Math.abs(nowMs - checkedMs) > ZHILIAN_QUOTA_CACHE_FRESH_MS ||
+      !isSameLocalCalendarDay(checkedMs, nowMs)
+    ) {
+      return null
+    }
+    const searchChatRemaining =
+      typeof summary.searchChatRemaining === 'number' && Number.isFinite(summary.searchChatRemaining)
+        ? Math.max(0, Math.trunc(summary.searchChatRemaining))
+        : null
+    const freelyChatRemaining =
+      typeof summary.freelyChatRemaining === 'number' && Number.isFinite(summary.freelyChatRemaining)
+        ? Math.max(0, Math.trunc(summary.freelyChatRemaining))
+        : null
+    const talentRemaining =
+      typeof summary.talentRemaining === 'number' && Number.isFinite(summary.talentRemaining)
+        ? Math.max(0, Math.trunc(summary.talentRemaining))
+        : null
+    if (
+      searchChatRemaining === null &&
+      freelyChatRemaining === null &&
+      talentRemaining === null
+    ) {
+      return null
+    }
+    return {
+      searchChatRemaining,
+      freelyChatRemaining,
+      talentRemaining,
+      checkedAt: summary.checkedAt
+    }
+  }
   const FORBIDDEN_BOSS_UI_MYTH = 'BOSS 页签预算开关不存在，严禁引导 HR 去点击'
 
   const buildBossPaidSearchPolicyInfo = (params: {
@@ -5450,12 +5532,32 @@ export function createRecruitingToolRegistry(
       )
       if (result.ok && result.data) {
         const liveJobs = extractLivePlatformJobs(input.platform, result.data)
+        const liveJobAliasGroups = liveJobs.map((j) => ({
+          jobId: j.jobId,
+          encryptJobId: j.encryptJobId,
+          aliasJobIds: j.aliasJobIds,
+          jobTitle: j.jobTitle
+        }))
         if (liveJobs.length > 0 && !isZhilianNonReleasedOrPaged) {
           if (captureBatchStore) {
             for (const j of liveJobs) {
               captureBatchStore.rememberJobTitle(input.platform, j.jobId, j.jobTitle)
+              for (const aliasId of j.aliasJobIds ?? []) {
+                captureBatchStore.rememberJobTitle(input.platform, aliasId, j.jobTitle)
+              }
             }
           }
+          roundProgressTracker.registerJobAliases(
+            input.platform,
+            resolved.accountId,
+            liveJobAliasGroups,
+            { replaceSlotSnapshot: !(input.platform === 'zhilian' && liveJobs.length >= 20) }
+          )
+          await jobRotationStore
+            .registerJobAliases(input.platform, resolved.accountId, liveJobAliasGroups, {
+              replaceSlotSnapshot: !(input.platform === 'zhilian' && liveJobs.length >= 20)
+            })
+            .catch(() => undefined)
           await jobPromptStore
             .reconcileLiveJobs(input.platform, liveJobs, {
               accountId: resolved.accountId,
@@ -5463,6 +5565,15 @@ export function createRecruitingToolRegistry(
               accountName: resolved.accountName,
               skipOfflineReconcile: input.platform === 'zhilian' && liveJobs.length >= 20
             })
+            .catch(() => undefined)
+        } else if (liveJobAliasGroups.length > 0) {
+          roundProgressTracker.registerJobAliases(
+            input.platform,
+            resolved.accountId,
+            liveJobAliasGroups
+          )
+          await jobRotationStore
+            .registerJobAliases(input.platform, resolved.accountId, liveJobAliasGroups)
             .catch(() => undefined)
         }
         const optionalRoleKeyMap =
@@ -5485,7 +5596,12 @@ export function createRecruitingToolRegistry(
                 resolved.accountId,
                 liveJobs
                   .filter((j): j is typeof j & { jobId: string } => typeof j.jobId === 'string' && j.jobId.trim().length > 0)
-                  .map((j) => ({ jobId: j.jobId, jobTitle: j.jobTitle }))
+                  .map((j) => ({
+                    jobId: j.jobId,
+                    encryptJobId: j.encryptJobId,
+                    aliasJobIds: j.aliasJobIds,
+                    jobTitle: j.jobTitle
+                  }))
               )
             : []
         const rotationHint = formatJobRotationHintLine(rotationQueue)
@@ -5724,11 +5840,18 @@ export function createRecruitingToolRegistry(
             streamKey,
             savedAtMs: Date.now()
           })
+          const recAliasJobIds = collectDistinctJobIds(
+            input.jobId,
+            readFirstNonEmptyString(mergedRecommendInput, ['jobId', 'jobNumber', 'encryptJobId']),
+            readFirstNonEmptyString(rawObj, ['jobId', 'jobNumber', 'encryptJobId', 'positionId']),
+            readFirstNonEmptyString(asPlainObject(rawObj.jobPrompt), ['jobId', 'encryptJobId'])
+          )
           await jobRotationStore
             .recordJobActivity({
               platform: input.platform,
               accountId: resolved.accountId,
               jobId: input.jobId,
+              aliasJobIds: recAliasJobIds,
               jobTitle: discoveredTitle,
               kind: 'sourcing'
             })
@@ -5737,6 +5860,7 @@ export function createRecruitingToolRegistry(
             kind: 'sourcing_page',
             streamKey,
             jobId: input.jobId,
+            aliasJobIds: recAliasJobIds,
             jobTitle: discoveredTitle,
             pageId: batchToken,
             windowOffset: 0,
@@ -6025,6 +6149,61 @@ export function createRecruitingToolRegistry(
         return formatAccountCliToolResult(inboxGuard.blockedResult, resolved)
       }
       const displayLabel = resolved.accountName || resolved.label
+
+      // Item #766 Bug 1: Zero-waste Zhilian search pre-check — ONLY when verified live slot quota
+      // explicitly confirms `searchChat === 0 && freelyChat === 0` AND recommend pool `talent > 0`,
+      // block search at 0 network and direct the specialist straight to `recruit_channel_recommend`!
+      if (input.platform === 'zhilian' && input.schemaOnly !== true) {
+        const zhilianQuota = resolveFreshZhilianQuotaForSlot(
+          resolved.slotKey,
+          resolved.slot.workspaceDir
+        )
+        if (
+          zhilianQuota &&
+          zhilianQuota.searchChatRemaining === 0 &&
+          zhilianQuota.freelyChatRemaining === 0 &&
+          typeof zhilianQuota.talentRemaining === 'number' &&
+          zhilianQuota.talentRemaining > 0
+        ) {
+          const actionCueZh = `当前智联账号（${displayLabel}）搜索开聊权益已耗尽（searchChat: 0, freelyChat: 0），继续翻搜索池将无法打招呼（会撞 ROUND_BUDGET_LIMIT）；推荐池仍有 ${zhilianQuota.talentRemaining} 个可用额度（talent: ${zhilianQuota.talentRemaining}），请立即改用 recruit_channel_recommend 寻源，停止空翻搜索池。`
+          const blockedResult: CliExecutionResult<Record<string, unknown>> = {
+            ok: false,
+            exitCode: 1,
+            category: 'business_error',
+            data: {
+              ok: false,
+              platform: 'zhilian',
+              accountId: resolved.accountId,
+              code: ZHILIAN_SEARCH_CHAT_QUOTA_EXHAUSTED_CODE,
+              errorCode: ZHILIAN_SEARCH_CHAT_QUOTA_EXHAUSTED_CODE,
+              recommendedFallbackTool: 'recruit_channel_recommend',
+              searchChatRemaining: 0,
+              freelyChatRemaining: 0,
+              talentRemaining: zhilianQuota.talentRemaining,
+              quotaCheckedAt: zhilianQuota.checkedAt,
+              actionCueZh
+            },
+            errorCode: ZHILIAN_SEARCH_CHAT_QUOTA_EXHAUSTED_CODE,
+            errorMessage: actionCueZh,
+            rawStdout: '',
+            rawStderr: actionCueZh,
+            signal: {
+              exitCode: 1,
+              category: 'business_error',
+              kind: 'business_error',
+              isRiskBlocked: false,
+              isAuthLost: false,
+              retryable: false,
+              code: ZHILIAN_SEARCH_CHAT_QUOTA_EXHAUSTED_CODE,
+              chineseReason: actionCueZh,
+              remediation:
+                '请立即改用 recruit_channel_recommend 从推荐池寻源并打招呼，严禁继续消耗步数空翻搜索池。'
+            },
+            durationMs: 0
+          }
+          return formatAccountCliToolResult(blockedResult, resolved)
+        }
+      }
 
       // Item #430 Pillar 1: Zero-waste BOSS search guard (0 search pages when unauthorized or 0 cards)
       if (input.platform === 'boss' && input.schemaOnly !== true) {
@@ -6324,12 +6503,20 @@ export function createRecruitingToolRegistry(
             ...(plannedStreams.length > 0 ? { plannedStreams } : {}),
             savedAtMs: Date.now()
           })
+          const searchAliasJobIds = collectDistinctJobIds(
+            effectiveSearchJobId,
+            effectiveInputJobId,
+            readFirstNonEmptyString(effectiveRawInput, ['jobId', 'jobNumber', 'encryptJobId']),
+            readFirstNonEmptyString(rawObj, ['jobId', 'jobNumber', 'encryptJobId', 'positionId']),
+            readFirstNonEmptyString(asPlainObject(rawObj.jobPrompt), ['jobId', 'encryptJobId'])
+          )
           if (effectiveSearchJobId) {
             await jobRotationStore
               .recordJobActivity({
                 platform: input.platform,
                 accountId: resolved.accountId,
                 jobId: effectiveSearchJobId,
+                aliasJobIds: searchAliasJobIds,
                 jobTitle: discoveredTitle ?? effectiveSearchTitle,
                 kind: 'sourcing'
               })
@@ -6339,6 +6526,7 @@ export function createRecruitingToolRegistry(
             kind: 'sourcing_page',
             streamKey,
             jobId: effectiveSearchJobId || null,
+            aliasJobIds: searchAliasJobIds,
             jobTitle: discoveredTitle ?? effectiveSearchTitle,
             pageId: batchToken,
             windowOffset: 0,
@@ -6806,10 +6994,20 @@ export function createRecruitingToolRegistry(
               roundProgressTracker.recordActionOutcome('side_effect_online_export_failed')
             }
           }
+          const resumeAliasJobIds = collectDistinctJobIds(
+            authoritativeJobKey,
+            readFirstNonEmptyString(rawInp, ['jobId']),
+            readFirstNonEmptyString(rawInp, ['encryptJobId']),
+            readFirstNonEmptyString(rawInp, ['jobNumber']),
+            readFirstNonEmptyString(resDataObj, ['jobId']),
+            readFirstNonEmptyString(resDataObj, ['encryptJobId']),
+            readFirstNonEmptyString(resDataObj, ['jobNumber'])
+          )
           const roundProgress = resumeValidity.valid
             ? recordRoundEvent(input.platform, resolved.accountId, {
                 kind: 'resume_read',
                 jobId: authoritativeJobKey,
+                aliasJobIds: resumeAliasJobIds,
                 jobTitle: authoritativeJobTitle
               })
             : null
@@ -8294,16 +8492,50 @@ export function createRecruitingToolRegistry(
             if (item.resumeNumber) slotInbox.set(item.resumeNumber, meta)
             if (item.conversationId) slotInbox.set(item.conversationId, meta)
           }
-          // Item #764 P0-1: Benign pagination `hasMore` on a completed reconcile (e.g. Zhilian >30 old chats)
-          // MUST NOT keep `inboxReconciledAtMs === null` / `收件未清`; only genuine incomplete/review flags block freshness!
+          // Item #766 Bug 2: Distinguish benign pagination truncation (e.g. Zhilian `tab:"全部"` >30 chats
+          // or BOSS big-account `paginated_truncation` with `ok: true` and `unreadState: "verified"`)
+          // from genuine reconcile failures / unverified degradations / review flags!
+          const proj = reconcileOutcome.projected
+          const hasGenuineReviewOrEvidenceIssue = Boolean(
+            proj.reviewCode === 'COMMUNICATION_REVIEW_REQUIRED' ||
+              proj.requiresOriginalRequestReview === true ||
+              (proj.verifySessionUids?.length ?? 0) > 0 ||
+              (proj.verifyAttachmentUids?.length ?? 0) > 0 ||
+              (proj.pendingEvidenceCount ?? 0) > 0
+          )
+          const isDegradedUnreadState = Boolean(
+            proj.unreadState === 'unverified_fallback' ||
+              proj.unreadState === 'partial_unread' ||
+              proj.partialUnread === true ||
+              (typeof proj.unknownUnreadSessions === 'number' && proj.unknownUnreadSessions > 0) ||
+              Boolean(proj.nativeUnreadFallbackReason)
+          )
+          const hasTransportOrReadFailure = Boolean(
+            !result.ok ||
+              result.signal?.isAuthLost ||
+              result.signal?.isRiskBlocked ||
+              result.errorCode === 'READ_INCOMPLETE' ||
+              result.signal?.code === 'READ_INCOMPLETE' ||
+              proj.reviewCode === 'READ_INCOMPLETE' ||
+              proj.truncationCategory === 'partial_read_incomplete' ||
+              proj.nonAuthFailure === true
+          )
+          const isBenignPaginatedTruncation = Boolean(
+            result.ok &&
+              !hasGenuineReviewOrEvidenceIssue &&
+              !isDegradedUnreadState &&
+              !hasTransportOrReadFailure &&
+              proj.unreadState === 'verified' &&
+              (proj.paginatedTruncation === true ||
+                proj.truncationCategory === 'paginated_truncation' ||
+                result.signal?.partialCategory === 'paginated_truncation' ||
+                (result.signal?.code === 'PARTIAL_OK' && proj.hasMore === true))
+          )
           const isPartialOrIncompleteInbox = Boolean(
-            reconcileOutcome.projected.partial === true ||
-              reconcileOutcome.projected.complete === false ||
-              reconcileOutcome.projected.reviewCode === 'COMMUNICATION_REVIEW_REQUIRED' ||
-              reconcileOutcome.projected.requiresOriginalRequestReview === true ||
-              (reconcileOutcome.projected.verifySessionUids?.length ?? 0) > 0 ||
-              (reconcileOutcome.projected.verifyAttachmentUids?.length ?? 0) > 0 ||
-              (reconcileOutcome.projected.pendingEvidenceCount ?? 0) > 0
+            hasGenuineReviewOrEvidenceIssue ||
+              hasTransportOrReadFailure ||
+              isDegradedUnreadState ||
+              ((proj.partial === true || proj.complete === false) && !isBenignPaginatedTruncation)
           )
           const roundProgress = recordRoundEvent(input.platform, resolved.accountId, {
             kind: 'inbox_reconciled',
@@ -11087,12 +11319,26 @@ export function createRecruitingToolRegistry(
           greetAutoPushResult &&
             (greetAutoPushResult.attempted || greetAutoPushResult.doNotCallZhiyuPushAgain)
         )
+        const greetAliasJobIds = collectDistinctJobIds(
+          resolvedGreetJobKey,
+          greetJobId,
+          finalJobCtx.jobKey,
+          greetedEntry?.latestJobKey,
+          readFirstNonEmptyString(effectiveInput, ['jobId']),
+          readFirstNonEmptyString(effectiveInput, ['encryptJobId']),
+          readFirstNonEmptyString(effectiveInput, ['jobNumber']),
+          readFirstNonEmptyString(candObj, ['jobId']),
+          readFirstNonEmptyString(candObj, ['encryptJobId']),
+          readFirstNonEmptyString(resData, ['jobId']),
+          readFirstNonEmptyString(resData, ['encryptJobId'])
+        )
         if (resolvedGreetJobKey) {
           await jobRotationStore
             .recordJobActivity({
               platform: input.platform,
               accountId: resolved.accountId,
               jobId: resolvedGreetJobKey,
+              aliasJobIds: greetAliasJobIds,
               jobTitle: resolvedGreetJobTitle,
               kind: 'greet'
             })
@@ -11104,6 +11350,7 @@ export function createRecruitingToolRegistry(
           {
             kind: 'greet_succeeded',
             jobId: resolvedGreetJobKey,
+            aliasJobIds: greetAliasJobIds,
             jobTitle: resolvedGreetJobTitle
           },
           greetInvokeOpts
@@ -11171,6 +11418,92 @@ export function createRecruitingToolRegistry(
             ...(asPlainObject(finalGreetErrResult.data) ?? {}),
             bossPaidSearchPolicy,
             actionCueZh: bossPaidSearchPolicy.actionCueZh
+          }
+        }
+      }
+      // Item #766 Bug 1: Sync any fresh Zhilian quota observed during greet and, when a search-pool
+      // greet hits ROUND_BUDGET_LIMIT while recommend pool still has `talent > 0`, explicitly direct
+      // the specialist to switch to `recruit_channel_recommend` immediately.
+      if (input.platform === 'zhilian') {
+        const latestZhilianQuota = resolveFreshZhilianQuotaForSlot(
+          resolved.slotKey,
+          resolved.slot.workspaceDir
+        )
+        if (!finalGreetErrResult.ok) {
+          const errDataObj = asPlainObject(finalGreetErrResult.data)
+          const nestedErrObj = asPlainObject(errDataObj?.error)
+          const rawCodeCandidates = [
+            finalGreetErrResult.errorCode,
+            finalGreetErrResult.signal?.code,
+            typeof errDataObj?.code === 'string' ? errDataObj.code : null,
+            typeof errDataObj?.errorCode === 'string' ? errDataObj.errorCode : null,
+            typeof errDataObj?.budgetStop === 'string' ? errDataObj.budgetStop : null,
+            typeof nestedErrObj?.code === 'string' ? nestedErrObj.code : null
+          ]
+          const isRoundBudgetLimit =
+            rawCodeCandidates.some((c) => typeof c === 'string' && c.trim() === 'ROUND_BUDGET_LIMIT') ||
+            /\bROUND_BUDGET_LIMIT\b/.test(finalGreetErrResult.errorMessage ?? '') ||
+            /\bROUND_BUDGET_LIMIT\b/.test(finalGreetErrResult.rawStdout ?? '') ||
+            /\bROUND_BUDGET_LIMIT\b/.test(finalGreetErrResult.rawStderr ?? '')
+          const greetSourceHint =
+            normalizeSourcingChannel(input.source) ??
+            normalizeSourcingChannel(effectiveInput?.source) ??
+            (greetCandidateHints.length > 0
+              ? captureBatchStore?.lookupSourcingChannelForSlot(
+                  'zhilian',
+                  resolved.accountId,
+                  ...greetCandidateHints
+                ) ?? null
+              : null)
+          const extractedErrScenes = extractZhilianQuotaScenes(errDataObj)
+          let talentRemaining =
+            extractedErrScenes.talentRemaining ?? latestZhilianQuota?.talentRemaining ?? null
+          if (isRoundBudgetLimit && greetSourceHint === 'search' && talentRemaining === null) {
+            try {
+              const { result: refreshedQuotaRes } = await runForResolvedAccount(
+                'recruit_channel_quota',
+                { platform: 'zhilian', account: resolved.accountId },
+                resolved,
+                () => cliRunner.channelQuota('zhilian', {})
+              )
+              if (refreshedQuotaRes.ok && refreshedQuotaRes.data) {
+                coordinator.recordQuotaSummary(resolved.slotKey, refreshedQuotaRes)
+                const refreshedScenes = extractZhilianQuotaScenes(refreshedQuotaRes.data)
+                if (typeof refreshedScenes.talentRemaining === 'number') {
+                  talentRemaining = refreshedScenes.talentRemaining
+                }
+              }
+            } catch {
+              // Best-effort read-only probe; never mask original ROUND_BUDGET_LIMIT error
+            }
+          }
+          if (
+            isRoundBudgetLimit &&
+            greetSourceHint === 'search' &&
+            typeof talentRemaining === 'number' &&
+            talentRemaining > 0
+          ) {
+            const actionCueZh = `智联搜索池打招呼命中 ROUND_BUDGET_LIMIT（搜索开聊权益不足/已耗尽），但推荐池仍有 ${talentRemaining} 个可用额度（talent: ${talentRemaining}）；请立即改用 recruit_channel_recommend 从推荐池寻源并打招呼，切勿继续空翻搜索池。`
+            const existingMsg = (finalGreetErrResult.errorMessage ?? '').trim()
+            const nextErrorMessage = existingMsg.includes('recruit_channel_recommend')
+              ? existingMsg
+              : existingMsg
+                ? `${existingMsg} ${actionCueZh}`
+                : actionCueZh
+            finalGreetErrResult = {
+              ...finalGreetErrResult,
+              errorMessage: nextErrorMessage,
+              signal: {
+                ...finalGreetErrResult.signal,
+                remediation: actionCueZh
+              },
+              data: {
+                ...(errDataObj ?? {}),
+                recommendedFallbackTool: 'recruit_channel_recommend',
+                talentRemaining,
+                actionCueZh
+              }
+            }
           }
         }
       }

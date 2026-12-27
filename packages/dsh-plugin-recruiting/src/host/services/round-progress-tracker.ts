@@ -3,6 +3,14 @@ import fs from 'node:fs/promises'
 import path from 'node:path'
 import type { PlatformId } from '../../shared/types.js'
 import type { InboxUnreadState } from './compact-card-projector.js'
+import {
+  collectDistinctJobIds,
+  computeAmbiguousTitlesFromGroups,
+  isNumericEncryptedJobIdPair,
+  isPureNumericJobId,
+  normalizeCanonicalJobTitle,
+  type JobAliasGroupInput
+} from './job-rotation-store.js'
 
 export const DEFAULT_ROUND_TARGET_GREETS: Readonly<Record<PlatformId, number>> = Object.freeze({
   boss: 10,
@@ -191,6 +199,8 @@ export type RoundProgressEvent =
       kind: 'sourcing_page'
       streamKey?: string
       jobId?: string | null
+      encryptJobId?: string | null
+      aliasJobIds?: ReadonlyArray<string | null | undefined>
       jobTitle?: string | null
       jobTargetGreets?: number
       /** Opaque page/batch identifier keeping each page's unshown backlog independent (A06). */
@@ -208,10 +218,31 @@ export type RoundProgressEvent =
     }
   | {
       kind: 'register_jobs'
-      jobs: ReadonlyArray<{ jobId: string; jobTitle?: string | null; targetGreets?: number }>
+      jobs: ReadonlyArray<{
+        jobId: string
+        encryptJobId?: string | null
+        aliasJobIds?: ReadonlyArray<string | null | undefined>
+        linkedPlatformJobIds?: ReadonlyArray<string | null | undefined>
+        jobTitle?: string | null
+        targetGreets?: number
+      }>
     }
-  | { kind: 'resume_read'; jobId?: string | null; jobTitle?: string | null; jobTargetGreets?: number }
-  | { kind: 'greet_succeeded'; jobId?: string | null; jobTitle?: string | null; jobTargetGreets?: number }
+  | {
+      kind: 'resume_read'
+      jobId?: string | null
+      encryptJobId?: string | null
+      aliasJobIds?: ReadonlyArray<string | null | undefined>
+      jobTitle?: string | null
+      jobTargetGreets?: number
+    }
+  | {
+      kind: 'greet_succeeded'
+      jobId?: string | null
+      encryptJobId?: string | null
+      aliasJobIds?: ReadonlyArray<string | null | undefined>
+      jobTitle?: string | null
+      jobTargetGreets?: number
+    }
   | { kind: 'attachment_downloaded' }
   | { kind: 'zhiyu_pushed'; count?: number }
   | { kind: 'invalid_attach_blocked' }
@@ -374,6 +405,8 @@ export class RoundProgressTracker {
   private readonly targetGreetsByPlatform: Record<PlatformId, number>
   private readonly roundIdleResetMs: number
   private readonly activeRounds = new Map<string, ActiveRoundState>()
+  private readonly jobAliasToCanonicalBySlot = new Map<string, Map<string, string>>()
+  private readonly ambiguousJobTitlesBySlot = new Map<string, Set<string>>()
   private readonly sessionDeliveries = new Map<
     string,
     { deliveryId: string; deliveryEpoch: number; startedAtMs: number }
@@ -776,23 +809,235 @@ export class RoundProgressTracker {
     return { state: fresh, isLateDetached: false }
   }
 
+  private makeJobSlotScopeKey(platform: PlatformId, accountId?: string | null): string {
+    const cleanAcc = typeof accountId === 'string' && accountId.trim() ? accountId.trim() : 'default'
+    return `${platform}::${cleanAcc}`
+  }
+
+  private resolveSlotJobAliasRoot(slotScope: string, rawId: string): string {
+    const aliasMap = this.jobAliasToCanonicalBySlot.get(slotScope)
+    if (!aliasMap) return rawId.trim()
+    let cur = rawId.trim()
+    const visited = new Set<string>()
+    while (cur && aliasMap.has(cur) && !visited.has(cur)) {
+      visited.add(cur)
+      cur = aliasMap.get(cur)!
+    }
+    return cur
+  }
+
+  private linkSlotJobAliases(slotScope: string, canonicalId: string, aliasIds: readonly string[]): void {
+    let aliasMap = this.jobAliasToCanonicalBySlot.get(slotScope)
+    if (!aliasMap) {
+      aliasMap = new Map<string, string>()
+      this.jobAliasToCanonicalBySlot.set(slotScope, aliasMap)
+    }
+    for (const rawAlias of aliasIds) {
+      const alias = rawAlias.trim()
+      if (!alias || alias === canonicalId) continue
+      const prevRoot = this.resolveSlotJobAliasRoot(slotScope, alias)
+      aliasMap.set(alias, canonicalId)
+      if (prevRoot && prevRoot !== canonicalId && prevRoot !== alias) {
+        aliasMap.set(prevRoot, canonicalId)
+      }
+    }
+    for (const [k, v] of [...aliasMap.entries()]) {
+      if (k === canonicalId) {
+        aliasMap.delete(k)
+        continue
+      }
+      const root = this.resolveSlotJobAliasRoot(slotScope, v)
+      if (root !== v) aliasMap.set(k, root)
+    }
+  }
+
+  private isSlotJobTitleAmbiguous(state: ActiveRoundState, slotScope: string, normTitle: string): boolean {
+    if (!normTitle) return true
+    if (this.ambiguousJobTitlesBySlot.get(slotScope)?.has(normTitle)) return true
+    let numericCount = 0
+    let nonNumericCount = 0
+    for (const entry of state.jobs.values()) {
+      if (normalizeCanonicalJobTitle(entry.jobTitle) !== normTitle) continue
+      if (isPureNumericJobId(entry.jobId)) numericCount += 1
+      else nonNumericCount += 1
+    }
+    return numericCount >= 2 || nonNumericCount >= 2
+  }
+
+  private mergeRoundJobEntries(
+    state: ActiveRoundState,
+    slotScope: string,
+    targetKey: string,
+    sourceKey: string
+  ): ActiveJobProgressState | null {
+    if (!targetKey || !sourceKey || targetKey === sourceKey) {
+      return state.jobs.get(targetKey) ?? null
+    }
+    const target = state.jobs.get(targetKey)
+    const source = state.jobs.get(sourceKey)
+    if (!source) {
+      this.linkSlotJobAliases(slotScope, targetKey, [sourceKey])
+      return target ?? null
+    }
+    if (!target) {
+      const moved: ActiveJobProgressState = { ...source, jobId: targetKey }
+      state.jobs.set(targetKey, moved)
+      state.jobs.delete(sourceKey)
+      this.linkSlotJobAliases(slotScope, targetKey, [sourceKey])
+      return moved
+    }
+    if (!target.jobTitle && source.jobTitle) {
+      target.jobTitle = source.jobTitle
+    }
+    target.greetsSucceeded += source.greetsSucceeded
+    target.resumesRead += source.resumesRead
+    target.pagesScanned += source.pagesScanned
+    for (const [sk, exhausted] of source.observedStreams.entries()) {
+      target.observedStreams.set(sk, target.observedStreams.get(sk) === true || exhausted)
+    }
+    for (const ps of source.plannedStreams) {
+      target.plannedStreams.add(ps)
+    }
+    state.jobs.delete(sourceKey)
+    this.linkSlotJobAliases(slotScope, targetKey, [sourceKey])
+    return target
+  }
+
+  private coalesceRoundJobEntries(state: ActiveRoundState): void {
+    const slotScope = this.makeJobSlotScopeKey(state.platform, state.accountId)
+    // Pass 1: Merge any entries unified by explicit alias mappings
+    for (const key of [...state.jobs.keys()]) {
+      const root = this.resolveSlotJobAliasRoot(slotScope, key)
+      if (root && root !== key && state.jobs.has(root)) {
+        this.mergeRoundJobEntries(state, slotScope, root, key)
+      }
+    }
+    // Pass 2: Merge unique pure-numeric vs non-numeric pairs sharing the exact same non-ambiguous normalized title
+    const byTitle = new Map<string, string[]>()
+    for (const [key, entry] of state.jobs.entries()) {
+      const nt = normalizeCanonicalJobTitle(entry.jobTitle)
+      if (!nt || this.isSlotJobTitleAmbiguous(state, slotScope, nt)) continue
+      const arr = byTitle.get(nt) ?? []
+      arr.push(key)
+      byTitle.set(nt, arr)
+    }
+    for (const keys of byTitle.values()) {
+      if (keys.length !== 2) continue
+      const [first, second] = keys
+      if (first && second && isNumericEncryptedJobIdPair(first, second)) {
+        this.mergeRoundJobEntries(state, slotScope, first, second)
+      }
+    }
+  }
+
+  /**
+   * Registers canonical job ID aliases (e.g. BOSS numeric `jobId` <-> `encryptJobId` / `linkedPlatformJobIds`)
+   * for a `(platform, accountId)` slot and retroactively merges any duplicate job entries in active rounds.
+   */
+  registerJobAliases(
+    platform: PlatformId,
+    accountId: string | null | undefined,
+    groups: ReadonlyArray<JobAliasGroupInput>,
+    options?: { replaceSlotSnapshot?: boolean }
+  ): void {
+    if (!groups || groups.length === 0) return
+    const slotScope = this.makeJobSlotScopeKey(platform, accountId)
+    const newlyAmbiguous = computeAmbiguousTitlesFromGroups(groups)
+    let ambiguousSet = this.ambiguousJobTitlesBySlot.get(slotScope)
+    if (!ambiguousSet || options?.replaceSlotSnapshot) {
+      ambiguousSet = new Set<string>()
+      this.ambiguousJobTitlesBySlot.set(slotScope, ambiguousSet)
+    }
+    for (const t of newlyAmbiguous) ambiguousSet.add(t)
+
+    const matchingRounds = [...this.activeRounds.values()].filter(
+      (st) => this.makeJobSlotScopeKey(st.platform, st.accountId) === slotScope
+    )
+    for (const g of groups) {
+      const ids = collectDistinctJobIds(
+        g.jobId,
+        g.encryptJobId,
+        g.aliasJobIds,
+        g.linkedPlatformJobIds
+      )
+      if (ids.length === 0) continue
+      const roots = ids.map((id) => this.resolveSlotJobAliasRoot(slotScope, id))
+      const existingInActive =
+        roots.find((r) => matchingRounds.some((st) => st.jobs.has(r))) ??
+        ids.find((id) => matchingRounds.some((st) => st.jobs.has(id))) ??
+        roots[0] ??
+        ids[0]!
+      this.linkSlotJobAliases(slotScope, existingInActive, [...ids, ...roots])
+      const cleanTitle = typeof g.jobTitle === 'string' && g.jobTitle.trim() ? g.jobTitle.trim() : ''
+      for (const st of matchingRounds) {
+        for (const candidate of new Set([...ids, ...roots])) {
+          if (candidate !== existingInActive && st.jobs.has(candidate)) {
+            this.mergeRoundJobEntries(st, slotScope, existingInActive, candidate)
+          }
+        }
+        const surviving = st.jobs.get(existingInActive)
+        if (surviving && cleanTitle && !surviving.jobTitle) {
+          surviving.jobTitle = cleanTitle
+        }
+      }
+    }
+    for (const st of matchingRounds) {
+      this.coalesceRoundJobEntries(st)
+    }
+  }
+
   private ensureJobState(
     state: ActiveRoundState,
     jobId?: string | null,
     jobTitle?: string | null,
-    jobTargetGreets?: number
+    jobTargetGreets?: number,
+    aliasJobIds?: ReadonlyArray<string | null | undefined>
   ): ActiveJobProgressState | null {
-    const cleanJobId = typeof jobId === 'string' ? jobId.trim() : ''
+    const allIds = collectDistinctJobIds(jobId, aliasJobIds)
+    const cleanJobId = allIds[0] ?? ''
     if (!cleanJobId) return null
+    const slotScope = this.makeJobSlotScopeKey(state.platform, state.accountId)
     const cleanTitle = typeof jobTitle === 'string' && jobTitle.trim() ? jobTitle.trim() : undefined
-    let entry = state.jobs.get(cleanJobId)
+    const normTitle = normalizeCanonicalJobTitle(cleanTitle)
+
+    // Priority 1: Resolve via explicit alias mapping (numeric jobId <-> encryptJobId / linkedPlatformJobIds)
+    const resolvedRoots = allIds.map((id) => this.resolveSlotJobAliasRoot(slotScope, id))
+    let canonicalKey =
+      resolvedRoots.find((r) => state.jobs.has(r)) ??
+      allIds.find((id) => state.jobs.has(id)) ??
+      resolvedRoots[0] ??
+      cleanJobId
+
+    // Priority 2: Numeric vs encrypted ID with identical non-ambiguous normalized jobTitle in same slot
+    if (!state.jobs.has(canonicalKey) && normTitle && !this.isSlotJobTitleAmbiguous(state, slotScope, normTitle)) {
+      const titleMatches = [...state.jobs.entries()]
+        .filter(
+          ([existingKey, existingEntry]) =>
+            normalizeCanonicalJobTitle(existingEntry.jobTitle) === normTitle &&
+            allIds.some((id) => isNumericEncryptedJobIdPair(existingKey, id))
+        )
+        .map(([existingKey]) => existingKey)
+      if (titleMatches.length === 1) {
+        canonicalKey = titleMatches[0]!
+      }
+    }
+
+    // Link all companion IDs to canonicalKey and merge any pre-existing duplicate keys in state.jobs
+    this.linkSlotJobAliases(slotScope, canonicalKey, [...allIds, ...resolvedRoots])
+    for (const candidate of new Set([...allIds, ...resolvedRoots])) {
+      if (candidate !== canonicalKey && state.jobs.has(candidate)) {
+        this.mergeRoundJobEntries(state, slotScope, canonicalKey, candidate)
+      }
+    }
+
+    let entry = state.jobs.get(canonicalKey)
     if (!entry) {
       const target =
         typeof jobTargetGreets === 'number' && Number.isFinite(jobTargetGreets) && jobTargetGreets >= 1
           ? Math.trunc(jobTargetGreets)
           : state.targetGreets
       entry = {
-        jobId: cleanJobId,
+        jobId: canonicalKey,
         ...(cleanTitle ? { jobTitle: cleanTitle } : {}),
         targetGreets: target,
         greetsSucceeded: 0,
@@ -801,7 +1046,7 @@ export class RoundProgressTracker {
         observedStreams: new Map<string, boolean>(),
         plannedStreams: new Set<string>()
       }
-      state.jobs.set(cleanJobId, entry)
+      state.jobs.set(canonicalKey, entry)
     } else {
       if (cleanTitle && !entry.jobTitle) {
         entry.jobTitle = cleanTitle
@@ -814,7 +1059,11 @@ export class RoundProgressTracker {
         entry.targetGreets = Math.trunc(jobTargetGreets)
       }
     }
-    return entry
+
+    // Retroactively merge if this entry just acquired a title matching a unique numeric/encrypted counterpart
+    this.coalesceRoundJobEntries(state)
+    const finalCanonicalKey = this.resolveSlotJobAliasRoot(slotScope, canonicalKey)
+    return state.jobs.get(finalCanonicalKey) ?? state.jobs.get(canonicalKey) ?? entry
   }
 
   private toSnapshot(state: ActiveRoundState): RoundProgressSnapshot {
@@ -957,8 +1206,14 @@ export class RoundProgressTracker {
 
     switch (event.kind) {
       case 'register_jobs': {
+        this.registerJobAliases(state.platform, state.accountId, event.jobs)
         for (const job of event.jobs) {
-          this.ensureJobState(state, job.jobId, job.jobTitle, job.targetGreets)
+          const aliases = collectDistinctJobIds(
+            job.encryptJobId,
+            job.aliasJobIds,
+            job.linkedPlatformJobIds
+          )
+          this.ensureJobState(state, job.jobId, job.jobTitle, job.targetGreets, aliases)
         }
         break
       }
@@ -970,7 +1225,8 @@ export class RoundProgressTracker {
           state,
           event.jobId,
           event.jobTitle,
-          event.jobTargetGreets
+          event.jobTargetGreets,
+          collectDistinctJobIds(event.encryptJobId, event.aliasJobIds)
         )
         const streamKey = event.streamKey?.trim() || '__default_stream__'
         const pageFresh = Math.max(0, Math.trunc(event.freshCards ?? 0))
@@ -1091,7 +1347,8 @@ export class RoundProgressTracker {
           state,
           event.jobId,
           event.jobTitle,
-          event.jobTargetGreets
+          event.jobTargetGreets,
+          collectDistinctJobIds(event.encryptJobId, event.aliasJobIds)
         )
         if (jobState) jobState.resumesRead += 1
         break
@@ -1105,7 +1362,8 @@ export class RoundProgressTracker {
           state,
           event.jobId,
           event.jobTitle,
-          event.jobTargetGreets
+          event.jobTargetGreets,
+          collectDistinctJobIds(event.encryptJobId, event.aliasJobIds)
         )
         if (jobState) jobState.greetsSucceeded += 1
         break

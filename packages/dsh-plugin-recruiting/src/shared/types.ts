@@ -113,6 +113,8 @@ export interface ChannelQuotaSummary {
   activeJobCount: number | null
   communicationRemaining?: number | null
   searchChatRemaining?: number | null
+  freelyChatRemaining?: number | null
+  talentRemaining?: number | null
   rawSummary: string | null
   checkedAt: string
 }
