@@ -315,6 +315,8 @@ export async function migrateScheduleFile({
   scheduleFile,
   apply = false,
   skipLiepin = true,
+  consolidateToZp = false,
+  zpSessionId = null,
   now = () => new Date()
 } = {}) {
   const resolvedPath = path.resolve(
@@ -325,6 +327,26 @@ export async function migrateScheduleFile({
   const parsed = JSON.parse(raw)
   const ts = now()
   const result = migrateScheduleDocument(parsed, { nowIso: ts.toISOString(), skipLiepin })
+  const consolidatedToZpTaskIds = []
+  if (consolidateToZp && typeof zpSessionId === 'string' && zpSessionId.trim()) {
+    const cleanZpSid = zpSessionId.trim()
+    const tasks = result.document?.tables?.tasks
+    if (tasks && typeof tasks === 'object') {
+      for (const [taskId, entry] of Object.entries(tasks)) {
+        if (!entry || entry.status !== 'active' || !entry.record || !entry.target) continue
+        const kind = classifyRecruitingScheduleTask(entry, { skipLiepin }).kind
+        if (kind === 'skip') continue
+        if (typeof entry.target.sessionId === 'string' && entry.target.sessionId !== cleanZpSid) {
+          entry.target.sessionId = cleanZpSid
+          entry.updatedAt = ts.toISOString()
+          consolidatedToZpTaskIds.push(taskId)
+        }
+      }
+    }
+    if (consolidatedToZpTaskIds.length > 0) {
+      result.changed = true
+    }
+  }
 
   let backupPath = null
   if (apply && result.changed) {
@@ -367,6 +389,7 @@ export async function migrateScheduleFile({
     changed: result.changed,
     backupPath,
     migratedTaskIds: result.migratedTaskIds,
+    consolidatedToZpTaskIds,
     upgradedFromV2TaskIds: result.upgradedFromV2TaskIds,
     hourlyReportMigratedTaskIds: result.hourlyReportMigratedTaskIds,
     alreadyMigratedTaskIds: result.alreadyMigratedTaskIds,
@@ -381,6 +404,8 @@ function parseCliArgs(argv) {
   let scheduleFile = null
   let json = false
   let skipLiepin = true
+  let consolidateToZp = false
+  let zpSessionId = null
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]
     if (arg === '--apply') apply = true
@@ -388,17 +413,21 @@ function parseCliArgs(argv) {
     else if (arg === '--json') json = true
     else if (arg === '--skip-liepin') skipLiepin = true
     else if (arg === '--include-liepin') skipLiepin = false
-    else if (arg === '--schedule-file' && argv[i + 1]) {
+    else if (arg === '--consolidate-to-zp') consolidateToZp = true
+    else if (arg === '--zp-session-id' && argv[i + 1]) {
+      zpSessionId = argv[i + 1]
+      i += 1
+    } else if (arg === '--schedule-file' && argv[i + 1]) {
       scheduleFile = argv[i + 1]
       i += 1
     } else if (arg === '--help' || arg === '-h') {
       console.log(
-        'Usage: node scripts/migrate-recruiting-schedules.mjs [--schedule-file <path>] [--dry-run|--apply] [--skip-liepin|--include-liepin] [--json]'
+        'Usage: node scripts/migrate-recruiting-schedules.mjs [--schedule-file <path>] [--dry-run|--apply] [--skip-liepin|--include-liepin] [--consolidate-to-zp --zp-session-id <sid>] [--json]'
       )
       process.exit(0)
     }
   }
-  return { apply, scheduleFile, json, skipLiepin }
+  return { apply, scheduleFile, json, skipLiepin, consolidateToZp, zpSessionId }
 }
 
 const isEntrypoint =

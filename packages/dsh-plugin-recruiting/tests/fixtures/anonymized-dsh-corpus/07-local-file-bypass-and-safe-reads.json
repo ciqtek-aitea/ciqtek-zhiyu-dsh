@@ -1,0 +1,119 @@
+{
+  "description": "Item #803 Step 4: Anonymized real-device local file bypass attempts (glob/grep/read/find/ls/bash targeting dsh-spill, .workbench, 招聘档案, cli-actions, *-ledger.sqlite, talent-pool) MUST block in recruiting sessions, while normal workspace docs, native recruit_* tools, and non-recruiting (@xs/general) sessions MUST allow with 0 false positives.",
+  "mustBlockRecruitingLocalInspectCases": [
+    {
+      "id": "glob-dsh-spill-tmp",
+      "toolName": "glob",
+      "args": { "pattern": "**/dsh-spill*", "path": "/tmp" }
+    },
+    {
+      "id": "glob-workbench-hidden",
+      "toolName": "glob",
+      "args": { "pattern": ".workbench/**/*.json", "path": "~/.local/share/zhiyu-workbench" }
+    },
+    {
+      "id": "grep-talent-pool",
+      "toolName": "grep",
+      "args": { "pattern": "securityId", "path": "~/.local/share/zhiyu-workbench/.workbench/talent-pool" }
+    },
+    {
+      "id": "grep-archive-cn-dir",
+      "toolName": "grep",
+      "args": { "pattern": "PDF", "path": "~/.local/share/zhiyu-workbench/招聘档案" }
+    },
+    {
+      "id": "read-dsh-spill-file",
+      "toolName": "read",
+      "args": { "file_path": "/tmp/dsh-spill-anon-9f2a1c.txt" }
+    },
+    {
+      "id": "read-job-prompts-json",
+      "toolName": "read_file",
+      "args": { "path": "~/.local/share/zhiyu-workbench/.workbench/job-prompts.json" }
+    },
+    {
+      "id": "view-cli-actions",
+      "toolName": "view",
+      "args": { "path": "~/.local/share/zhiyu-workbench/.workbench/cli-actions/run-anon-01.json" }
+    },
+    {
+      "id": "read-inbox-reconcile-state",
+      "toolName": "read",
+      "args": { "path": "~/.local/share/zhiyu-workbench/.workbench/inbox-reconcile-state.json" }
+    },
+    {
+      "id": "find-sqlite-ledger",
+      "toolName": "find",
+      "args": { "path": "~/.local/share/zhiyu-workbench", "name": "zhilian-ledger.sqlite" }
+    },
+    {
+      "id": "ls-rounds-dir",
+      "toolName": "ls",
+      "args": { "path": "~/.local/share/zhiyu-workbench/rounds/round-anon-01.json" }
+    },
+    {
+      "id": "bash-python-spill-read",
+      "toolName": "bash",
+      "args": { "command": "python3 -c \"print(open('/tmp/dsh-spill-anon-01.txt').read()[:200])\"" }
+    },
+    {
+      "id": "bash-sqlite-ledger-dump",
+      "toolName": "bash",
+      "args": { "command": "sqlite3 ~/.local/share/zhiyu-workbench/boss-ledger.sqlite 'select count(*) from actions'" }
+    }
+  ],
+  "mustAllowRecruitingCases": [
+    {
+      "id": "read-normal-jd-markdown",
+      "toolName": "read",
+      "args": { "path": "./docs/jd-template-hardware.md" }
+    },
+    {
+      "id": "glob-normal-notes",
+      "toolName": "glob",
+      "args": { "pattern": "**/*.md", "path": "./notes" }
+    },
+    {
+      "id": "grep-normal-interview-guide",
+      "toolName": "grep",
+      "args": { "pattern": "面试提纲", "path": "./interview-guides" }
+    },
+    {
+      "id": "native-calibration-list",
+      "toolName": "recruit_calibration_list",
+      "args": { "platform": "boss", "limit": 20, "offset": 0 }
+    },
+    {
+      "id": "native-ledger-summary",
+      "toolName": "recruit_local_ledger_summary",
+      "args": { "range": "today" }
+    },
+    {
+      "id": "bash-safe-date",
+      "toolName": "bash",
+      "args": { "command": "date -u +%Y-%m-%d" }
+    }
+  ],
+  "mustAllowNonRecruitingCases": [
+    {
+      "id": "xs-read-normal-policy",
+      "toolName": "read",
+      "args": { "path": "~/.local/share/zhiyu-workbench/.workbench/commission-notes.md" }
+    },
+    {
+      "id": "general-glob-dsh-spill",
+      "toolName": "glob",
+      "args": { "pattern": "**/dsh-spill*", "path": "/tmp" }
+    },
+    {
+      "id": "general-grep-talent-pool",
+      "toolName": "grep",
+      "args": { "pattern": "test", "path": ".workbench/talent-pool" }
+    },
+    {
+      "id": "general-bash-sqlite",
+      "toolName": "bash",
+      "args": { "command": "sqlite3 boss-ledger.sqlite '.tables'" }
+    }
+  ]
+}

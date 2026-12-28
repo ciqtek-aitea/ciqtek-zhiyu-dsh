@@ -2669,14 +2669,42 @@ function detectRecruitingShellInternalStoreRead(rawText: string): boolean {
 export const RECRUITING_SHELL_SLEEP_FORBIDDEN_CODE = 'RECRUITING_SHELL_SLEEP_FORBIDDEN' as const
 export const RECRUITING_SHELL_SPILL_OR_ROUND_READ_FORBIDDEN_CODE =
   'RECRUITING_SHELL_SPILL_OR_ROUND_READ_FORBIDDEN' as const
+export const RECRUITING_INTERNAL_FILE_READ_FORBIDDEN_CODE =
+  'RECRUITING_INTERNAL_FILE_READ_FORBIDDEN' as const
+
+const LOCAL_FILE_INSPECT_TOOL_RE =
+  /^(?:read|read_file|view|view_file|cat|grep|grep_search|rg|ripgrep|glob|glob_search|find|find_by_name|ls|list_dir|list_files)$/i
+
+const RECRUITING_INTERNAL_FILE_PATH_RE =
+  /(?:(?:^|[\s"'`=:/\\(,])dsh[-_]spill(?:$|[\s"'`;&|),/\\._*-])|(?:^|[\s"'`=:/\\(,])\.workbench(?:$|[\s"'`;&|),/\\*])|(?:^|[\s"'`=:/\\(,*])review[-_]candidates(?:$|[\s"'`;&|),/\\._*-])|(?:^|[\s"'`=:/\\(,*])talent[-_]pool(?:$|[\s"'`;&|),/\\*])|招聘档案|(?:^|[\s"'`=:/\\(,*])cli[-_]actions(?:$|[\s"'`;&|),/\\*])|(?:^|[\s"'`=:/\\(,*])job[-_]prompts\.json|(?:^|[\s"'`=:/\\(,*])inbox[-_]reconcile[-_]state\.json|(?:^|[\s"'`=:/\\(,*])capture[-_]batches(?:$|[\s"'`;&|),/\\._*-])|(?:^|[\s"'`=:/\\(,*])(?:[a-z0-9_.*-]*-ledger|zhilian[a-z0-9_.*-]*|boss[a-z0-9_.*-]*|liepin[a-z0-9_.*-]*|51job[a-z0-9_.*-]*|job51[a-z0-9_.*-]*)\.sqlite|(?:^|[\s"'`=:/\\(,*])(?:\*\*[/\\])?rounds[/\\](?:\*\*|[^\s"'`;&|]*\.json))/i
+
+export function isLocalFileInspectTool(toolName: string): boolean {
+  const clean = (toolName || '').trim()
+  if (!clean || clean.startsWith('recruit_')) return false
+  return LOCAL_FILE_INSPECT_TOOL_RE.test(clean)
+}
+
+function detectRecruitingInternalFileInspectPath(rawText: string): boolean {
+  const candidates = [rawText, normalizeShellConcatForGuard(rawText)]
+  for (const text of candidates) {
+    if (RECRUITING_INTERNAL_FILE_PATH_RE.test(text)) return true
+    if (
+      RECRUITING_SHELL_WORKBENCH_ROOT_RE.test(text) &&
+      RECRUITING_SHELL_WORKBENCH_SUBTARGET_RE.test(text)
+    ) {
+      return true
+    }
+  }
+  return false
+}
 
 /**
- * Item #764 P1-1 #5 + Item #766 Bug 4: Hard-blocks recruiting specialist / dispatcher sessions
- * (`@boss*`, `@zhilian*`, `@liepin*`, `@job51*`, `@zp`) from running `bash sleep` or reading/traversing
- * internal workbench/spill/ledger/archive files (`.workbench`, `dsh-spill`, `review-candidates`,
- * `*-ledger.sqlite`, `招聘档案`, `zhiyu-workbench` `rounds`/`batches`/`talent-pool`, including Python
- * string-splitting / `os.path.join` / direct `sqlite3` reads).
- * Strictly NEVER affects `@xs` (commission) or normal development / non-recruiting sessions.
+ * Item #764 P1-1 #5 + Item #766 Bug 4 + Item #803 Step 4: Hard-blocks recruiting specialist /
+ * dispatcher sessions (`@boss*`, `@zhilian*`, `@liepin*`, `@job51*`, `@zp`) from running `bash sleep`
+ * or reading/traversing internal workbench/spill/ledger/archive files via EITHER Shell (`bash`)
+ * OR built-in local inspect tools (`glob`/`grep`/`read`/`find`/`ls`/`view`).
+ * Strictly NEVER affects `@xs` (commission), native `recruit_*` tools, normal non-internal docs,
+ * or non-recruiting sessions.
  */
 export function evaluateRecruitingSpecialistShellHygieneGuard(
   toolName: string,
@@ -2685,33 +2713,49 @@ export function evaluateRecruitingSpecialistShellHygieneGuard(
 ): PreExecuteGuardDecision | null {
   if (!options.isRecruitingAgentSession) return null
   const cleanToolName = (toolName || '').trim()
-  if (!isShellLikeTool(cleanToolName)) return null
+  const isShell = isShellLikeTool(cleanToolName)
+  const isLocalInspect = !isShell && isLocalFileInspectTool(cleanToolName)
+  if (!isShell && !isLocalInspect) return null
 
   const argStrings: string[] = []
   collectInspectableStrings(args, argStrings)
   const joined = argStrings.join('\n')
   if (!joined) return null
 
-  if (RECRUITING_SHELL_SLEEP_RE.test(joined)) {
-    return {
-      allowed: false,
-      code: RECRUITING_SHELL_SLEEP_FORBIDDEN_CODE,
-      reason:
-        '招聘专员会话禁止执行 Shell `sleep` 空等（会白烧时间与 Token）；原生招聘工具已内置合规节拍与冷却机制，请直接按工具结果推进或结束本轮。',
-      remediation:
-        '请停止使用 bash sleep，直接调用原生招聘工具（recruit_channel_* / recruit_calibration_* / recruit_round_save_review）推进。',
-      acquiredLock: false
+  if (isShell) {
+    if (RECRUITING_SHELL_SLEEP_RE.test(joined)) {
+      return {
+        allowed: false,
+        code: RECRUITING_SHELL_SLEEP_FORBIDDEN_CODE,
+        reason:
+          '招聘专员会话禁止执行 Shell `sleep` 空等（会白烧时间与 Token）；原生招聘工具已内置合规节拍与冷却机制，请直接按工具结果推进或结束本轮。',
+        remediation:
+          '请停止使用 bash sleep，直接调用原生招聘工具（recruit_channel_* / recruit_calibration_* / recruit_round_save_review）推进。',
+        acquiredLock: false
+      }
     }
+
+    if (detectRecruitingShellInternalStoreRead(joined)) {
+      return {
+        allowed: false,
+        code: RECRUITING_SHELL_SPILL_OR_ROUND_READ_FORBIDDEN_CODE,
+        reason:
+          '招聘专员会话禁止通过 Shell/Python/sqlite3 直接读取或遍历内部留痕目录与数据库（`.workbench` / `dsh-spill` / `review-candidates` / `*-ledger.sqlite` / `招聘档案` / `zhiyu-workbench` 下 `rounds`/`batches`/`talent-pool`）；请直接使用原生招聘工具。',
+        remediation:
+          '请改用原生工具：recruit_channel_recommend/search（配合 localOffset/batchToken 零网络续评）、recruit_channel_download（直出脱敏附件正文）、recruit_calibration_list（分页查询）、recruit_calibration_get 或 recruit_local_ledger_summary。',
+        acquiredLock: false
+      }
+    }
+    return null
   }
 
-  if (detectRecruitingShellInternalStoreRead(joined)) {
+  if (detectRecruitingInternalFileInspectPath(joined)) {
     return {
       allowed: false,
-      code: RECRUITING_SHELL_SPILL_OR_ROUND_READ_FORBIDDEN_CODE,
-      reason:
-        '招聘专员会话禁止通过 Shell/Python/sqlite3 直接读取或遍历内部留痕目录与数据库（`.workbench` / `dsh-spill` / `review-candidates` / `*-ledger.sqlite` / `招聘档案` / `zhiyu-workbench` 下 `rounds`/`batches`/`talent-pool`）；请直接使用原生招聘工具。',
+      code: RECRUITING_INTERNAL_FILE_READ_FORBIDDEN_CODE,
+      reason: `招聘会话禁止使用本地文件工具「${cleanToolName}」绕道读取或搜索内部留痕/溢出目录（.workbench / dsh-spill / 招聘档案 / cli-actions / *-ledger.sqlite / talent-pool）；请直接使用原生招聘工具。`,
       remediation:
-        '请改用原生工具：recruit_channel_recommend/search（配合 localOffset/batchToken 零网络续评）、recruit_calibration_get、recruit_local_ledger_summary 或 recruit_talent_pool_list。',
+        '请改用原生工具：recruit_calibration_list（支持 offset/limit/pushStatus/jobTitle 紧凑分页）、recruit_calibration_get（单人或最多 5 人全文与附件正文）、recruit_channel_download（下载即返回脱敏附件正文摘要）或 recruit_local_ledger_summary。',
       acquiredLock: false
     }
   }

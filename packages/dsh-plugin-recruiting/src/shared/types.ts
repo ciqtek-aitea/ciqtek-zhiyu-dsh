@@ -1965,6 +1965,8 @@ export interface JobPromptRecord {
   jobStatus?: JobPromptLifecycleStatus
   lastSeenOnlineAt?: string | null
   platformKeywords?: PlatformKeywordsMap
+  /** Tenant-neutral generic list of excluded/restricted companies maintained by HR in Calibration Studio. */
+  excludedCompanies?: string[]
   calibrationStatus?: JobCalibrationStatus
   version?: number
   revisions?: JobPromptRevision[]

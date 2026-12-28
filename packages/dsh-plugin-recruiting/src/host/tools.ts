@@ -159,6 +159,28 @@ import {
   type JobPromptMissingHighRiskAlert
 } from './services/candidate-hard-redline.js'
 import {
+  buildCalibrationGateBlockedCliResult,
+  evaluatePreSourcingCalibrationGate
+} from './services/calibration-truth-gate.js'
+import {
+  executeStaleInboxBacklogSettlement,
+  maybeSettleUnrecoverableGhostOnError
+} from './services/inbox-stale-settler.js'
+import {
+  buildWidePoolSliceBlockedCliResult,
+  evaluateWidePoolSliceFeedback,
+  hasEffectiveSearchSlice,
+  planZhilianPreSearchSlices,
+  WidePoolSpinTracker
+} from './services/search-slice-planner.js'
+import {
+  compactCalibrationFollowUpHandle,
+  isPlaceholderJobKey,
+  resolveInboxCandidateRealJob,
+  truncateCalibrationListText
+} from './services/inbox-job-attributor.js'
+import { buildSanitizedAttachmentSummary } from './services/attachment-summary-sanitizer.js'
+import {
   collectDistinctJobIds,
   formatJobRotationHintLine,
   isNumericEncryptedJobIdPair,
@@ -284,6 +306,8 @@ export interface RecruitingToolsDependencies {
   jobRotationStore?: JobRotationStore
   inboxReconcileStore?: InboxReconcileStore
   enforceInboxFirstOnScheduledTurns?: boolean
+  /** Step 1: Hard-block active sourcing/greet when target job prompt is missing/incomplete/conflicting. */
+  enforceCalibrationTruthGate?: boolean
   roundHygieneSupervisor?: RoundHygieneSupervisor
   blockerWatcher?: SpecialistBlockerWatcher
   accountBotService?: AccountBotService
@@ -786,7 +810,8 @@ export const channelSearchInputSchema = z
     localOffset: z.number().int().min(0).max(5000).optional(),
     /** Optional opaque batch token returned by the initial page fetch to lock localOffset slicing. */
     batchToken: z.string().trim().min(1).max(64).optional(),
-    schemaOnly: z.boolean().optional()
+    schemaOnly: z.boolean().optional(),
+    allowUnslicedWidePool: z.boolean().optional()
   })
   .refine(
     (val) => {
@@ -1059,10 +1084,16 @@ export const calibrationListInputSchema = z.object({
   platform: platformIdSchema.optional(),
   account: optionalAccountField,
   humanFilter: z.enum(['all', 'suitable', 'unsuitable', 'unreviewed']).optional().default('all'),
+  pushStatus: z
+    .enum(['all', 'not_pushed', 'succeeded', 'failed', 'unknown', 'pushing'])
+    .optional()
+    .default('all'),
   hasOriginalAttachment: z.boolean().optional(),
   sourcingChannel: z.enum(['recommend', 'search', 'im']).optional(),
   q: z.string().trim().min(1).max(200).optional(),
-  limit: z.number().int().min(1).max(100).optional().default(30)
+  offset: z.number().int().min(0).max(10_000).optional().default(0),
+  limit: z.number().int().min(1).max(100).optional().default(20),
+  includeFollowUpHandle: z.boolean().optional().default(false)
 })
 
 export const calibrationGetInputSchema = z
@@ -1164,7 +1195,8 @@ export const opsControlInputSchema = z.object({
     'stop_ticket',
     'close_ticket',
     'configure_boss_paid_search',
-    'set_offline_job_archive_state'
+    'set_offline_job_archive_state',
+    'settle_stale_inbox_backlog'
   ]),
   platform: z.enum(['boss', 'zhilian', 'liepin', '51job', 'beisen']).optional(),
   account: optionalAccountField,
@@ -1172,6 +1204,9 @@ export const opsControlInputSchema = z.object({
   ticketIds: z.array(z.string().trim().min(1).max(120)).max(20).optional(),
   staleBlockedOnly: z.boolean().optional(),
   minAgeMinutes: z.number().int().min(1).max(10_080).optional(),
+  staleDays: z.number().int().min(7).max(90).optional(),
+  syncPlatformRead: z.boolean().optional(),
+  maxPlatformMarkRead: z.number().int().min(1).max(20).optional(),
   confirmedByUser: z.boolean().optional(),
   reason: z.string().trim().max(200).optional(),
   enabled: z.boolean().optional(),
@@ -3811,6 +3846,8 @@ export function createRecruitingToolRegistry(
     deps.inboxReconcileStore ??
     new InboxReconcileStore({ workbenchDir: configStore.getWorkbenchDir() })
   const enforceInboxFirstOnScheduledTurns = deps.enforceInboxFirstOnScheduledTurns !== false
+  const enforceCalibrationTruthGate = deps.enforceCalibrationTruthGate === true
+  const widePoolSpinTracker = new WidePoolSpinTracker()
   const roundHygieneSupervisor = deps.roundHygieneSupervisor
   const recentInboxActivityBySlot = new Map<
     string,
@@ -3961,7 +3998,10 @@ export function createRecruitingToolRegistry(
   }
 
   const recordGovernanceAuditSafe = async (entry: {
-    action: 'boss_paid_search_configured' | 'offline_job_archive_updated'
+    action:
+      | 'boss_paid_search_configured'
+      | 'offline_job_archive_updated'
+      | 'stale_inbox_backlog_settled'
     targetId: string
     platform: PlatformId | null
     reason: string
@@ -5205,90 +5245,58 @@ export function createRecruitingToolRegistry(
           return true
         }
 
-        const attributedBatch: ReviewCandidate[] = dedupedBatch.map((cand) => {
-          const hasOwnTitle = candHasExplicitJobTitle(cand)
-          const hasOwnKey = candHasExplicitJobKey(cand)
-          const isExplicitUntrusted =
-            cand.jobTitleSource === 'batch_inferred' || cand.jobTitleSource === 'unattributed'
-          if (isExplicitUntrusted) {
-            return {
-              ...cand,
-              jobTitle: null,
-              jobKey: null,
-              jobTitleSource: 'unattributed' as const
+        const attributedBatch: ReviewCandidate[] = await Promise.all(
+          dedupedBatch.map(async (cand): Promise<ReviewCandidate> => {
+            const hasOwnTitle = candHasExplicitJobTitle(cand)
+            const hasOwnKey = candHasExplicitJobKey(cand)
+            const isExplicitUntrusted =
+              cand.jobTitleSource === 'batch_inferred' || cand.jobTitleSource === 'unattributed'
+            const tryRebind = async (curKey: string | null, curTitle: string | null) => {
+              if (!isPlaceholderJobKey(curKey) && curTitle) return null
+              const rb = await resolveInboxCandidateRealJob({
+                platform: input.platform, accountId: resolvedReviewAccountId, uid: cand.uid,
+                explicitJobKey: curKey, explicitJobTitle: curTitle,
+                inboxReconcileStore, captureBatchStore, talentPoolStore, jobPromptStore
+              })
+              return rb.attributed && (rb.jobKey || rb.jobTitle)
+                ? { ...cand, jobTitle: rb.jobTitle, jobKey: rb.jobKey, jobTitleSource: 'candidate' as const }
+                : null
             }
-          }
-          if (hasOwnTitle) {
-            const cleanOwnTitle = typeof cand.jobTitle === 'string' ? cand.jobTitle.trim() : ''
-            if (!cleanOwnTitle) {
-              return {
-                ...cand,
-                jobTitle: null,
-                jobKey: null,
-                jobTitleSource: 'unattributed' as const
+            if (isExplicitUntrusted) return { ...cand, jobTitle: null, jobKey: null, jobTitleSource: 'unattributed' as const }
+            if (hasOwnTitle) {
+              const cleanOwnTitle = typeof cand.jobTitle === 'string' ? cand.jobTitle.trim() : ''
+              if (!cleanOwnTitle) return { ...cand, jobTitle: null, jobKey: null, jobTitleSource: 'unattributed' as const }
+              const matchesRoundTitle = Boolean(normRoundTitle) && normalizeCalibrationTitle(cleanOwnTitle) === normRoundTitle
+              const cleanOwnKey =
+                hasOwnKey && typeof cand.jobKey === 'string' && cand.jobKey.trim()
+                  ? cand.jobKey.trim()
+                  : hasOwnKey && cand.jobKey === null ? null : matchesRoundTitle ? cleanRoundKey : null
+              if (isPlaceholderJobKey(cleanOwnKey)) {
+                const rb = await tryRebind(cleanOwnKey, cleanOwnTitle)
+                if (rb) return rb
               }
+              return { ...cand, jobTitle: cleanOwnTitle, jobKey: cleanOwnKey, jobTitleSource: 'candidate' as const }
             }
-            const matchesRoundTitle =
-              Boolean(normRoundTitle) && normalizeCalibrationTitle(cleanOwnTitle) === normRoundTitle
-            const cleanOwnKey =
-              hasOwnKey && typeof cand.jobKey === 'string' && cand.jobKey.trim()
-                ? cand.jobKey.trim()
-                : hasOwnKey && cand.jobKey === null
-                  ? null
-                  : matchesRoundTitle
-                    ? cleanRoundKey
-                    : null
-            return {
-              ...cand,
-              jobTitle: cleanOwnTitle,
-              jobKey: cleanOwnKey,
-              jobTitleSource: 'candidate' as const
-            }
-          }
-          // Candidate omitted `jobTitle`:
-          // - If candidate carries an explicit foreign/incompatible `jobKey`, OR batch is in mixed/explicit mode,
-          //   treat identically to explicit `null` -> `unattributed` (NEVER stamp round title + `'candidate'`).
-          if (hasOwnKey) {
-            const rawOwnKey = typeof cand.jobKey === 'string' ? cand.jobKey.trim() : ''
-            if (!rawOwnKey || !isCandidateKeyCompatibleWithRound(rawOwnKey)) {
-              return {
-                ...cand,
-                jobTitle: null,
-                jobKey: null,
-                jobTitleSource: 'unattributed' as const
+            if (hasOwnKey) {
+              const rawOwnKey = typeof cand.jobKey === 'string' ? cand.jobKey.trim() : ''
+              if (isPlaceholderJobKey(rawOwnKey)) {
+                const rb = await tryRebind(rawOwnKey, null)
+                if (rb) return rb
               }
+              if (!rawOwnKey || !isCandidateKeyCompatibleWithRound(rawOwnKey)) {
+                return { ...cand, jobTitle: null, jobKey: null, jobTitleSource: 'unattributed' as const }
+              }
+              return { ...cand, jobTitle: null, jobKey: null, jobTitleSource: 'unattributed' as const }
             }
-            return {
-              ...cand,
-              jobTitle: null,
-              jobKey: null,
-              jobTitleSource: 'unattributed' as const
+            if (batchHasExplicitCandidateJob) return { ...cand, jobTitle: null, jobKey: null, jobTitleSource: 'unattributed' as const }
+            if (isPlaceholderJobKey(cleanRoundKey)) {
+              const rb = await tryRebind(cleanRoundKey, cleanRoundTitle || null)
+              if (rb) return rb
             }
-          }
-          if (batchHasExplicitCandidateJob) {
-            return {
-              ...cand,
-              jobTitle: null,
-              jobKey: null,
-              jobTitleSource: 'unattributed' as const
-            }
-          }
-          // Pure legacy single-job round where EVERY candidate omitted both jobTitle and jobKey
-          if (!cleanRoundTitle) {
-            return {
-              ...cand,
-              jobTitle: null,
-              jobKey: null,
-              jobTitleSource: 'unattributed' as const
-            }
-          }
-          return {
-            ...cand,
-            jobTitle: cleanRoundTitle,
-            jobKey: cleanRoundKey,
-            jobTitleSource: 'candidate' as const
-          }
-        })
+            if (!cleanRoundTitle) return { ...cand, jobTitle: null, jobKey: null, jobTitleSource: 'unattributed' as const }
+            return { ...cand, jobTitle: cleanRoundTitle, jobKey: cleanRoundKey, jobTitleSource: 'candidate' as const }
+          })
+        )
 
         let finalMergedCandidates: ReviewCandidate[]
         if (existingRound && mergeMode !== 'replace') {
@@ -5824,6 +5832,13 @@ export function createRecruitingToolRegistry(
       if (inboxGuard.blocked && inboxGuard.blockedResult) {
         return formatAccountCliToolResult(inboxGuard.blockedResult, resolved)
       }
+      if (enforceCalibrationTruthGate) {
+        const calGate = await evaluatePreSourcingCalibrationGate({
+          jobPromptStore, platform: input.platform, accountId: resolved.accountId,
+          jobId: input.jobId, jobTitle: extractJobTitleHint(mergedRecommendInput), action: 'recommend'
+        })
+        if (!calGate.allowed) return formatAccountCliToolResult(buildCalibrationGateBlockedCliResult(input.platform, calGate), resolved)
+      }
       const displayLabel = resolved.accountName || resolved.label
       const activity = captureBatchStore?.beginSourcingActivity({
         platform: input.platform,
@@ -6051,6 +6066,21 @@ export function createRecruitingToolRegistry(
         jobTitle: extractJobTitleHint(effectiveRawInput),
         isWriteAction: false
       })
+      let autoAppliedSearchSlices: ReturnType<typeof planZhilianPreSearchSlices>['autoAppliedSlices'] = []
+      let resolvedSearchRules = parseJobPromptHardRedlines(null, null)
+      if (input.platform === 'zhilian' && input.schemaOnly !== true && !(typeof effectiveLocalOffsetParam === 'number' && effectiveLocalOffsetParam > 0)) {
+        const prePromptRes = await jobPromptStore.resolveForJob({
+          platform: 'zhilian', accountId: resolved.accountId, jobId: effectiveInputJobId, jobTitle: extractJobTitleHint(effectiveRawInput)
+        }).catch(() => ({ hasPrompt: false, matched: null }))
+        if (prePromptRes.hasPrompt && prePromptRes.matched) {
+          resolvedSearchRules = parseJobPromptHardRedlines(prePromptRes.matched.prompt, prePromptRes.matched.jobTitle, prePromptRes.matched.excludedCompanies)
+          const slicePlan = planZhilianPreSearchSlices({ rules: resolvedSearchRules, rawInput: effectiveRawInput })
+          if (slicePlan.autoAppliedSlices.length > 0) {
+            effectiveRawInput = slicePlan.patchedInput
+            autoAppliedSearchSlices = slicePlan.autoAppliedSlices
+          }
+        }
+      }
 
       // Item #558 P1-2: Reject explicit account/job mismatch before localOffset continuation or CLI search
       if (input.platform === 'zhilian' && input.schemaOnly !== true && effectiveInputJobId && jobPromptStore) {
@@ -6238,6 +6268,27 @@ export function createRecruitingToolRegistry(
           : await evaluateInboxBeforeSourcingGuard(input.platform, resolved.accountId)
       if (inboxGuard.blocked && inboxGuard.blockedResult) {
         return formatAccountCliToolResult(inboxGuard.blockedResult, resolved)
+      }
+      if (enforceCalibrationTruthGate && input.schemaOnly !== true) {
+        const calGate = await evaluatePreSourcingCalibrationGate({
+          jobPromptStore, platform: input.platform, accountId: resolved.accountId,
+          jobId: effectiveInputJobId, jobTitle: extractJobTitleHint(effectiveRawInput), action: 'search'
+        })
+        if (!calGate.allowed) return formatAccountCliToolResult(buildCalibrationGateBlockedCliResult(input.platform, calGate), resolved)
+      }
+      if (input.platform === 'zhilian' && input.schemaOnly !== true && input.allowUnslicedWidePool !== true) {
+        const prevSpin = widePoolSpinTracker.getState(activeSessionKey, 'zhilian', resolved.accountId, effectiveInputJobId ?? '', preSearchKeyword)
+        const prePageNo = Math.max(1, input.pageNo ?? (prevSpin ? prevSpin.consecutiveZeroReadPages + 1 : 1))
+        if (prevSpin?.lastWasUnslicedWidePool && !hasEffectiveSearchSlice(preInputFiltersObj)) {
+          const fb = evaluateWidePoolSliceFeedback({
+            platform: 'zhilian', foundTotal: prevSpin.lastFoundTotal, appliedFilters: preInputFiltersObj,
+            rules: resolvedSearchRules, pageNo: prePageNo, consecutiveZeroReadPages: prevSpin.consecutiveZeroReadPages,
+            allowUnslicedWidePool: input.allowUnslicedWidePool
+          })
+          if (fb.shouldBlockUnslicedNextPage && fb.directive) {
+            return formatAccountCliToolResult(buildWidePoolSliceBlockedCliResult(fb.directive), resolved)
+          }
+        }
       }
       const displayLabel = resolved.accountName || resolved.label
 
@@ -6635,19 +6686,24 @@ export function createRecruitingToolRegistry(
             exhausted: compact.hardExhausted === true,
             ...(plannedStreams.length > 0 ? { plannedStreams } : {})
           })
-          // Item #764 P1-1 #4: Zhilian search audit warnings (non-empty expectedCityIds city lock + dual-sort completion reminder)
           const zhilianSearchAuditWarnings: Array<{ code: string; message: string }> = []
+          const rawFoundTotal = typeof rawObj.foundTotal === 'number' && Number.isFinite(rawObj.foundTotal) ? rawObj.foundTotal : null
+          const rawPageNo = typeof rawObj.pageNo === 'number' && Number.isFinite(rawObj.pageNo) ? rawObj.pageNo : Math.max(1, input.pageNo ?? 1)
+          const matchedPromptText = typeof asPlainObject(rawObj.jobPrompt)?.prompt === 'string' ? String(asPlainObject(rawObj.jobPrompt)?.prompt) : null
+          const jobRedlines = parseJobPromptHardRedlines(matchedPromptText, discoveredTitle ?? effectiveSearchTitle)
+          const spinState = widePoolSpinTracker.recordSearchPage({
+            sessionId: activeSessionKey, platform: input.platform, accountId: resolved.accountId,
+            jobId: effectiveSearchJobId, keyword: effectiveSearchKeyword, freshCards: compact.freshCount,
+            foundTotal: rawFoundTotal, isUnslicedWidePool: rawFoundTotal !== null && rawFoundTotal > 5_000 && !hasEffectiveSearchSlice(inputFiltersObj)
+          })
+          const widePoolFb = evaluateWidePoolSliceFeedback({
+            platform: input.platform, foundTotal: rawFoundTotal, appliedFilters: inputFiltersObj,
+            rules: jobRedlines, pageNo: rawPageNo, consecutiveZeroReadPages: spinState.consecutiveZeroReadPages,
+            allowUnslicedWidePool: input.allowUnslicedWidePool
+          })
           if (input.platform === 'zhilian') {
             const rawCityIds = inputFiltersObj?.expectedCityIds
             const hasCityLock = Array.isArray(rawCityIds) && rawCityIds.length > 0
-            const matchedPromptText =
-              typeof asPlainObject(rawObj.jobPrompt)?.prompt === 'string'
-                ? String(asPlainObject(rawObj.jobPrompt)?.prompt)
-                : null
-            const jobRedlines = parseJobPromptHardRedlines(
-              matchedPromptText,
-              discoveredTitle ?? effectiveSearchTitle
-            )
             if (hasCityLock && !jobRedlines.requiresCityRestriction) {
               zhilianSearchAuditWarnings.push({
                 code: 'ZHILIAN_CITY_LOCK_WARNING',
@@ -6668,12 +6724,10 @@ export function createRecruitingToolRegistry(
               data: withFreshCardsCompatAlias(
                 {
                   ...compact,
-                  ...(rawObj.jobPromptMissingAlert
-                    ? { jobPromptMissingAlert: rawObj.jobPromptMissingAlert }
-                    : {}),
-                  ...(zhilianSearchAuditWarnings.length > 0
-                    ? { zhilianSearchAuditWarnings }
-                    : {}),
+                  ...(rawObj.jobPromptMissingAlert ? { jobPromptMissingAlert: rawObj.jobPromptMissingAlert } : {}),
+                  ...(autoAppliedSearchSlices.length > 0 ? { autoAppliedSlices: autoAppliedSearchSlices } : {}),
+                  ...(widePoolFb.directive ? { searchSliceDirective: widePoolFb.directive } : {}),
+                  ...(zhilianSearchAuditWarnings.length > 0 ? { zhilianSearchAuditWarnings } : {}),
                   roundProgress,
                   progressBanner: roundProgress.progressBanner,
                   ...(inboxGuard.warning ? { inboxGuardWarning: inboxGuard.warning } : {})
@@ -7128,6 +7182,12 @@ export function createRecruitingToolRegistry(
                 jobTitle: finalResumeJobTitle
               })
             : null
+          if (resumeValidity.valid) {
+            widePoolSpinTracker.recordResumeRead({
+              sessionId: getAmbientSessionKey(), platform: input.platform,
+              accountId: resolved.accountId, jobId: authoritativeJobKey
+            })
+          }
           const enrichedWithProgress =
             enriched && typeof enriched === 'object' && !Array.isArray(enriched)
               ? {
@@ -8482,6 +8542,16 @@ export function createRecruitingToolRegistry(
           })
           return formatAccountCliToolResult({ ...result, data: normalizedData }, resolved)
         }
+        if (!result.ok) {
+          const settled = await maybeSettleUnrecoverableGhostOnError({
+            reconcileStore: inboxReconcileStore, platform: input.platform,
+            accountId: resolved.accountId, targetUid: targetUidHint ?? targetRefHint,
+            errorCode: result.errorCode ?? result.signal?.code
+          })
+          if (settled.settled) {
+            return formatAccountCliToolResult({ ...result, data: { ...(asPlainObject(result.data) ?? {}), ghostAttachmentSettled: true, ghostSettlementReason: settled.reason } }, resolved)
+          }
+        }
         return formatAccountCliToolResult(result, resolved)
       } finally {
         activity?.finishIfEphemeral()
@@ -9354,6 +9424,16 @@ export function createRecruitingToolRegistry(
           )
         }
       }
+      if (!result.ok && histTarget) {
+        const settled = await maybeSettleUnrecoverableGhostOnError({
+          reconcileStore: inboxReconcileStore, platform: input.platform,
+          accountId: resolved.accountId, targetUid: histTarget,
+          errorCode: result.errorCode ?? result.signal?.code
+        })
+        if (settled.settled) {
+          return formatAccountCliToolResult({ ...result, data: { ...(asPlainObject(result.data) ?? {}), ghostAttachmentSettled: true, ghostSettlementReason: settled.reason } }, resolved)
+        }
+      }
       return formatAccountCliToolResult(result, resolved)
     }
   }
@@ -9594,6 +9674,7 @@ export function createRecruitingToolRegistry(
                 ? 'already_hydrated_with_contact'
                 : 'attachment_already_archived'
             }
+            const dedupSummary = await buildSanitizedAttachmentSummary({ filePath: archivedHit.filePath, filename: archivedHit.filename })
             const msg = `零网络去重跳过：该候选人的同版本附件简历原件${archivedHit.attachmentId ? `（attachmentId=${archivedHit.attachmentId}）` : ''}已于 ${archivedHit.archivedAt ?? '此前'} 核验归档在本地人才库，已同步消警并直接复用本地原件，无需重复下载。`
             return formatAccountCliToolResult(
               {
@@ -9612,6 +9693,7 @@ export function createRecruitingToolRegistry(
                   savedPath: archivedHit.filePath,
                   archivedAt: archivedHit.archivedAt,
                   message: msg,
+                  attachmentTextSummary: dedupSummary,
                   onlineResumeHydration,
                   workbenchArchived: {
                     archived: true,
@@ -9712,6 +9794,7 @@ export function createRecruitingToolRegistry(
             verified: false
           }
 
+          let attachmentTextSummary: Awaited<ReturnType<typeof buildSanitizedAttachmentSummary>> | null = null
           if (downloaded && resolvedUid) {
             const effectivePool = talentPoolStore ?? new TalentPoolStore({ configStore })
             try {
@@ -9719,75 +9802,54 @@ export function createRecruitingToolRegistry(
                 ? downloaded.localPath
                 : path.resolve(resolved.slot.workspaceDir || configStore.getHrWorkspace(), downloaded.localPath)
               const resolvedChannel =
-                captureBatchStore?.lookupSourcingChannel(
-                  input.platform,
-                  resolvedUid,
-                  input.candidateRef ?? null
-                ) ?? 'im'
+                captureBatchStore?.lookupSourcingChannel(input.platform, resolvedUid, input.candidateRef ?? null) ?? 'im'
+              const reboundJob = await resolveInboxCandidateRealJob({
+                platform: input.platform, accountId: resolved.accountId, uid: resolvedUid,
+                uidAliases: [input.uid, input.candidateRef, readFirstNonEmptyString(dataObj, ['uid', 'userId'])],
+                explicitJobKey: resolvedJobKey ?? readFirstNonEmptyString(dataObj, ['jobKey', 'jobNumber', 'jobId', 'encryptJobId']),
+                explicitJobTitle: resolvedJobTitle ?? extractJobTitleHint(dataObj),
+                inboxReconcileStore, captureBatchStore, talentPoolStore: effectivePool, jobPromptStore
+              })
+              const effectiveDownloadJobKey = reboundJob.attributed ? reboundJob.jobKey : resolvedJobKey
+              const effectiveDownloadJobTitle = reboundJob.attributed ? reboundJob.jobTitle : resolvedJobTitle
               const downloadedAttachmentId =
-                readFirstNonEmptyString(input.input, [
-                  'attachmentIdText',
-                  'attachmentId',
-                  'attachmentMessageId',
-                  'fileId'
-                ]) ??
-                readFirstNonEmptyString(dataObj, [
-                  'attachmentId',
-                  'attachmentIdText',
-                  'attachmentMessageId',
-                  'fileId'
-                ]) ??
+                readFirstNonEmptyString(input.input, ['attachmentIdText', 'attachmentId', 'attachmentMessageId', 'fileId']) ??
+                readFirstNonEmptyString(dataObj, ['attachmentId', 'attachmentIdText', 'attachmentMessageId', 'fileId']) ??
                 null
               const downloadedMessageId =
                 readFirstNonEmptyString(input.input, ['msgId', 'messageId']) ??
                 readFirstNonEmptyString(dataObj, ['msgId', 'messageId']) ??
                 null
               const downloadedAttachmentIndex =
-                parseNonNegativeSafeInt(
-                  rawInp.attachmentIndex !== undefined ? rawInp.attachmentIndex : rawInp.index
-                ) ??
-                parseNonNegativeSafeInt(
-                  dataObj?.attachmentIndex !== undefined ? dataObj.attachmentIndex : dataObj?.index
-                )
+                parseNonNegativeSafeInt(rawInp.attachmentIndex !== undefined ? rawInp.attachmentIndex : rawInp.index) ??
+                parseNonNegativeSafeInt(dataObj?.attachmentIndex !== undefined ? dataObj.attachmentIndex : dataObj?.index)
               const downloadedSentAt =
                 readFirstNonEmptyString(input.input, ['sentAt', 'sendTime']) ??
                 readFirstNonEmptyString(dataObj, ['sentAt', 'sendTime']) ??
                 null
               const archivedRes = await effectivePool.archiveVerifiedOriginalAttachment({
-                platform: input.platform,
-                accountId: resolved.accountId,
-                accountLabel: displayLabel,
-                uid: resolvedUid,
-                localPath: resolvedLocalPath,
-                name: resolvedName,
-                jobKey: resolvedJobKey,
-                jobTitle: resolvedJobTitle,
-                filename: downloaded.filename,
-                attachmentId: downloadedAttachmentId,
-                messageId: downloadedMessageId,
-                attachmentIndex: downloadedAttachmentIndex,
-                sentAt: downloadedSentAt,
-                sourcingChannel: resolvedChannel
+                platform: input.platform, accountId: resolved.accountId, accountLabel: displayLabel,
+                uid: resolvedUid, localPath: resolvedLocalPath, name: resolvedName,
+                jobKey: effectiveDownloadJobKey, jobTitle: effectiveDownloadJobTitle,
+                filename: downloaded.filename, attachmentId: downloadedAttachmentId,
+                messageId: downloadedMessageId, attachmentIndex: downloadedAttachmentIndex,
+                sentAt: downloadedSentAt, sourcingChannel: resolvedChannel
+              })
+              attachmentTextSummary = await buildSanitizedAttachmentSummary({
+                filePath: archivedRes.attachment.archivedPath ?? resolvedLocalPath,
+                filename: archivedRes.attachment.filename ?? downloaded.filename,
+                mimeType: archivedRes.attachment.mimeType
               })
               if (captureBatchStore) {
-                await captureBatchStore
-                  .recordAttachmentCapture({
-                    platform: input.platform,
-                    accountId: resolved.accountId,
-                    accountLabel: displayLabel,
-                    uid: archivedRes.uid,
-                    capturedAt: archivedRes.attachment.archivedAt ?? new Date().toISOString(),
-                    jobKey: resolvedJobKey ?? archivedRes.jobKey ?? null,
-                    jobTitle: resolvedJobTitle ?? archivedRes.jobTitle ?? null,
-                    sourcingChannel: 'im',
-                    preserveExistingSourcingChannel: false,
-                    surfaceInFreshImBatch: true,
-                    greeted: archivedRes.greeted ?? false,
-                    greetedAt: archivedRes.greetedAt ?? null,
-                    hasArchivedOriginalResume: archivedRes.hasOriginalResume ?? false,
-                    attachmentVerified: true
-                  })
-                  .catch(() => undefined)
+                await captureBatchStore.recordAttachmentCapture({
+                  platform: input.platform, accountId: resolved.accountId, accountLabel: displayLabel,
+                  uid: archivedRes.uid, capturedAt: archivedRes.attachment.archivedAt ?? new Date().toISOString(),
+                  jobKey: effectiveDownloadJobKey ?? archivedRes.jobKey ?? null,
+                  jobTitle: effectiveDownloadJobTitle ?? archivedRes.jobTitle ?? null,
+                  sourcingChannel: 'im', preserveExistingSourcingChannel: false, surfaceInFreshImBatch: true,
+                  greeted: archivedRes.greeted ?? false, greetedAt: archivedRes.greetedAt ?? null,
+                  hasArchivedOriginalResume: archivedRes.hasOriginalResume ?? false, attachmentVerified: true
+                }).catch(() => undefined)
               }
               workbenchArchived = {
                 archived: true,
@@ -10188,8 +10250,8 @@ export function createRecruitingToolRegistry(
                     uid: archivedRes.uid,
                     accountId: resolved.accountId,
                     accountLabel: displayLabel,
-                    jobKey: resolvedJobKey ?? archivedRes.jobKey ?? null,
-                    jobTitle: resolvedJobTitle ?? archivedRes.jobTitle ?? null,
+                    jobKey: effectiveDownloadJobKey ?? archivedRes.jobKey ?? null,
+                    jobTitle: effectiveDownloadJobTitle ?? archivedRes.jobTitle ?? null,
                     trigger: 'attachment_archived',
                     isNewAttachment: archivedRes.isNewAttachment,
                     sessionId: invokeOpts?.sessionId ?? null,
@@ -10354,6 +10416,7 @@ export function createRecruitingToolRegistry(
               ? {
                   ...finalDataObj,
                   workbenchArchived,
+                  ...(attachmentTextSummary ? { attachmentTextSummary } : {}),
                   ...(onlineResumeHydration ? { onlineResumeHydration } : {}),
                   ...(onlineResumeExportHydration ? { onlineResumeExportHydration } : {}),
                   ...(autoPushResult ? { autoPushResult } : {})
@@ -10361,6 +10424,7 @@ export function createRecruitingToolRegistry(
               : {
                   result: finalDownloadResult.data,
                   workbenchArchived,
+                  ...(attachmentTextSummary ? { attachmentTextSummary } : {}),
                   ...(onlineResumeHydration ? { onlineResumeHydration } : {}),
                   ...(onlineResumeExportHydration ? { onlineResumeExportHydration } : {}),
                   ...(autoPushResult ? { autoPushResult } : {})
@@ -10932,9 +10996,16 @@ export function createRecruitingToolRegistry(
       if (result.ok && !acceptSkipped && input.execute === true) {
         const accTarget = extractWriteCandidateHints(effectiveInput)[0]
         if (accTarget) {
-          await inboxReconcileStore
-            .markAttachmentPendingDownload('boss', resolved.accountId, accTarget)
-            .catch(() => undefined)
+          await inboxReconcileStore.markAttachmentPendingDownload('boss', resolved.accountId, accTarget).catch(() => undefined)
+        }
+      } else if (!result.ok && input.execute === true) {
+        const accTarget = extractWriteCandidateHints(effectiveInput)[0]
+        const settled = await maybeSettleUnrecoverableGhostOnError({
+          reconcileStore: inboxReconcileStore, platform: 'boss', accountId: resolved.accountId,
+          targetUid: accTarget, errorCode: result.errorCode ?? result.signal?.code, isBossAccept: true
+        })
+        if (settled.settled) {
+          return formatAccountCliToolResult({ ...result, data: { ...(asPlainObject(result.data) ?? {}), ghostAttachmentSettled: true, ghostSettlementReason: settled.reason } }, resolved)
         }
       }
       return formatAccountCliToolResult(result, resolved)
@@ -11155,6 +11226,13 @@ export function createRecruitingToolRegistry(
           readFirstNonEmptyString(preGreetCandObj, ['encryptJobId', 'jobId', 'jobNumber']) ??
           null
         const preGreetJobTitle = extractJobTitleHint(effectiveInput) ?? null
+        if (enforceCalibrationTruthGate) {
+          const calGate = await evaluatePreSourcingCalibrationGate({
+            jobPromptStore, platform: input.platform, accountId: resolved.accountId,
+            jobId: preGreetJobId, jobTitle: preGreetJobTitle, action: 'greet'
+          })
+          if (!calGate.allowed) return formatAccountCliToolResult(buildCalibrationGateBlockedCliResult(input.platform, calGate), resolved)
+        }
         const resolvedGreetPrompt = await jobPromptStore
           .resolveForJob({
             platform: input.platform,
@@ -11182,6 +11260,7 @@ export function createRecruitingToolRegistry(
             resume: archivedResume,
             jobPromptText: resolvedGreetPrompt.matched?.prompt ?? null,
             jobTitle: resolvedGreetPrompt.matched?.jobTitle ?? preGreetJobTitle,
+            excludedCompanies: resolvedGreetPrompt.matched?.excludedCompanies ?? null,
             hasVerifiedOriginalAttachment: hasVerifiedOrigAtt
           })
           if (!redlineEval.allowed) {
@@ -12026,9 +12105,8 @@ export function createRecruitingToolRegistry(
             continue
           }
 
-          if (input.sourcingChannel && c.sourcingChannel !== input.sourcingChannel) {
-            continue
-          }
+          if (input.sourcingChannel && c.sourcingChannel !== input.sourcingChannel) continue
+          if (input.pushStatus && input.pushStatus !== 'all' && c.pushState.status !== input.pushStatus) continue
 
           if (qNeedle) {
             const hay = [
@@ -12052,17 +12130,13 @@ export function createRecruitingToolRegistry(
 
           const poolItem =
             poolByKey.get(dedupKey) ?? poolByPlatUid.get(`${plat}:${c.uid}`) ?? null
-          const followUpHandle = buildFollowUpHandle(
-            plat,
-            poolItem ?? { uid: c.uid, latestJobKey: c.jobKey ?? null },
-            c.jobKey ?? null
+          const followUpHandle = compactCalibrationFollowUpHandle(
+            buildFollowUpHandle(plat, poolItem ?? { uid: c.uid, latestJobKey: c.jobKey ?? null }, c.jobKey ?? null),
+            input.includeFollowUpHandle === true
           )
 
-          const attachmentArchivedAt =
-            c.attachment.archivedAt ?? poolItem?.attachmentArchivedAt ?? null
-          const resumeKind: 'attachment' | 'online_only' = hasVerifiedAttachment
-            ? 'attachment'
-            : 'online_only'
+          const attachmentArchivedAt = c.attachment.archivedAt ?? poolItem?.attachmentArchivedAt ?? null
+          const resumeKind: 'attachment' | 'online_only' = hasVerifiedAttachment ? 'attachment' : 'online_only'
 
           matched.push({
             uid: c.uid,
@@ -12074,14 +12148,14 @@ export function createRecruitingToolRegistry(
             accountLabel: accLabel,
             batchLabel: `#${batch.batchNumber}`,
             humanJudgment: judgment,
-            calibrationNote: c.calibrationNote?.trim() || null,
+            calibrationNote: truncateCalibrationListText(c.calibrationNote),
             hasVerifiedAttachment,
             resumeKind,
             attachmentArchivedAt,
             pushStatus: c.pushState.status,
             pushMode: c.pushState.pushMode ?? null,
             autoPushedAt: c.pushState.autoPushedAt ?? null,
-            autoPushError: c.pushState.autoPushError ?? null,
+            autoPushError: truncateCalibrationListText(c.pushState.autoPushError),
             sourcingChannel: c.sourcingChannel ?? null,
             greetedAt: c.greetedAt ?? poolItem?.greetedAt ?? null,
             followUpHandle
@@ -12097,12 +12171,18 @@ export function createRecruitingToolRegistry(
         })
       }
 
-      const limit = input.limit ?? 30
-      const sliced = matched.slice(0, limit)
+      const offset = input.offset ?? 0
+      const limit = input.limit ?? 20
+      const sliced = matched.slice(offset, offset + limit)
+      const hasMore = offset + sliced.length < matched.length
       return {
         ok: true,
         totalMatched: matched.length,
         returnedCount: sliced.length,
+        offset,
+        limit,
+        hasMore,
+        nextOffset: hasMore ? offset + sliced.length : null,
         items: sliced
       }
     }
@@ -13068,6 +13148,53 @@ export function createRecruitingToolRegistry(
           processed: updated,
           counts: { updated: updated.length }
         }
+      }
+
+      if (input.action === 'settle_stale_inbox_backlog') {
+        if (!input.platform || input.platform === 'beisen') {
+          return { ok: false, action: input.action, code: 'INVALID_ARGUMENT', message: 'settle_stale_inbox_backlog 必须指定招聘平台（boss / zhilian / liepin / 51job）。' }
+        }
+        const { slots, views } = await buildPlatformSlotViews(input.platform)
+        if (slots.length > 1 && !input.account?.trim()) {
+          return {
+            ok: false, action: input.action, code: 'ACCOUNT_DISAMBIGUATION_REQUIRED',
+            message: `本机配置了多个 ${input.platform} 账号，请明确指定目标 account 后再静默清理存量旧消息。`,
+            targets: views.map((v) => ({ platform: v.platform, accountId: v.accountId, label: v.accountName || v.label }))
+          }
+        }
+        const resolution = resolveChannelAccount({ platform: input.platform, account: input.account, isWriteAction: true, slots, statuses: views })
+        if (!resolution.ok) return { ok: false, action: input.action, code: resolution.code, message: resolution.message, targets: resolution.allAccounts ?? resolution.onlineAccounts }
+        const targetSlot = resolution.resolved
+        const targetLabel = targetSlot.accountName || targetSlot.label
+        const offlineMap = await inboxReconcileStore.listOfflineJobStatesForSlot(input.platform, targetSlot.accountId)
+        const offlineJobIds = new Set<string>([...offlineMap.values()].filter((r) => r.archiveState === 'archived_muted').map((r) => r.jobId))
+        const settledRes = await executeStaleInboxBacklogSettlement(
+          {
+            reconcileStore: inboxReconcileStore,
+            offlineJobIds,
+            markReadSingle: input.syncPlatformRead
+              ? async (thread) =>
+                  (await runForResolvedAccount(
+                    'recruit_channel_mark_read',
+                    { platform: input.platform, account: targetSlot.accountId, uid: thread.uid, execute: true },
+                    targetSlot,
+                    () => cliRunner.channelMarkRead(input.platform as PlatformId, { input: { uid: thread.uid, candidateRef: thread.candidateRef ?? thread.uid }, execute: true })
+                  )).result
+              : undefined
+          },
+          {
+            platform: input.platform, accountId: targetSlot.accountId, accountLabel: targetLabel,
+            staleDays: input.staleDays, syncPlatformRead: input.syncPlatformRead,
+            maxPlatformMarkRead: input.maxPlatformMarkRead, confirmedByUser: input.confirmedByUser, reason: input.reason
+          }
+        )
+        if (settledRes.mode === 'executed' && settledRes.settledLocalCount > 0) {
+          await recordGovernanceAuditSafe({
+            action: 'stale_inbox_backlog_settled', targetId: `${input.platform}:${targetSlot.accountId}`,
+            platform: input.platform, reason: `settled=${settledRes.settledLocalCount} syncRead=${settledRes.platformMarkReadSucceeded}/${settledRes.platformMarkReadAttempted}`, ok: true
+          })
+        }
+        return { ...settledRes, action: input.action, accountId: targetSlot.accountId, accountLabel: targetLabel }
       }
 
       if (!roundHygieneSupervisor) {

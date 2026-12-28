@@ -16,8 +16,11 @@ import {
 import {
   CHANNEL_HANDOVER_CONTROL_TOOL_NAME,
   evaluateChiefOfStaffToolGuard,
+  evaluateRecruitingSpecialistShellHygieneGuard,
   inspectCurrentTurnFromSessionLog,
   isDirectHumanTicketReplyEvent,
+  RECRUITING_INTERNAL_FILE_READ_FORBIDDEN_CODE,
+  RECRUITING_SHELL_SPILL_OR_ROUND_READ_FORBIDDEN_CODE,
   stripBotsSystemContextPrefix
 } from '../src/host/guard-policy.js'
 import { ConfigStore } from '../src/host/services/config-store.js'
@@ -77,6 +80,24 @@ interface ExternalDingTalk4ScenesFixture {
   }>
   alwaysBlockedTools: string[]
   alwaysAllowedReadonlyTools: string[]
+}
+
+interface LocalFileBypassCorpusFixture {
+  mustBlockRecruitingLocalInspectCases: Array<{
+    id: string
+    toolName: string
+    args: Record<string, unknown>
+  }>
+  mustAllowRecruitingCases: Array<{
+    id: string
+    toolName: string
+    args: Record<string, unknown>
+  }>
+  mustAllowNonRecruitingCases: Array<{
+    id: string
+    toolName: string
+    args: Record<string, unknown>
+  }>
 }
 
 const tempDirs: string[] = []
@@ -522,6 +543,69 @@ describe('Item #788 Guard Corpus Replay: Zero false-positives & zero false-allow
       } finally {
         harness.dispose()
       }
+    }
+  })
+
+  it('Corpus 07 (#803 Step 4): blocks glob/grep/read/find/ls/bash reads on internal stores in recruiting sessions with 0 false positives on normal docs, recruit_* tools, and non-recruiting sessions', async () => {
+    const fixture = await loadCorpusFixture<LocalFileBypassCorpusFixture>(
+      '07-local-file-bypass-and-safe-reads.json'
+    )
+    expect(fixture.mustBlockRecruitingLocalInspectCases.length).toBeGreaterThanOrEqual(10)
+    expect(fixture.mustAllowRecruitingCases.length).toBeGreaterThanOrEqual(6)
+    expect(fixture.mustAllowNonRecruitingCases.length).toBeGreaterThanOrEqual(4)
+
+    for (const c of fixture.mustBlockRecruitingLocalInspectCases) {
+      const dec = evaluateRecruitingSpecialistShellHygieneGuard(c.toolName, c.args, {
+        isRecruitingAgentSession: true
+      })
+      expect(dec, `${c.id} must block`).not.toBeNull()
+      expect(dec?.allowed, `${c.id} allowed=false`).toBe(false)
+      expect(
+        [
+          RECRUITING_INTERNAL_FILE_READ_FORBIDDEN_CODE,
+          RECRUITING_SHELL_SPILL_OR_ROUND_READ_FORBIDDEN_CODE
+        ],
+        `${c.id} code`
+      ).toContain(dec?.code)
+    }
+
+    for (const c of fixture.mustAllowRecruitingCases) {
+      const dec = evaluateRecruitingSpecialistShellHygieneGuard(c.toolName, c.args, {
+        isRecruitingAgentSession: true
+      })
+      expect(dec, `${c.id} must allow in recruiting session`).toBeNull()
+    }
+
+    for (const c of fixture.mustAllowNonRecruitingCases) {
+      const dec = evaluateRecruitingSpecialistShellHygieneGuard(c.toolName, c.args, {
+        isRecruitingAgentSession: false
+      })
+      expect(dec, `${c.id} must allow in non-recruiting/@xs session`).toBeNull()
+    }
+
+    // End-to-end live plugin verification on desktop @zp session
+    const harness = await createLiveGuardHarness('sess-internal-corpus-07', [
+      { type: 'turn/start', data: { source: { kind: 'user' } } },
+      {
+        type: 'user/message',
+        data: {
+          id: 'msg-corpus-07',
+          source: { kind: 'user' },
+          message: { role: 'user', content: '查一下今天收到的简历' }
+        }
+      }
+    ])
+    try {
+      for (const c of fixture.mustBlockRecruitingLocalInspectCases) {
+        const res = await harness.checkTool(c.toolName, c.args)
+        expect(res.blocked, `live @zp must block ${c.id}`).toBe(true)
+      }
+      for (const c of fixture.mustAllowRecruitingCases) {
+        const res = await harness.checkTool(c.toolName, c.args)
+        expect(res.blocked, `live @zp must allow ${c.id}: ${res.reason ?? ''}`).toBe(false)
+      }
+    } finally {
+      harness.dispose()
     }
   })
 })

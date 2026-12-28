@@ -1884,7 +1884,12 @@ export function stripConflictingRefsFromRawInboxRow(
 }
 
 function isPendingInboxAttachment(item: CompactInboxItem): boolean {
-  if (item.attachmentState === 'downloaded_verified') return false
+  if (
+    item.attachmentState === 'downloaded_verified' ||
+    item.attachmentState === 'stale_unrecoverable'
+  ) {
+    return false
+  }
   return Boolean(
     item.hasAttachmentHint ||
       item.pendingResumeAccept ||
@@ -2465,17 +2470,22 @@ export async function projectCompactInboxOutputDetailed(
         : isHistoryVerifiedNoAttachment
           ? false
           : hasAttachmentHint
+    const isStaleUnrecoverableGhost = threadState?.attachmentState === 'stale_unrecoverable'
     const effectivePendingResumeAccept =
-      isVerifiedInLedger || isHistoryVerifiedNoAttachment ? false : pendingResumeAccept
+      isVerifiedInLedger || isHistoryVerifiedNoAttachment || isStaleUnrecoverableGhost
+        ? false
+        : pendingResumeAccept
     const attachmentState: InboxAttachmentState | undefined = isVerifiedInLedger
       ? 'downloaded_verified'
-      : effectivePendingResumeAccept
-        ? 'pending_accept'
-        : effectiveHasAttachmentHint
-          ? 'pending_download'
-          : shouldHealLegacyFalsePending
-            ? 'none'
-            : threadState?.attachmentState
+      : isStaleUnrecoverableGhost
+        ? 'stale_unrecoverable'
+        : effectivePendingResumeAccept
+          ? 'pending_accept'
+          : effectiveHasAttachmentHint
+            ? 'pending_download'
+            : shouldHealLegacyFalsePending
+              ? 'none'
+              : threadState?.attachmentState
 
     const hasNewerThanHandled = Boolean(
       threadState &&

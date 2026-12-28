@@ -11,6 +11,11 @@ export type HardRedlineViolationType =
   | 'age_limit_exceeded'
   | 'employed_excluded'
   | 'student_or_fresh_grad_excluded'
+  | 'excluded_company_matched'
+  | 'education_below_minimum'
+
+export type MinEducationRequirement = 'doctor' | 'master' | 'bachelor'
+export type CandidateEducationLevel = 'doctor' | 'master' | 'bachelor' | 'associate' | 'high_school'
 
 export interface HardRedlineViolation {
   type: HardRedlineViolationType
@@ -30,6 +35,12 @@ export interface ParsedJobHardRedlines {
   excludeStudentsAndFreshGrads: boolean
   /** True if job prompt explicitly restricts hiring to a specific city/local area. */
   requiresCityRestriction: boolean
+  /** True when the role title or prompt marks this as a campus / fresh-grad / internship track. */
+  isCampusRole: boolean
+  /** Explicit minimum education floor parsed from Calibration Studio prompt (null when absent/ambiguous). */
+  minEducation: MinEducationRequirement | null
+  /** Generic excluded companies configured by HR in Calibration Studio (zero hardcoded company names). */
+  excludedCompanies: string[]
 }
 
 export interface ExtractedCandidateHardFacts {
@@ -40,6 +51,8 @@ export interface ExtractedCandidateHardFacts {
   isCurrentStudentOrFreshGrad: boolean
   gradYearHint: number | null
   workYearsHint: number | null
+  highestEducation: CandidateEducationLevel | null
+  companyNames: string[]
 }
 
 export interface EvaluateHardRedlinesResult {
@@ -79,6 +92,77 @@ const EXPLICIT_EXCLUDE_STUDENT_RE =
 const EXPLICIT_CITY_RESTRICTION_RE =
   /(?:仅限|只招|必须|要求)[^。\n；;]{0,8}(?:本地|同城|合肥|北京|上海|深圳|广州|杭州|南京|苏州|武汉|成都|西安|常驻|现居)|不接受(?:跨城|异地|外地)|限(?:合肥|本地|同城)/
 
+const NEGATED_EDUCATION_RE = /(?:学历不限|不限学历|大专及以上|专科及以上|中专及以上)/
+const REQUIRE_DOCTOR_RE =
+  /(?:仅招|只招|限招?|必须|硬门槛[^。\n；;]{0,12}|学历(?:要求)?[：:]\s*)博士(?:学历|研究生|及以上)?|博士(?:学历|研究生)?起步|非博士(?:不招|不考虑|排除|不打)/
+const REQUIRE_MASTER_RE =
+  /(?:仅招|只招|限招?|必须|硬门槛[^。\n；;]{0,12}|学历(?:要求)?[：:]\s*)(?:统招|全日制)?(?:硕士|研究生)(?:及以上|以上|学历)?|(?:硕士|研究生)及以上|本科(?:以下|学历)?(?:不招|不考虑|排除|淘汰|不打)|仅(?:限|招)硕博|硕博(?:及以上|学历)/
+const REQUIRE_BACHELOR_RE =
+  /(?:仅招|只招|限招?|必须|硬门槛[^。\n；;]{0,12}|学历(?:要求)?[：:]\s*)(?:统招|全日制)?本科(?:及以上|以上|学历)?|本科及以上|大专(?:及以下|学历)?(?:不招|不考虑|排除|淘汰|不打)/
+
+const EXCLUDED_COMPANIES_LINE_RE =
+  /(?:【?(?:硬)?排除公司(?:（[^）]*）)?】?|排除(?:关联|竞对|以下)?公司|关联公司(?:排除|避让|黑名单|不挖)|竞对(?:黑名单|排除)|屏蔽公司|禁止挖猎(?:公司)?|不挖(?:公司)?|避开(?:公司)?)[：:]\s*([^\n。；;]+)/g
+
+const EDUCATION_RANK: Readonly<Record<CandidateEducationLevel, number>> = {
+  high_school: 1,
+  associate: 2,
+  bachelor: 3,
+  master: 4,
+  doctor: 5
+}
+
+const EDUCATION_LABEL_CN: Readonly<Record<CandidateEducationLevel, string>> = {
+  high_school: '高中/中专',
+  associate: '大专',
+  bachelor: '本科',
+  master: '硕士',
+  doctor: '博士'
+}
+
+function normalizeCompanyToken(raw: string): string {
+  return raw
+    .trim()
+    .replace(/^[「『"'(（【[]+|[」』"')）】\]]+$/g, '')
+    .replace(/(?:股份)?有限公司|有限责任公司|科技公司$/g, '')
+    .replace(/\s+/g, '')
+    .toLowerCase()
+}
+
+function parseExcludedCompaniesFromPrompt(
+  promptText: string,
+  structuredExcluded?: readonly string[] | null
+): string[] {
+  const out: string[] = []
+  const seen = new Set<string>()
+  const pushClean = (raw: string) => {
+    const clean = raw
+      .replace(/^[\s\-•·*]+/, '')
+      .replace(/（[^）]*）|\([^)]*\)/g, '')
+      .trim()
+      .slice(0, 60)
+    if (clean.length < 2) return
+    if (/^(?:无|暂无|不限|none|null|n\/a|等)$/i.test(clean)) return
+    const norm = normalizeCompanyToken(clean)
+    if (norm.length < 2 || seen.has(norm)) return
+    seen.add(norm)
+    out.push(clean)
+  }
+
+  if (Array.isArray(structuredExcluded)) {
+    for (const item of structuredExcluded) {
+      if (typeof item === 'string') pushClean(item)
+    }
+  }
+  for (const m of promptText.matchAll(EXCLUDED_COMPANIES_LINE_RE)) {
+    const rawSegment = (m[1] ?? '').trim()
+    if (!rawSegment) continue
+    for (const part of rawSegment.split(/[、,，/／|｜\s]+/)) {
+      pushClean(part)
+    }
+  }
+  return out.slice(0, 50)
+}
+
 function parseSafeAge(raw: string | undefined): number | null {
   if (!raw) return null
   const n = Number.parseInt(raw, 10)
@@ -87,22 +171,28 @@ function parseSafeAge(raw: string | undefined): number | null {
 
 /**
  * Deterministically parses explicit hard-redline rules from a Calibration Studio `jobPrompt`
- * (and optional `jobTitle`). Ambiguous or absent constraints stay `null`/`false` so unknown
- * jobs or campus roles are never falsely blocked.
+ * (and optional `jobTitle` + `excludedCompanies`). Ambiguous or absent constraints stay
+ * `null`/`false`/`[]` so unknown jobs or campus roles are never falsely blocked.
  */
 export function parseJobPromptHardRedlines(
   promptText?: string | null,
-  jobTitle?: string | null
+  jobTitle?: string | null,
+  structuredExcludedCompanies?: readonly string[] | null
 ): ParsedJobHardRedlines {
   const text = (promptText ?? '').trim()
   const title = (jobTitle ?? '').trim()
-  if (!text) {
+  const excludedCompanies = parseExcludedCompaniesFromPrompt(text, structuredExcludedCompanies)
+  const isCampusRole = CAMPUS_JOB_MARKER_RE.test(title) || /校招专场|校园招聘|应届生?专场|实习生?岗/.test(text)
+  if (!text && excludedCompanies.length === 0) {
     return {
       maxAgeInclusive: null,
       maxAgeExclusive: null,
       requireResignedOnly: false,
       excludeStudentsAndFreshGrads: false,
-      requiresCityRestriction: false
+      requiresCityRestriction: false,
+      isCampusRole,
+      minEducation: null,
+      excludedCompanies: []
     }
   }
 
@@ -156,17 +246,31 @@ export function parseJobPromptHardRedlines(
     !NEGATED_RESIGNED_RULE_RE.test(text) && REQUIRE_RESIGNED_ONLY_RE.test(text)
 
   const hasExplicitStudentExclusion = EXPLICIT_EXCLUDE_STUDENT_RE.test(text)
-  const isCampusRole = CAMPUS_JOB_MARKER_RE.test(title) && !hasExplicitStudentExclusion
-  const excludeStudentsAndFreshGrads = !isCampusRole && hasExplicitStudentExclusion
+  const excludeStudentsAndFreshGrads =
+    !(CAMPUS_JOB_MARKER_RE.test(title) && !hasExplicitStudentExclusion) && hasExplicitStudentExclusion
 
   const requiresCityRestriction = EXPLICIT_CITY_RESTRICTION_RE.test(text)
+
+  let minEducation: MinEducationRequirement | null = null
+  if (!NEGATED_EDUCATION_RE.test(text)) {
+    if (REQUIRE_DOCTOR_RE.test(text)) {
+      minEducation = 'doctor'
+    } else if (REQUIRE_MASTER_RE.test(text)) {
+      minEducation = 'master'
+    } else if (REQUIRE_BACHELOR_RE.test(text)) {
+      minEducation = 'bachelor'
+    }
+  }
 
   return {
     maxAgeInclusive,
     maxAgeExclusive,
     requireResignedOnly,
     excludeStudentsAndFreshGrads,
-    requiresCityRestriction
+    requiresCityRestriction,
+    isCampusRole,
+    minEducation,
+    excludedCompanies
   }
 }
 
@@ -323,6 +427,91 @@ export function extractCandidateHardFactsFromResume(
     employmentStatus = 'employed'
   }
 
+  // 4. Highest education extraction (structured education fields first, then clear resume header/edu markers)
+  const classifyEduLevel = (raw?: string | null): CandidateEducationLevel | null => {
+    const s = String(raw ?? '').trim()
+    if (!s) return null
+    if (/博士|Ph\.?D\b/i.test(s)) return 'doctor'
+    if (/硕士|研究生|MBA|EMBA|Master/i.test(s)) return 'master'
+    if (/本科|学士|Bachelor/i.test(s)) return 'bachelor'
+    if (/大专|专科|高职/.test(s)) return 'associate'
+    if (/中专|高中|职高|技校/.test(s)) return 'high_school'
+    return null
+  }
+  let highestEducation: CandidateEducationLevel | null = null
+  const bumpEdu = (lvl: CandidateEducationLevel | null) => {
+    if (!lvl) return
+    if (!highestEducation || EDUCATION_RANK[lvl] > EDUCATION_RANK[highestEducation]) {
+      highestEducation = lvl
+    }
+  }
+  const baseRec = structured?.baseInfo as Record<string, unknown> | undefined
+  bumpEdu(classifyEduLevel(typeof baseRec?.education === 'string' ? baseRec.education : undefined))
+  bumpEdu(classifyEduLevel(typeof baseRec?.degree === 'string' ? baseRec.degree : undefined))
+  const eduEntries = (structured as Record<string, unknown> | undefined)?.educations ??
+    (structured as Record<string, unknown> | undefined)?.educationExperiences ??
+    (structured as Record<string, unknown> | undefined)?.eduList
+  if (Array.isArray(eduEntries)) {
+    for (const entry of eduEntries) {
+      if (!entry || typeof entry !== 'object') continue
+      const rec = entry as Record<string, unknown>
+      for (const k of ['degree', 'education', 'educationLevel', 'level', 'title']) {
+        if (typeof rec[k] === 'string') bumpEdu(classifyEduLevel(rec[k] as string))
+      }
+    }
+  }
+  if (!highestEducation && fullText) {
+    const eduHeaderScope = fullText.slice(0, 1500)
+    const explicitEduLine =
+      /(?:最高学历|学历)[：:]\s*(博士|硕士|研究生|MBA|EMBA|本科|大专|专科|中专|高中)/.exec(
+        eduHeaderScope
+      )
+    if (explicitEduLine) {
+      bumpEdu(classifyEduLevel(explicitEduLine[1]))
+    } else {
+      const eduSectionMatch =
+        /(?:【教育经历】|【教育背景】|教育经历[：:]|教育背景[：:])([\s\S]{0,600})/.exec(fullText)
+      const scanText = eduSectionMatch ? eduSectionMatch[1]! : eduHeaderScope
+      for (const m of scanText.matchAll(
+        /(?:^|[\s|·、,/（(])(博士|硕士|研究生|MBA|EMBA|本科|大专|专科|中专|高中)(?=$|[\s|·、,/）)，。；;])/g
+      )) {
+        bumpEdu(classifyEduLevel(m[1]))
+      }
+    }
+  }
+
+  // 5. Company names extraction from structured work experiences + baseInfo (for generic excludedCompanies matching)
+  const companyNames: string[] = []
+  const seenCompanies = new Set<string>()
+  const pushCompany = (val: unknown) => {
+    if (typeof val !== 'string') return
+    const clean = val.trim()
+    if (clean.length < 2) return
+    const key = clean.toLowerCase()
+    if (seenCompanies.has(key)) return
+    seenCompanies.add(key)
+    companyNames.push(clean)
+  }
+  if (baseRec) {
+    pushCompany(baseRec.company)
+    pushCompany(baseRec.currentCompany)
+    pushCompany(baseRec.companyName)
+  }
+  const workEntries =
+    structured?.workExperiences ??
+    ((structured as Record<string, unknown> | undefined)?.workList as
+      | ReadonlyArray<Record<string, unknown>>
+      | undefined)
+  if (Array.isArray(workEntries)) {
+    for (const w of workEntries) {
+      if (!w || typeof w !== 'object') continue
+      const rec = w as unknown as Record<string, unknown>
+      pushCompany(rec.company)
+      pushCompany(rec.companyName)
+      pushCompany(rec.orgName)
+    }
+  }
+
   return {
     effectiveCharCount,
     hasWorkOrProjectExperience,
@@ -330,7 +519,9 @@ export function extractCandidateHardFactsFromResume(
     employmentStatus,
     isCurrentStudentOrFreshGrad,
     gradYearHint,
-    workYearsHint
+    workYearsHint,
+    highestEducation,
+    companyNames
   }
 }
 
@@ -338,10 +529,15 @@ export function evaluateCandidateGreetHardRedlines(params: {
   resume: Pick<ArchivedOriginalResume, 'fullText' | 'structured' | 'charCount'> | null | undefined
   jobPromptText?: string | null
   jobTitle?: string | null
+  excludedCompanies?: readonly string[] | null
   hasVerifiedOriginalAttachment?: boolean
   nowMs?: number
 }): EvaluateHardRedlinesResult {
-  const rules = parseJobPromptHardRedlines(params.jobPromptText, params.jobTitle)
+  const rules = parseJobPromptHardRedlines(
+    params.jobPromptText,
+    params.jobTitle,
+    params.excludedCompanies
+  )
   const facts = extractCandidateHardFactsFromResume(params.resume, params.nowMs)
   const violations: HardRedlineViolation[] = []
 
@@ -398,6 +594,47 @@ export function evaluateCandidateGreetHardRedlines(params: {
       observed: `简历明确标示在校生/应届生${gradNote}`,
       message: `社招排除在校/应届硬红线拦截：校准台明确排除在校生与应届生，候选人为在校/应届背景${gradNote}，禁止打招呼。`
     })
+  }
+
+  // 5. Generic Calibration Studio excludedCompanies rule (strictly tenant-neutral, zero hardcoded company names)
+  if (rules.excludedCompanies.length > 0 && params.resume) {
+    const fullTextNormalized = (params.resume.fullText ?? '').replace(/\s+/g, '').toLowerCase()
+    const normalizedCandCompanies = facts.companyNames.map((c) => ({
+      raw: c,
+      norm: normalizeCompanyToken(c)
+    }))
+    for (const excluded of rules.excludedCompanies) {
+      const normExcl = normalizeCompanyToken(excluded)
+      if (normExcl.length < 2) continue
+      const matchedStructured = normalizedCandCompanies.find(
+        (c) => c.norm.length >= 2 && (c.norm.includes(normExcl) || normExcl.includes(c.norm))
+      )
+      const matchedInText = !matchedStructured && normExcl.length >= 3 && fullTextNormalized.includes(normExcl)
+      if (matchedStructured || matchedInText) {
+        const observedName = matchedStructured ? matchedStructured.raw : excluded
+        violations.push({
+          type: 'excluded_company_matched',
+          rule: `校准台通用排除公司红线：${excluded}`,
+          observed: `候选人履历命中排除公司「${observedName}」`,
+          message: `排除公司硬红线拦截：候选人履历命中校准台配置的排除公司「${excluded}」，禁止打招呼。`
+        })
+        break
+      }
+    }
+  }
+
+  // 6. Explicit minimum education floor (ONLY when candidate's highest education is explicitly known & strictly lower)
+  if (rules.minEducation !== null && facts.highestEducation !== null) {
+    if (EDUCATION_RANK[facts.highestEducation] < EDUCATION_RANK[rules.minEducation]) {
+      const reqLabel = EDUCATION_LABEL_CN[rules.minEducation]
+      const obsLabel = EDUCATION_LABEL_CN[facts.highestEducation]
+      violations.push({
+        type: 'education_below_minimum',
+        rule: `学历硬红线：要求${reqLabel}及以上`,
+        observed: `简历最高学历为${obsLabel}`,
+        message: `学历硬红线拦截：校准台明确要求${reqLabel}及以上，候选人最高学历为${obsLabel}，禁止为凑数放水打招呼。`
+      })
+    }
   }
 
   if (violations.length === 0) {

@@ -12459,7 +12459,7 @@ export class NodeCliRunner {
           }
           if (hit1000Cap) {
             tips.push(
-              `当前通道触顶智联 1000 条展示上限（foundTotal=${foundTotal ?? '≥1000'}），请按「学历（博士/硕士/本科）→ 工作年限 → 活跃时间（30/180/不限）」切片拆成 <1000 子池逐片扫到硬见底，避免丢失 1000 名后人选。`
+              `当前通道触顶智联 1000 条展示上限（foundTotal=${foundTotal ?? '≥1000'}），请优先按校准台硬门槛（如离职状态 careerStatuses / 学历 educations）→ 工作年限 → 活跃时间（30/180/不限）切片拆成 <1000 子池逐片扫到硬见底，避免丢失 1000 名后人选或大池空转。`
             )
           }
           if (hardExhausted) {

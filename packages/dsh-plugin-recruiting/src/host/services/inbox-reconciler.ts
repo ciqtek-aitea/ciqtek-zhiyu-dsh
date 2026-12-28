@@ -2012,6 +2012,9 @@ export async function runUnifiedInboxReconcile(
         return false
       }
       if (!th || th.lastCheckedAtMs <= 0) return false
+      if (th.replyTriageState === 'stale_archived' || th.attachmentState === 'stale_unrecoverable') {
+        return true
+      }
       if (
         th.attachmentState === 'pending_accept' ||
         th.attachmentState === 'pending_download' ||
@@ -2158,7 +2161,8 @@ export async function runUnifiedInboxReconcile(
         item.pendingResumeAccept ||
         item.attachmentState === 'pending_download' ||
         item.attachmentState === 'pending_accept') &&
-      item.attachmentState !== 'downloaded_verified'
+      item.attachmentState !== 'downloaded_verified' &&
+      item.attachmentState !== 'stale_unrecoverable'
   ).length
   const pendingRepliesCount = finalPass.allItems.filter(
     (item) =>
@@ -2169,7 +2173,8 @@ export async function runUnifiedInboxReconcile(
       item.lastSenderType !== 'STAFF' &&
       item.lastSenderType !== 'SYSTEM' &&
       item.replyTriageState !== 'handled' &&
-      item.replyTriageState !== 'declined'
+      item.replyTriageState !== 'declined' &&
+      item.replyTriageState !== 'stale_archived'
   ).length
 
   let crossJobBacklogNotice: CrossJobBacklogNotice | null = null

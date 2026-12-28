@@ -3,6 +3,10 @@ import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import type { OfflineJobArchiveState, PlatformId } from '../../shared/types.js'
+import {
+  UNAVAILABLE_DEDUP_WINDOW_MS,
+  evaluateGhostAttachmentSettlement
+} from './inbox-stale-settler.js'
 
 export type { OfflineJobArchiveState }
 
@@ -13,6 +17,7 @@ export type InboxAttachmentState =
   | 'pending_accept'
   | 'pending_download'
   | 'downloaded_verified'
+  | 'stale_unrecoverable'
 
 export type InboxReplyTriageState =
   | 'none'
@@ -21,6 +26,7 @@ export type InboxReplyTriageState =
   | 'needs_hr_decision'
   | 'handled'
   | 'declined'
+  | 'stale_archived'
 
 export interface InboxThreadReconcileRecord {
   platform: PlatformId
@@ -59,6 +65,14 @@ export interface InboxThreadReconcileRecord {
   pendingAttachmentMsgId?: string | null
   pendingAttachmentFingerprint?: string | null
   ownPlatformAccountId?: string | null
+  /** Step 2: Consecutive cross-round unrecoverable history/accept failures for ghost settlement. */
+  historyUnavailableCount?: number
+  lastHistoryUnavailableAtMs?: number | null
+  lastHistoryUnavailableCode?: string | null
+  staleUnrecoverableReason?: string | null
+  /** Step 2: Watermark when historical unanswered thread was silently settled (`stale_archived`). */
+  staleArchivedAtMs?: number | null
+  staleArchiveWatermarkMs?: number | null
   recordVersion?: number
   updatedAtMs: number
 }
@@ -199,7 +213,8 @@ const VALID_ATTACHMENT_STATES = new Set<InboxAttachmentState>([
   'none',
   'pending_accept',
   'pending_download',
-  'downloaded_verified'
+  'downloaded_verified',
+  'stale_unrecoverable'
 ])
 const VALID_TRIAGE_STATES = new Set<InboxReplyTriageState>([
   'none',
@@ -207,7 +222,8 @@ const VALID_TRIAGE_STATES = new Set<InboxReplyTriageState>([
   'needs_reply',
   'needs_hr_decision',
   'handled',
-  'declined'
+  'declined',
+  'stale_archived'
 ])
 const VALID_ATTACHMENT_EVIDENCES = new Set<InboxAttachmentEvidence>([
   'card',
@@ -598,6 +614,40 @@ export class InboxReconcileStore {
                 rec.pendingAttachmentFingerprint as string | undefined
               )
             }
+          : {}),
+        ...(typeof rec.historyUnavailableCount === 'number' &&
+        Number.isInteger(rec.historyUnavailableCount) &&
+        rec.historyUnavailableCount > 0
+          ? { historyUnavailableCount: rec.historyUnavailableCount }
+          : {}),
+        ...(typeof rec.lastHistoryUnavailableAtMs === 'number' &&
+        Number.isFinite(rec.lastHistoryUnavailableAtMs) &&
+        rec.lastHistoryUnavailableAtMs > 0
+          ? { lastHistoryUnavailableAtMs: rec.lastHistoryUnavailableAtMs }
+          : {}),
+        ...(normalizeIdToken(rec.lastHistoryUnavailableCode as string | undefined)
+          ? {
+              lastHistoryUnavailableCode: normalizeIdToken(
+                rec.lastHistoryUnavailableCode as string | undefined
+              )
+            }
+          : {}),
+        ...(normalizeShortReason(rec.staleUnrecoverableReason as string | undefined)
+          ? {
+              staleUnrecoverableReason: normalizeShortReason(
+                rec.staleUnrecoverableReason as string | undefined
+              )
+            }
+          : {}),
+        ...(typeof rec.staleArchivedAtMs === 'number' &&
+        Number.isFinite(rec.staleArchivedAtMs) &&
+        rec.staleArchivedAtMs > 0
+          ? { staleArchivedAtMs: rec.staleArchivedAtMs }
+          : {}),
+        ...(typeof rec.staleArchiveWatermarkMs === 'number' &&
+        Number.isFinite(rec.staleArchiveWatermarkMs) &&
+        rec.staleArchiveWatermarkMs > 0
+          ? { staleArchiveWatermarkMs: rec.staleArchiveWatermarkMs }
           : {}),
         ...(typeof rec.recordVersion === 'number' && Number.isInteger(rec.recordVersion) && rec.recordVersion > 0
           ? { recordVersion: rec.recordVersion }
@@ -1092,7 +1142,25 @@ export class InboxReconcileStore {
           (incomingAttachmentId && downloadedIds.includes(incomingAttachmentId)) ||
             (incomingFingerprint && downloadedFps.includes(incomingFingerprint))
         )
+        // Step 2 Wake-up Guard: if a `stale_unrecoverable` ghost thread receives a strictly newer
+        // message (>60s after prev lastSeenMsgTimeMs) or a new unseen attachmentId/card, wake it back up!
         const prevBaselineTimeMs = prev?.lastSeenMsgTimeMs ?? prev?.lastHandledMsgTimeMs ?? null
+        const hasNewActivityForGhost = Boolean(
+          attachmentState === 'stale_unrecoverable' &&
+            ((incomingMsgTimeMs !== null &&
+              prevBaselineTimeMs !== null &&
+              incomingMsgTimeMs > prevBaselineTimeMs + 60_000) ||
+              (incomingAttachmentId &&
+                !(prev?.downloadedAttachmentIds ?? []).includes(incomingAttachmentId) &&
+                !(prev?.pendingAttachmentIds ?? []).includes(incomingAttachmentId)))
+        )
+        let resetGhostCounters = false
+        if (hasNewActivityForGhost) {
+          attachmentState = item.pendingResumeAccept === true ? 'pending_accept' : 'pending_download'
+          attachmentEvidence = item.hasExplicitAttachmentCard ? 'card' : 'text_hint'
+          resetGhostCounters = true
+        }
+
         const hasNewAttachmentAfterVerified = Boolean(
           attachmentState === 'downloaded_verified' &&
             item.hasExplicitAttachmentCard === true &&
@@ -1130,7 +1198,7 @@ export class InboxReconcileStore {
               (Boolean(incomingFingerprint) && prev.lastMessageFingerprint === incomingFingerprint))
         )
 
-        if (attachmentState !== 'downloaded_verified') {
+        if (attachmentState !== 'downloaded_verified' && attachmentState !== 'stale_unrecoverable') {
           if (item.pendingResumeAccept === true && !isAlreadyVerifiedNoAttachment) {
             attachmentState = 'pending_accept'
             attachmentEvidence = 'accept'
@@ -1226,11 +1294,27 @@ export class InboxReconcileStore {
         const fromCandidate = item.lastSenderType !== 'STAFF' && item.lastSenderType !== 'SYSTEM'
 
         let replyTriageState: InboxReplyTriageState = prev?.replyTriageState ?? 'none'
+        const staleWatermarkMs = prev?.staleArchiveWatermarkMs ?? prev?.lastSeenMsgTimeMs ?? null
+        const hasNewerMsgAfterStaleArchive = Boolean(
+          replyTriageState === 'stale_archived' &&
+            fromCandidate &&
+            ((incomingMsgTimeMs !== null &&
+              staleWatermarkMs !== null &&
+              incomingMsgTimeMs > staleWatermarkMs) ||
+              (incomingMsgId !== null &&
+                prev?.lastSeenMsgId !== null &&
+                incomingMsgId !== prev?.lastSeenMsgId))
+        )
         if (healedFalsePositive && replyTriageState === 'needs_download') {
           replyTriageState = 'none'
         }
         if (attachmentState === 'pending_accept' || attachmentState === 'pending_download') {
           replyTriageState = 'needs_download'
+        } else if (replyTriageState === 'stale_archived' && !hasNewerMsgAfterStaleArchive) {
+          // Keep silently settled historical thread quiet until candidate sends a strictly newer message
+          replyTriageState = 'stale_archived'
+        } else if (hasNewerMsgAfterStaleArchive) {
+          replyTriageState = 'needs_reply'
         } else if (item.needsHrDecision === true) {
           replyTriageState = 'needs_hr_decision'
         } else if (
@@ -1360,6 +1444,26 @@ export class InboxReconcileStore {
                 ownPlatformAccountId:
                   normalizeIdToken(item.ownPlatformAccountId) ?? prev?.ownPlatformAccountId ?? null
               }
+            : {}),
+          ...(!resetGhostCounters && (prev?.historyUnavailableCount ?? 0) > 0
+            ? { historyUnavailableCount: prev!.historyUnavailableCount }
+            : {}),
+          ...(!resetGhostCounters && prev?.lastHistoryUnavailableAtMs != null
+            ? { lastHistoryUnavailableAtMs: prev.lastHistoryUnavailableAtMs }
+            : {}),
+          ...(!resetGhostCounters && prev?.lastHistoryUnavailableCode
+            ? { lastHistoryUnavailableCode: prev.lastHistoryUnavailableCode }
+            : {}),
+          ...(!resetGhostCounters &&
+          attachmentState === 'stale_unrecoverable' &&
+          prev?.staleUnrecoverableReason
+            ? { staleUnrecoverableReason: prev.staleUnrecoverableReason }
+            : {}),
+          ...(replyTriageState === 'stale_archived' && prev?.staleArchivedAtMs != null
+            ? { staleArchivedAtMs: prev.staleArchivedAtMs }
+            : {}),
+          ...(replyTriageState === 'stale_archived' && prev?.staleArchiveWatermarkMs != null
+            ? { staleArchiveWatermarkMs: prev.staleArchiveWatermarkMs }
             : {}),
           recordVersion: (prev?.recordVersion ?? 0) + 1,
           updatedAtMs: ts
@@ -2459,6 +2563,128 @@ export class InboxReconcileStore {
         updated.push(rec)
       }
       return updated
+    })
+  }
+
+  /**
+   * Step 2: Marks historical unanswered threads `stale_archived` with a watermark so future
+   * reconcile sweeps skip them cleanly while automatically waking up if the candidate replies again.
+   */
+  async markThreadsStaleArchived(
+    platform: PlatformId,
+    accountId: string | null | undefined,
+    uids: readonly string[],
+    opts: { nowMs?: number; reason?: string } = {}
+  ): Promise<number> {
+    return this.runSerializedMutation((state, defaultNowMs) => {
+      const ts = opts.nowMs ?? defaultNowMs
+      const cleanAccount = normalizeAccountId(accountId)
+      let settled = 0
+      for (const rawUid of uids) {
+        const cleanUid = normalizeIdToken(rawUid)
+        if (!cleanUid) continue
+        const resolvedUid =
+          state.aliases[buildInboxAliasKey(platform, cleanAccount, cleanUid)]?.uid ?? cleanUid
+        const key = buildInboxThreadKey(platform, cleanAccount, resolvedUid)
+        const prev = state.threads[key]
+        if (!prev) continue
+        const watermark = Math.max(prev.lastSeenMsgTimeMs ?? 0, prev.updatedAtMs ?? 0, ts)
+        state.threads[key] = {
+          ...prev,
+          replyTriageState: 'stale_archived',
+          lastHandledMsgTimeMs: Math.max(prev.lastHandledMsgTimeMs ?? 0, watermark),
+          lastHandledMsgId: prev.lastSeenMsgId ?? prev.lastHandledMsgId ?? null,
+          staleArchivedAtMs: ts,
+          staleArchiveWatermarkMs: watermark,
+          recordVersion: (prev.recordVersion ?? 0) + 1,
+          updatedAtMs: ts
+        }
+        settled += 1
+      }
+      return settled
+    })
+  }
+
+  /**
+   * Step 2: Records a cross-round unrecoverable history/accept error (deduped within 5 minutes).
+   * Automatically settles stale ghost pending attachments (>14d + >=2 failures, or BOSS pending_accept
+   * >7d + >=3 failures) into `stale_unrecoverable` so they never loop again unless a new message arrives.
+   */
+  async recordHistoryUnavailable(
+    platform: PlatformId,
+    accountId: string | null | undefined,
+    uidOrAlias: string,
+    errorCode: string,
+    nowMs?: number
+  ): Promise<{
+    thread: InboxThreadReconcileRecord | null
+    settledAsStaleUnrecoverable: boolean
+    reason: string | null
+  }> {
+    const cleanToken = normalizeIdToken(uidOrAlias)
+    const cleanCode = normalizeIdToken(errorCode)
+    if (!cleanToken || !cleanCode) {
+      return { thread: null, settledAsStaleUnrecoverable: false, reason: null }
+    }
+    return this.runSerializedMutation((state, defaultNowMs) => {
+      const ts = nowMs ?? defaultNowMs
+      const cleanAccount = normalizeAccountId(accountId)
+      const resolvedUid =
+        state.aliases[buildInboxAliasKey(platform, cleanAccount, cleanToken)]?.uid ?? cleanToken
+      const key = buildInboxThreadKey(platform, cleanAccount, resolvedUid)
+      const prev = state.threads[key]
+      if (!prev) {
+        return { thread: null, settledAsStaleUnrecoverable: false, reason: null }
+      }
+      if (prev.attachmentState === 'stale_unrecoverable') {
+        return {
+          thread: prev,
+          settledAsStaleUnrecoverable: false,
+          reason: prev.staleUnrecoverableReason ?? null
+        }
+      }
+      const lastFailMs = prev.lastHistoryUnavailableAtMs ?? 0
+      const withinDedupWindow = lastFailMs > 0 && ts - lastFailMs < UNAVAILABLE_DEDUP_WINDOW_MS
+      const nextCount = withinDedupWindow
+        ? Math.max(1, prev.historyUnavailableCount ?? 1)
+        : (prev.historyUnavailableCount ?? 0) + 1
+
+      const candidateRec: InboxThreadReconcileRecord = {
+        ...prev,
+        historyUnavailableCount: nextCount,
+        lastHistoryUnavailableAtMs: ts,
+        lastHistoryUnavailableCode: cleanCode,
+        lastCheckedAtMs: ts,
+        recordVersion: (prev.recordVersion ?? 0) + 1,
+        updatedAtMs: ts
+      }
+
+      const evalRes = evaluateGhostAttachmentSettlement(candidateRec, ts)
+      if (evalRes.shouldSettle) {
+        const settledRec: InboxThreadReconcileRecord = {
+          ...candidateRec,
+          attachmentState: 'stale_unrecoverable',
+          replyTriageState: 'handled',
+          pendingAttachmentIds: undefined,
+          pendingAttachmentMsgTimeMs: null,
+          pendingAttachmentMsgId: null,
+          pendingAttachmentFingerprint: null,
+          staleUnrecoverableReason: normalizeShortReason(evalRes.reason) ?? 'stale_unrecoverable'
+        }
+        state.threads[key] = settledRec
+        return {
+          thread: settledRec,
+          settledAsStaleUnrecoverable: true,
+          reason: evalRes.reason
+        }
+      }
+
+      state.threads[key] = candidateRec
+      return {
+        thread: candidateRec,
+        settledAsStaleUnrecoverable: false,
+        reason: null
+      }
     })
   }
 }

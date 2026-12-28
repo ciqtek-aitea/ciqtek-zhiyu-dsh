@@ -76,6 +76,10 @@ import {
   type RoundHygieneSupervisorOptions
 } from './services/round-hygiene-supervisor.js'
 import {
+  ScheduleRetrySupervisor,
+  type ScheduleRetrySupervisorDeps
+} from './services/schedule-retry-supervisor.js'
+import {
   RoundProgressTracker,
   type RoundProgressTrackerOptions
 } from './services/round-progress-tracker.js'
@@ -159,6 +163,12 @@ export * from './services/inbox-reconcile-store.js'
 export * from './services/inbox-reconciler.js'
 export * from './services/round-progress-tracker.js'
 export * from './services/candidate-hard-redline.js'
+export * from './services/calibration-truth-gate.js'
+export * from './services/inbox-stale-settler.js'
+export * from './services/search-slice-planner.js'
+export * from './services/inbox-job-attributor.js'
+export * from './services/attachment-summary-sanitizer.js'
+export * from './services/schedule-retry-supervisor.js'
 export * from './services/job-rotation-store.js'
 export * from './services/round-hygiene-supervisor.js'
 export * from './services/local-ledger-aggregator.js'
@@ -216,6 +226,15 @@ export interface CreateRecruitingHostPluginOptions {
   inboxReconcileOptions?: Partial<Omit<InboxReconcileStoreOptions, 'workbenchDir'>>
   /** Soft-block scheduled/automated sourcing turns until `recruit_channel_inbox` ran in current round (default true). */
   enforceInboxFirstOnScheduledTurns?: boolean
+  /** Step 1: Enforce Calibration Studio truth gate before active sourcing/greet (defaults to true in production / real CLI). */
+  enforceCalibrationTruthGate?: boolean
+  /** Optional overrides for `ScheduleRetrySupervisor` (Step 5 pure-network 0-step delayed retry). */
+  scheduleRetryOptions?: Partial<
+    Pick<
+      ScheduleRetrySupervisorDeps,
+      'now' | 'delayMs' | 'nextRunSuppressWindowMs' | 'computeJitterMs' | 'setTimer' | 'clearTimer'
+    >
+  >
   /** Optional injectable soft timeout in ms for Zhilian online PDF export (default 45_000). */
   onlineExportSoftTimeoutMs?: number
   /** Optional overrides for `RoundHygieneSupervisor` (e.g. custom botsCacheDir/fetchImpl in tests). */
@@ -267,6 +286,7 @@ export interface RecruitingHostPlugin {
   readonly jobRotationStore: JobRotationStore
   readonly inboxReconcileStore: InboxReconcileStore
   readonly roundHygieneSupervisor: RoundHygieneSupervisor
+  readonly scheduleRetrySupervisor: ScheduleRetrySupervisor
   readonly coldStartTurnWatchdog: ColdStartTurnWatchdog
   readonly mobileBridge: RecruitingMobileBridge
   readonly coordinator: ChannelSessionCoordinator
@@ -696,6 +716,8 @@ export function createRecruitingHostPlugin(
     jobRotationStore,
     inboxReconcileStore,
     enforceInboxFirstOnScheduledTurns: options.enforceInboxFirstOnScheduledTurns,
+    enforceCalibrationTruthGate:
+      options.enforceCalibrationTruthGate ?? !options.cliExecutor,
     onlineExportSoftTimeoutMs: options.onlineExportSoftTimeoutMs,
     roundHygieneSupervisor,
     blockerWatcher,
@@ -755,6 +777,25 @@ export function createRecruitingHostPlugin(
     workbenchDir: options.mobileBridgeWorkbenchDir
   })
 
+  const scheduleRetrySupervisor = new ScheduleRetrySupervisor({
+    listRecruitingSchedules: () => roundHygieneSupervisor.listRecruitingSchedules({ includePaused: false }),
+    runRecruitingScheduleNow: (p) => roundHygieneSupervisor.runRecruitingScheduleNow(p),
+    isBotIdle: (botId) => roundHygieneSupervisor.isBotCurrentlyIdle(botId),
+    isPlatformBusyOrPaused: (platform, accountId) => {
+      if (!platform) return false
+      if (cliRunner.getActiveCliCount(platform) > 0) return true
+      const status = coordinator.getStatus(platform, accountId ?? undefined)
+      return (
+        status.state === 'ai_running' ||
+        status.state === 'syncing_to_ai' ||
+        status.state === 'intervention_required' ||
+        status.state === 'logged_out'
+      )
+    },
+    recordAudit: (entry) => roundHygieneSupervisor.recordGovernanceAudit(entry),
+    ...(options.scheduleRetryOptions ?? {})
+  })
+
   return {
     name: '@ciqtek/dsh-plugin-recruiting',
     configStore,
@@ -780,6 +821,7 @@ export function createRecruitingHostPlugin(
     jobRotationStore,
     inboxReconcileStore,
     roundHygieneSupervisor,
+    scheduleRetrySupervisor,
     coldStartTurnWatchdog,
     mobileBridge,
     coordinator,
@@ -811,6 +853,7 @@ export function createRecruitingHostPlugin(
     },
     dispose: () => {
       unsubscribeZhiyuOriginSync()
+      scheduleRetrySupervisor.dispose()
       coldStartTurnWatchdog.dispose()
       accountBotService.dispose()
       beisenPhonePoller.dispose()

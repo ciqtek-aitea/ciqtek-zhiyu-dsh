@@ -36,6 +36,13 @@ import type {
 } from '../../shared/types.js'
 import type { ConfigStore } from './config-store.js'
 import type { TalentPoolStore } from './talent-pool-store.js'
+import {
+  CALIBRATED_PROMPT_INCOMPLETE_CODE,
+  assessJobPromptQuality,
+  checkShortOverwriteOfCompletePrompt,
+  compareJobPromptCandidatesForRead,
+  normalizeExcludedCompanies
+} from './calibration-truth-gate.js'
 
 export interface JobPromptStoreOptions {
   configStore: ConfigStore
@@ -56,6 +63,9 @@ export interface UpsertJobPromptParams {
   jobTitle: string
   prompt: string
   platformKeywords?: PlatformKeywordsMap
+  excludedCompanies?: string[]
+  confirmShrink?: boolean
+  enforceCalibratedCompleteness?: boolean
   calibrationStatus?: JobCalibrationStatus
   revisionSummary?: string
   feedbackCount?: number
@@ -115,14 +125,20 @@ export function assembleJobPromptForPlatform(
   targetPlatform?: JobPromptPlatform
 ): JobPromptRecord {
   const master = record.prompt
+  const exclList = normalizeExcludedCompanies(record.excludedCompanies)
+  const masterWithExclusions =
+    exclList && exclList.length > 0 && !master.includes('【硬排除公司】')
+      ? `${master.trimEnd()}\n\n【硬排除公司】\n${exclList.join('、')}`
+      : master
   if (!targetPlatform || targetPlatform === 'all') {
     const rawZhilianKws = record.platformKeywords?.zhilian
     const zhilianExpanded =
       rawZhilianKws && rawZhilianKws.length > 0 ? expandZhilianKeywordsForRead(rawZhilianKws) : null
     return {
       ...record,
+      prompt: masterWithExclusions,
       masterPrompt: master,
-      assembledPrompt: master,
+      assembledPrompt: masterWithExclusions,
       ...(zhilianExpanded?.expandedFromLegacyMultiWord
         ? { zhilianSearchKeywords: zhilianExpanded.keywords }
         : {})
@@ -132,8 +148,9 @@ export function assembleJobPromptForPlatform(
   if (!kws || kws.length === 0) {
     return {
       ...record,
+      prompt: masterWithExclusions,
       masterPrompt: master,
-      assembledPrompt: master
+      assembledPrompt: masterWithExclusions
     }
   }
   if (targetPlatform === 'zhilian') {
@@ -141,7 +158,7 @@ export function assembleJobPromptForPlatform(
     const heading = expanded.expandedFromLegacyMultiWord
       ? '【智联招聘平台补充检索关键词（单短词队列 · 已按智联规则自动展开，建议在校准台一键清洗保存）】'
       : '【智联招聘平台补充检索关键词】'
-    const assembled = `${master.trimEnd()}\n\n${heading}\n${expanded.keywords.join('、')}`
+    const assembled = `${masterWithExclusions.trimEnd()}\n\n${heading}\n${expanded.keywords.join('、')}`
     return {
       ...record,
       prompt: assembled,
@@ -152,7 +169,7 @@ export function assembleJobPromptForPlatform(
         : {})
     }
   }
-  const assembled = `${master.trimEnd()}\n\n【${platformDisplayLabelCn(targetPlatform)}平台补充检索关键词】\n${kws.join('、')}`
+  const assembled = `${masterWithExclusions.trimEnd()}\n\n【${platformDisplayLabelCn(targetPlatform)}平台补充检索关键词】\n${kws.join('、')}`
   return {
     ...record,
     prompt: assembled,
@@ -964,6 +981,16 @@ export class JobPromptStore {
     return slots.length > 1
   }
 
+  async hasDistinctRecruitmentTracksForJob(
+    platform: PlatformId,
+    jobTitle: string | null | undefined
+  ): Promise<boolean> {
+    const normTitle = normalizeJobTitleForMatch(jobTitle)
+    if (!normTitle) return false
+    const file = await this.readFile()
+    return this.hasDistinctRecruitmentTracks(platform, normTitle, file)
+  }
+
   private hasDistinctRecruitmentTracks(
     platform: PlatformId,
     normTitle: string,
@@ -1144,6 +1171,8 @@ export class JobPromptStore {
       jobTitle: params.jobTitle,
       prompt: params.prompt,
       ...(params.platformKeywords !== undefined ? { platformKeywords: params.platformKeywords } : {}),
+      ...(params.excludedCompanies !== undefined ? { excludedCompanies: params.excludedCompanies } : {}),
+      ...(params.confirmShrink !== undefined ? { confirmShrink: params.confirmShrink } : {}),
       ...(params.calibrationStatus !== undefined ? { calibrationStatus: params.calibrationStatus } : {}),
       ...(params.revisionSummary !== undefined ? { revisionSummary: params.revisionSummary } : {}),
       ...(params.feedbackCount !== undefined ? { feedbackCount: params.feedbackCount } : {}),
@@ -1165,16 +1194,94 @@ export class JobPromptStore {
     return this.runSerialized(async () => {
       const file = await this.readFile()
       const nowIso = new Date().toISOString()
-      const existingItem = file.items.find((item) => item.jobKey === jobKey)
       const normTitle = normalizeJobTitleForMatch(validated.jobTitle)
+      let effectiveJobKey = jobKey
+      let existingItem = file.items.find((item) => item.jobKey === effectiveJobKey)
+
+      // Step 1 Canonical Deduplication within `(platform, accountId, normalizedJobTitle)`:
+      // When no explicit `jobKey` override is supplied, prevent duplicate title-only + jobId records
+      // for the same single-track job in the same slot (while preserving distinct concrete jobIds
+      // such as multi-requisition postings or explicit jobKey templates).
+      const siblingSameScopeDuplicates: JobPromptRecord[] = []
+      if (!params.jobKey?.trim() && validated.platform !== 'all' && normTitle) {
+        const distinctTracks = this.hasDistinctRecruitmentTracks(validated.platform, normTitle, file)
+        const sameSlotTitleItems = file.items.filter(
+          (item) =>
+            item.jobKey !== effectiveJobKey &&
+            item.platform === validated.platform &&
+            normalizeJobAccountScope(item.accountId) === effectiveAccountScope &&
+            normalizeJobTitleForMatch(item.jobTitle) === normTitle
+        )
+        for (const sib of sameSlotTitleItems) {
+          // Preserve distinct concrete jobIds (e.g. separate live postings BK2 vs BK3 or social vs campus)
+          if (validated.jobId && sib.jobId && sib.jobId !== validated.jobId) {
+            continue
+          }
+          // When incoming omits jobId and an existing single-track concrete record exists, converge into that record
+          if (!existingItem && !validated.jobId && sib.jobId && !distinctTracks) {
+            existingItem = sib
+            effectiveJobKey = sib.jobKey
+            continue
+          }
+          // Retire redundant legacy title-only draft when binding a concrete jobId (or matching same jobId)
+          if (!sib.jobId || (validated.jobId && sib.jobId === validated.jobId)) {
+            siblingSameScopeDuplicates.push(sib)
+          }
+        }
+      }
+
       const shadowedLegacyItems =
         validated.platform === 'all' && !validated.jobId
-          ? await this.findSingleAccountShadowedLegacyItems(file, jobKey, normTitle)
+          ? await this.findSingleAccountShadowedLegacyItems(file, effectiveJobKey, normTitle)
           : []
-      const latestLegacy = shadowedLegacyItems[0] ?? null
+      const retiredMergeSources = [...siblingSameScopeDuplicates, ...shadowedLegacyItems]
+      const latestLegacy = retiredMergeSources[0] ?? null
+      const bestExistingForOverwriteGuard = [existingItem, ...retiredMergeSources]
+        .filter((x): x is JobPromptRecord => Boolean(x))
+        .sort(compareJobPromptCandidatesForRead)[0]
+
+      const nextExcludedCompanies =
+        params.excludedCompanies !== undefined
+          ? normalizeExcludedCompanies(validated.excludedCompanies)
+          : normalizeExcludedCompanies(
+              existingItem?.excludedCompanies ??
+                retiredMergeSources.find((x) => (x.excludedCompanies?.length ?? 0) > 0)
+                  ?.excludedCompanies
+            )
+
+      // Step 1 Anti-Short-Overwrite Guard: prevent short/incomplete stub from clobbering a complete (>=200 chars) prompt
+      if (bestExistingForOverwriteGuard) {
+        const shrinkCheck = checkShortOverwriteOfCompletePrompt({
+          existingPrompt: bestExistingForOverwriteGuard.prompt,
+          existingExcludedCompanies: bestExistingForOverwriteGuard.excludedCompanies,
+          incomingPrompt: validated.prompt,
+          incomingExcludedCompanies: nextExcludedCompanies,
+          confirmShrink: params.confirmShrink === true
+        })
+        if (shrinkCheck.blocked) {
+          const err = new Error(shrinkCheck.reason) as Error & { code?: string }
+          err.code = shrinkCheck.code
+          throw err
+        }
+      }
+
+      if (
+        params.enforceCalibratedCompleteness === true &&
+        validated.calibrationStatus === 'calibrated'
+      ) {
+        const q = assessJobPromptQuality(validated.prompt, nextExcludedCompanies)
+        if (!q.isComplete) {
+          const err = new Error(
+            `${CALIBRATED_PROMPT_INCOMPLETE_CODE}: 定稿（calibrated）岗位画像不完整（${q.missingReasons.join('；')}），请补齐完整核心要求与排除项后再定稿。`
+          ) as Error & { code?: string }
+          err.code = CALIBRATED_PROMPT_INCOMPLETE_CODE
+          throw err
+        }
+      }
+
       const matchingArchived = file.archivedJobs.find(
         (arch) =>
-          arch.jobKey === jobKey ||
+          arch.jobKey === effectiveJobKey ||
           (arch.platform === validated.platform &&
             normalizeJobAccountScope(arch.accountId) === effectiveAccountScope &&
             ((validated.jobId && arch.jobId === validated.jobId) ||
@@ -1186,12 +1293,12 @@ export class JobPromptStore {
           ? existingItem.jobStatus
           : undefined,
         matchingArchived?.jobStatus,
-        ...shadowedLegacyItems.map((x) => x.jobStatus)
+        ...retiredMergeSources.map((x) => x.jobStatus)
       ])
       const inheritedLastSeen = pickLatestIsoTimestamp([
         existingItem?.lastSeenOnlineAt,
         matchingArchived?.lastSeenOnlineAt,
-        ...shadowedLegacyItems.map((x) => x.lastSeenOnlineAt)
+        ...retiredMergeSources.map((x) => x.lastSeenOnlineAt)
       ])
       const resolvedAccountId =
         validated.platform === 'all'
@@ -1213,10 +1320,10 @@ export class JobPromptStore {
             null)
 
       const inheritedLegacyKeywords = (() => {
-        if (shadowedLegacyItems.length === 0) return existingItem?.platformKeywords
+        if (retiredMergeSources.length === 0) return existingItem?.platformKeywords
         const merged: PlatformKeywordsMap = { ...(existingItem?.platformKeywords ?? {}) }
         // Older legacy items first so newer legacy items win, and existingItem stays highest priority
-        for (const legacy of [...shadowedLegacyItems].reverse()) {
+        for (const legacy of [...retiredMergeSources].reverse()) {
           if (!legacy.platformKeywords) continue
           for (const plat of ['liepin', 'boss', 'zhilian', '51job'] as const) {
             const kws = legacy.platformKeywords[plat]
@@ -1233,7 +1340,7 @@ export class JobPromptStore {
           ? normalizePlatformKeywords(validated.platformKeywords)
           : inheritedLegacyKeywords
 
-      const legacyMaxVersion = shadowedLegacyItems.reduce(
+      const legacyMaxVersion = retiredMergeSources.reduce(
         (max, item) => Math.max(max, item.version ?? 1),
         0
       )
@@ -1340,9 +1447,9 @@ export class JobPromptStore {
         existingItem?.autoPushConfig !== undefined
           ? existingItem.autoPushConfig
           : (() => {
-              const enabledLegacy = shadowedLegacyItems.find((x) => x.autoPushConfig?.enabled)
+              const enabledLegacy = retiredMergeSources.find((x) => x.autoPushConfig?.enabled)
               const anyLegacy =
-                enabledLegacy ?? shadowedLegacyItems.find((x) => x.autoPushConfig != null)
+                enabledLegacy ?? retiredMergeSources.find((x) => x.autoPushConfig != null)
               return anyLegacy?.autoPushConfig
                 ? cloneAutoPushConfig(anyLegacy.autoPushConfig)
                 : undefined
@@ -1434,17 +1541,18 @@ export class JobPromptStore {
       const inheritedBoundFrom =
         existingItem?.boundFrom !== undefined
           ? existingItem.boundFrom
-          : shadowedLegacyItems.find((x) => x.boundFrom !== undefined)?.boundFrom
+          : retiredMergeSources.find((x) => x.boundFrom !== undefined)?.boundFrom
       const record: JobPromptRecord = {
-        jobKey,
+        jobKey: effectiveJobKey,
         platform: validated.platform,
-        jobId: validated.jobId,
+        jobId: validated.jobId ?? existingItem?.jobId ?? null,
         jobTitle: validated.jobTitle,
         prompt: validated.prompt,
         updatedAt: nowIso,
         jobStatus: inheritedStatus,
         lastSeenOnlineAt: inheritedLastSeen,
         ...(nextKeywords ? { platformKeywords: nextKeywords } : {}),
+        ...(nextExcludedCompanies ? { excludedCompanies: nextExcludedCompanies } : {}),
         calibrationStatus: nextCalibrationStatus,
         version: nextVersion,
         ...(nextRevisions.length > 0 ? { revisions: nextRevisions } : {}),
@@ -1457,13 +1565,13 @@ export class JobPromptStore {
         ...(resolvedAccountName ? { accountName: resolvedAccountName } : {})
       }
 
-      const retiredLegacyKeys = new Set(shadowedLegacyItems.map((item) => item.jobKey))
+      const retiredLegacyKeys = new Set(retiredMergeSources.map((item) => item.jobKey))
       const nextArchivedJobs =
         shadowedLegacyItems.length > 0
           ? this.ensureLegacyArchivedSnapshots(file.archivedJobs, shadowedLegacyItems, nowIso)
           : file.archivedJobs
       const nextItems = file.items.filter(
-        (item) => item.jobKey !== jobKey && !retiredLegacyKeys.has(item.jobKey)
+        (item) => item.jobKey !== effectiveJobKey && !retiredLegacyKeys.has(item.jobKey)
       )
       nextItems.unshift(record)
       await this.writeFile({
@@ -1859,7 +1967,17 @@ export class JobPromptStore {
       return false
     }
     const file = await this.readFile()
-    const items = [...file.items].sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))
+    // Step 1 Safe Read Priority: complete (>=200 chars + requirements + exclusions) records ALWAYS
+    // beat short/incomplete stubs on pre-existing duplicate stores while preserving recency within same tier.
+    const items = [...file.items].sort((a, b) => {
+      const qa = assessJobPromptQuality(a.prompt, a.excludedCompanies)
+      const qb = assessJobPromptQuality(b.prompt, b.excludedCompanies)
+      if (qa.isComplete !== qb.isComplete) return qa.isComplete ? -1 : 1
+      const aAbove = qa.effectiveCharCount >= 200
+      const bAbove = qb.effectiveCharCount >= 200
+      if (aAbove !== bAbove) return aAbove ? -1 : 1
+      return Date.parse(b.updatedAt) - Date.parse(a.updatedAt)
+    })
 
     const pickValid = (candidate: JobPromptRecord | undefined): JobPromptResolveResult | null => {
       if (!candidate) return null
@@ -2105,7 +2223,15 @@ export class JobPromptStore {
 
     const sortedItems = [...file.items]
       .filter((item) => item.prompt.trim().length > 0)
-      .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))
+      .sort((a, b) => {
+        const qa = assessJobPromptQuality(a.prompt, a.excludedCompanies)
+        const qb = assessJobPromptQuality(b.prompt, b.excludedCompanies)
+        if (qa.isComplete !== qb.isComplete) return qa.isComplete ? -1 : 1
+        const aAbove = qa.effectiveCharCount >= 200
+        const bAbove = qb.effectiveCharCount >= 200
+        if (aAbove !== bAbove) return aAbove ? -1 : 1
+        return Date.parse(b.updatedAt) - Date.parse(a.updatedAt)
+      })
 
     // Index newest `all:title:*` masters by normTitle so single-account legacy records shadowed by newer masters are skipped
     const masterByNormTitle = new Map<string, JobPromptRecord>()

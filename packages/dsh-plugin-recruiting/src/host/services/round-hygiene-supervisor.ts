@@ -74,6 +74,8 @@ export interface ActiveScheduleSummary {
   /** B08: Original topicId recorded on `lastDelivery`, required whenever current topic has a topicId. */
   lastDeliveryTopicId?: string | null
   promptPreview?: string | null
+  /** Step 5: Read-only audit marker distinguishing unified `@zp` hub schedules vs legacy direct-specialist schedules. */
+  routingMode?: 'zp_hub' | 'direct_specialist_legacy'
 }
 
 export interface OpsOpenTicketSummary {
@@ -103,7 +105,9 @@ export interface OpsOverviewResult {
     openTickets: number
     staleBlockedTickets: number
     activeCliProcesses: number
+    legacyDirectSpecialistSchedules?: number
   }
+  legacyDirectSpecialistNotice?: string | null
   botsApiReachable: boolean
 }
 
@@ -118,10 +122,14 @@ export interface HygieneAuditEntry {
     | 'schedule_resumed'
     | 'schedule_run_now'
     | 'schedule_activation_blocked'
+    | 'schedule_network_retry_scheduled'
+    | 'schedule_network_retry_triggered'
+    | 'schedule_network_retry_skipped'
     | 'ticket_stopped_by_hr'
     | 'ticket_closed_by_hr'
     | 'boss_paid_search_configured'
     | 'offline_job_archive_updated'
+    | 'stale_inbox_backlog_settled'
   targetId: string
   botHandle: string | null
   platform: PlatformId | null
@@ -1155,7 +1163,8 @@ export class RoundHygieneSupervisor {
             : typeof lastDelivery?.scheduledAt === 'string'
               ? lastDelivery.scheduledAt
               : null,
-        promptPreview: rawPrompt ? (rawPrompt.length > 120 ? `${rawPrompt.slice(0, 120)}…` : rawPrompt) : null
+        promptPreview: rawPrompt ? (rawPrompt.length > 120 ? `${rawPrompt.slice(0, 120)}…` : rawPrompt) : null,
+        routingMode: handle === 'zp' ? 'zp_hub' : 'direct_specialist_legacy'
       })
     }
     return out
@@ -1255,6 +1264,14 @@ export class RoundHygieneSupervisor {
       if (this.getActiveCliCount) activeCliProcesses += this.getActiveCliCount(plat)
     }
 
+    const legacyDirectActive = schedules.filter(
+      (s) => s.status === 'active' && s.routingMode === 'direct_specialist_legacy'
+    )
+    const legacyDirectSpecialistNotice =
+      legacyDirectActive.length > 0
+        ? `提示：当前有 ${legacyDirectActive.length} 条存量招聘定时直连专员（${legacyDirectActive.map((s) => `${s.title}[@${s.botHandle ?? 'specialist'}]`).slice(0, 4).join('、')}），仍会兼容正常运行；建议后续统一收口至 @zp 总控以便失败告警、双路汇总与知遇推送闭环。`
+        : null
+
     return {
       schedules,
       openTickets,
@@ -1263,9 +1280,28 @@ export class RoundHygieneSupervisor {
         pausedSchedules: schedules.filter((s) => s.status === 'paused').length,
         openTickets: openTickets.length,
         staleBlockedTickets: openTickets.filter((t) => t.isStaleBlocked).length,
-        activeCliProcesses
+        activeCliProcesses,
+        legacyDirectSpecialistSchedules: legacyDirectActive.length
       },
+      ...(legacyDirectSpecialistNotice ? { legacyDirectSpecialistNotice } : {}),
       botsApiReachable
+    }
+  }
+
+  /** Read-only helper for `ScheduleRetrySupervisor` to confirm a bot is idle before delayed network retry. */
+  async isBotCurrentlyIdle(botId: string): Promise<boolean> {
+    const creds = await this.readMobileCreds()
+    if (!creds) return false
+    try {
+      const act = await this.callBotsApi<{ bots?: Record<string, { status?: string }> }>(
+        creds,
+        'GET',
+        'activity'
+      )
+      const st = act.bots?.[botId]?.status
+      return st === 'idle' || st === 'offline'
+    } catch {
+      return false
     }
   }
 
