@@ -3,7 +3,10 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 
+export type HostSentinelKind = 'session' | 'workbench'
+
 export interface HostSentinelEntry {
+  readonly kind: HostSentinelKind
   readonly label: string
   readonly path: string
   readonly exists: boolean
@@ -12,16 +15,30 @@ export interface HostSentinelEntry {
   readonly sha256: string | null
 }
 
+export interface HostSentinelEvaluation {
+  readonly fatalViolations: string[]
+  readonly warnings: string[]
+}
+
+export interface HostSentinelAssertOptions {
+  readonly strictWorkbench?: boolean
+  readonly warn?: (message: string) => void
+}
+
 const HOST_SENTINEL_PLATFORMS = ['boss', 'zhilian', 'liepin', '51job'] as const
 
-export function listHostSentinelTargets(baseHome: string): Array<{ label: string; path: string }> {
+export function listHostSentinelTargets(
+  baseHome: string
+): Array<{ kind: HostSentinelKind; label: string; path: string }> {
   const resolvedHome = path.resolve(baseHome)
   return [
     ...HOST_SENTINEL_PLATFORMS.map((platform) => ({
+      kind: 'session' as const,
       label: `${platform}:session.json`,
       path: path.join(resolvedHome, '.local', 'state', `${platform}-operations`, 'session.json')
     })),
     {
+      kind: 'workbench' as const,
       label: 'workbench:talent-pool/index.json',
       path: path.join(
         resolvedHome,
@@ -36,12 +53,17 @@ export function listHostSentinelTargets(baseHome: string): Array<{ label: string
   ]
 }
 
-function statSentinelTarget(target: { label: string; path: string }): HostSentinelEntry {
+function statSentinelTarget(target: {
+  kind: HostSentinelKind
+  label: string
+  path: string
+}): HostSentinelEntry {
   try {
     const st = fs.statSync(target.path)
     const content = fs.readFileSync(target.path)
     const sha256 = createHash('sha256').update(content).digest('hex')
     return {
+      kind: target.kind,
       label: target.label,
       path: target.path,
       exists: true,
@@ -53,6 +75,7 @@ function statSentinelTarget(target: { label: string; path: string }): HostSentin
     const code = (err as NodeJS.ErrnoException)?.code
     if (code === 'ENOENT' || code === 'ENOTDIR') {
       return {
+        kind: target.kind,
         label: target.label,
         path: target.path,
         exists: false,
@@ -69,20 +92,25 @@ export function captureHostSentinelSnapshot(baseHome: string): HostSentinelEntry
   return listHostSentinelTargets(baseHome).map(statSentinelTarget)
 }
 
-export function diffHostSentinelSnapshots(
+export function evaluateHostSentinelSnapshots(
   before: readonly HostSentinelEntry[],
-  after: readonly HostSentinelEntry[]
-): string[] {
+  after: readonly HostSentinelEntry[],
+  options?: { strictWorkbench?: boolean }
+): HostSentinelEvaluation {
+  const strictWorkbench =
+    options?.strictWorkbench ?? process.env.DSH_VITEST_STRICT_WORKBENCH === '1'
   const afterByPath = new Map(after.map((entry) => [entry.path, entry]))
-  const violations: string[] = []
+  const fatalViolations: string[] = []
+  const warnings: string[] = []
+
   for (const prev of before) {
     const next = afterByPath.get(prev.path)
     if (!next) {
-      violations.push(`${prev.label} (${prev.path}): missing from post-run snapshot`)
+      fatalViolations.push(`${prev.label} (${prev.path}): missing from post-run snapshot`)
       continue
     }
     if (prev.exists !== next.exists) {
-      violations.push(
+      fatalViolations.push(
         `${prev.label} (${prev.path}): existence changed (${String(prev.exists)} -> ${String(next.exists)})`
       )
       continue
@@ -97,27 +125,53 @@ export function diffHostSentinelSnapshots(
         )
       }
       if (diffs.length > 0) {
-        violations.push(`${prev.label} (${prev.path}): mutated (${diffs.join(', ')})`)
+        const message = `${prev.label} (${prev.path}): mutated (${diffs.join(', ')})`
+        if (prev.kind === 'workbench' && !strictWorkbench) {
+          warnings.push(message)
+        } else {
+          fatalViolations.push(message)
+        }
       }
     }
   }
-  return violations
+  return { fatalViolations, warnings }
+}
+
+export function diffHostSentinelSnapshots(
+  before: readonly HostSentinelEntry[],
+  after: readonly HostSentinelEntry[]
+): string[] {
+  const { fatalViolations, warnings } = evaluateHostSentinelSnapshots(before, after, {
+    strictWorkbench: true
+  })
+  return [...fatalViolations, ...warnings]
 }
 
 export function assertHostSentinelUnchanged(
   before: readonly HostSentinelEntry[],
-  baseHome: string
-): void {
+  baseHome: string,
+  options?: HostSentinelAssertOptions
+): { warnings: string[] } {
   const after = captureHostSentinelSnapshot(baseHome)
-  const violations = diffHostSentinelSnapshots(before, after)
-  if (violations.length > 0) {
-    throw new Error(
+  const { fatalViolations, warnings } = evaluateHostSentinelSnapshots(before, after, options)
+  if (warnings.length > 0) {
+    const warn = options?.warn ?? ((msg: string) => console.warn(msg))
+    warn(
       [
-        '[vitest-host-sentinel] FATAL: Real host state files changed during Vitest run!',
-        ...violations.map((v) => `  - ${v}`)
+        '[vitest-host-sentinel] WARN: Existing real host workbench file changed during Vitest run (expected if live DeepSeek Harness.app flushed concurrently; set DSH_VITEST_STRICT_WORKBENCH=1 to hard-fail):',
+        ...warnings.map((w) => `  - ${w}`)
       ].join('\n')
     )
   }
+  if (fatalViolations.length > 0) {
+    throw new Error(
+      [
+        '[vitest-host-sentinel] FATAL: Real host state files changed during Vitest run!',
+        ...fatalViolations.map((v) => `  - ${v}`)
+      ].join('\n')
+    )
+  }
+  return { warnings }
 }
 
 /**
@@ -126,7 +180,9 @@ export function assertHostSentinelUnchanged(
  *    and ~/.local/share/zhiyu-workbench/.workbench/talent-pool/index.json under originalHome.
  * 2. Forces HOME / USERPROFILE / XDG_* / DSH_BEISEN_WEB_STATE_DIR into a dedicated
  *    temporary directory BEFORE any test worker spawns or resolves default paths.
- * 3. On teardown, strictly verifies all 5 real host files remained 100% byte-identical.
+ * 3. On teardown, hard-fails on any create/modify/delete of the 4 platform session.json files
+ *    or existence change of talent-pool/index.json (or any mutation when DSH_VITEST_STRICT_WORKBENCH=1);
+ *    emits a clear WARN if pre-existing talent-pool/index.json was flushed by live DSH.
  */
 export default function globalSetup(): () => void {
   const originalHome = process.env.HOME || os.homedir()
