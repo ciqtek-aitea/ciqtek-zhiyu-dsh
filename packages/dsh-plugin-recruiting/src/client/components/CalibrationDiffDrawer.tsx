@@ -1613,16 +1613,22 @@ export function CalibrationDiffDrawer({
     setErrorMsg(null)
     setInfoMsg(null)
     try {
+      const selectedJobId = !addingManual ? selectedEntry?.jobId?.trim() || undefined : undefined
+      const selectedAccountId = !addingManual ? effectiveScopeAccountId?.trim() || undefined : undefined
       const res = await onGeneratePrompt({
         jobTitle: title,
+        ...(selectedJobId ? { jobId: selectedJobId } : {}),
         platform: effectiveScopePlatform === 'all' ? 'all' : effectiveScopePlatform,
+        ...(selectedAccountId ? { accountId: selectedAccountId } : {}),
         currentPrompt: draftPrompt,
         extraHint: extraHint.trim() || undefined
       })
       if (!isAsyncTokenCurrent(reqToken)) return
       setDraftPrompt(res.prompt)
       setInfoMsg(
-        `已由 ${res.model} ${res.mode === 'polish' ? '润色' : '起草'}主画像草稿，请核对后点击「保存主画像」。`
+        res.jdSource?.applied
+          ? `${res.jdSource.summaryZh}（由 ${res.model} ${res.mode === 'polish' ? '润色' : '起草'}，请核对后点击「保存主画像」。）`
+          : `已由 ${res.model} ${res.mode === 'polish' ? '润色' : '起草'}主画像草稿，请核对后点击「保存主画像」。`
       )
     } catch (err) {
       if (!isAsyncTokenCurrent(reqToken)) return

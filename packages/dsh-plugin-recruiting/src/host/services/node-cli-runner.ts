@@ -11700,6 +11700,61 @@ export class NodeCliRunner {
   }
 
   /**
+   * Strictly read-only single-job JD fetcher (whitelisted 3 read-only subcommands only).
+   * Always runs under `RECRUITING_DISALLOW_BOT_JOB_WRITE=1`; NEVER invokes any job write command.
+   */
+  async channelJobDescription(
+    platform: PlatformId,
+    options: {
+      jobId: string
+      workspaceDir?: string
+      timeoutMs?: number
+    }
+  ): Promise<CliExecutionResult<Record<string, unknown>>> {
+    const cleanJobId = options.jobId.trim()
+    if (!cleanJobId) {
+      throw new Error('JOB_ID_REQUIRED_FOR_DESCRIPTION: 必须提供单个在招岗位 jobId。')
+    }
+    let args: string[]
+    if (platform === 'boss') {
+      args = ['job', 'description', '--job-id', cleanJobId]
+    } else if (platform === 'zhilian') {
+      args = ['job', 'detail', '--job-number', cleanJobId]
+    } else if (platform === 'liepin') {
+      args = ['job', 'template', '--job-id', cleanJobId]
+    } else {
+      const msg = '前程无忧当前只读详情接口暂未透出 JD 正文字段（Phase 2 将通过双仓联动补齐）。'
+      return {
+        ok: false,
+        exitCode: 0,
+        category: 'business_error',
+        data: null,
+        errorCode: 'PLATFORM_JD_TEXT_NOT_YET_SUPPORTED',
+        errorMessage: msg,
+        rawStdout: '',
+        rawStderr: msg,
+        signal: {
+          exitCode: 0,
+          category: 'business_error',
+          kind: 'business_error',
+          isRiskBlocked: false,
+          isAuthLost: false,
+          retryable: false,
+          code: 'PLATFORM_JD_TEXT_NOT_YET_SUPPORTED',
+          chineseReason: msg
+        },
+        durationMs: 0,
+        subcommand: 'job detail'
+      }
+    }
+    return this.runChannelCommand<Record<string, unknown>>(platform, args, {
+      workspaceDir: options.workspaceDir,
+      timeoutMs: options.timeoutMs ?? (platform === 'liepin' ? 60_000 : 30_000),
+      strictTimeoutCap: options.timeoutMs !== undefined
+    })
+  }
+
+  /**
    * Fetches all currently published/online jobs for a platform:
    * - BOSS / Liepin: passes `--online-only` by default (skipping historical closed-job buckets) with
    *   bounded timeout (default 120s) and automatic single fallback retry without `--online-only` when

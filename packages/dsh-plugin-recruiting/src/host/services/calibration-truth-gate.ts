@@ -401,7 +401,7 @@ export async function evaluatePreSourcingCalibrationGate(params: {
 
   const effectiveRecord = duplicateCheck.preferredRecord ?? matched
   if (!effectiveRecord || effectiveRecord.prompt.trim().length === 0) {
-    const actionCueZh = `「${displayTarget}」在校准台还没有配置筛选画像与排除红线，为避免盲打放水，已暂停主动寻源与打招呼。请直接把该岗位的核心要求、硬门槛与排除项发给 @zp（我会自动整理成校准台草稿供您确认），或打开左下角「校准台」补齐后再开跑；收件箱查信与下载已有附件可正常使用。`
+    const actionCueZh = `「${displayTarget}」在校准台还没有配置筛选画像与排除红线，为避免盲打放水，已暂停主动寻源与打招呼。可让 @zp 直接只读拉取该岗渠道在招 JD 自动起草校准台初稿供您确认（免手工重填），或打开左下角「校准台」点「AI 起草」自动带入在招 JD 后保存再开跑；收件箱查信与下载已有附件可正常使用。`
     return {
       allowed: false,
       code: JOB_PROMPT_REQUIRED_BEFORE_SOURCING_CODE,
@@ -426,7 +426,7 @@ export async function evaluatePreSourcingCalibrationGate(params: {
           ? '草稿（残缺）'
           : '校准中（残缺）'
     const reasonsText = quality.missingReasons.join('；')
-    const actionCueZh = `「${effectiveRecord.jobTitle}」当前的校准台画像为${statusLabel}（${reasonsText}），为防止漏掉核心门槛或放水凑数，已暂停主动寻源与打招呼。请把完整核心要求与排除项发给 @zp 沉淀进校准台，或在「校准台」一键补齐后再开跑；收件箱查信与下载已有附件不受影响。`
+    const actionCueZh = `「${effectiveRecord.jobTitle}」当前的校准台画像为${statusLabel}（${reasonsText}），为防止漏掉核心门槛或放水凑数，已暂停主动寻源与打招呼。可让 @zp 自动拉取该岗在招 JD 补全为校准台草稿供您确认，或在「校准台」点「AI 润色」自动补齐后再开跑；收件箱查信与下载已有附件不受影响。`
     return {
       allowed: false,
       code: JOB_PROMPT_INCOMPLETE_BLOCKED_CODE,

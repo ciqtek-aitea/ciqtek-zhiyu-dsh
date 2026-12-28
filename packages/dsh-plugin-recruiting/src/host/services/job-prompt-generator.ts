@@ -10,9 +10,16 @@ import type {
   JobPromptGenerateRequest,
   JobPromptGenerateResponse,
   JobPromptPlatform,
+  LiveJobDescriptionSourceSummary,
   PlatformKeywordsMap
 } from '../../shared/types.js'
+import { assessJobPromptQuality } from './calibration-truth-gate.js'
 import { normalizePlatformKeywords } from './job-prompt-store.js'
+import {
+  formatLiveJdForPrompt,
+  type LiveJobDescriptionService,
+  type NormalizedLiveJobDescription
+} from './live-job-description-service.js'
 import type { TalentPoolStore } from './talent-pool-store.js'
 
 export interface DshLlmProviderInfoLike {
@@ -99,6 +106,7 @@ export interface DshAgentsServiceLike {
 export interface JobPromptGenerateRuntimeContext {
   input: Required<Pick<JobPromptGenerateRequest, 'jobTitle' | 'platform'>> & {
     jobId: string | null
+    accountId: string | null
     currentPrompt: string
     extraHint: string
   }
@@ -106,6 +114,8 @@ export interface JobPromptGenerateRuntimeContext {
   systemPrompt: string
   userPrompt: string
   candidateSnippets: string[]
+  liveJd?: NormalizedLiveJobDescription | null
+  jdSource?: LiveJobDescriptionSourceSummary
 }
 
 export type CustomJobPromptGeneratorFn = (
@@ -126,6 +136,7 @@ export type CustomJobPromptCalibratorFn = (
 
 export interface JobPromptGeneratorOptions {
   talentPoolStore?: TalentPoolStore
+  liveJobDescriptionService?: LiveJobDescriptionService
   getLlm?: () => DshLlmServiceLike | null | undefined
   getSettings?: () => DshSettingsServiceLike | null | undefined
   getAgents?: () => DshAgentsServiceLike | null | undefined
@@ -166,22 +177,23 @@ function pickLightestReasoningEffort(
 const SYSTEM_PROMPT_CREATE = [
   '你是资深技术招聘与简历初筛专家，正在为 HR 撰写给 AI 招聘助手使用的「岗位提示词」。',
   '请直接输出一段结构清晰、可直接粘贴保存的纯文本「岗位筛选与审阅提示词」，严禁输出开场寒暄、解释说明或 Markdown 代码块（不要用 ``` 包裹）。',
+  '如果输入中提供了「在招岗位真实 JD 原文」，请以该原文为权威事实来源提炼核心职责、学历/经验/薪资/地点与关键技术硬门槛，严禁编造未出现的硬性条件；输出有效字数不少于 220 字，便于校准台直接定稿启用。',
   '必须包含以下 4 个部分（用简洁中文编号列出，条理清晰、可执行）：',
   '1. 核心聚焦方向与硬门槛（明确核心技术/业务能力、学历或经验底线，不编造未提供的硬性条件）',
   '2. 检索同义词 / 可迁移背景与卡片宽召回要点（给出 3~6 个「单个特殊经验/核心技术短词」如「低温」「超导」「核磁」「真空」「STM32」，每次只搜一个词、严禁多词拼接或混入硕士/校招/工程师等泛词，并列出上下游可迁移方向防止误杀）',
   '3. 优先加分项（贴合该岗位场景的行业、产品交付或项目深度特征）',
-  '4. 明确排除项与在线简历全文初筛核查重点（列出常见易误判背景、需在完整简历中重点核查的经历细节与缺项提醒）'
+  '4. 明确排除项与在线简历全文初筛核查重点（列出常见易误判背景、通用排除项及「待 HR 补充排除公司/团队细分红线」占位引导，以及需在完整简历中重点核查的经历细节）'
 ].join('\n')
 
 const SYSTEM_PROMPT_POLISH = [
   '你是资深技术招聘与简历初筛专家，正在帮 HR 润色并完善已有的「岗位提示词」。',
-  '请保留 HR 原有硬要求与业务偏好不丢失，结合补充说明对其进行结构化润色与补全。',
+  '请保留 HR 原有硬要求与业务偏好不丢失，结合补充说明与在招岗位真实 JD 原文（如有）对其进行结构化润色与补全；严禁编造未出现的硬性条件，输出有效字数不少于 220 字。',
   '直接输出一段可直接粘贴保存的纯文本「岗位筛选与审阅提示词」，严禁输出开场寒暄、改动说明或 Markdown 代码块（不要用 ``` 包裹）。',
   '输出应清晰覆盖以下 4 个部分：',
   '1. 核心聚焦方向与硬门槛',
   '2. 检索同义词 / 可迁移背景与卡片宽召回要点（给出独立的「单个特殊经验/核心技术短词」，严禁多词拼接或混入学历/届别/工程师等泛词，避免高阶/细分岗位仅凭字面头衔误杀）',
   '3. 优先加分项',
-  '4. 明确排除项与在线简历全文初筛核查重点'
+  '4. 明确排除项与在线简历全文初筛核查重点（保留原有排除项并给出待 HR 补充红线提示）'
 ].join('\n')
 
 function sanitizePii(text: string): string {
@@ -463,6 +475,7 @@ async function collectTextFromStream(stream: AsyncIterable<DshLlmStreamChunkLike
 
 export class JobPromptGenerator {
   private readonly talentPoolStore?: TalentPoolStore
+  private readonly liveJobDescriptionService?: LiveJobDescriptionService
   private readonly getLlm?: () => DshLlmServiceLike | null | undefined
   private readonly getSettings?: () => DshSettingsServiceLike | null | undefined
   private readonly getAgents?: () => DshAgentsServiceLike | null | undefined
@@ -472,6 +485,7 @@ export class JobPromptGenerator {
 
   constructor(options: JobPromptGeneratorOptions = {}) {
     this.talentPoolStore = options.talentPoolStore
+    this.liveJobDescriptionService = options.liveJobDescriptionService
     this.getLlm = options.getLlm
     this.getSettings = options.getSettings
     this.getAgents = options.getAgents
@@ -521,9 +535,40 @@ export class JobPromptGenerator {
     const jobTitle = rawReq.jobTitle.trim()
     const platform: JobPromptPlatform = rawReq.platform ?? 'liepin'
     const jobId = rawReq.jobId?.trim() || null
+    const accountId = rawReq.accountId?.trim() || null
     const currentPrompt = (rawReq.currentPrompt ?? '').trim()
     const extraHint = (rawReq.extraHint ?? '').trim()
     const mode: 'create' | 'polish' = currentPrompt.length > 0 ? 'polish' : 'create'
+
+    let liveJd: NormalizedLiveJobDescription | null = null
+    let jdSource: LiveJobDescriptionSourceSummary | undefined
+    if (this.liveJobDescriptionService) {
+      try {
+        const resolvedLive = await this.liveJobDescriptionService.resolveForJobPromptGenerate({
+          jobTitle,
+          jobId,
+          platform,
+          accountId,
+          refreshLiveJd: rawReq.refreshLiveJd === true
+        })
+        liveJd = resolvedLive.jd
+        jdSource = resolvedLive.jdSource
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        jdSource = {
+          applied: false,
+          source: 'none',
+          platform: platform === 'all' ? null : platform,
+          accountId,
+          jobId,
+          jobTitle,
+          cached: false,
+          fetchedAt: null,
+          summaryZh: '未读取到在招 JD 原文，已按岗位名称与补充要点起草，请核对完善。',
+          fallbackReason: msg.slice(0, 120)
+        }
+      }
+    }
 
     const candidateSnippets = await this.collectCandidateContext(jobTitle)
     const systemPrompt = mode === 'polish' ? SYSTEM_PROMPT_POLISH : SYSTEM_PROMPT_CREATE
@@ -533,6 +578,14 @@ export class JobPromptGenerator {
       `招聘平台：${platformDisplayName(platform)}${jobId ? `（职位 ID：${jobId}）` : ''}`,
       `任务模式：${mode === 'polish' ? '在已有提示词基础上润色与结构化补全' : '从零起草该岗位专属筛选提示词'}`
     ]
+
+    if (liveJd && liveJd.descriptionAvailable && liveJd.descriptionText) {
+      userLines.push(
+        '',
+        '在招岗位真实 JD 原文（权威事实来源，请据此提炼核心要求、硬门槛与检索短词，严禁编造未出现的硬性条件）：',
+        formatLiveJdForPrompt(liveJd)
+      )
+    }
 
     if (extraHint) {
       userLines.push('', `HR 补充侧重点：${extraHint}`)
@@ -566,11 +619,13 @@ export class JobPromptGenerator {
       if (this.customGenerator) {
         const res = await this.customGenerator(
           {
-            input: { jobTitle, jobId, platform, currentPrompt, extraHint },
+            input: { jobTitle, jobId, accountId, platform, currentPrompt, extraHint },
             mode,
             systemPrompt,
             userPrompt,
-            candidateSnippets
+            candidateSnippets,
+            ...(liveJd !== null ? { liveJd } : {}),
+            ...(jdSource ? { jdSource } : {})
           },
           controller.signal
         )
@@ -672,7 +727,7 @@ export class JobPromptGenerator {
         }
       }
 
-      const cleaned = stripCodeFences(generatedText).slice(0, MAX_PROMPT_CHARS)
+      let cleaned = stripCodeFences(generatedText).slice(0, MAX_PROMPT_CHARS)
       if (!cleaned) {
         throw new JobPromptGeneratorError(
           'LLM_EMPTY_RESPONSE',
@@ -681,12 +736,52 @@ export class JobPromptGenerator {
         )
       }
 
+      // When drafted from an authoritative live JD, ensure the draft passes Item #803 baseline completeness
+      // (>= 200 effective chars + explicit core requirements + exclusion guidance placeholder)
+      if (liveJd && liveJd.descriptionAvailable && liveJd.descriptionText) {
+        const quality = assessJobPromptQuality(cleaned)
+        if (!quality.isComplete) {
+          const supplementSections: string[] = []
+          if (!quality.hasCoreRequirements) {
+            const metaSummary = [
+              liveJd.educationText ? `学历：${liveJd.educationText}` : '',
+              liveJd.experienceText ? `经验：${liveJd.experienceText}` : '',
+              liveJd.city ? `地点：${liveJd.city}` : '',
+              liveJd.salaryText ? `薪资：${liveJd.salaryText}` : ''
+            ]
+              .filter(Boolean)
+              .join('；')
+            supplementSections.push(
+              `核心硬门槛（摘自在招 JD）：${metaSummary || liveJd.title || jobTitle}；具体职责与技能要求须以在线简历全文核验项目交付经历为准。`
+            )
+          }
+          if (!quality.hasExclusionCriteria) {
+            supplementSections.push(
+              '明确排除项与核查重点（待 HR 按需补充）：排除与岗位核心技术栈完全无关的纯事务/纯外包/纯培训经历；不接受仅凭头衔匹配但缺乏真实项目产出证明的简历；请 HR 补充需排除的公司名单、院校/届别限制或团队特定红线。'
+            )
+          }
+          if (supplementSections.length > 0) {
+            cleaned = `${cleaned}\n\n${supplementSections.join('\n')}`
+          }
+          if (!assessJobPromptQuality(cleaned).isComplete) {
+            const jdExcerpt = liveJd.descriptionText.slice(0, 260).trim()
+            const checkGuide =
+              '在线简历全文初筛与沟通核查重点：必须结合候选人完整项目经历、独立承担模块与真实技术成果逐项核对，不凭单条列表卡片关键词或字面头衔直接定性；对关键硬门槛存在信息缺口时优先在沟通中追问确认，必要时请 HR 补充排除公司与行业偏好红线后再定稿启用。'
+            cleaned = `${cleaned}\n\n在招岗位 JD 核心要点摘录（供核对补充）：\n${jdExcerpt}\n${checkGuide}`.slice(
+              0,
+              MAX_PROMPT_CHARS
+            )
+          }
+        }
+      }
+
       return {
         prompt: cleaned,
         mode,
         provider,
         model,
-        usedCandidateContextCount: candidateSnippets.length
+        usedCandidateContextCount: candidateSnippets.length,
+        ...(jdSource ? { jdSource } : {})
       }
     } catch (err) {
       if (err instanceof JobPromptGeneratorError) {

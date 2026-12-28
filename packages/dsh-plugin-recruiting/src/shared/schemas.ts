@@ -812,8 +812,13 @@ export const generateJobPromptInputSchema = z.object({
     .optional()
     .transform((v) => (typeof v === 'string' && v.trim() ? v.trim() : null)),
   platform: jobPromptPlatformSchema.optional().default('liepin'),
+  accountId: z
+    .union([z.string().trim().min(1).max(64), z.literal(''), z.null()])
+    .optional()
+    .transform((v) => (typeof v === 'string' && v.trim() ? v.trim() : null)),
   currentPrompt: z.string().max(20_000, '已有提示词长度不能超过 20,000 字').optional().default(''),
-  extraHint: z.string().max(1_000, '补充侧重点长度不能超过 1,000 字').optional().default('')
+  extraHint: z.string().max(1_000, '补充侧重点长度不能超过 1,000 字').optional().default(''),
+  refreshLiveJd: z.boolean().optional()
 })
 
 /* ============================================================================

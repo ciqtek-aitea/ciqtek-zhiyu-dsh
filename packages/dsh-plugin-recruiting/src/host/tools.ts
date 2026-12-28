@@ -200,6 +200,11 @@ import {
   JobPromptStore
 } from './services/job-prompt-store.js'
 import {
+  buildCompactSingleJobDescriptionPayload,
+  JOB_ID_REQUIRED_FOR_DESCRIPTION_CODE,
+  LiveJobDescriptionService
+} from './services/live-job-description-service.js'
+import {
   buildOutboundMessagePolicyBlockedCliResult,
   inspectSingleResumePayloadValidity,
   loadOptionalZhilianJobRoleKeyMap,
@@ -306,6 +311,7 @@ export interface RecruitingToolsDependencies {
   talentPoolStore?: TalentPoolStore
   captureBatchStore?: CaptureBatchStore
   jobPromptStore?: JobPromptStore
+  liveJobDescriptionService?: LiveJobDescriptionService
   zhiyuClient?: ZhiyuClient
   zhiyuPushService?: ZhiyuPushService
   autoZhiyuPushService?: AutoZhiyuPushService
@@ -779,7 +785,10 @@ export const channelJobsInputSchema = z.object({
   account: optionalAccountField,
   page: z.number().int().min(1).optional(),
   states: z.string().trim().min(1).optional(),
-  includeFullPrompt: z.boolean().optional()
+  includeFullPrompt: z.boolean().optional(),
+  jobId: z.string().trim().min(1).max(120).optional(),
+  includeDescription: z.boolean().optional(),
+  refreshDescription: z.boolean().optional()
 })
 
 export const channelQuotaInputSchema = z.object({
@@ -5631,10 +5640,100 @@ export function createRecruitingToolRegistry(
   const channelJobsTool: RecruitingToolDefinition<z.infer<typeof channelJobsInputSchema>> = {
     name: 'recruit_channel_jobs',
     description:
-      '跨平台只读拉取在招职位列表（支持 liepin / boss / zhilian / 51job，支持可选 account 参数指定账号），按账号独立同步在招/下架状态并附带该账号专属「岗位提示词」。',
+      '跨平台只读拉取在招职位列表（支持 liepin / boss / zhilian / 51job，支持可选 account 参数指定账号），按账号独立同步在招/下架状态并附带该账号专属「岗位提示词」；传 jobId + includeDescription: true 时仅单岗只读拉取完整在招 JD 正文（<=4KB，严禁无 jobId 批量扫全岗）。',
     readOnly: true,
     inputSchema: channelJobsInputSchema,
     execute: async (input) => {
+      if (input.includeDescription === true) {
+        const cleanJobId = input.jobId?.trim() || ''
+        if (!cleanJobId) {
+          const msg =
+            '参数拦截（JOB_ID_REQUIRED_FOR_DESCRIPTION）：传 includeDescription: true 时必须同时提供单个在招岗位 jobId，严禁批量拉取全部在招岗位 JD 正文以防触发平台风控。'
+          return formatCliToolResult({
+            ok: false,
+            exitCode: 2,
+            category: 'business_error',
+            data: null,
+            errorCode: JOB_ID_REQUIRED_FOR_DESCRIPTION_CODE,
+            errorMessage: msg,
+            rawStdout: '',
+            rawStderr: msg,
+            signal: {
+              exitCode: 2,
+              category: 'business_error',
+              kind: 'business_error',
+              isRiskBlocked: false,
+              isAuthLost: false,
+              retryable: false,
+              code: JOB_ID_REQUIRED_FOR_DESCRIPTION_CODE,
+              chineseReason: msg
+            },
+            durationMs: 0
+          })
+        }
+        const resolved = await resolveToolAccount({
+          platform: input.platform,
+          account: input.account,
+          jobId: cleanJobId,
+          isWriteAction: false
+        })
+        const startedAt = Date.now()
+        const jdSvc =
+          deps.liveJobDescriptionService ??
+          new LiveJobDescriptionService({
+            configStore,
+            cliRunner,
+            coordinator,
+            jobPromptStore
+          })
+        const jd = await jdSvc.getSingleJobDescription({
+          platform: input.platform,
+          accountId: resolved.accountId,
+          jobId: cleanJobId,
+          refresh: input.refreshDescription === true,
+          slot: resolved.slot
+        })
+        const existingPrompt = await jobPromptStore
+          .resolveForJob({
+            platform: input.platform,
+            accountId: resolved.accountId,
+            jobId: cleanJobId,
+            jobTitle: jd.title ?? undefined
+          })
+          .catch(() => ({ hasPrompt: false, matched: null }))
+        const compactPayload = buildCompactSingleJobDescriptionPayload(jd, {
+          hasPrompt: existingPrompt.hasPrompt,
+          jobKey: existingPrompt.matched?.jobKey ?? null,
+          calibrationStatus: existingPrompt.matched?.calibrationStatus ?? null,
+          version: existingPrompt.matched?.version ?? null,
+          promptCharCount: existingPrompt.matched?.prompt?.length ?? 0,
+          updatedAt: existingPrompt.matched?.updatedAt ?? null
+        })
+        return formatAccountCliToolResult(
+          {
+            ok: true,
+            exitCode: 0,
+            category: 'success',
+            data: compactPayload,
+            errorCode: null,
+            errorMessage: null,
+            rawStdout: '',
+            rawStderr: '',
+            signal: {
+              exitCode: 0,
+              category: 'success',
+              kind: 'none',
+              isRiskBlocked: false,
+              isAuthLost: false,
+              retryable: false,
+              code: 'OK',
+              chineseReason: ''
+            },
+            durationMs: Math.max(0, Date.now() - startedAt)
+          },
+          resolved
+        )
+      }
       const resolved = await resolveToolAccount({
         platform: input.platform,
         account: input.account,

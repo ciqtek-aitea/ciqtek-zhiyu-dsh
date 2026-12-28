@@ -584,13 +584,18 @@ export function JobPromptsModal({
         jobTitle: selectedJob.jobTitle,
         jobId: selectedJob.jobId,
         platform: selectedJob.platform,
+        ...(selectedJob.accountId ? { accountId: selectedJob.accountId } : {}),
         currentPrompt: beforeText.trim() ? beforeText : undefined,
         extraHint: aiHint.trim() ? aiHint.trim() : undefined
       })
       setPreviousDraftBeforeAi(beforeText)
       setDraftPrompt(res.prompt)
       const actionVerb = res.mode === 'polish' ? '润色优化' : '撰写'
-      setStatusMessage(`已由 ${res.model} ${actionVerb}，请审阅后点击保存。`)
+      setStatusMessage(
+        res.jdSource?.applied
+          ? `${res.jdSource.summaryZh}（由 ${res.model} ${actionVerb}，请审阅后点击保存。）`
+          : `已由 ${res.model} ${actionVerb}，请审阅后点击保存。`
+      )
     } catch (err) {
       setErrorMessage((err as Error)?.message || 'AI 撰写岗位提示词失败')
     } finally {

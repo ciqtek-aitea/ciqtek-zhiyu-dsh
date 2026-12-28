@@ -99,6 +99,7 @@ import {
   JobPromptGenerator,
   JobPromptGeneratorError
 } from './services/job-prompt-generator.js'
+import { LiveJobDescriptionService } from './services/live-job-description-service.js'
 import {
   extractLivePlatformJobs,
   JobPromptStore,
@@ -149,6 +150,7 @@ export interface RecruitingHttpRouterDependencies {
   captureBatchStore?: CaptureBatchStore
   captureDiscoveryRoots?: readonly string[]
   jobPromptStore?: JobPromptStore
+  liveJobDescriptionService?: LiveJobDescriptionService
   jobPromptGenerator?: JobPromptGenerator
   coordinator: ChannelSessionCoordinator
   zhiyuClient: ZhiyuClient
@@ -1073,8 +1075,23 @@ export function createRecruitingHttpRouter(
   const captureBatchStore =
     deps.captureBatchStore ?? new CaptureBatchStore({ configStore, talentPoolStore })
   const jobPromptStore = deps.jobPromptStore ?? new JobPromptStore({ configStore })
+  const liveJobDescriptionService =
+    deps.liveJobDescriptionService ??
+    (cliRunner
+      ? new LiveJobDescriptionService({
+          configStore,
+          cliRunner,
+          coordinator,
+          jobPromptStore,
+          beisenService: deps.beisenService
+        })
+      : undefined)
   const jobPromptGenerator =
-    deps.jobPromptGenerator ?? new JobPromptGenerator({ talentPoolStore })
+    deps.jobPromptGenerator ??
+    new JobPromptGenerator({
+      talentPoolStore,
+      liveJobDescriptionService
+    })
   const mobileRelayService = deps.mobileRelayService ?? new MobileRelayService({ configStore })
   const incidentReporter = deps.incidentReporter ?? new IncidentReporter({ configStore })
   const zhiyuPushService =

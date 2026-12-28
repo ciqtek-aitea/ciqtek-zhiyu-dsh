@@ -1443,6 +1443,17 @@ export function evaluateDingTalkHmToolGuard(
     }
     return { allowed: true }
   }
+  if (
+    cleanName === 'recruit_channel_jobs' &&
+    args?.includeDescription === true &&
+    effectiveScene !== 'jd_clarify'
+  ) {
+    return {
+      allowed: false,
+      code: 'DINGTALK_SCENE_JOB_DESCRIPTION_FORBIDDEN',
+      reason: `安全隔离红线：当前外部钉钉会话场景（${effectiveScene}）禁止调用 recruit_channel_jobs(includeDescription=true) 拉取在招岗位 JD 正文；仅 jd_clarify 需求澄清场景允许只读读取。`
+    }
+  }
   if (DINGTALK_EXTERNAL_READONLY_TOOLS.has(cleanName)) {
     return { allowed: true }
   }
@@ -4315,6 +4326,30 @@ export function projectRecruitingJobsOutput(
   const dataObj = asObj(rawData)
   if (!dataObj) return value
 
+  if (dataObj.mode === 'single_job_description') {
+    const singleObj: Record<string, DshJsonValue> = {
+      ...(dataObj as Record<string, DshJsonValue>)
+    }
+    if (
+      typeof singleObj.descriptionText === 'string' &&
+      Buffer.byteLength(JSON.stringify(singleObj), 'utf8') > 4_096
+    ) {
+      let trimmedDesc = singleObj.descriptionText
+      while (
+        trimmedDesc.length > 0 &&
+        Buffer.byteLength(
+          JSON.stringify({ ...singleObj, descriptionText: `${trimmedDesc}…`, descriptionTruncated: true }),
+          'utf8'
+        ) > 4_096
+      ) {
+        trimmedDesc = trimmedDesc.slice(0, Math.floor(trimmedDesc.length * 0.85))
+      }
+      singleObj.descriptionText = trimmedDesc ? `${trimmedDesc.trimEnd()}…` : ''
+      singleObj.descriptionTruncated = true
+    }
+    return buildCompactOuterEnvelope(obj, singleObj)
+  }
+
   const nestedData = asObj(dataObj.data)
   const nestedResponse = asObj(dataObj.response)
   const nestedRespData = asObj(nestedResponse?.data)
@@ -6975,7 +7010,7 @@ export function buildRecruitingDshToolSpecs(
     {
       name: 'recruit_channel_jobs',
       description:
-        '跨平台只读拉取在招职位列表（支持 liepin / boss / zhilian / 51job），自动同步在招/下架状态并附带「岗位提示词」。',
+        '跨平台只读拉取在招职位列表（支持 liepin / boss / zhilian / 51job），自动同步在招/下架状态并附带「岗位提示词」；传 jobId + includeDescription: true 时仅单岗只读拉取在招 JD 正文（<=4KB）。',
       environment: 'independent',
       timeoutMs: 750_000,
       isConcurrencySafe: () => false,
@@ -6998,6 +7033,18 @@ export function buildRecruitingDshToolSpecs(
         includeFullPrompt: {
           type: 'boolean',
           description: '可选：默认 false 紧凑模式（不重复内嵌大段岗位提示词全文，控制在 <=3KB）；传 true 展开全文。'
+        },
+        jobId: {
+          type: 'string',
+          description: '可选：单个在招职位 ID / jobNumber；与 includeDescription: true 配合只读拉取单岗 JD 正文。'
+        },
+        includeDescription: {
+          type: 'boolean',
+          description: '可选：默认 false；传 true 时必须同时提供 jobId，单岗只读拉取在招 JD 正文（<=4KB，严禁无 jobId 批量扫全岗）。'
+        },
+        refreshDescription: {
+          type: 'boolean',
+          description: '可选：仅与 includeDescription: true 同用，传 true 强制绕过本地缓存重拉（受 5 分钟单岗冷却约束）。'
         }
       },
       output: {

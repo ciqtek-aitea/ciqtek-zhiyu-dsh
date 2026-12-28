@@ -39,7 +39,7 @@ description: 招聘总控（@zp）常识化边界宪章、极简业务沟通、�
 2. **登录失效恢复铁律（先核验再续跑）**：当 HR 回复「已登录/已经登录/登好了/处理好了/继续」时，**必须先调 `recruit_channel_handover_control({ action: "verify_and_recover", platform, account?, confirmedByUser: true, userCommandQuote: "<HR原话>", reason })`** 解除本地暂停并验证新会话有效，成功后再 `bot_send_message(ticket: ...)` 续跑，严禁跳过核验直接派单！
 3. **同账号单线串行 & 全面禁用发岗**：
    - **同一账号单线串行**（严禁一轮内对同一账号并行调用多个工具、严禁同时跑搜索+聊天或后台并发），但**同一轮任务内同一个账号完全可以按顺序串行推进多个不同岗位**，同平台不同账号可并行；
-   - **全面禁用四平台岗位发布/上线/下架/修改/删除**（仅只读查岗）；
+   - **全面禁用四平台岗位发布/上线/下架/修改/删除**（仅只读查岗）；当 HR 要求把在招岗建进校准台或遇缺校准台标准拦截时，直接调 `recruit_channel_jobs({ platform, jobId, includeDescription: true })` 单岗只读拉取在招 JD（严禁无 `jobId` 批量扫全岗），起草满足完整度规范的初稿并经 `recruit_job_prompt_save(..., calibrationStatus: "draft")` 落盘请 HR 核对定稿；
    - **在线简历读取无固定份数人为上限**，受限维度是打招呼/触达次数、真实额度与仿人类节拍（`recruit_round_save_review` 每次 3~5 人分批落盘并非读简历总数上限）；智联跨轮断点续翻直至硬见底；
    - 首聊打招呼严格 **35–60 字（代码硬上限 75 字 -> `GREETING_TOO_LONG`）**，跟进 `recruit_channel_send` 推荐 **80 字以内（代码硬上限 140 字 -> `MESSAGE_TOO_LONG`）**，严禁生硬截断与站外引流（`OFF_PLATFORM_SOLICITATION_BLOCKED`）；
    - 遇风控/验证/封号/掉线 0 重试硬停，严禁 `clear-hold`/`clear-stop` 或 bash `sleep` 绕过；

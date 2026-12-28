@@ -66,6 +66,7 @@ import {
   PlatformMuteStore
 } from './services/platform-mute-store.js'
 import { JobPromptStore } from './services/job-prompt-store.js'
+import { LiveJobDescriptionService } from './services/live-job-description-service.js'
 import { MobileRelayService } from './services/mobile-relay-service.js'
 import {
   NodeCliRunner,
@@ -278,6 +279,7 @@ export interface RecruitingHostPlugin {
   readonly talentPoolStore: TalentPoolStore
   readonly captureBatchStore: CaptureBatchStore
   readonly jobPromptStore: JobPromptStore
+  readonly liveJobDescriptionService: LiveJobDescriptionService
   readonly jobPromptGenerator: JobPromptGenerator
   readonly secretStore: SecretStore
   readonly cliRunner: NodeCliRunner
@@ -632,8 +634,17 @@ export function createRecruitingHostPlugin(
     isCommissionSession: (sid) => commissionRuntimeManager.getDomainResolver().isCommissionSession(sid),
     isDingTalkHmSession: options.blockerWatcherOptions?.isDingTalkHmSession
   })
+  const liveJobDescriptionService = new LiveJobDescriptionService({
+    configStore,
+    cliRunner,
+    coordinator,
+    jobPromptStore,
+    beisenService,
+    now: options.now
+  })
   const jobPromptGenerator = new JobPromptGenerator({
     talentPoolStore,
+    liveJobDescriptionService,
     getLlm: options.getLlm,
     getSettings: options.getSettings,
     getAgents: options.getAgents,
@@ -735,6 +746,7 @@ export function createRecruitingHostPlugin(
     talentPoolStore,
     captureBatchStore,
     jobPromptStore,
+    liveJobDescriptionService,
     zhiyuClient,
     zhiyuPushService,
     autoZhiyuPushService,
@@ -762,6 +774,7 @@ export function createRecruitingHostPlugin(
     talentPoolStore,
     captureBatchStore,
     jobPromptStore,
+    liveJobDescriptionService,
     jobPromptGenerator,
     coordinator,
     zhiyuClient,
@@ -832,6 +845,7 @@ export function createRecruitingHostPlugin(
     talentPoolStore,
     captureBatchStore,
     jobPromptStore,
+    liveJobDescriptionService,
     jobPromptGenerator,
     secretStore,
     cliRunner,

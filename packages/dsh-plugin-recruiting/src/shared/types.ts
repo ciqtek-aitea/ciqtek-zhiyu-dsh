@@ -2052,12 +2052,27 @@ export interface JobPromptListResponse {
   configuredAccounts?: ConfiguredAccountsByPlatform
 }
 
+export interface LiveJobDescriptionSourceSummary {
+  applied: boolean
+  source: 'channel_live' | 'beisen_fallback' | 'none'
+  platform: PlatformId | null
+  accountId: string | null
+  jobId: string | null
+  jobTitle: string | null
+  cached: boolean
+  fetchedAt: string | null
+  summaryZh: string
+  fallbackReason?: string | null
+}
+
 export interface JobPromptGenerateRequest {
   jobTitle: string
   jobId?: string | null
   platform?: JobPromptPlatform
+  accountId?: string | null
   currentPrompt?: string
   extraHint?: string
+  refreshLiveJd?: boolean
 }
 
 export interface JobPromptGenerateResponse {
@@ -2066,6 +2081,7 @@ export interface JobPromptGenerateResponse {
   provider: string
   model: string
   usedCandidateContextCount: number
+  jdSource?: LiveJobDescriptionSourceSummary
 }
 
 export type CalibrationNoteSource = 'hr_manual'
