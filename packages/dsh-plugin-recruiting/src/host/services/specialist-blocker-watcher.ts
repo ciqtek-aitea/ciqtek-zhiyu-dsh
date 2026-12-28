@@ -30,6 +30,7 @@ import {
   type InspectedLockRecord
 } from './lock-inspector.js'
 import type { CliErrorMeta, CliLockDetails } from './node-cli-runner.js'
+import { BlockerAckStore, type PlatformMuteStore } from './platform-mute-store.js'
 
 export const BLOCKER_MESSAGE_ID_PREFIX = 'bots:report:recruiting-blocker-'
 export const BLOCKER_ESCALATION_MARKER = '[URGENT_BLOCKER_ESCALATION]'
@@ -69,6 +70,7 @@ const DEFAULT_PLATFORM_POLL_MS = 3_000
 const DEFAULT_GRACE_WINDOW_MS = 3_000
 const DEFAULT_HEALTHY_ROUTE_WATCH_MS = 10_000
 const DEFAULT_COOLDOWN_MS = 5 * 60_000
+const DEFAULT_CROSS_SOURCE_COALESCE_MS = 15 * 60_000
 const DEFAULT_STALE_LOCK_THRESHOLD_MS = 15_000
 const MAX_ACTIVE_ALERTS = 50
 
@@ -151,6 +153,10 @@ export interface SpecialistBlockerWatcherOptions {
   configStore: ConfigStore
   platformStateRoot?: string
   botsCacheDir?: string
+  workbenchDir?: string
+  platformMuteStore?: PlatformMuteStore
+  blockerAckStore?: BlockerAckStore
+  crossSourceCoalesceMs?: number
   getAgents?: () => DshAgentsServiceLike | null | undefined
   getSessionController?: () => DshSessionControllerLike | null | undefined
   isCommissionSession?: (sessionId: string) => boolean
@@ -546,7 +552,10 @@ export class SpecialistBlockerWatcher {
   private readonly graceWindowMs: number
   private readonly healthyRouteWatchMs: number
   private readonly cooldownMs: number
+  private readonly crossSourceCoalesceMs: number
   private readonly staleLockThresholdMs: number
+  private platformMuteStore?: PlatformMuteStore
+  private blockerAckStore?: BlockerAckStore
   private readonly logger?: SpecialistBlockerWatcherOptions['logger']
 
   private readonly startedAtMs: number
@@ -645,6 +654,11 @@ export class SpecialistBlockerWatcher {
     { atMs: number; alertId: string; source: BlockerAlertItem['source']; stopHash: string | null }
   >()
   private readonly lastEscalatedStopHashBySlotCategory = new Map<string, string>()
+  /** Knife 3: Tracks last delivered escalation timestamp per `(slotKey, category)` for 15-min cross-source coalescing & paused-slot schedule short-circuit. */
+  private readonly lastEscalatedBySlotCategory = new Map<
+    string,
+    { atMs: number; stopHash: string | null; ticketId: string | null; source: BlockerAlertItem['source'] }
+  >()
 
   private cachedBotsMtimeMs = -1
   private cachedBots: RawBotRecord[] = []
@@ -674,9 +688,38 @@ export class SpecialistBlockerWatcher {
     this.graceWindowMs = options.graceWindowMs ?? DEFAULT_GRACE_WINDOW_MS
     this.healthyRouteWatchMs = options.healthyRouteWatchMs ?? DEFAULT_HEALTHY_ROUTE_WATCH_MS
     this.cooldownMs = options.cooldownMs ?? DEFAULT_COOLDOWN_MS
+    this.crossSourceCoalesceMs =
+      options.crossSourceCoalesceMs ?? DEFAULT_CROSS_SOURCE_COALESCE_MS
     this.staleLockThresholdMs = options.staleLockThresholdMs ?? DEFAULT_STALE_LOCK_THRESHOLD_MS
+    this.platformMuteStore = options.platformMuteStore
+    this.blockerAckStore =
+      options.blockerAckStore ??
+      (options.workbenchDir
+        ? new BlockerAckStore({ workbenchDir: options.workbenchDir, now: this.now })
+        : undefined)
     this.logger = options.logger
     this.startedAtMs = this.now()
+  }
+
+  setPlatformMuteStore(store?: PlatformMuteStore): void {
+    this.platformMuteStore = store
+  }
+
+  /** Knife 3: Returns the latest alerted timestamp for a slot (memory OR persisted ack store) for paused-slot zero-wakeup short-circuit. */
+  getLastAlertedAtForSlotSync(platform: PlatformId, accountId?: string | null): number | null {
+    const cleanAcc =
+      typeof accountId === 'string' && accountId.trim() ? accountId.trim() : DEFAULT_ACCOUNT_SLOT_ID
+    const slotKey = `${platform}:${cleanAcc}`
+    let latest: number | null = null
+    for (const [key, rec] of this.lastEscalatedBySlotCategory.entries()) {
+      if (!key.startsWith(`${slotKey}::`)) continue
+      if (latest === null || rec.atMs > latest) latest = rec.atMs
+    }
+    const persisted = this.blockerAckStore?.hasAnyActiveAckForSlotSync(slotKey, this.now()) ?? null
+    if (persisted && (latest === null || persisted.ackedAtMs > latest)) {
+      latest = persisted.ackedAtMs
+    }
+    return latest
   }
 
   private getPlatformStateRoot(): string {
@@ -902,6 +945,32 @@ export class SpecialistBlockerWatcher {
           : ''
     const who = alert.specialistHandle ? `@${alert.specialistHandle}` : `${platName}专员`
     const ticketSuffix = alert.ticketId ? `（工单 ${alert.ticketId}）` : ''
+    const isSessionOrPauseBlocker = Boolean(
+      (alert.platform === 'boss' || alert.platform === 'zhilian') &&
+        (this.inferBlockerCategoryFromAlert(alert) === 'auth' ||
+          /SESSION_INVALID|SESSION_EXPIRED|LOGIN_REQUIRED|PLATFORM_PAUSED|PLATFORM_STOPPED|ACCOUNT_ON_HOLD|AUTH/i.test(
+            alert.errorCode ?? ''
+          ) ||
+          /登录|掉线|失效|暂停|扫码/.test(`${alert.title} ${alert.summary}`))
+    )
+    const accArgSnippet =
+      alert.accountSlotId && alert.accountSlotId !== DEFAULT_ACCOUNT_SLOT_ID
+        ? ` account: "${alert.accountSlotId}",`
+        : ''
+    const step3Lines: string[] = []
+    if (isSessionOrPauseBlocker && (alert.platform === 'boss' || alert.platform === 'zhilian')) {
+      step3Lines.push(
+        `3. 【先核验恢复再续跑铁律】后续用户回复「已登录/已处理/继续」时，必须先调用 recruit_channel_handover_control({ action: "verify_and_recover", platform: "${alert.platform}",${accArgSnippet} confirmedByUser: true, userCommandQuote: "<原样引用HR回复>", reason: "HR已重新登录申请核验恢复" }) 解除本地暂停并确认新会话有效；严禁跳过 verify_and_recover 直接向专员派单！仅待核验恢复成功后${
+          alert.ticketId
+            ? `，再通过 bot_send_message(ticket: "${alert.ticketId}") 续跑该任务。`
+            : '，再派单继续执行。'
+        }`
+      )
+    } else if (alert.ticketId) {
+      step3Lines.push(
+        `3. 后续用户回复「已处理/继续」时，直接通过 bot_send_message(ticket: "${alert.ticketId}") 续跑该任务。`
+      )
+    }
     const lines = [
       BLOCKER_ESCALATION_MARKER,
       `来源专员：${who}${ticketSuffix}`,
@@ -911,11 +980,9 @@ export class SpecialistBlockerWatcher {
       ...(extraNote ? [`补充说明：${extraNote}`] : []),
       '',
       '【强制要求（卡点熔断特权）】',
-      '1. 严禁输出 NO_REPLY，严禁等待其他并行专员跑完！',
+      '1. 若该平台未被 HR 静音且本卡点尚未汇报过，请立即打断并汇报（无需等其他并行专员跑完）；仅当该平台已被 HR 明确声明不用管/静音或刚报过相同卡点时，才允许静默输出 NO_REPLY 吸收。',
       '2. 立即用 3~5 行极简 HR 业务人话直接回复用户（禁止吐出工具名、工单ID、底层错误码或工程词），明确说清：① 哪平台/哪账号出了什么卡点；② 已完成进度是否保底；③ 需要 HR 做什么操作（同时告知其他并行平台不受影响）。',
-      ...(alert.ticketId
-        ? [`3. 后续用户回复「已处理/继续」时，直接通过 bot_send_message(ticket: "${alert.ticketId}") 续跑该任务。`]
-        : [])
+      ...step3Lines
     ]
     return lines.join('\n')
   }
@@ -1057,12 +1124,51 @@ export class SpecialistBlockerWatcher {
   ): Promise<void> {
     if (this.disposed) return
     if (
+      alert.platform &&
+      isKnownPlatformId(alert.platform) &&
+      this.platformMuteStore?.isMutedSync(alert.platform, alert.accountSlotId, this.now())
+    ) {
+      return
+    }
+    if (
       options.epochGuard &&
       this.getIncidentEpoch(options.epochGuard.slotKey, options.epochGuard.category) !==
         options.epochGuard.capturedEpoch
     ) {
       this.suppressedStaleGraceCount += 1
       return
+    }
+    const alertSlotKey = `${alert.platform ?? 'general'}:${alert.accountSlotId ?? DEFAULT_ACCOUNT_SLOT_ID}`
+    const alertCategory = this.inferBlockerCategoryFromAlert(alert)
+    const alertStopMeta = this.alertStopMeta.get(alert.alertId)
+    const isCoalesceableSource =
+      alert.source === 'tool_blocker' ||
+      alert.source === 'platform_stop' ||
+      alert.source === 'ticket_blocked'
+    if (isCoalesceableSource && this.crossSourceCoalesceMs > 0) {
+      const coalesceKey = `${alertSlotKey}::${alertCategory}`
+      const prevPush = this.lastEscalatedBySlotCategory.get(coalesceKey)
+      if (prevPush && this.now() - prevPush.atMs < this.crossSourceCoalesceMs) {
+        const observedStop =
+          alert.source === 'platform_stop' ? this.observedStopState.get(alertSlotKey) : null
+        const hasBrandNewStopHash = Boolean(
+          alert.source === 'platform_stop' &&
+            alertStopMeta?.stopHash &&
+            (prevPush.stopHash
+              ? alertStopMeta.stopHash !== prevPush.stopHash
+              : Boolean(
+                  observedStop?.stopEventAtMs
+                    ? observedStop.stopEventAtMs >= prevPush.atMs
+                    : true
+                ))
+        )
+        const hasDistinctTickets = Boolean(
+          alert.ticketId && prevPush.ticketId && alert.ticketId !== prevPush.ticketId
+        )
+        if (!hasBrandNewStopHash && !hasDistinctTickets) {
+          return
+        }
+      }
     }
     const cooldownKey = options.cooldownKey ?? alert.fingerprint
     if (this.isInCooldown(cooldownKey)) {
@@ -1114,17 +1220,36 @@ export class SpecialistBlockerWatcher {
     if (delivered) {
       const notifiedMs = this.now()
       alert.zpNotifiedAt = new Date(notifiedMs).toISOString()
+      const slotKey = `${alert.platform ?? 'general'}:${alert.accountSlotId ?? DEFAULT_ACCOUNT_SLOT_ID}`
+      const pushCat = this.inferBlockerCategoryFromAlert(alert)
+      const stopMeta = this.alertStopMeta.get(alert.alertId)
+      if (
+        alert.source === 'tool_blocker' ||
+        alert.source === 'platform_stop' ||
+        alert.source === 'ticket_blocked'
+      ) {
+        this.lastEscalatedBySlotCategory.set(`${slotKey}::${pushCat}`, {
+          atMs: notifiedMs,
+          stopHash: stopMeta?.stopHash ?? null,
+          ticketId: alert.ticketId ?? null,
+          source: alert.source
+        })
+      }
       if (alert.source === 'platform_stop') {
-        const stopMeta = this.alertStopMeta.get(alert.alertId)
         if (stopMeta?.stopHash) {
-          const slotKey = `${alert.platform ?? 'general'}:${alert.accountSlotId ?? DEFAULT_ACCOUNT_SLOT_ID}`
           this.lastEscalatedStopHashBySlotCategory.set(`${slotKey}:${stopMeta.category}`, stopMeta.stopHash)
         }
+        const observed = this.observedStopState.get(slotKey)
+        void this.blockerAckStore
+          ?.recordAck({
+            slotKey,
+            category: stopMeta?.category ?? pushCat,
+            stopHash: stopMeta?.stopHash ?? observed?.stopHash ?? null,
+            holdAt: observed?.stopEventAtMs ? String(observed.stopEventAtMs) : alert.occurredAt
+          })
+          .catch(() => undefined)
       }
       if (alert.ticketId) {
-        const slotKey = `${alert.platform ?? 'general'}:${alert.accountSlotId ?? DEFAULT_ACCOUNT_SLOT_ID}`
-        const pushCat = this.inferBlockerCategoryFromAlert(alert)
-        const stopMeta = this.alertStopMeta.get(alert.alertId)
         this.recentWatcherPushByTicketSlotCategory.set(`${alert.ticketId}::${slotKey}::${pushCat}`, {
           atMs: notifiedMs,
           alertId: alert.alertId,
@@ -2255,7 +2380,24 @@ export class SpecialistBlockerWatcher {
           }
         }
 
-        const shouldSchedule = !wasStopPresent || categoryChanged || sameCategoryReplaced
+        const isMutedSlot = Boolean(
+          this.platformMuteStore?.isMutedSync(slot.platform, slot.accountId, nowMs)
+        )
+        const isAlreadyAckedAcrossRestart = Boolean(
+          this.blockerAckStore?.hasAckSync(
+            slotKey,
+            stopCategory,
+            stop.stopHash,
+            stop.parsedStopAtMs ? String(stop.parsedStopAtMs) : null
+          )
+        )
+        if (isAlreadyAckedAcrossRestart && stop.stopHash) {
+          this.lastEscalatedStopHashBySlotCategory.set(`${slotKey}:${stopCategory}`, stop.stopHash)
+        }
+        const shouldSchedule =
+          (!wasStopPresent || categoryChanged || sameCategoryReplaced) &&
+          !isMutedSlot &&
+          !isAlreadyAckedAcrossRestart
 
         if (shouldSchedule) {
           const isFreshUnescalatedStop = Boolean(
@@ -2476,6 +2618,13 @@ export class SpecialistBlockerWatcher {
       typeof params.accountSlotId === 'string' && params.accountSlotId.trim()
         ? params.accountSlotId.trim()
         : DEFAULT_ACCOUNT_SLOT_ID
+    if (
+      inferredPlatform &&
+      isKnownPlatformId(inferredPlatform) &&
+      this.platformMuteStore?.isMutedSync(inferredPlatform, resolvedSlotId, nowMs)
+    ) {
+      return
+    }
     const slotKey = `${inferredPlatform ?? 'general'}:${resolvedSlotId}`
     const isDecisionNeeded = /DISAMBIGUATION/i.test(detectedCode)
     const isLockIssue =
@@ -3194,6 +3343,8 @@ export class SpecialistBlockerWatcher {
       )
       this.deleteCooldownsForPrefix(`platform:${slotKey}:incident:auth`)
       this.cooldownMap.delete(`platform:${slotKey}:stop:session`)
+      this.lastEscalatedBySlotCategory.delete(`${slotKey}::auth`)
+      void this.blockerAckStore?.clearForSlot(slotKey, 'auth').catch(() => undefined)
       return
     }
 
@@ -3348,6 +3499,10 @@ export class SpecialistBlockerWatcher {
         this.platformStopPresent.set(slotKey, false)
         this.slotStopCategory.delete(slotKey)
         this.observedStopState.delete(slotKey)
+        for (const cat of categoriesToReset) {
+          this.lastEscalatedBySlotCategory.delete(`${slotKey}::${cat}`)
+          void this.blockerAckStore?.clearForSlot(slotKey, cat).catch(() => undefined)
+        }
         this.markStopHistoryCleared(slotKey, recoveryNowMs)
         this.recordRecoveryWatermark(slotKey, categoriesToReset, recoveryNowMs)
         for (const cat of categoriesToReset) {

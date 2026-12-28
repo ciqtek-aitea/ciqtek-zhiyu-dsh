@@ -29,6 +29,7 @@ import type {
 import type { JobPromptStore, SlotOnlineJobsSnapshot } from './job-prompt-store.js'
 import type { CliExecutionResult, NodeCliRunner } from './node-cli-runner.js'
 import type { TalentPoolStore } from './talent-pool-store.js'
+import { selectHistoricalGhostPendingThreads } from './inbox-stale-settler.js'
 
 export type InboxReconcileMode = 'reconcile' | 'incremental' | 'full'
 
@@ -283,10 +284,13 @@ export function analyzeHistoryMessagesForReconcile(
   } = {}
 ): HistoryInspectionSummary {
   if (!data) return {}
+  const nestedData = asRecord(data.data)
   const respData = asRecord(asRecord(data.response)?.data)
   const rawMessages =
     (Array.isArray(data.messages) && data.messages) ||
     (Array.isArray(data.items) && data.items) ||
+    (Array.isArray(nestedData?.messages) && nestedData.messages) ||
+    (Array.isArray(nestedData?.items) && nestedData.items) ||
     (Array.isArray(respData?.messages) && respData.messages) ||
     (Array.isArray(respData?.list) && respData.list) ||
     []
@@ -799,11 +803,19 @@ export function computeCrossJobBacklogNotice(
     const verifiedMeta =
       verifiedAttachmentMetaByUid?.get(t.uid) ??
       (t.candidateRef ? verifiedAttachmentMetaByUid?.get(t.candidateRef) : undefined)
+    const unarchivedPendingIds = (t.pendingAttachmentIds ?? []).filter(
+      (id) => !(t.downloadedAttachmentIds ?? []).includes(id)
+    )
+    const isCandidateLatest = t.lastSenderType === 'CANDIDATE'
     const hasNewerActivityAfterArchive = Boolean(
-      (t.attachmentState === 'pending_download' || t.attachmentState === 'pending_accept') &&
+      isCandidateLatest &&
+        (t.attachmentState === 'pending_download' || t.attachmentState === 'pending_accept') &&
         t.lastSeenMsgTimeMs != null &&
         verifiedMeta?.archivedAtMs != null &&
-        t.lastSeenMsgTimeMs > verifiedMeta.archivedAtMs + 60_000
+        t.lastSeenMsgTimeMs > verifiedMeta.archivedAtMs + 60_000 &&
+        (unarchivedPendingIds.length > 0 ||
+          t.attachmentEvidence === 'card' ||
+          t.attachmentState === 'pending_accept')
     )
     const isVerifiedInLedger =
       !hasNewerActivityAfterArchive &&
@@ -989,7 +1001,7 @@ export function computeCrossJobBacklogNotice(
         activeLiveJobsBacklog.pendingReplyCount
       )
       parts.push(
-        `其他在招岗（${scopeDesc}）还有 ${countsDesc}，请在本次回复末尾主动告知 HR 并询问是否顺手清理`
+        `其他在招岗（${scopeDesc}）还有 ${countsDesc}（引擎将自动清收并归档，汇报已收与余量即可，严禁反问 HR 是否清理）`
       )
     }
     if (offlineJobsBacklog.totalUnaskedJobs > 0) {
@@ -1838,6 +1850,83 @@ export async function runUnifiedInboxReconcile(
   )
   if ((!isPartialRawData || isBenignPaginatedRawData) && !hasTopPendingEvidence) {
     await reconcileStore.recordReconcileRun(platform, accountId, { didAllTabSweep, nowMs })
+  }
+
+  // Item #817 Knife 2 Fix 4: Automatically settle >7d ghost pending_download threads with zero
+  // concrete pendingAttachmentIds (non-candidate tail / rejected in pool / text_hint only).
+  if (platform === 'boss' || platform === 'zhilian') {
+    const preSettleThreads = await reconcileStore.listThreadsForSlot(platform, accountId).catch(() => [])
+    let rejectedUids: Set<string> | undefined
+    if (preSettleThreads.some((t) => t.attachmentState === 'pending_download' && (t.pendingAttachmentIds?.length ?? 0) === 0)) {
+      const poolList = talentPoolStore
+        ? await talentPoolStore.listTalentPool({ foregroundOnly: false }).catch(() => ({ items: [] }))
+        : { items: [] }
+      rejectedUids = new Set<string>()
+      for (const p of poolList.items ?? []) {
+        if (p.platform !== platform) continue
+        const hv = String(p.latestHumanVerdict ?? '')
+        if (p.latestDecision === 'reject' || hv === 'disagree' || hv === 'rejected' || hv === 'unsuitable') {
+          if (p.uid) rejectedUids.add(p.uid)
+          if (p.candidateRef) rejectedUids.add(p.candidateRef)
+        }
+      }
+      const onlineSnapForGhost = params.jobPromptStore
+        ? await params.jobPromptStore
+            .getSlotOnlineJobsSnapshot(platform, accountId, undefined, nowMs)
+            .catch(() => null)
+        : null
+      const confirmedOfflineJobIds = new Set<string>(onlineSnapForGhost?.offlineJobIds ?? [])
+      if (onlineSnapForGhost?.hasFreshCompleteSnapshot && onlineSnapForGhost.activeJobIds.size > 0) {
+        for (const t of preSettleThreads) {
+          if (t.jobId && !onlineSnapForGhost.activeJobIds.has(t.jobId)) {
+            confirmedOfflineJobIds.add(t.jobId)
+          }
+        }
+      }
+      const activeUnreadCandidateUids = new Set<string>()
+      for (const it of initialPass.allItems) {
+        if (
+          it.uid &&
+          (it.unreadCount ?? 0) > 0 &&
+          it.lastSenderType !== 'STAFF' &&
+          it.lastSenderType !== 'SYSTEM'
+        ) {
+          activeUnreadCandidateUids.add(it.uid)
+        }
+      }
+      const ghosts = selectHistoricalGhostPendingThreads(preSettleThreads, {
+        nowMs,
+        rejectedUids,
+        excludeJobIds: confirmedOfflineJobIds,
+        excludeUids: activeUnreadCandidateUids
+      })
+      if (ghosts.length > 0) {
+        const settledGhostUids = ghosts.map((g) => g.uid)
+        await reconcileStore
+          .markThreadsStaleUnrecoverable(platform, accountId, settledGhostUids, { nowMs })
+          .catch(() => undefined)
+        const settledSet = new Set(settledGhostUids)
+        for (const t of existingThreadsList) {
+          if (settledSet.has(t.uid)) {
+            t.attachmentState = 'stale_unrecoverable'
+            if (t.replyTriageState === 'needs_download') t.replyTriageState = 'stale_archived'
+          }
+        }
+        for (const uidKey of settledGhostUids) {
+          const cur = updatedThreadMap.get(uidKey) ?? existingThreadMap.get(uidKey)
+          if (cur) {
+            const nextRec: InboxThreadReconcileRecord = {
+              ...cur,
+              attachmentState: 'stale_unrecoverable',
+              replyTriageState:
+                cur.replyTriageState === 'needs_download' ? 'stale_archived' : cur.replyTriageState
+            }
+            updatedThreadMap.set(uidKey, nextRec)
+            existingThreadMap.set(uidKey, nextRec)
+          }
+        }
+      }
+    }
   }
 
   // Load muted offline jobs (ONLY for 'boss' and 'zhilian' — zero-touch on Liepin & 51job)

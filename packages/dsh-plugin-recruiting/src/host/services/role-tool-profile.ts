@@ -79,6 +79,25 @@ export const NON_RECRUITING_DEV_WRITE_TOOLS: readonly string[] = [
   'notebook_edit'
 ]
 
+const ZP_DISPATCHER_PRUNED_LOW_LEVEL_TOOLS: ReadonlySet<string> = new Set([
+  'recruit_channel_recommend',
+  'recruit_channel_search',
+  'recruit_channel_resume',
+  'recruit_channel_attachments',
+  'recruit_channel_download',
+  'recruit_channel_cursors',
+  'recruit_channel_inbox',
+  'recruit_channel_conversations',
+  'recruit_channel_history',
+  'recruit_channel_request_attachment',
+  'recruit_channel_accept_attachment',
+  'recruit_channel_send',
+  'recruit_channel_greet',
+  'recruit_channel_mark_read',
+  'recruit_round_save_review',
+  'recruit_workbench_import_resumes'
+])
+
 const ALL_SET = new Set<string>(ALL_RECRUITING_TOOL_NAMES)
 const LEGACY_LIEPIN_SET = new Set<string>(LEGACY_LIEPIN_COMPAT_TOOLS)
 
@@ -234,9 +253,13 @@ export function resolveRoleToolProfile(params: {
   } else if (role === 'beisen') {
     allowedSet = new Set<string>(BEISEN_SPECIALIST_TOOLS)
   } else {
-    // `@zp` dispatcher: keeps all non-legacy tools (prunes only the 8 legacy `recruit_liepin_*` wrappers)
+    // `@zp` dispatcher (Knife 1): prunes 8 legacy `recruit_liepin_*` wrappers + 16 specialist-only
+    // low-level platform sourcing/chat-write tools to cut schema token tax while keeping all 8 Chief-of-Staff
+    // governance/ledger/Zhiyu tools, account/job/quota read tools, calibration, Zhiyu, Beisen, and DingTalk tools.
     allowedSet = new Set<string>(
-      ALL_RECRUITING_TOOL_NAMES.filter((name) => !LEGACY_LIEPIN_SET.has(name))
+      ALL_RECRUITING_TOOL_NAMES.filter(
+        (name) => !LEGACY_LIEPIN_SET.has(name) && !ZP_DISPATCHER_PRUNED_LOW_LEVEL_TOOLS.has(name)
+      )
     )
     if (disabled.has('boss')) {
       allowedSet.delete('recruit_channel_accept_attachment')

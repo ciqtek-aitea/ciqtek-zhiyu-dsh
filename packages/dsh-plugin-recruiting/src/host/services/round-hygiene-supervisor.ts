@@ -130,6 +130,9 @@ export interface HygieneAuditEntry {
     | 'boss_paid_search_configured'
     | 'offline_job_archive_updated'
     | 'stale_inbox_backlog_settled'
+    | 'platform_alerts_muted'
+    | 'platform_alerts_unmuted'
+    | 'bot_memory_pruned'
   targetId: string
   botHandle: string | null
   platform: PlatformId | null
@@ -342,7 +345,7 @@ export class RoundHygieneSupervisor {
   private readonly pendingConfirmationBySession = new Map<string, boolean>()
   private readonly completedScheduledDeliveryByBot = new Map<
     string,
-    { sessionId: string; topicId?: string | null; completedAtMs: number }
+    { sessionId: string; topicId?: string | null; topicStartedAtMs?: number | null; completedAtMs: number }
   >()
   /** Item #558 P1-1: Remembers prior sessionIds rotated away from a bot so active schedules stay bound to that bot. */
   private readonly knownHistoricalSessionsByBot = new Map<string, Set<string>>()
@@ -438,21 +441,52 @@ export class RoundHygieneSupervisor {
     else this.pendingConfirmationBySession.delete(clean)
   }
 
-  /** Records completion of a scheduled delivery bound to `(botId, sessionId, topicId)`. */
+  /** Records completion of a scheduled delivery bound to `(botId, sessionId, topicId?, topicStartedAtMs?)`. */
   recordScheduledDeliveryCompleted(
     botId: string,
     sessionId: string,
     atMs = this.now(),
-    topicId?: string | null
+    topicId?: string | null,
+    topicStartedAtMs?: number | null
   ): void {
     const cleanBot = botId.trim()
     const cleanSession = sessionId.trim()
     if (!cleanBot || !cleanSession) return
+    const validStartedAt =
+      typeof topicStartedAtMs === 'number' && Number.isFinite(topicStartedAtMs) && topicStartedAtMs > 0
+        ? Math.trunc(topicStartedAtMs)
+        : null
     this.completedScheduledDeliveryByBot.set(cleanBot, {
       sessionId: cleanSession,
       topicId: typeof topicId === 'string' && topicId.trim() ? topicId.trim() : null,
+      topicStartedAtMs: validStartedAt,
       completedAtMs: atMs
     })
+  }
+
+  /** Item #817: Reads `(sessionId, topicId, startedAt)` from `topics.json` so rotation works even when `dsh-bots` omits `topicId`. */
+  readCurrentTopicAnchorForBotSync(botId: string): {
+    sessionId: string | null
+    topicId: string | null
+    startedAt: number | null
+  } {
+    const cleanBot = botId.trim()
+    if (!cleanBot) return { sessionId: null, topicId: null, startedAt: null }
+    try {
+      const raw = fsSync.readFileSync(path.join(this.botsCacheDir, 'topics.json'), 'utf8')
+      const topicsDoc = JSON.parse(raw) as { bots?: Record<string, { current?: StoredTopicCurrent }> }
+      const cur = topicsDoc?.bots?.[cleanBot]?.current
+      const rawSessionId = cur?.sessionId
+      const rawTopicId = cur?.topicId
+      const rawStartedAt = Number(cur?.startedAt ?? 0)
+      return {
+        sessionId: typeof rawSessionId === 'string' && rawSessionId.trim() ? rawSessionId.trim() : null,
+        topicId: typeof rawTopicId === 'string' && rawTopicId.trim() ? rawTopicId.trim() : null,
+        startedAt: Number.isFinite(rawStartedAt) && rawStartedAt > 0 ? Math.trunc(rawStartedAt) : null
+      }
+    } catch {
+      return { sessionId: null, topicId: null, startedAt: null }
+    }
   }
 
   /** B08: Reads the bot's current `topicId` from `topics.json` so turn start/end capture exact topic identity. */
@@ -802,10 +836,11 @@ export class RoundHygieneSupervisor {
       }
       if (this.getActiveCliCount && this.getActiveCliCount(platform) > 0) continue
 
-      // Precondition 4 (P1-05 & B08): current topic MUST match an active schedule AND have a
-      // VERIFIED completion event bound to THIS exact topic! Bare `scheduledAt` or `deliveredAt`
-      // (or failed deliveries), OR any completion with missing/mismatched `topicId` when the
-      // current topic has a `topicId`, MUST NEVER trigger `topic/new`!
+      // Precondition 4 (P1-05 & B08 & Item #817): current topic MUST match an active schedule AND have a
+      // VERIFIED completion event bound to THIS exact topic!
+      // - When `currentTopic.topicId` is explicitly present: strictly require exact `topicId` match.
+      // - When `currentTopic.topicId` is missing (real `dsh-bots/lib/topics.mjs` only stores `sessionId` + `startedAt`):
+      //   require valid `currentTopic.startedAt > 0` AND a completion explicitly anchored to `(sessionId, startedAt)`.
       const currentTopic = topicsDoc.bots[bot.id]?.current
       if (!currentTopic || !currentTopic.sessionId) continue
       const topicSessionId = currentTopic.sessionId
@@ -813,12 +848,22 @@ export class RoundHygieneSupervisor {
         typeof currentTopic.topicId === 'string' && currentTopic.topicId.trim()
           ? currentTopic.topicId.trim()
           : null
-      const completionTopicMatches = (candidateTopicId?: string | null): boolean => {
-        // B08: Fail-closed — when `currentTopic.topicId` is missing, topic ownership cannot be proven,
-        // so auto-rotation MUST NOT fire (`0` `topic/new` calls)!
-        if (!currentTopicId) return false
-        const clean = typeof candidateTopicId === 'string' ? candidateTopicId.trim() : ''
-        return clean.length > 0 && clean === currentTopicId
+      const topicStartedAt = Number(currentTopic.startedAt ?? 0)
+      const hasValidStartedAtAnchor = Number.isFinite(topicStartedAt) && topicStartedAt > 0
+      const completionTopicMatches = (
+        candidateTopicId?: string | null,
+        candidateTopicStartedAt?: number | null
+      ): boolean => {
+        if (currentTopicId) {
+          const clean = typeof candidateTopicId === 'string' ? candidateTopicId.trim() : ''
+          return clean.length > 0 && clean === currentTopicId
+        }
+        if (!hasValidStartedAtAnchor) return false
+        return (
+          typeof candidateTopicStartedAt === 'number' &&
+          Number.isFinite(candidateTopicStartedAt) &&
+          Math.trunc(candidateTopicStartedAt) === Math.trunc(topicStartedAt)
+        )
       }
       const matchingSchedule = botSchedules.find(
         (s) => s.sessionId === topicSessionId || (s.botId === bot.id && s.activeBotSessionId === topicSessionId)
@@ -827,13 +872,13 @@ export class RoundHygieneSupervisor {
       const hasMatchingCompletion = Boolean(
         recordedCompletion &&
           recordedCompletion.sessionId === topicSessionId &&
-          completionTopicMatches(recordedCompletion.topicId)
+          completionTopicMatches(recordedCompletion.topicId, recordedCompletion.topicStartedAtMs)
       )
       if (!matchingSchedule && !hasMatchingCompletion) continue
 
       const verifiedScheduleCompletedMs =
         matchingSchedule?.lastDeliveredAt &&
-        completionTopicMatches(matchingSchedule.lastDeliveryTopicId)
+        completionTopicMatches(matchingSchedule.lastDeliveryTopicId, null)
           ? Date.parse(matchingSchedule.lastDeliveredAt)
           : Number.NaN
       const completedScheduledMs = Math.max(
@@ -844,7 +889,6 @@ export class RoundHygieneSupervisor {
         // No verified completed scheduled delivery on this topic -> conservative preserve!
         continue
       }
-      const topicStartedAt = Number(currentTopic.startedAt ?? 0)
       if (topicStartedAt > 0 && completedScheduledMs < topicStartedAt) {
         // Last scheduled delivery happened BEFORE this topic started (current topic is a fresh human topic!) -> preserve!
         continue
@@ -903,11 +947,19 @@ export class RoundHygieneSupervisor {
           typeof liveTopic?.topicId === 'string' && liveTopic.topicId.trim()
             ? liveTopic.topicId.trim()
             : null
+        const liveStartedAt = Number(liveTopic?.startedAt ?? 0)
+        const liveAnchorMatches = currentTopicId
+          ? Boolean(liveTopicId && liveTopicId === currentTopicId)
+          : Boolean(
+              !liveTopicId &&
+                hasValidStartedAtAnchor &&
+                Number.isFinite(liveStartedAt) &&
+                Math.trunc(liveStartedAt) === Math.trunc(topicStartedAt)
+            )
         if (
           !liveTopic ||
           liveTopic.sessionId !== topicSessionId ||
-          !liveTopicId ||
-          liveTopicId !== currentTopicId ||
+          !liveAnchorMatches ||
           Number(liveTopic.lastActiveAt ?? 0) !== lastActiveAt ||
           liveTopic.pendingConfirmation === true ||
           liveTopic.awaitingUserReply === true

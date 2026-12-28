@@ -50,6 +50,7 @@ export interface LocalLedgerSummaryInput {
   account?: string
   jobTitle?: string
   includeShiftReport?: boolean
+  detailLevel?: 'compact' | 'full'
 }
 
 export interface PlatformAccountLedgerStats {
@@ -1103,6 +1104,21 @@ export class LocalLedgerAggregator {
       totals.pendingAttachmentFollowups += s.pendingAttachmentFollowups
     }
 
+    const detailLevel = input.detailLevel === 'full' ? 'full' : 'compact'
+    const isSlotActiveOrHeld = (s: PlatformAccountLedgerStats): boolean =>
+      s.greetsConfirmed > 0 ||
+      s.resumesRead > 0 ||
+      s.messagesSent > 0 ||
+      s.calibrationNewEntries > 0 ||
+      s.verifiedOriginalsReceived > 0 ||
+      s.zhiyuPushedTotal > 0 ||
+      s.pendingAttachmentFollowups > 0 ||
+      s.slotHealth.hasHold ||
+      s.slotHealth.state === 'intervention_required'
+    const compactPlatforms =
+      detailLevel === 'compact' && byPlatformAccount.length > 1
+        ? byPlatformAccount.filter(isSlotActiveOrHeld)
+        : byPlatformAccount
     const byJob = [...jobAgg.values()]
       .sort(
         (a, b) =>
@@ -1111,7 +1127,7 @@ export class LocalLedgerAggregator {
           (a.greetsConfirmed + a.verifiedOriginalsReceived * 3) ||
           a.jobTitle.localeCompare(b.jobTitle, 'zh-CN')
       )
-      .slice(0, 20)
+      .slice(0, detailLevel === 'compact' ? 8 : 20)
 
     const configuredJobs = jobPrompts.filter((j) => j.prompt.trim().length > 0).length
     const calibratedJobs = jobPrompts.filter((j) => j.calibrationStatus === 'calibrated').length
@@ -1173,7 +1189,7 @@ export class LocalLedgerAggregator {
         calibratedJobs,
         autoPushEnabledJobs
       },
-      byPlatformAccount,
+      byPlatformAccount: compactPlatforms,
       byJob,
       crossJobBacklogNotices,
       neverReconciledSlots,

@@ -5,6 +5,7 @@ import type {
   BossPaidSearchPolicyInfo,
   CalibrationKeywordNotice,
   CrossJobBacklogNotice,
+  JobPromptRecord,
   PlatformId,
   TalentPoolArchivedAttachmentVersion
 } from '../../shared/types.js'
@@ -3049,4 +3050,26 @@ export function evaluateAttachmentsPreGuard(params: {
   }
 
   return { allowed: true }
+}
+
+/**
+ * Knife 1: Projects a job-prompt entry into a compact directory row (<= 250 bytes/item, stripping
+ * assembled/raw/base prompt bodies) so listing all jobs without `jobId`/`jobTitle` stays <= 3KB.
+ */
+export function projectCompactJobPromptDirectoryItem(item: JobPromptRecord): JobPromptRecord {
+  const snippet =
+    item.prompt.length > 80
+      ? `${item.prompt.slice(0, 72).replace(/\s+/g, ' ')}…[传 jobTitle 读全文]`
+      : item.prompt
+  return {
+    jobKey: item.jobKey,
+    platform: item.platform,
+    jobId: item.jobId,
+    jobTitle: item.jobTitle,
+    ...(item.accountId ? { accountId: item.accountId } : {}),
+    ...(item.calibrationStatus ? { calibrationStatus: item.calibrationStatus } : {}),
+    ...(typeof item.version === 'number' ? { version: item.version } : {}),
+    updatedAt: item.updatedAt,
+    prompt: snippet
+  }
 }

@@ -107,6 +107,12 @@ import {
   mergeSlotLockInspections
 } from './services/lock-inspector.js'
 import type { SpecialistBlockerWatcher } from './services/specialist-blocker-watcher.js'
+import { autoDrainInboxAttachments } from './services/inbox-attachment-auto-drainer.js'
+import {
+  executeAuditAndPruneMemoryOpsAction,
+  executeMutePlatformOpsAction
+} from './services/ops-hygiene-actions.js'
+import type { PlatformMuteStore } from './services/platform-mute-store.js'
 import { ZhiyuQueryService } from './services/zhiyu-query-service.js'
 import {
   resolveChannelAccount,
@@ -132,6 +138,7 @@ import {
   evaluateAttachmentsPreGuard,
   extractRawInboxRowIdentity,
   inspectLocalCandidateLedger,
+  projectCompactJobPromptDirectoryItem,
   projectCompactSourcingOutput,
   type CompactCandidateCard
 } from './services/compact-card-projector.js'
@@ -308,7 +315,10 @@ export interface RecruitingToolsDependencies {
   enforceInboxFirstOnScheduledTurns?: boolean
   /** Step 1: Hard-block active sourcing/greet when target job prompt is missing/incomplete/conflicting. */
   enforceCalibrationTruthGate?: boolean
+  /** Item #817 Knife 2: Default post-reconcile automatic attachment drain (true in prod, false with mock cliExecutor unless overridden). */
+  autoDrainAttachmentsDefault?: boolean
   roundHygieneSupervisor?: RoundHygieneSupervisor
+  platformMuteStore?: PlatformMuteStore
   blockerWatcher?: SpecialistBlockerWatcher
   accountBotService?: AccountBotService
   localLedgerAggregator?: LocalLedgerAggregator
@@ -744,7 +754,8 @@ export const jobPromptGetInputSchema = z
     account: optionalAccountField,
     jobId: z.string().trim().min(1).optional(),
     jobTitle: z.string().trim().min(1).optional(),
-    includeAll: z.boolean().optional()
+    includeAll: z.boolean().optional(),
+    includeFullPrompts: z.boolean().optional()
   })
   .default({})
 
@@ -767,7 +778,8 @@ export const channelJobsInputSchema = z.object({
   platform: platformIdSchema,
   account: optionalAccountField,
   page: z.number().int().min(1).optional(),
-  states: z.string().trim().min(1).optional()
+  states: z.string().trim().min(1).optional(),
+  includeFullPrompt: z.boolean().optional()
 })
 
 export const channelQuotaInputSchema = z.object({
@@ -925,7 +937,9 @@ export const channelInboxInputSchema = z.object({
   targetJobIds: z.array(z.string().trim().min(1)).min(1).optional(),
   includeBackstop: z.boolean().optional(),
   pendingUserIds: z.array(z.string().trim().min(1)).min(1).max(50).optional(),
-  maxPages: z.number().int().min(1).max(10).optional()
+  maxPages: z.number().int().min(1).max(10).optional(),
+  autoDrainAttachments: z.boolean().optional(),
+  compact: z.boolean().optional()
 })
 
 export const channelConversationsInputSchema = z.object({
@@ -1092,7 +1106,7 @@ export const calibrationListInputSchema = z.object({
   sourcingChannel: z.enum(['recommend', 'search', 'im']).optional(),
   q: z.string().trim().min(1).max(200).optional(),
   offset: z.number().int().min(0).max(10_000).optional().default(0),
-  limit: z.number().int().min(1).max(100).optional().default(20),
+  limit: z.number().int().min(1).max(100).optional().default(15),
   includeFollowUpHandle: z.boolean().optional().default(false)
 })
 
@@ -1101,7 +1115,8 @@ export const calibrationGetInputSchema = z
     uid: z.string().trim().min(1).optional(),
     uids: z.array(z.string().trim().min(1)).min(1).max(5).optional(),
     platform: platformIdSchema.optional(),
-    maxTextChars: z.number().int().min(500).max(24000).optional().default(12000),
+    maxTextChars: z.number().int().min(500).max(24000).optional(),
+    fullText: z.boolean().optional().default(false),
     includeLegacyTopLevel: z.boolean().optional().default(false)
   })
   .refine((val) => Boolean(val.uid) || (Array.isArray(val.uids) && val.uids.length > 0), {
@@ -1196,7 +1211,10 @@ export const opsControlInputSchema = z.object({
     'close_ticket',
     'configure_boss_paid_search',
     'set_offline_job_archive_state',
-    'settle_stale_inbox_backlog'
+    'settle_stale_inbox_backlog',
+    'mute_platform_alerts',
+    'unmute_platform_alerts',
+    'audit_and_prune_memory'
   ]),
   platform: z.enum(['boss', 'zhilian', 'liepin', '51job', 'beisen']).optional(),
   account: optionalAccountField,
@@ -1213,7 +1231,12 @@ export const opsControlInputSchema = z.object({
   userApprovalQuote: z.string().trim().min(2).max(300).optional(),
   jobIds: z.array(z.string().trim().min(1).max(160)).min(1).max(50).optional(),
   jobTitle: z.string().trim().min(1).max(120).optional(),
-  archiveState: z.enum(['asked_once', 'archived_muted', 'keep_following']).optional()
+  archiveState: z.enum(['asked_once', 'archived_muted', 'keep_following']).optional(),
+  muteMode: z.enum(['until_user_resumes', 'until_ts']).optional(),
+  muteUntilHours: z.number().int().min(1).max(720).optional(),
+  execute: z.boolean().optional(),
+  maxNotesPerBot: z.number().int().min(5).max(100).optional(),
+  botsCacheDir: z.string().trim().min(1).max(400).optional()
 })
 
 export const localLedgerSummaryInputSchema = z.object({
@@ -1231,7 +1254,8 @@ export const localLedgerSummaryInputSchema = z.object({
   platform: platformIdSchema.optional(),
   account: optionalAccountField,
   jobTitle: z.string().trim().min(1).max(120).optional(),
-  includeShiftReport: z.boolean().optional()
+  includeShiftReport: z.boolean().optional(),
+  detailLevel: z.enum(['compact', 'full']).optional()
 })
 
 export const localCandidateLookupInputSchema = z.object({
@@ -4002,8 +4026,11 @@ export function createRecruitingToolRegistry(
       | 'boss_paid_search_configured'
       | 'offline_job_archive_updated'
       | 'stale_inbox_backlog_settled'
+      | 'platform_alerts_muted'
+      | 'platform_alerts_unmuted'
+      | 'bot_memory_pruned'
     targetId: string
-    platform: PlatformId | null
+    platform?: PlatformId | null
     reason: string
     ok: boolean
     error?: string
@@ -4011,6 +4038,7 @@ export function createRecruitingToolRegistry(
     if (roundHygieneSupervisor) {
       await roundHygieneSupervisor.recordGovernanceAudit({
         ...entry,
+        platform: entry.platform ?? null,
         botHandle: 'zp'
       })
       return
@@ -5511,12 +5539,18 @@ export function createRecruitingToolRegistry(
         configuredItems.length === 0
           ? buildJobPromptMissingHighRiskAlert(effectivePlatform ?? 'all', null, null)
           : null
+      const totalPromptChars = configuredItems.reduce((sum, item) => sum + item.prompt.length, 0)
+      const useCompactDirectory =
+        input.includeFullPrompts !== true && input.includeAll !== true && totalPromptChars > 1_800
+      const directoryItems = useCompactDirectory
+        ? configuredItems.slice(0, 20).map((item) => projectCompactJobPromptDirectoryItem(item))
+        : configuredItems
       return {
         ok: true,
         hasPrompt: configuredItems.length > 0,
         matched: null,
-        items: configuredItems,
-        count: configuredItems.length,
+        items: directoryItems,
+        count: directoryItems.length,
         totalConfiguredCount: configuredItems.length,
         ...(emptyAllAlert
           ? {
@@ -8535,6 +8569,28 @@ export function createRecruitingToolRegistry(
             const checkedNow = Date.now()
             if (targetUidHint) slotChecked.set(targetUidHint, checkedNow)
             if (targetRefHint) slotChecked.set(targetRefHint, checkedNow)
+            // Item #817 Knife 2 Fix 2: Settle `pending_download -> none` when real attachments inspection
+            // explicitly confirms complete=true, attachments=[], and hasAttachmentEvidence=false.
+            const rawAttObj = asPlainObject(result.data)
+            const attList = Array.isArray(rawAttObj?.attachments) ? rawAttObj.attachments : null
+            if (
+              rawAttObj &&
+              rawAttObj.skippedByGuard !== true &&
+              rawAttObj.complete === true &&
+              attList &&
+              attList.length === 0 &&
+              rawAttObj.hasAttachmentEvidence === false &&
+              (targetUidHint || targetRefHint)
+            ) {
+              await inboxReconcileStore
+                .recordAttachmentsInspectionEmpty(
+                  input.platform,
+                  resolved.accountId,
+                  targetUidHint ?? targetRefHint!,
+                  checkedNow
+                )
+                .catch(() => undefined)
+            }
           }
           const normalizedData = normalizePlatformCandidatePayload(input.platform, result.data, {
             candidateRef: input.candidateRef ?? null,
@@ -8619,8 +8675,8 @@ export function createRecruitingToolRegistry(
           'recruit_channel_inbox',
           input as unknown as Record<string, unknown>,
           resolved,
-          () =>
-            runUnifiedInboxReconcile({
+          async () => {
+            const outcome = await runUnifiedInboxReconcile({
               platform: input.platform,
               accountId: resolved.accountId,
               accountLabel: displayLabel,
@@ -8651,6 +8707,37 @@ export function createRecruitingToolRegistry(
               pendingUserIds: input.pendingUserIds,
               maxPages: input.maxPages
             })
+            const shouldAutoDrain =
+              outcome.cliResult.ok &&
+              (input.mode ?? 'reconcile') === 'reconcile' &&
+              (input.platform === 'boss' || input.platform === 'zhilian') &&
+              (input.autoDrainAttachments ?? deps.autoDrainAttachmentsDefault === true) &&
+              outcome.pendingAttachmentsCount > 0
+            if (!shouldAutoDrain) return outcome
+            const autoDrainSummary = await autoDrainInboxAttachments({
+              platform: input.platform,
+              accountId: resolved.accountId,
+              accountLabel: displayLabel,
+              workspaceDir: resolved.slot.workspaceDir,
+              stateDir,
+              items: outcome.allItems,
+              crossJobBacklogNotice: outcome.projected?.crossJobBacklogNotice ?? null,
+              cliRunner,
+              talentPoolStore: effectiveTalentPoolStore,
+              reconcileStore: inboxReconcileStore,
+              zhilianExportQuotaStore,
+              autoZhiyuPushService: deps.autoZhiyuPushService
+            }).catch(() => null)
+            return autoDrainSummary
+              ? {
+                  ...outcome,
+                  pendingAttachmentsCount: autoDrainSummary.remainingPendingCount,
+                  projected: outcome.projected
+                    ? { ...outcome.projected, autoDrainSummary }
+                    : outcome.projected
+                }
+              : outcome
+          }
         )
         const result = reconcileOutcome.cliResult
         if (result.ok && reconcileOutcome.projected) {
@@ -12172,7 +12259,7 @@ export function createRecruitingToolRegistry(
       }
 
       const offset = input.offset ?? 0
-      const limit = input.limit ?? 20
+      const limit = input.limit ?? 15
       const sliced = matched.slice(offset, offset + limit)
       const hasMore = offset + sliced.length < matched.length
       return {
@@ -12209,11 +12296,15 @@ export function createRecruitingToolRegistry(
         ])
       ].slice(0, 5)
 
-      const requestedBudget = Math.min(24_000, Math.max(500, input.maxTextChars ?? 12_000))
+      const defaultBudget = input.fullText === true ? 12_000 : 1_500
+      const requestedBudget = Math.min(24_000, Math.max(500, input.maxTextChars ?? defaultBudget))
       // Keep multi-candidate comparison total text bounded while preserving rich per-candidate detail
       const perCandidateChars =
         targetUids.length > 1
-          ? Math.max(3_000, Math.floor(Math.min(24_000, requestedBudget * 2) / targetUids.length))
+          ? Math.max(
+              input.fullText === true || input.maxTextChars !== undefined ? 3_000 : 1_000,
+              Math.floor(Math.min(24_000, requestedBudget * 2) / targetUids.length)
+            )
           : requestedBudget
 
       // Optional batchLabel lookup from foreground batches (best-effort)
@@ -12669,12 +12760,16 @@ export function createRecruitingToolRegistry(
             )
           })
         const canonicalAccountId = matchedSlot?.accountId ?? resolvedAccountId
-        return coordinator.verifyAndRecoverLocalPauseFromBot(input.platform, {
+        const recResult = await coordinator.verifyAndRecoverLocalPauseFromBot(input.platform, {
           account: canonicalAccountId,
           reason: input.reason ?? 'HR 明确指令核验恢复',
           confirmedByUser: input.confirmedByUser === true,
           callerBotHandle: callerHandle
         })
+        if (recResult.ok && (recResult.recovered || recResult.alreadyHealthy)) {
+          await deps.platformMuteStore?.unmutePlatform(input.platform, canonicalAccountId).catch(() => undefined)
+        }
+        return recResult
       }
 
       if (input.action === 'status') {
@@ -12887,6 +12982,41 @@ export function createRecruitingToolRegistry(
     inputSchema: opsControlInputSchema,
     execute: async (input) => {
       assertChiefOfStaffAccess(OPS_CONTROL_TOOL_NAME, input as unknown as Record<string, unknown>)
+
+      if (input.action === 'mute_platform_alerts' || input.action === 'unmute_platform_alerts') {
+        if (!deps.platformMuteStore) {
+          return { ok: false, action: input.action, code: 'MUTE_STORE_UNAVAILABLE', message: '静音存储未初始化。' }
+        }
+        return executeMutePlatformOpsAction({
+          action: input.action,
+          platform: input.platform,
+          account: input.account,
+          muteMode: input.muteMode,
+          muteUntilHours: input.muteUntilHours,
+          reason: input.reason,
+          platformMuteStore: deps.platformMuteStore,
+          recordAudit: async (entry) =>
+            recordGovernanceAuditSafe({
+              ...entry,
+              action: entry.action as 'platform_alerts_muted' | 'platform_alerts_unmuted'
+            })
+        })
+      }
+
+      if (input.action === 'audit_and_prune_memory') {
+        return executeAuditAndPruneMemoryOpsAction({
+          workbenchDir: configStore.getWorkbenchDir(),
+          botsCacheDir: input.botsCacheDir,
+          execute: input.execute === true,
+          maxNotesPerBot: input.maxNotesPerBot,
+          recordAudit: async (entry) =>
+            recordGovernanceAuditSafe({
+              ...entry,
+              action: 'bot_memory_pruned',
+              platform: null
+            })
+        })
+      }
 
       if (input.action === 'configure_boss_paid_search') {
         const targetPlatform = input.platform ?? 'boss'

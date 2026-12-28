@@ -1343,8 +1343,11 @@ export class InboxReconcileStore {
               ])
             ].slice(-30)
           : []
+        const isStaffOrSystemSender =
+          nextSenderType === 'STAFF' || nextSenderType === 'SYSTEM'
         const observedNewPendingCard = Boolean(
           isPendingAttachmentNow &&
+            !isStaffOrSystemSender &&
             (hasNewAttachmentAfterVerified ||
               item.hasExplicitAttachmentCard === true ||
               item.pendingResumeAccept === true ||
@@ -1764,6 +1767,46 @@ export class InboxReconcileStore {
             normalizeIdToken(matchingPositiveNonAtt.fingerprint) ?? prev?.lastMessageFingerprint ?? null
           if (proofFp) {
             verifiedNoAttachmentFingerprint = proofFp
+          }
+        } else if (
+          platform === 'zhilian' &&
+          attachmentState === 'pending_download' &&
+          hasVerifiedHistoryMessages &&
+          !ownAccountMismatch &&
+          summary.sessionConflict !== true &&
+          summary.verifyAttachment !== true &&
+          summary.hasPendingEvidence !== true &&
+          summary.partialResult !== true &&
+          summary.hasPendingAttachment === false &&
+          validAttIds.length === 0 &&
+          (prev?.pendingAttachmentIds?.length ?? 0) === 0 &&
+          (attachmentEvidence === 'text_hint' ||
+            (ts - (prev?.lastSeenMsgTimeMs ?? prev?.updatedAtMs ?? ts) > 72 * 3_600_000 &&
+              (attachmentEvidence === 'card' || attachmentEvidence === null)) ||
+            (isCompleteVerifiedHistory &&
+              summary.lastMessageSenderType !== 'CANDIDATE' &&
+              (attachmentEvidence === 'card' || attachmentEvidence === null)))
+        ) {
+          // Item #817 Knife 2 Fix 3: Successful Zhilian history pull with 0 type 177 cards and 0 candidate
+          // attachment claims clears `text_hint` AND >72h legacy empty-pendingAttachmentIds `card`/null records
+          // without getting permanently trapped by missing `complete: true` or missing `lastMessageFingerprint`.
+          attachmentState = 'none'
+          attachmentEvidence = null
+          attachmentVerificationRequired = false
+          healedFromHistory = true
+          const verifiedTs = incomingLatestTime ?? prev?.lastSeenMsgTimeMs ?? ts
+          historyVerifiedNoAttachmentMsgTimeMs = Math.max(
+            historyVerifiedNoAttachmentMsgTimeMs ?? 0,
+            verifiedTs
+          )
+          if (incomingLatestId) {
+            historyVerifiedNoAttachmentMsgId = incomingLatestId
+            historyVerifiedNoAttachmentMsgIds = [
+              ...new Set([...(historyVerifiedNoAttachmentMsgIds ?? []), incomingLatestId, ...incomingIds])
+            ].slice(-20)
+          }
+          if (prev?.lastMessageFingerprint) {
+            verifiedNoAttachmentFingerprint = prev.lastMessageFingerprint
           }
         } else if (
           summary.hasPendingAttachment === false &&
@@ -2337,7 +2380,10 @@ export class InboxReconcileStore {
         const unarchivedTargetPendingIds = (target.pendingAttachmentIds ?? []).filter(
           (id) => !mergedAttIds.includes(id)
         )
+        const isStaffOrSystemTail =
+          target.lastSenderType === 'STAFF' || target.lastSenderType === 'SYSTEM'
         const pendingAttTimeBlocked =
+          !isStaffOrSystemTail &&
           target.pendingAttachmentMsgTimeMs != null &&
           (archMs === null || target.pendingAttachmentMsgTimeMs > archMs)
         const canSettlePending =
@@ -2345,7 +2391,9 @@ export class InboxReconcileStore {
           unarchivedTargetPendingIds.length === 0 &&
           !pendingAttTimeBlocked &&
           ((seenMs !== null && archMs !== null && seenMs <= archMs) ||
-            (seenMs === null && orphans.length > 0))
+            (seenMs === null && orphans.length > 0) ||
+            (archMs !== null &&
+              (target.lastSenderType === 'STAFF' || target.lastSenderType === 'SYSTEM')))
 
         const hadNewAliases = allTokens.some(
           (tok) =>
@@ -2408,6 +2456,87 @@ export class InboxReconcileStore {
       }
 
       return { healedThreads, mergedOrphans }
+    })
+  }
+
+  /**
+   * Item #817 Knife 2 Fix 2: Settles `pending_download -> none` when a real (non-guard-skipped)
+   * `recruit_channel_attachments` call explicitly confirms `ok: true, complete: true, attachments: []`
+   * with zero attachment evidence.
+   */
+  async recordAttachmentsInspectionEmpty(
+    platform: PlatformId,
+    accountId: string | null | undefined,
+    uidOrAlias: string,
+    nowMs?: number
+  ): Promise<InboxThreadReconcileRecord | null> {
+    const cleanAccount = normalizeAccountId(accountId)
+    const token = normalizeIdToken(uidOrAlias)
+    if (!token) return null
+    return this.runSerializedMutation((state, defaultNowMs) => {
+      const ts = nowMs ?? defaultNowMs
+      const resolvedUid =
+        state.aliases[buildInboxAliasKey(platform, cleanAccount, token)]?.uid ?? token
+      const key = buildInboxThreadKey(platform, cleanAccount, resolvedUid)
+      const prev = state.threads[key]
+      if (!prev || prev.attachmentState !== 'pending_download') {
+        return prev ? { ...prev } : null
+      }
+      const next: InboxThreadReconcileRecord = {
+        ...prev,
+        attachmentState: 'none',
+        attachmentEvidence: null,
+        attachmentVerificationRequired: false,
+        pendingAttachmentIds: undefined,
+        pendingAttachmentMsgTimeMs: null,
+        historyVerifiedNoAttachmentMsgTimeMs: Math.max(
+          prev.historyVerifiedNoAttachmentMsgTimeMs ?? 0,
+          prev.lastSeenMsgTimeMs ?? ts
+        ),
+        replyTriageState: prev.replyTriageState === 'needs_download' ? 'none' : prev.replyTriageState,
+        lastCheckedAtMs: ts,
+        recordVersion: (prev.recordVersion ?? 0) + 1,
+        updatedAtMs: ts
+      }
+      state.threads[key] = next
+      return { ...next }
+    })
+  }
+
+  /**
+   * Item #817 Knife 2 Fix 4: Silently settles eligible >7d historical ghost `pending_download`
+   * threads to `stale_unrecoverable`. Any future new candidate message automatically re-wakes them.
+   */
+  async markThreadsStaleUnrecoverable(
+    platform: PlatformId,
+    accountId: string | null | undefined,
+    uids: readonly string[],
+    opts: { nowMs?: number; reason?: string } = {}
+  ): Promise<number> {
+    const cleanAccount = normalizeAccountId(accountId)
+    const cleanUids = [...new Set(uids.map((u) => u.trim()).filter(Boolean))]
+    if (cleanUids.length === 0) return 0
+    return this.runSerializedMutation((state, defaultNowMs) => {
+      const ts = opts.nowMs ?? defaultNowMs
+      let settled = 0
+      for (const token of cleanUids) {
+        const resolvedUid =
+          state.aliases[buildInboxAliasKey(platform, cleanAccount, token)]?.uid ?? token
+        const key = buildInboxThreadKey(platform, cleanAccount, resolvedUid)
+        const prev = state.threads[key]
+        if (!prev || prev.attachmentState !== 'pending_download') continue
+        state.threads[key] = {
+          ...prev,
+          attachmentState: 'stale_unrecoverable',
+          attachmentVerificationRequired: false,
+          replyTriageState: prev.replyTriageState === 'needs_download' ? 'stale_archived' : prev.replyTriageState,
+          staleArchivedAtMs: ts,
+          recordVersion: (prev.recordVersion ?? 0) + 1,
+          updatedAtMs: ts
+        }
+        settled += 1
+      }
+      return settled
     })
   }
 

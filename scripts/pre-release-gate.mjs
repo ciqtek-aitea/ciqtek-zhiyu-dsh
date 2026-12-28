@@ -39,7 +39,9 @@ const FAST_GATE_TEST_FILES = [
   'tests/item-699-tmpdir-probe-resilience.test.ts',
   'tests/item-703-dingtalk-session-false-positive.test.ts',
   'tests/item-720-redownload-dedup-and-boss-recovery.test.ts',
-  'tests/item-803-standard-5step-pipeline.test.ts'
+  'tests/item-803-standard-5step-pipeline.test.ts',
+  'tests/item-816-boss-recovery-lock.test.ts',
+  'tests/item-817-bot-destupidify.test.ts'
 ]
 
 function parseArgs(argv) {

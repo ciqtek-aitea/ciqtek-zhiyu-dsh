@@ -631,11 +631,10 @@ describe('Item #703: Eliminate [DINGTALK_HM_SESSION] false positives while keepi
       expect(harness.runGuards(accountsExec)).toBeUndefined()
       expect(await harness.runPreExecute(accountsExec)).toEqual({ kind: 'allow' })
 
-      // Prompts stayed intact (never stripped by false DingTalk classification)
+      // Prompts stayed intact (never stripped by false DingTalk classification; Knife 1 keeps calibration-truth & internal policy active while injecting product guide on inquiry & SOP V3 on scheduled turns)
       expect(harness.zpPromptStore.byName('recruiting:policy')?.text).toContain(
-        ZP_PRODUCT_CAPABILITY_GUIDE
+        '知遇 · AI 招聘工作台操作规范'
       )
-      expect(harness.zpPromptStore.byName(RECRUITING_SCHEDULED_SOP_SECTION_NAME)).toBeDefined()
       expect(harness.zpPromptStore.byName(RECRUITING_CALIBRATION_TRUTH_SECTION_NAME)).toBeDefined()
     } finally {
       harness.dispose()
@@ -1002,9 +1001,8 @@ describe('Item #703: Eliminate [DINGTALK_HM_SESSION] false positives while keepi
 
       // Historical DingTalk turns + [Threads] quote MUST NOT contaminate HR's turn!
       expect(harness.zpPromptStore.byName('recruiting:policy')?.text).toContain(
-        ZP_PRODUCT_CAPABILITY_GUIDE
+        '知遇 · AI 招聘工作台操作规范'
       )
-      expect(harness.zpPromptStore.byName(RECRUITING_SCHEDULED_SOP_SECTION_NAME)).toBeDefined()
       expect(harness.zpPromptStore.byName(RECRUITING_CALIBRATION_TRUTH_SECTION_NAME)).toBeDefined()
 
       const hrLedger = harness.makeExec(
@@ -1075,8 +1073,9 @@ describe('Item #703: Eliminate [DINGTALK_HM_SESSION] false positives while keepi
       expect(harness.runGuards(hrExec)).toBeUndefined()
       expect(await harness.runPreExecute(hrExec)).toEqual({ kind: 'allow' })
       expect(harness.zpPromptStore.byName('recruiting:policy')?.text).toContain(
-        ZP_PRODUCT_CAPABILITY_GUIDE
+        '知遇 · AI 招聘工作台操作规范'
       )
+      expect(harness.zpPromptStore.byName(RECRUITING_CALIBRATION_TRUTH_SECTION_NAME)).toBeDefined()
     } finally {
       harness.dispose()
     }
@@ -1311,9 +1310,8 @@ describe('Item #703: Eliminate [DINGTALK_HM_SESSION] false positives while keepi
         })
 
         expect(harness.zpPromptStore.byName('recruiting:policy')?.text).toContain(
-          ZP_PRODUCT_CAPABILITY_GUIDE
+          '知遇 · AI 招聘工作台操作规范'
         )
-        expect(harness.zpPromptStore.byName(RECRUITING_SCHEDULED_SOP_SECTION_NAME)).toBeDefined()
         expect(harness.zpPromptStore.byName(RECRUITING_CALIBRATION_TRUTH_SECTION_NAME)).toBeDefined()
 
         await harness.pushAndEmit(harness.zpSession, { type: 'turn/end', data: { turn } })

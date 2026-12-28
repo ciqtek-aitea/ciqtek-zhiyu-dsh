@@ -27,6 +27,33 @@
       "rawUserTurnText": "[Panel]\nOpen tasks: t8z3cd4ef (@zhilian 暂停)\n\n智联验证弄好了，继续跑",
       "userCommandQuote": "智联验证弄好了，继续跑",
       "reason": "HR确认智联验证已处理并要求恢复"
+    },
+    {
+      "id": "panel-boss-recovery-816-already-logged-in",
+      "platform": "boss",
+      "account": "default",
+      "botHandle": "zp",
+      "rawUserTurnText": "[Panel]\nIn reply to msg-boss-alert-816\n\n已经登录",
+      "userCommandQuote": "已经登录",
+      "reason": "Item #816 HR在主对话简洁回复已经登录要求恢复BOSS"
+    },
+    {
+      "id": "panel-boss-recovery-816-scan-done",
+      "platform": "boss",
+      "account": "default",
+      "botHandle": "zp",
+      "rawUserTurnText": "[Panel]\nOpen tasks: t9b1cd2ef (@boss 暂停)\n\nBOSS重新扫码完成，扫完码了",
+      "userCommandQuote": "BOSS重新扫码完成，扫完码了",
+      "reason": "Item #816 HR确认BOSS重新扫码完成"
+    },
+    {
+      "id": "panel-zhilian-recovery-816-login-done",
+      "platform": "zhilian",
+      "account": "default",
+      "botHandle": "zp",
+      "rawUserTurnText": "[Panel]\n\n智联登录完成，登好了",
+      "userCommandQuote": "智联登录完成，登好了",
+      "reason": "Item #816 HR确认智联登录完成"
     }
   ]
 }

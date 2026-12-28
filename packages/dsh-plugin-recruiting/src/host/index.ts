@@ -61,6 +61,10 @@ import {
   type DshSessionControllerLike,
   type SpecialistBlockerWatcherOptions
 } from './services/specialist-blocker-watcher.js'
+import {
+  BlockerAckStore,
+  PlatformMuteStore
+} from './services/platform-mute-store.js'
 import { JobPromptStore } from './services/job-prompt-store.js'
 import { MobileRelayService } from './services/mobile-relay-service.js'
 import {
@@ -178,6 +182,11 @@ export * from './services/boss-coexistence-receipt.js'
 export * from './services/cold-start-turn-guard.js'
 export * from './services/process-contention-guard.js'
 export * from './services/role-tool-profile.js'
+export * from './services/platform-mute-store.js'
+export * from './services/memory-hygiene-guard.js'
+export * from './services/auto-relogin-guard.js'
+export * from './services/inbox-attachment-auto-drainer.js'
+export * from './services/prompt-budget-composer.js'
 
 export interface CreateRecruitingHostPluginOptions {
   hrWorkspace?: string
@@ -257,6 +266,8 @@ export interface CreateRecruitingHostPluginOptions {
   beisenPhonePollerOptions?: Partial<Omit<BeisenPhoneAutoPollerOptions, 'phoneService'>>
   /** Optional overrides for ColdStartTurnWatchdog (Item #558 P0-1). */
   coldStartTurnWatchdogOptions?: ColdStartTurnWatchdogOptions
+  /** Optional override for post-reconcile automatic attachment drain (defaults to true for real CLI, false for injected cliExecutor). */
+  autoDrainAttachmentsDefault?: boolean
   /** Optional explicit override for Beisen OpenAPI transport mode ('proxy' | 'direct'). */
   beisenOpenApiMode?: BeisenOpenApiMode
 }
@@ -279,6 +290,8 @@ export interface RecruitingHostPlugin {
   readonly dingtalkHmService: DingTalkHmService
   readonly mobileRelayService: MobileRelayService
   readonly incidentReporter: IncidentReporter
+  readonly platformMuteStore: PlatformMuteStore
+  readonly blockerAckStore: BlockerAckStore
   readonly blockerWatcher: SpecialistBlockerWatcher
   readonly botVisibilityReconciler: BotVisibilityReconciler
   readonly accountBotService: AccountBotService
@@ -471,9 +484,21 @@ export function createRecruitingHostPlugin(
     ...(options.incidentReporterOptions ?? {})
   })
 
+  const platformMuteStore = new PlatformMuteStore({
+    workbenchDir: configStore.getWorkbenchDir(),
+    now: options.now
+  })
+  const blockerAckStore = new BlockerAckStore({
+    workbenchDir: configStore.getWorkbenchDir(),
+    now: options.now
+  })
+
   const blockerWatcher = new SpecialistBlockerWatcher({
     configStore,
     platformStateRoot: options.platformStateRoot,
+    workbenchDir: configStore.getWorkbenchDir(),
+    platformMuteStore,
+    blockerAckStore,
     getAgents: options.getAgents,
     getSessionController: options.getSessionController,
     isCommissionSession: (sid) => commissionRuntimeManager.getDomainResolver().isCommissionSession(sid),
@@ -534,6 +559,7 @@ export function createRecruitingHostPlugin(
 
   coordinator.setOnPlatformRecovered(({ platform, accountId, scope, incidentId }) => {
     blockerWatcher.markPlatformRecovered(platform, accountId, { scope, incidentId })
+    void platformMuteStore.unmutePlatform(platform, accountId).catch(() => undefined)
   })
 
   cliRunner.setExecutionObserver(
@@ -718,8 +744,11 @@ export function createRecruitingHostPlugin(
     enforceInboxFirstOnScheduledTurns: options.enforceInboxFirstOnScheduledTurns,
     enforceCalibrationTruthGate:
       options.enforceCalibrationTruthGate ?? !options.cliExecutor,
+    autoDrainAttachmentsDefault:
+      options.autoDrainAttachmentsDefault ?? !options.cliExecutor,
     onlineExportSoftTimeoutMs: options.onlineExportSoftTimeoutMs,
     roundHygieneSupervisor,
+    platformMuteStore,
     blockerWatcher,
     accountBotService,
     localLedgerAggregator,
@@ -815,6 +844,8 @@ export function createRecruitingHostPlugin(
     dingtalkHmService,
     mobileRelayService,
     incidentReporter,
+    platformMuteStore,
+    blockerAckStore,
     blockerWatcher,
     botVisibilityReconciler,
     accountBotService,

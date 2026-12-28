@@ -12,7 +12,53 @@ export const ZHILIAN_GHOST_MIN_UNAVAILABLE_COUNT = 2
 export const ZHILIAN_GHOST_MIN_AGE_MS = 14 * 86_400_000
 export const BOSS_PENDING_ACCEPT_EXPIRED_MIN_COUNT = 3
 export const BOSS_PENDING_ACCEPT_EXPIRED_MIN_AGE_MS = 7 * 86_400_000
+export const HISTORICAL_GHOST_PENDING_MIN_AGE_MS = 7 * 86_400_000
 export const UNAVAILABLE_DEDUP_WINDOW_MS = 5 * 60_000
+
+/**
+ * Item #817 Knife 2 Fix 4: Selects >7-day historical `pending_download` ghost threads that carry
+ * ZERO concrete `pendingAttachmentIds` AND match at least one safe settlement signal:
+ *  - `lastSenderType !== 'CANDIDATE'` (recruiter/system tail message)
+ *  - candidate is already marked `reject` in local talent pool
+ *  - weak `attachmentEvidence === 'text_hint'` only
+ * Any future candidate message automatically re-wakes a settled thread.
+ */
+export function selectHistoricalGhostPendingThreads(
+  threads: readonly InboxThreadReconcileRecord[],
+  options: {
+    nowMs?: number
+    rejectedUids?: ReadonlySet<string>
+    excludeJobIds?: ReadonlySet<string>
+    excludeUids?: ReadonlySet<string>
+    minAgeMs?: number
+  } = {}
+): InboxThreadReconcileRecord[] {
+  const nowMs = options.nowMs ?? Date.now()
+  const minAgeMs = Math.max(86_400_000, options.minAgeMs ?? HISTORICAL_GHOST_PENDING_MIN_AGE_MS)
+  const out: InboxThreadReconcileRecord[] = []
+  for (const t of threads) {
+    if (t.attachmentState !== 'pending_download') continue
+    if (t.jobId && options.excludeJobIds?.has(t.jobId)) continue
+    if (options.excludeUids?.has(t.uid)) continue
+    if ((t.pendingAttachmentIds?.length ?? 0) > 0) continue
+    const refMs =
+      typeof t.lastSeenMsgTimeMs === 'number' && t.lastSeenMsgTimeMs > 0
+        ? t.lastSeenMsgTimeMs
+        : t.updatedAtMs
+    if (!Number.isFinite(refMs) || refMs <= 0) continue
+    if (nowMs - refMs <= minAgeMs) continue
+
+    const isNonCandidateTail = Boolean(t.lastSenderType && t.lastSenderType !== 'CANDIDATE')
+    const isRejectedInPool = Boolean(
+      options.rejectedUids?.has(t.uid) || (t.candidateRef && options.rejectedUids?.has(t.candidateRef))
+    )
+    const isWeakTextHint = t.attachmentEvidence === 'text_hint'
+    if (isNonCandidateTail || isRejectedInPool || isWeakTextHint) {
+      out.push(t)
+    }
+  }
+  return out
+}
 
 /**
  * Unrecoverable history/conversation business codes that indicate a historical ghost thread

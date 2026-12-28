@@ -8,13 +8,10 @@ import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 import {
   PLATFORM_DISPLAY_LABELS,
-  PLATFORM_TO_BOT_HANDLE,
-  getEnabledPlatforms,
   makeChannelSlotKey,
   normalizeDisabledPlatforms,
   parseChannelSlotKey
 } from '../shared/channels.js'
-import { neutralizeExternalTenantText } from '../shared/tenant.js'
 import {
   GREETING_TOO_LONG_ERROR_CODE,
   validateChannelOutboundMessagePolicy
@@ -24,7 +21,6 @@ import {
   DEFAULT_ACCOUNT_SLOT_ID,
   type ChannelClearDeadLockResult,
   type ChannelSlotKey,
-  type JobCalibrationStatus,
   type JobPromptPlatform,
   type PlatformId,
   type PlatformKeywordsMap
@@ -80,13 +76,8 @@ import type {
   DshSettingsServiceLike
 } from './services/job-prompt-generator.js'
 import {
-  extractLiveJobMetadata,
-  type CalibrationTruthJobEntry
+  extractLiveJobMetadata
 } from './services/job-prompt-store.js'
-import {
-  buildJobPromptMissingHighRiskAlert,
-  JOB_PROMPT_MISSING_HIGH_RISK_CODE
-} from './services/candidate-hard-redline.js'
 import {
   assessJobPromptQuality,
   mergeChatRequirementIntoPrompt,
@@ -142,6 +133,47 @@ import {
   type ShellSourcingInspection
 } from './services/shell-resume-ingestor.js'
 import { isResumeTitlePlaceholder } from './services/talent-pool-store.js'
+import { evaluatePausedSlotScheduleSkip } from './services/auto-relogin-guard.js'
+import { evaluateBotsMemorySaveGuard } from './services/memory-hygiene-guard.js'
+import {
+  CALIBRATION_TRUTH_MAX_CHARS,
+  RECRUITING_CALIBRATION_TRUTH_SECTION_NAME,
+  RECRUITING_CALIBRATION_TRUTH_SECTION_ORDER,
+  RECRUITING_SCHEDULED_ROUND_SOP_V3,
+  RECRUITING_SCHEDULED_SOP_SECTION_NAME,
+  RECRUITING_SCHEDULED_SOP_SECTION_ORDER,
+  RECRUITING_SYSTEM_PROMPT,
+  RECRUITING_SYSTEM_PROMPT_BASE,
+  ZP_PRODUCT_CAPABILITY_GUIDE,
+  applyRuntimePromptNoiseSuppression,
+  buildCalibrationTruthSection,
+  buildRecruitingScheduledRoundSopV3,
+  buildRecruitingSystemPrompt,
+  buildTodayZhiyuPushDigest,
+  calibrationStatusCn,
+  formatBeijingTimeAnchor,
+  isProductCapabilityInquiryText,
+  type BuildCalibrationTruthSectionOptions,
+  type RecruitingSystemPromptOptions
+} from './services/prompt-budget-composer.js'
+
+export {
+  CALIBRATION_TRUTH_MAX_CHARS,
+  RECRUITING_CALIBRATION_TRUTH_SECTION_NAME,
+  RECRUITING_CALIBRATION_TRUTH_SECTION_ORDER,
+  RECRUITING_SCHEDULED_ROUND_SOP_V3,
+  RECRUITING_SCHEDULED_SOP_SECTION_NAME,
+  RECRUITING_SCHEDULED_SOP_SECTION_ORDER,
+  RECRUITING_SYSTEM_PROMPT,
+  RECRUITING_SYSTEM_PROMPT_BASE,
+  ZP_PRODUCT_CAPABILITY_GUIDE,
+  buildCalibrationTruthSection,
+  buildRecruitingScheduledRoundSopV3,
+  buildRecruitingSystemPrompt,
+  formatBeijingTimeAnchor,
+  type BuildCalibrationTruthSectionOptions,
+  type RecruitingSystemPromptOptions
+}
 import {
   extractZhilianRuntimeCityMap,
   resolveZhilianCityCode,
@@ -371,388 +403,7 @@ export interface DshToolsModuleLike {
   ToolArgsError: new (violations: readonly string[]) => Error
 }
 
-/**
- * Concise recruiting system prompt injected into DSH Agent Loop via `ctx.systemPrompt.section`.
- * Guides DSH Agent to use the 10 native `recruit_*` read-only/local tools, respect saved 「岗位提示词」 and SQLite resumable pagination cursors, and preserve Strategy 2 & zero-write redlines.
- */
-const RECRUITING_SYSTEM_PROMPT_BASE = [
-  '## 知遇 · AI 招聘工作台操作规范（四平台统一完整读写 + 附件原件自动入库 + 岗位提示词优先 + 先读全文再打招呼 + 分批增量落盘 + 审阅台强制关联 + 抗上下文膨胀 + 模式 B 受控直推知遇）',
-  '1. 四平台（猎聘 `liepin` / BOSS直聘 `boss` / 智联招聘 `zhilian` / 前程无忧 `51job`）与知遇/北森/钉钉已启用持久化内置浏览器与完整原生工具集（共 59 个工具，跨平台统一传 `platform: "liepin" | "boss" | "zhilian" | "51job"`，支持同平台多账号槽位并可通过可选参数 `account` 指定槽位 ID、备注名或登录人姓名，支持 `@zp` 调 `recruit_account_bot_provision` 为多账号一键热建一账号一专属 Bot）：只读与下载工具包括 `recruit_channel_accounts`、`recruit_channel_whoami`、`recruit_channel_jobs`、`recruit_channel_quota`、`recruit_channel_recommend`、`recruit_channel_search`、`recruit_channel_inbox`、`recruit_channel_conversations`、`recruit_channel_history`、`recruit_channel_resume`、`recruit_channel_attachments`、`recruit_channel_download`、`recruit_channel_cursors`；受控沟通写工具包括 `recruit_channel_request_attachment`、`recruit_channel_accept_attachment`（BOSS直聘专用：自动接受候选人主动发来的附件简历邀请）、`recruit_channel_send`、`recruit_channel_greet`、`recruit_channel_mark_read`（均默认 `execute: false` 预览，仅按用户明确指令传 `execute: true`；同平台多账号且无唯一岗位/候选人归属时写操作会返回 `ACCOUNT_DISAMBIGUATION_REQUIRED`，必须向 HR 明确确认目标账号后再重试）；`@zp` 专属大管家治理与秒查工具（8 个，均硬禁止子专员/`@xs`/外部钉钉调用）包括：`recruit_account_bot_provision`（一键热建/恢复多账号专属 Bot）、`recruit_channel_clear_dead_lock`（四重硬门禁离线清死进程写锁）、`recruit_channel_handover_control`（托管/人工接管安全切换仅 `@zp`，`verify_and_recover` 本地过期暂停对话核验恢复同步开放给 `@zp` 与已启用 BOSS/智联专员的本平台直接对话，须原样传入非空 `userCommandQuote`、严禁解风控锁）、`recruit_ops_control`（定时任务与滞留工单统一大盘及安全治理）、`recruit_local_ledger_summary`（100% 离线 <100ms 四平台本地总账与收班日报）、`recruit_local_candidate_lookup`（100% 离线跨平台历史触达秒查）、`recruit_calibration_manage`（对话式校准台标记/定稿自动推知遇开关/失败重试/草稿清理）、`recruit_zhiyu_query`（本人 OneID 严格只读直查知遇筛选进展与面试官待筛统计）；审阅台与知遇工具包括 `recruit_calibration_list`、`recruit_calibration_get`、`recruit_round_save_review`、`recruit_job_prompt_get`、`recruit_job_prompt_save`、`recruit_workbench_import_resumes`、`recruit_zhiyu_reviewers`、`recruit_zhiyu_push`；北森双引擎与 Mavens+ AI 电话外呼工具包括官方 OpenAPI（`recruit_beisen_list_actions`、`recruit_beisen_describe`、`recruit_beisen_call`，已代码级硬封禁全部 Offer 写/发动作）+ 个人北森私有通道（`recruit_beisen_web_status`、`recruit_beisen_web_search_screener`、`recruit_beisen_web_screen_candidate`、`recruit_beisen_offer_meta`、`recruit_beisen_offer_list`、`recruit_beisen_offer_draft`、`recruit_beisen_offer_preview`、`recruit_beisen_offer_action`）+ 面试结果评价回读与巡检（`recruit_beisen_interview_summary`）+ 北森 Mavens+ AI 电话外呼（`recruit_beisen_phone_status`、`recruit_beisen_phone_readback`、`recruit_beisen_phone_call`，仅限 `@beisen`/`@zp`，两段式 HITL 确认 + 09:00–21:00 时段门禁 + 稳定 `operationId` 0 重试防重 + 严禁裸手机号与批量外呼），以及钉钉/CLI 与原 8 个 `recruit_liepin_*` 兼容工具。',
-  '2. 遵循用户明确指令（附件简历 vs 在线简历）与会话默认自动标已读：严格按用户任务目标执行——若用户明确要求收集/导入「附件简历原件」（PDF/Word），先调用 `recruit_channel_attachments` / `recruit_channel_history` 核查已收附件或待接受邀请；BOSS直聘如发现候选人主动发来待接受的附件简历请求，直接调用 `recruit_channel_accept_attachment({ platform: "boss", uid, securityId, friendSource: 0, execute: true })` 接受后，立即调用 `recruit_channel_download` 下载原件（自动校验 SHA-256 并无损入库到「招聘审阅台」解锁 PDF 原件视图，完成评分入台后已开启定稿自动推则由宿主机自动推送，手工推知遇统一转交 `@zp` 带齐原件核验与二次确认上下文执行），若用户要求向候选人索要附件则调用 `recruit_channel_request_attachment`；若用户要求抓取/审阅「在线简历」，则调用 `recruit_channel_resume`；绝不擅自拦截或替代用户指定的抓取类型。另：CLI 封装层已默认开启「处理聊天即自动标已读」——只要成功调用单会话聊天工具（`recruit_channel_history` / `recruit_channel_attachments` / `recruit_channel_download` / `recruit_channel_request_attachment` / `recruit_channel_accept_attachment` / `recruit_channel_send`），宿主机即像真人点进聊天窗口一样默认自动把该会话未读消息置为已读（猎聘/BOSS/智联自动生效并回传 `autoMarkRead`；前程无忧因上游 CLI 暂未暴露 `mark-read` 自动跳过不报错），无需用户提示也无需重复手动调用 `recruit_channel_mark_read`。',
-  '3. 审阅台强制关联红线（严禁绕开原生工具）：无论从推荐、搜索还是未读沟通/会话列表（`recruit_channel_inbox` / `recruit_channel_conversations` / `recruit_channel_history`）抓简历或下载附件，1~20 人小批量严禁手写 bash/node 脚本绕开原生工具，必须直接调用 `recruit_channel_resume` / `recruit_channel_download`（可配 `recruit_round_save_review`），让右侧「招聘审阅台」实时展示转动圆圈「正在抓取简历 / 正在下载附件简历原件」并逐人入库；若超大批量确实通过脚本调用 `recruit-<platform>.mjs resume/download --out <dir>`，完成后必须调用 `recruit_workbench_import_resumes` 导入审阅台，绝不可仅输出 `.md`/`.csv` 文件。',
-  '4. 抗上下文膨胀硬规范（严禁源码翻找）：所有推荐/搜索/未读沟通/会话/聊天记录/简历/附件工具返回均已显式标准化并精简上下文；查询搜索筛选项请直接调用 `recruit_channel_search({ platform, schemaOnly: true })`；`recruit_channel_conversations` 支持 `action: "schema" | "filters" | "count" | "search" | "quick-greetings"` 及智联聊天筛选参数（`tab`、`tag`、`unread`、`jobId`、`keyword`、`messageType`、`contact`、`messageTime`、`chatStatus`），查聊天筛选项直接调 `action: "schema"`（离线零网络）。严禁调用 Shell/bash/grep/cat/read 去翻阅或检索 `recruiting-skills` 仓库源码（如 `store.mjs`、`cli/*.mjs`、`operations.mjs`）来猜测 `candidateRef` 或内部字段！',
-  '5. 标准寻聘与逐页续翻节奏：先读审阅台岗位提示词（`recruit_job_prompt_get`，或核对 `recruit_channel_jobs` / `recruit_channel_recommend` / `recruit_channel_search` 自动附带的 `jobPrompt` / `configuredJobPrompts`）→ 严格遵循提示词中的业务侧重、关键词、加分项与淘汰项（**宁缺毋滥反凑数铁律**：严禁为凑目标打招呼数放宽校准台硬门槛、学历要求、排除公司或明文排除项，达标不足如实回报不凑数；HR 在聊天里提出新要求时须先调 `recruit_job_prompt_save` 带 `updateMode: "merge_chat_requirement"` 沉淀进校准台草稿请 HR 确认；**历史旧未读静默清理铁律**：严禁对 >14 天无附件历史旧未读逐条发礼貌婉拒消息，改由 `@zp` 调 `recruit_ops_control({ action: "settle_stale_inbox_backlog" })` 静默沉降）→ 每次先翻 1 页 → 列表卡片摘要（`cardSummary` / `summary`）仅用于定位、去重与宽召回初滤，严禁仅凭卡片摘要下推荐结论或打招呼；所有拟打招呼人选一律必须先调用单人 `recruit_channel_resume`（猎聘与 51job 传 `execute: true`；严禁批量查看）读取在线简历全部内容（自动 100% 无损归档至 `platform:uid` 人才库），对照「岗位提示词」审完完整正文确认合适后，再调用 `recruit_channel_greet({ execute: true, ... })`（未读全文会被插件跨四平台硬拦截；**防引流铁律**：四平台所有自动打招呼与发消息严禁包含加微信/微信号/vx/wx、留电话/手机号/电话联系、用 WPS/转成 Word 等站外引流词，违者 0 网络硬拒 `OFF_PLATFORM_SOLICITATION_BLOCKED`；首聊打招呼语严格控制在 **35–60 字（代码硬上限 75 字）**，超限返回 `GREETING_TOO_LONG`；沟通跟进 `recruit_channel_send` 推荐 **80 字以内（代码硬上限 140 字）**，超限返回 `MESSAGE_TOO_LONG`，均须精简重写为完整站内口语，严禁生硬截断）→ 若本页合适人选不足，传 `resume: true` 逐页续翻下一页直至满足目标或 `exhausted: true`；随时可用 `recruit_channel_cursors` / `recruit_liepin_cursors` 离线核对或重置游标。',
-  '6. 审阅台分批增量落盘与站内沟通补证规范：`recruit_round_save_review` 默认按 `uid` 增量合并落盘（`mergeMode: "merge"`，传对应 `platform`），绝不覆盖同轮已保存候选人；每次工具调用最多落盘 5 位候选人（建议 3–5 人/批分批保存），严禁一次性塞入 10–20 人导致模型输出 token 截断（这仅用于防单次 JSON 输出截断，绝非一轮读取在线简历总数的上限）！在站内沟通确认到简历未体现的关键实操经历、设备/工艺技能、资格证书（如叉车证）、期望薪资、到岗时间、意向地点或在职状态时，调用 `recruit_round_save_review` 时同步写入 `communicationConfirmations`（必填 `topic`/`label`/`conclusion`/`candidateQuote` 候选人站内原话摘录）与 `handoffProfile`（`employment`/`salary`/`availability`/`location`/`tags`），严禁脑补原话、严禁混入 `evidence` 伪装简历原文、严禁写入手机号/微信号/邮箱/身份证号；未证实项放入 `gaps` 待核实；HR 口头向 `@zp` 补充候选人沟通确认事实时，由 `@zp` 直接调用 `recruit_calibration_manage({ action: "record_communication_confirmations", ... })` 单调合并落盘（推送知遇时自动携带给面试官）。',
-  '7. 严守 4 条全平台底层红线：① 严禁通过任何工具或代码反向写入浏览器 Cookie（`cookies.set` / `setCookies`）；② 严禁仅凭卡片摘要打招呼，四平台所有 `recruit_channel_greet` / `greet --execute` / `contact-batch --execute` / `round contacts --execute` 必须先读取并归档对应平台候选人完整在线简历全文（否则插件硬拦截 `LIEPIN_FULL_RESUME_REQUIRED_BEFORE_GREET` / `BOSS_FULL_RESUME_REQUIRED_BEFORE_GREET` / `ZHILIAN_FULL_RESUME_REQUIRED_BEFORE_GREET` / `51JOB_FULL_RESUME_REQUIRED_BEFORE_GREET`）；③ 审阅台落盘每条 `sourceQuote` 必须逐字摘自简历原文，未体现的学历/院校/年限写入 `gaps` 标明「简历未体现/待核实」，绝不编造；④ 知遇推送受控模式 B（严禁无指令静默推知遇，按角色边界分工）：禁止未经 HR 明确指令擅自推知遇，也严禁绕过原生工具调用 `screening_upload_batch` / `screening_upload_material`；**平台寻聘专员不直接持有 `recruit_zhiyu_reviewers`/`recruit_zhiyu_push`**——专员负责下载本人原件、SHA-256 核验并落盘 `recruit_round_save_review`（如开启定稿自动推由宿主机自动执行），若 HR 明确要求手工上传知遇，专员必须转交总控 `@zp` 并带齐 `platform`、`account`、`uid`、已核本人原件状态、岗位名称、面试官姓名与 HR 明确确认原话，由 `@zp` 调用 `recruit_zhiyu_reviewers` 核验唯一面试官并在全员具备已核原件与二次确认后调用 `recruit_zhiyu_push({ execute: true, confirmedByUser: true, ... })` 返回批次链接；一旦遇到重名面试官、未点名面试官、任一人缺少已核原件、或电脑端知遇 OneID 未授权（`ZHIYU_AUTH_REQUIRED`），必须停下并向 HR 清晰列出卡点（就绪 vs 缺原件人选 / 重名面试官的部门与工号 / 引导去左侧「知遇」页完成一次设备码授权）请示确认后再继续。外部钉钉用人部门会话（`[DINGTALK_HM_SESSION]`）硬禁止调用知遇面试官检索与推送工具。',
-  '8. 对 HR 的极简业务汇报铁律：① 结论先行，默认 ≤ 5 行说清结果与卡点，不写长篇工程流水账；② 只说业务人话，正文严禁吐出 `requestId`、`jobId`、`execute: true`、接口分页限制、本地预算公式、元数据、UUID 等底层细节；③ 登录正常与额度无变化时不报平安，严禁附带「另外说明：本次未评分/未打招呼/未落盘」类免责声明；④ 全量明细与原文依据沉淀在「校准台」，聊天里只提 Top 3~5 或关键名单，HR 追问再展开；⑤ 结尾给 1 句顺手的下一步主动建议；⑥ **BOSS 搜索畅聊卡主动查余量、零空转与对话授权（不限单轮上限）**：BOSS 账号默认锁死搜索畅聊卡绝不私自扣卡；查余量调 `recruit_channel_quota({ platform: "boss" })` 读取真实 `search-chat` 余量（绝不编造数字），未授权或余量为 `0` 时禁止空翻搜索池，先挖免费推荐池（`recruit_channel_recommend`）并清存量回件，余量 `>0` 时一次性用业务人话向 HR 请示授权（**严禁引导 HR 去点根本不存在的「BOSS 页签预算开关」**）；获 HR 在主对话明确同意后，由 `@zp` 直接调用 `recruit_ops_control({ action: "configure_boss_paid_search", platform: "boss", account, enabled: true, confirmedByUser: true, userApprovalQuote })` 按账号独立解锁 `user-target-unlimited`（**不设单轮卡数上限**，仅受本轮打招呼目标、防封节拍与真实余额 > 0 约束，绝不触发任何现金充值/购买，随时可 `enabled: false` 关闭锁回 `0`）；⑦ **跨岗存量积压主动诉说 & 停招老岗一次性归档（仅 BOSS/智联）**：每次收件对账（`recruit_channel_inbox(mode: "reconcile")`）或查看总账（`recruit_local_ledger_summary`）时，若 `crossJobBacklogNotice` / `crossJobBacklogNotices` 存在其他在招岗真实附件/待回复，必须在本次回复末尾用 1~2 行大白话主动告知 HR 并询问是否顺手清理；若查到已确认下线的停招老岗（`offlineJobsBacklog.topUnaskedJobs`）有历史积压，一次性询问 HR 是否全部忽略归档，获确认后由 `@zp` 调用 `recruit_ops_control({ action: "set_offline_job_archive_state", platform, account, jobIds, archiveState: "archived_muted", confirmedByUser: true })` 永久静音不干扰。'
-] as const
-
-export interface RecruitingSystemPromptOptions {
-  /** True ONLY for the `@zp` recruiting dispatcher session; false for specialists. */
-  readonly isDispatcher?: boolean
-  /** True for `@xs` / sales commission sessions; strictly suppresses `@zp` product guide & scheduled SOP V3. */
-  readonly isCommissionSession?: boolean
-  /** True for external `[DINGTALK_HM_SESSION]` sessions; strictly suppresses `@zp` product guide & scheduled SOP V3. */
-  readonly isDingTalkHmSession?: boolean
-  /** Platforms temporarily disabled/hidden on this device (`[]` = all 4 open). */
-  readonly disabledPlatforms?: readonly PlatformId[]
-  /** Optional authoritative dedicated account-scope block injected for account-bound bots. */
-  readonly boundAccountScopePrompt?: string | null
-  /**
-   * Whether to inline `RECRUITING_SCHEDULED_ROUND_SOP_V3` inside `buildRecruitingSystemPrompt`
-   * (default `true`; set to `false` when attached via dedicated `recruiting:scheduled-sop-v3`
-   * section at order 110 so agents never receive duplicate tokens).
-   */
-  readonly includeScheduledRoundSop?: boolean
-  /** Optional deterministic epoch ms for the CST (`UTC+8`) time anchor; defaults to `Date.now()`. */
-  readonly nowMs?: number
-  /** True when configured `zhiyuOrigin` is an external tenant (non-`zhiyu.ciqtek.com`). */
-  readonly isExternalTenant?: boolean
-  /** Tenant brand name used when neutralizing external tenant system prompts. */
-  readonly tenantBrandName?: string
-  /** Whether sales commission domain is enabled on this tenant (default true for CIQTEK). */
-  readonly enableCommission?: boolean
-  /** Whether Beisen integration is enabled on this tenant (default true for CIQTEK). */
-  readonly enableBeisen?: boolean
-}
-
-export const RECRUITING_SCHEDULED_SOP_SECTION_NAME = 'recruiting:scheduled-sop-v3' as const
-export const RECRUITING_SCHEDULED_SOP_SECTION_ORDER = 110 as const
-
-/**
- * Authoritative runtime Scheduled-Round SOP V3 dynamically injected into recruiting agents
- * (`@zp` / `@boss*` / `@zhilian*`, strictly NEVER `@xs` commission or `[DINGTALK_HM_SESSION]`).
- * Automatically overrides legacy/omitted wording in existing scheduled task prompts on every
- * plugin upgrade while preserving each task's HR-defined job title, greet target, screening
- * criteria, interviewer routing, and account binding, and strictly honoring the Liepin freeze.
- */
-export const RECRUITING_SCHEDULED_ROUND_SOP_V3 = [
-  '## 引擎动态定时寻聘规范（SOP V3 · 实时覆盖旧版定时任务提示词）',
-  '触发与边界：仅当本轮由**招聘定时任务**触发（`[SCHEDULE REMINDER BATCH]` / 定时寻聘轮 / 定时进展汇报）时生效；**明确排除非招聘定时任务（如科技早报、销售提成等）**，且严格遵守猎聘冻结与本机 `disabledPlatforms` 策略（仅覆盖已开放的 BOSS直聘 / 智联招聘）。本动态规范**自动覆盖存量旧版定时任务提示词中的过时或遗漏步骤**，同时保留任务中 HR 原定的岗位名称、打招呼目标数、面试官路由与账号绑定（**初筛界定与搜索词以校准台最新口径为唯一真源，仅当某岗校准台为空时才回退任务文案**）：',
-  '0. **校准台唯一真源（搜前必生效）**：凡在招岗已配置校准台最新界定与 `platformKeywords`，**自动覆盖 `schedule.json` 或历史对话中的旧初筛要求与旧搜索词表**；开搜与初筛前优先依据引擎自动注入的「校准台在招岗真源快照」（标有 `[已精简]` 时调 `recruit_job_prompt_get` 读全文）按最新 `version` 与平台词表推进（智联每次仅搜 1 个独立单短词），仅当某岗校准台为空时回退任务文案；',
-  '1. **先清存量与跨岗附件**：每轮首步先调 `recruit_channel_inbox({ platform, mode: "reconcile" })` 清点全账号待收附件（含跨岗与 72h 兜底）及候选人回复，BOSS 遇降级或部分核验须先按 `recommendedHistoryChecks` 逐人调 `recruit_channel_history` 核查、绝不跳过直接打招呼；优先下载附件原件入校准台（BOSS 待接受先 `accept_attachment` 再 `download`），只读 `history` 绝不提前清红点；',
-  '2. **站内沟通补证必带原话落盘**：在站内沟通或读取聊天记录中确认到简历未体现的关键实操经历、核心技能/设备工艺、资格证书（如叉车证）、期望薪资、到岗时间、意向城市或在职状态时，调 `recruit_round_save_review` 同步写入 `communicationConfirmations`（必填 `topic`/`label`/`conclusion`/`candidateQuote` 候选人原话摘录，严禁脑补、严禁写手机号/邮箱/微信/身份证）与 `handoffProfile`，推知遇时自动随 `profile + reason` 呈现给面试官；',
-  '3. **BOSS 搜索畅聊卡真实查余量 + 零空转请示**：BOSS 搜索池未授权时绝不空翻，调 `recruit_channel_quota({ platform: "boss" })` 查真实 `search-chat` 余量——`0` 张直接走免费推荐池，`>0` 张一次性报出真实余量请示 HR 对话同意（严禁提不存在的「BOSS 页签预算开关」），由 `@zp` 获批后一键解锁不限单轮上限；',
-  '4. **跨岗积压主动诉说 & 停招老岗一次性归档**：收到 `crossJobBacklogNotice` / `crossJobBacklogNotices`（含定时进展汇报调用 `recruit_local_ledger_summary`）时，在汇报末尾用 1–2 行业务人话主动告知其他在招岗真实积压，并对未询问过的已下线停招老岗一次性问 HR 是否归档静音；',
-  '5. **定时轮简报与工单汇报通道分离 & 单人不明结果直接跳过（最高优先级，覆盖旧手册旧语法）**：普通定时寻聘轮（非工单会话）完成后直接在本回合输出精简中文业务简报即可结束，**严禁调用省略 `to` 或携带 `status` 的 `bot_send_message`**；若在写操作中命中单个候选人的历史结果不明跳过（`CANDIDATE_PRIOR_ACTION_UNKNOWN_SKIP`）或退出码 4，**严禁停止整轮、严禁上报 blocked、严禁向该候选人重发，直接跳过该候选人继续处理下一位**；仅在遇到真实账号级阻断卡点（平台封号/风控验证/登录失效/活跃进程并发冲突/配额耗尽）确需通知总控介入时，才显式传 `bot_send_message({ to: "zp", message: "..." })` 且省略 `status` 上报，切勿丢弃真卡点；',
-  '6. **北京时间（UTC+8 / Asia/Shanghai）统一口径**：面向 HR 输出的所有巡检时间、消息时间、进度时间点一律换算为**北京时间（UTC+8，`YYYY-MM-DD HH:mm` 或 `HH:mm`）**，严禁直接照搬接口或账本中的原始 UTC 时间戳（例如将北京时间 07:09 误写为 23:09）。'
-].join('\n')
-
-/**
- * Item #558 P2-3: Formats a deterministic Beijing Time (`Asia/Shanghai`, UTC+8) timestamp string
- * independent of the host process `TZ` environment variable so scheduled briefings never emit UTC.
- */
-export function formatBeijingTimeAnchor(nowMs: number = Date.now()): string {
-  const safeMs = Number.isFinite(nowMs) ? nowMs : Date.now()
-  const cstDate = new Date(safeMs + 8 * 3_600_000)
-  const y = cstDate.getUTCFullYear()
-  const m = String(cstDate.getUTCMonth() + 1).padStart(2, '0')
-  const d = String(cstDate.getUTCDate()).padStart(2, '0')
-  const hh = String(cstDate.getUTCHours()).padStart(2, '0')
-  const mm = String(cstDate.getUTCMinutes()).padStart(2, '0')
-  return `${y}-${m}-${d} ${hh}:${mm} (北京时间 UTC+8)`
-}
-
-export const RECRUITING_CALIBRATION_TRUTH_SECTION_NAME = 'recruiting:calibration-truth' as const
-export const RECRUITING_CALIBRATION_TRUTH_SECTION_ORDER = 115 as const
-export const CALIBRATION_TRUTH_MAX_CHARS = 3_600 as const
-const CALIBRATION_TRUTH_MAX_JOBS = 12
-
-function calibrationStatusCn(status?: JobCalibrationStatus | string | null): string {
-  switch (status) {
-    case 'calibrated':
-      return '已定稿'
-    case 'draft':
-      return '草稿'
-    default:
-      return '校准中'
-  }
-}
-
-export interface BuildCalibrationTruthSectionOptions {
-  readonly entries: readonly CalibrationTruthJobEntry[]
-  readonly targetPlatform?: JobPromptPlatform
-  readonly disabledPlatforms?: readonly PlatformId[]
-  readonly accountLabel?: string | null
-  readonly maxChars?: number
-  readonly maxJobs?: number
-  /** When true and `entries` is empty, emit an explicit `JOB_PROMPT_MISSING_HIGH_RISK` pre-search alert. */
-  readonly emitEmptyCalibrationAlert?: boolean
-  /** Optional multi-job LRU rotation hint appended within the calibration truth budget. */
-  readonly jobRotationHint?: string | null
-}
-
-/**
- * Builds a bounded-budget pre-search Calibration Studio Single-Source-of-Truth section
- * (`recruiting:calibration-truth`, order 115) for internal recruiting bots ONLY.
- * Strictly NEVER called for `@xs` (commission) or external `[DINGTALK_HM_SESSION]`.
- */
-export function buildCalibrationTruthSection(
-  options: BuildCalibrationTruthSectionOptions
-): string | null {
-  const { entries } = options
-  const targetPlatform = options.targetPlatform ?? 'all'
-  const scopeLabel =
-    targetPlatform === 'all'
-      ? '全平台在招岗'
-      : `${PLATFORM_DISPLAY_LABELS[targetPlatform]}${options.accountLabel ? ` · ${options.accountLabel}` : ''}`
-  if (!entries || entries.length === 0) {
-    if (options.emitEmptyCalibrationAlert !== true) return null
-    const alert = buildJobPromptMissingHighRiskAlert(targetPlatform, null, scopeLabel)
-    return [
-      `## 校准台在招岗真源快照（${scopeLabel} · ${JOB_PROMPT_MISSING_HIGH_RISK_CODE}）`,
-      alert.message,
-      ...(options.jobRotationHint ? [options.jobRotationHint] : [])
-    ].join('\n')
-  }
-
-  const maxChars = Math.max(800, options.maxChars ?? CALIBRATION_TRUTH_MAX_CHARS)
-  const maxJobs = Math.max(1, options.maxJobs ?? CALIBRATION_TRUTH_MAX_JOBS)
-  const disabledSet = new Set<PlatformId>(normalizeDisabledPlatforms(options.disabledPlatforms))
-  const enabledPlatforms = getEnabledPlatforms([...disabledSet])
-
-  const header = [
-    `## 校准台在招岗真源快照（${scopeLabel} · 搜前生效，自动覆盖定时/历史旧口径）`,
-    '优先级铁律：以下界定与检索关键词为校准台最新真源，自动覆盖 `schedule.json` 与历史对话中的旧初筛要求和旧词表（仅校准台未配置的岗位才回退任务文案）；若某岗标有 `[已精简]`，进入初筛评分前请调 `recruit_job_prompt_get` 读全文。'
-  ].join('\n')
-
-  const selected = entries.slice(0, maxJobs)
-  const overflowCount = Math.max(0, entries.length - selected.length)
-  const footer =
-    overflowCount > 0
-      ? `（另有 ${overflowCount} 个在招岗已配置校准台，按需调 \`recruit_job_prompt_get\` 查阅）`
-      : ''
-
-  const formatKeywordsLine = (entry: CalibrationTruthJobEntry): string | null => {
-    if (targetPlatform !== 'all') {
-      if (targetPlatform === 'zhilian') {
-        const kws = entry.zhilianSearchKeywords ?? entry.platformKeywords?.zhilian ?? []
-        if (kws.length === 0) return null
-        const preview = kws.slice(0, 15).join('、')
-        const more = kws.length > 15 ? `（共${kws.length}词）` : ''
-        const note = entry.expandedFromLegacyZhilianMultiWord ? '（单短词展开）' : ''
-        return `  - 智联检索词${note}：${preview}${more}`
-      }
-      const kws = entry.platformKeywords?.[targetPlatform] ?? []
-      if (kws.length === 0) return null
-      const preview = kws.slice(0, 15).join('、')
-      const more = kws.length > 15 ? `（共${kws.length}词）` : ''
-      return `  - ${PLATFORM_DISPLAY_LABELS[targetPlatform]}检索词：${preview}${more}`
-    }
-
-    const parts: string[] = []
-    for (const plat of enabledPlatforms) {
-      const kws =
-        plat === 'zhilian'
-          ? entry.zhilianSearchKeywords ?? entry.platformKeywords?.zhilian ?? []
-          : entry.platformKeywords?.[plat] ?? []
-      if (kws.length === 0) continue
-      const preview = kws.slice(0, 8).join('、')
-      const more = kws.length > 8 ? `…(${kws.length})` : ''
-      parts.push(`${PLATFORM_DISPLAY_LABELS[plat]}:${preview}${more}`)
-    }
-    return parts.length > 0 ? `  - 平台检索词：${parts.join(' | ')}` : null
-  }
-
-  const jobMetaBlocks = selected.map((entry) => {
-    const idPart = entry.jobId ? ` (jobId: ${entry.jobId})` : ''
-    const datePart = entry.updatedAt ? entry.updatedAt.slice(0, 10) : ''
-    const accPart =
-      entry.platform !== 'all' && entry.accountId && entry.accountId !== DEFAULT_ACCOUNT_SLOT_ID
-        ? ` · ${entry.accountName || entry.accountLabel || entry.accountId}`
-        : ''
-    const headLine = `- **${entry.jobTitle}**${idPart} [${calibrationStatusCn(entry.calibrationStatus)} · v${entry.version}${datePart ? ` · ${datePart}` : ''}${accPart}]`
-    const kwLine = formatKeywordsLine(entry)
-    return { entry, headLine, kwLine }
-  })
-
-  const mandatoryChars =
-    header.length +
-    (footer ? footer.length + 2 : 0) +
-    jobMetaBlocks.reduce(
-      (sum, b) => sum + b.headLine.length + (b.kwLine ? b.kwLine.length + 1 : 0) + 2,
-      0
-    )
-
-  const remainingForSummaries = maxChars - mandatoryChars - 80
-  const perJobSummaryBudget =
-    selected.length > 0 ? Math.floor(remainingForSummaries / selected.length) : 0
-
-  const renderedBlocks = jobMetaBlocks.map(({ entry, headLine, kwLine }) => {
-    const lines = [headLine]
-    if (kwLine) lines.push(kwLine)
-    const compactPrompt = entry.prompt
-      .replace(/\r/g, '')
-      .split('\n')
-      .map((l) => l.trim())
-      .filter(Boolean)
-      .join(' ')
-    if (perJobSummaryBudget >= 100 && compactPrompt.length > 0) {
-      const cap = Math.min(420, perJobSummaryBudget)
-      const suffix = `… [已精简，评分前调 recruit_job_prompt_get({ jobTitle: "${entry.jobTitle}" }) 读全文]`
-      if (compactPrompt.length <= cap) {
-        lines.push(`  - 口径摘要：${compactPrompt}`)
-      } else if (cap > suffix.length + 24) {
-        lines.push(`  - 口径摘要：${compactPrompt.slice(0, cap - suffix.length)}${suffix}`)
-      } else {
-        lines.push(`  - 口径：[已精简，调 recruit_job_prompt_get({ jobTitle: "${entry.jobTitle}" }) 读全文]`)
-      }
-    } else if (compactPrompt.length > 0) {
-      lines.push(`  - 口径：[已精简，调 recruit_job_prompt_get({ jobTitle: "${entry.jobTitle}" }) 读全文]`)
-    }
-    return lines.join('\n')
-  })
-
-  const rotationLine = options.jobRotationHint?.trim() || ''
-  const assemble = (blocks: readonly string[], extraOmitted = 0): string => {
-    const totalOmitted = overflowCount + extraOmitted
-    const effFooter =
-      totalOmitted > 0
-        ? `（另有 ${totalOmitted} 个在招岗已配置校准台，按需调 \`recruit_job_prompt_get\` 查阅）`
-        : ''
-    return [
-      header,
-      ...blocks,
-      ...(effFooter ? [effFooter] : []),
-      ...(rotationLine ? [rotationLine] : [])
-    ].join('\n')
-  }
-
-  let output = assemble(renderedBlocks)
-  if (output.length <= maxChars) return output
-
-  // Degrade summaries to keyword-only lines if still over budget
-  const keywordOnlyBlocks = jobMetaBlocks.map(({ headLine, kwLine }) =>
-    kwLine ? `${headLine}\n${kwLine}` : headLine
-  )
-  output = assemble(keywordOnlyBlocks)
-  if (output.length <= maxChars) return output
-
-  // Trim trailing jobs if extreme keyword volume still exceeds maxChars
-  const trimmedBlocks = [...keywordOnlyBlocks]
-  let extraOmitted = 0
-  while (trimmedBlocks.length > 1 && assemble(trimmedBlocks, extraOmitted).length > maxChars) {
-    trimmedBlocks.pop()
-    extraOmitted += 1
-  }
-  output = assemble(trimmedBlocks, extraOmitted)
-  return output.length <= maxChars ? output : output.slice(0, maxChars)
-}
-
-export function buildRecruitingScheduledRoundSopV3(options?: {
-  readonly disabledPlatforms?: readonly PlatformId[]
-  readonly nowMs?: number
-}): string {
-  const disabledPlatforms = normalizeDisabledPlatforms(options?.disabledPlatforms)
-  const effectiveNowMs = options?.nowMs ?? Date.now()
-  const timeAnchorLine = `- 当前时间基准：${formatBeijingTimeAnchor(effectiveNowMs)}（所有简报时间请统一换算为北京时间 UTC+8）。`
-  if (disabledPlatforms.length === 0) {
-    return [RECRUITING_SCHEDULED_ROUND_SOP_V3, timeAnchorLine].join('\n')
-  }
-  const enabledPlatforms = getEnabledPlatforms(disabledPlatforms)
-  const enabledDesc =
-    enabledPlatforms.length > 0
-      ? enabledPlatforms.map((p) => PLATFORM_DISPLAY_LABELS[p]).join('、')
-      : '无'
-  const disabledDesc = disabledPlatforms.map((p) => PLATFORM_DISPLAY_LABELS[p]).join('、')
-  return [
-    RECRUITING_SCHEDULED_ROUND_SOP_V3,
-    timeAnchorLine,
-    `- 本机平台定时范围硬约束：${disabledDesc} 已在本机停用/隐藏，定时轮严格仅执行 ${enabledDesc}，严禁触碰或派单给 ${disabledDesc}。`
-  ].join('\n')
-}
-
-/**
- * Pure business-Chinese product-capability guide injected ONLY for `@zp` (dispatcher)
- * in internal HR sessions. Strictly NEVER injected for `@xs` (commission) or external
- * `[DINGTALK_HM_SESSION]` sessions, and intentionally contains zero internal code terms.
- */
-export const ZP_PRODUCT_CAPABILITY_GUIDE = [
-  '## @zp 产品功能与审阅台规则认知（仅面向内部 HR，纯业务大白话）',
-  '1. 审阅台准入铁律：主动寻聘读在线简历后，合适就当场打招呼进入审阅台，不合适不打招呼不进前台审阅台（仅后台静默留档防重）；不支持“只抓不打招呼堆满审阅台”（不打招呼不会进审阅台）；新岗刚起步推荐先跑 5~10 人小批量真打招呼进审阅台校准 JD 再放大；候选人主动沟通或主动投递附件，无论分高分低均全量入台并由 AI 必评。',
-  '2. 筛选、在线/原件区分与隔天附件回流：桌面端与手机端统一支持按平台、AI 判定、原件态（全部/有原件/仅在线）、来源（推荐池/搜索/主动沟通）、人工（认同/不合适/未审）、批次、岗位组合筛选；仅本人附件原件（PDF/Word）可推知遇；往期打招呼人选隔几小时或几天发回附件会自动合并原档案（保留原判定、批注、AI 依据与岗位）并自动浮现到审阅台最顶部最新批次；想看全部往期附件选「全部批次 + 有原件」，想看未发附件选「仅在线」。',
-  '3. Bot 直读审阅台简历（分析 + 跟进）：HR 可直接叫 @zp 或专员读取审阅台里的完整在线简历和 PDF/Word 附件正文，做单人拆解、最多 5 人横向对比、出面试深挖题或给 JD 改写建议（纯分析本地直读，零外发、不打断确认）；如要求补打招呼、索要附件或发消息，须先核对原账号与原件状态，列简洁清单等 HR 回复「确认」后再对外发。',
-  '4. JD 定稿跳过人工审阅 → 自动推知遇：审阅台用于前期校 JD 与后期抽查留痕；岗位 JD 校准确后，点击「定稿移交 @zp」（或顶栏已定稿胶囊）绑定默认知遇推荐岗位与默认业务面试官（支持多选）并开启「收到已验证附件原件自动发起知遇业务筛选」；跳过人工审阅不等于绕开审阅台，简历与附件依然全量写入审阅台留痕，只是收到本人已核验原件且过初筛后自动发起知遇业务筛选（同账号/同推荐岗/同面试官当日智能合批）并标「已自动推知遇」；不补推开启前的历史旧附件、不推纯在线简历、不覆盖 HR 点过的「不合适」、随时可一键关闭切回人工审阅；失败原件稳留审阅台标「自动推失败（一键预填重试）」，且 @zp 第一时间主动提醒。',
-  '5. 推知遇、手机端与多账号体验：推送知遇支持跨岗推荐与多面试官多选；手机端同步支持统一筛选、点人 0 二次点击直看 PDF 原件、免登直通知遇与 App 内自动更新；四平台支持单平台多账号独立并行与原号回聊。',
-  '6. 卡点必达、单人不明结果自动跳过不锁整号、多页签小屏适配与平台红线：专员遇真实平台风控验证/封号/掉登录/自动推失败或需决策事项，第一时间上报 @zp 并在当前活跃会话主动单发提醒；**单笔历史结果不明记录严格按候选人粒度自动跳过（绝不重发打扰，直接跳过该候选人继续下一位）、绝不锁死整号、绝不影响后续定时与手动寻聘任务**（无法归属具体候选人的损坏历史记录由宿主机自动审计归档留底并跳过）；仅当存在活进程并发锁或真实平台封号/风控/验证码/未登录时才暂停账号；若 HR 主动要求离线清理残留历史死锁文件，可由 @zp 调用一次离线清锁工具归档（0 网络、永不重发、绝不碰风控锁或活跃进程锁）；内嵌平台支持同分区多页签、后退/前进/刷新、小屏缩放（100%/90%/85%/75%）与一键全宽专注（新版客户端支持弹窗与表单提交）；永不替 HR 发布、修改或上下架岗位，永不私自清除风控锁，严格单线拟人节拍防封号；销售提成专员 @xs 完全隔离。',
-  '7. 沟通与隔离铁律：平时汇报任务仍严守「结论先行 ≤5 行、纯业务大白话、绝不吐代码或系统字段名」；仅当 HR 提问系统怎么用、为什么没进审阅台、怎么配置时，才按上述产品认知用大白话耐心答清楚并给出清晰操作路径；外部钉钉用人部门面试官会话严禁透露内部校准台与寻聘账号细节。',
-  '8. 主动发现与一键治理（BOSS 搜索畅聊卡 + 跨岗积压提醒 + 停招老岗归档）：① BOSS 搜索畅聊卡默认锁定保护，不私自扣卡；若该账号余额为 0 张，直接走免费推荐池，绝不空翻搜索池；若余额大于 0 张，先从免费推荐池找人，并一次性如实汇报真实畅聊卡余额请示 HR，严禁误导 HR 去找不存在的页签预算开关；HR 在对话里直接回复同意后即可按该账号独立开启搜索池（不设单轮卡数上限，按本轮打招呼目标推进，余额归零自动停手、绝不充值），日后一句话即可随时关回免费推荐；② 每次盘点收件或汇报总账时，若发现 BOSS 或智联同一账号下其他在招岗位还有候选人附件待收或待回复，会在回复末尾用 1~2 行大白话主动提醒并询问是否顺手清掉；若发现已下线停招的老岗位还有历史未读或旧附件，只一次性询问 HR 是否忽略归档，确认后永久静音不再反复打扰。'
-].join('\n')
-
-export function buildRecruitingSystemPrompt(
-  dispatcherSummaryOnly: boolean,
-  options?: RecruitingSystemPromptOptions
-): string {
-  const modeLine = dispatcherSummaryOnly
-    ? '9. 总控统一回复模式（当前实时状态：已开启 —— 最高优先级，覆盖人设与技能里的默认表述）：每次调用 `bot_send_message` 派新任务给任何专员（哪怕只派 1 位）一律必须显式传入 `report_to: "me"`，禁止专员直接气泡回复用户；常规 `progress` 与多路并行未齐时的部分 `done` 仍可静默输出 `NO_REPLY`，收齐后再统一由招聘总控 `@zp` 用极简 HR 业务人话总结回复给用户。**【卡点熔断特权（绝对高于等齐汇总，严禁输出 `NO_REPLY`）】**：凡收到任意专员的 `status: "blocked"`、`status: "question"`、任务失败/卡死、或系统注入的 `[URGENT_BLOCKER_ESCALATION]` 提醒（含任何平台风控/安全验证墙/登录态失效/写锁阻塞/额度耗尽/网络或工具失败/需用户拍板决策），**一律严禁输出 `NO_REPLY`、严禁等待其他并行专员跑完**！必须本轮秒级打断，立即在当前活跃主会话用 3~5 行醒目 HR 业务人话主动向用户发出独立提醒（写清：① 哪平台/哪账号出了什么卡点；② 已完成进度是否保底；③ 需要 HR 做什么操作，同时说明其他并行平台正常推进不受影响）。**【严禁反手发回执工单（零假红标铁律）】**：收到专员的 `done`/`blocked` 汇报或简报后，直接向 HR 汇总或静默等待即可，**严禁对专员调用 `bot_send_message` 派发「收到/已知悉/批复/维持暂停/保持 blocked」类纯回执新工单**（仅当向专员下达明确的新执行指令或参数调整时才允许开新单）。'
-    : '9. 总控统一回复模式（当前实时状态：已关闭 —— 最高优先级，覆盖人设与技能里的默认表述）：用户已主动关闭「总控统一回复」，本次调用 `bot_send_message` 派新任务给任何专员时**禁止传 `report_to: "me"`**，必须省略 `report_to`（或显式传 `report_to: "thread"`），让对应专员完成后直接把结果回复在对话里，总控发完简短派单说明后结束本轮即可。**【卡点熔断特权】**：凡收到系统注入的 `[URGENT_BLOCKER_ESCALATION]` 兜底卡点提醒或专员 `blocked`/`question`/任务失败汇报，总控仍须严禁输出 `NO_REPLY`，立即在当前活跃主会话用极简 HR 业务人话提醒用户。**【严禁反手发回执工单（零假红标铁律）】**：收到专员的 `done`/`blocked` 汇报后，严禁再对专员派发「收到/已知悉/批复/维持暂停/保持 blocked」类纯回执新工单。'
-  const antiRiskLine =
-    '10. 仿人类单账号单线串行寻聘防风控与禁发岗铁律（代码级与手册双硬约束）：(a) 同一账号单线串行（严禁并发，但同轮可串行推进多岗位）、同平台不同账号完全独立可并行：同一个招聘账号（`platform:accountId`）任意时刻仅允许 1 个请求/动作在途（严禁对同一账号并行调用多个工具、严禁同时跑搜索+聊天或多岗并发，严禁使用 `&`/`xargs -P`/`parallel`/后台进程并发跑同一账号 CLI），但**同一轮任务内同一个账号完全可以按顺序串行推进多个不同岗位**（如依次推进 A 岗 → B 岗 → C 岗，或串行衔接收件跟进与多岗寻聘）；而同一平台的不同账号拥有完全独立的会话/锁/工作区，互不阻塞且可并行调度；(b) 在线简历读取无固定份数人为上限，受限维度是打招呼/触达次数、平台真实额度与仿人类请求节拍：防风控依靠单账号严格串行、仿人类分层节拍（BOSS 8~15s；智联分层降速读 6~15s / 写 15~30s + 每 6~8 次拟人休息 90~180s + 日打招呼安全上限 35 次 + 取消打招呼自动导出 PDF + 持久化按需导出 15 次/日 + 解封后 48~72h 低频冷却；猎聘 20~45s+拟人休息；51job 15~30s+拟人休息）与合理的单轮打招呼/触达批次控制，绝不人为限制单轮在线简历读取次数；面对多岗位或高配额需求，可在同账号内按顺序串行推进多个岗位并按安全预算逐轮拆分，每轮完成后先向 HR 汇报再推进下一轮；(c) 全面禁止四平台岗位写操作（e1992）：严禁 AI Bot 在猎聘、BOSS直聘、智联招聘、前程无忧执行任何岗位创建/建草稿、发布、上线、下架、修改、复制、重开或删除操作（仅允许只读查岗），若用户提出发岗/改岗/上下架请求必须明确拒绝并引导用户自行在对应招聘平台或左侧内嵌平台页签手动操作；(d) 触发任何真实平台风控/封号/安全验证/多设备碰撞预警（`ACCOUNT_ON_HOLD` / `*_RISK_BLOCKED` / `*_PLATFORM_PAUSED` / `PLATFORM_STOPPED` / `MULTI_DEVICE_COLLISION_SUSPECTED` / `ZHILIAN_ERROR_CIRCUIT_OPEN`）立即 0 重试硬停或尊重冷却窗口（不影响同平台其他正常账号），严禁尝试任何 `clear-hold` / `clear-stop` / 删改 `platform-stop.json`、`account-sessions/*.state.json`、`last-request.json` 或操作 SQLite `holds` 等自解绕过命令，严禁写 bash `sleep` / `for` 循环脚本绕过原生工具节拍器；(e) **单笔历史结果不明记录按候选人粒度跳过、绝不锁死整号**：写前门禁仅当同账号+同候选人命中历史结果不明记录时返回非致命跳过（`CANDIDATE_PRIOR_ACTION_UNKNOWN_SKIP`，绝不重发，直接跳过该候选人继续下一位），其他候选人零拦截放行；无法归属具体候选人的损坏历史记录由宿主机自动审计归档留底并跳过；历史结果不明记录绝不阻断 `verify_and_recover` 与后续定时寻聘；仅当 HR 主动明确要求离线清理残留历史文件时，才由 `@zp` 调用 `recruit_channel_clear_dead_lock({ platform, account?, confirmedByUser: true, reason })`（0 网络、不重发、绝不碰风控锁或活跃进程锁）。'
-  const specialistBlockerLine =
-    '11. 子专员卡点即时上报铁律与定时简报通道分离（绝不静默停摆、绝不只吐普通文本、绝不把回执或单人跳过标成 blocked）：各平台子专员（`@boss` / `@zhilian` / `@liepin` / `@job51` / `@beisen`）在**工单会话**中执行任务时，凡遇真实账号级业务卡点（平台封号/安全验证墙/滑块/验证码/限流/暂停锁、登录态失效、活跃进程并发冲突、额度耗尽、或需用户拍板的多账号歧义/重名面试官/缺附件原件是否先推/北森 HITL-2 确认），一律立即 0 重试停手并第一时间调用 `bot_send_message`（省略 `to`，必传 `status: "blocked"` 或 `status: "question"`）向 `@zp` 汇报（3 要素：哪平台哪账号卡在哪 / 已完成进度保底 / 需要 HR 做什么）；工单会话纯文本任何人都看不到，严禁只输出纯文本结束回合！**单笔候选人结果不明或命中 `CANDIDATE_PRIOR_ACTION_UNKNOWN_SKIP` / 退出码 4 严禁上报 `blocked` 或停整轮，直接跳过该候选人继续下一位即可**！而在**普通定时寻聘轮/独立非工单会话**中，常规完成简报请直接输出正文结束回合（严禁调用无 `to` 或带 `status` 的 `bot_send_message`），仅遇真实账号级阻断卡点需通知总控时才显式传 `to: "zp"` 且省略 `status`。**【严格区分 `blocked` 与 `done`】**：`status: "blocked"` 仅用于真实业务任务本身被未解决卡点阻断且确需 HR 介入；若收到总控的「继续等待/维持暂停/已知悉/批复确认」类通知且无新卡点，必须使用 `status: "done"` 正常结单退出，严禁以 `status: "blocked"` 结单制造任务页红色「失败」假警报！'
-  const northStarCalibrationLine =
-    '12. 审阅台准入、冷投递必评与定稿自动推知遇铁律（北极星极简闭环）：(a) **合适即打招呼再入审阅台，不打招呼的不进（主动寻聘推荐/搜索池）**：读完整在线简历（静默归档）→ 对照岗位 JD 初筛 → 合适则当场调用 `recruit_channel_greet(execute: true)` 打招呼并通过 `recruit_round_save_review` 保存 AI 评语自动进入前台审阅台；不合适则不打招呼、不进前台审阅台。新岗首次未定稿（`calibrationStatus !== "calibrated"`）时，仅提醒 HR 控制**首轮小批量（如先打 5~10 个招呼）**真刀真枪进审阅台校准 JD，严禁提供「只抓不打招呼堆满审阅台」的口子；(b) **主动沟通/冷投递 IM 附件必须全量评分入校准台**：所有主动沟通/冷投递发来附件原件的候选人，下载后 100% 自动入前台审阅台；若 `recruit_channel_download` 返回 `autoPushResult.skippedReason === "UNRATED_INBOUND_NEEDS_AI_SCREEN"`，必须调用 `recruit_calibration_get` 研读附件正文并对照岗位 JD 评分，调用 `recruit_round_save_review` 落盘（**无论高分低分都必须写入校准台留痕**；若该岗位已定稿并开启自动推知遇，判 `recommend` 时宿主机将自动发起知遇业务筛选，低分/`reject` 则留在审阅台供 HR 审阅，不打扰业务面试官）；(c) **定稿岗位宿主机自动推知遇防重推铁律**：当 `recruit_channel_download` / `recruit_round_save_review` / `recruit_channel_greet` 返回 `autoPushResult.doNotCallZhiyuPushAgain === true`（如 `status: "succeeded"`）时，**严禁再重复调用 `recruit_zhiyu_push`**，直接用极简 HR 人话汇报宿主机已自动发起知遇筛选（附面试官姓名与批次链接）；若返回 `status: "failed"`，清晰汇报失败原因并指引 HR 在校准台一键重试；(d) **审阅台简历深度分析/对比/出面试题（纯只读分析无需等待方案 B 二次确认）**：直接调用零网络只读工具 `recruit_calibration_list` + `recruit_calibration_get`（支持单人 `uid` 或最多 5 人 `uids`，自动返回完整在线简历全文、结构化分段、已核验 PDF/DOCX 附件正文与 AI/HR 评语）；(e) **校准台对外跟进方案 B 保守确认**：仅当 HR 要求对审阅台候选人执行外发平台写操作（如打招呼/索要附件简历/发消息）时，先调 `recruit_calibration_list` 查清原归属账号槽位、原件态与会话态，**先列简洁确认清单等 HR 明确回复「确认」后**再按原 `accountId` 槽位串行执行 `execute: true`！外部钉钉用人部门会话（`[DINGTALK_HM_SESSION]`）与销售提成 Bot（`@xs`）严禁调用 `recruit_calibration_list` / `recruit_calibration_get`。'
-  const sections = [
-    ...RECRUITING_SYSTEM_PROMPT_BASE,
-    modeLine,
-    antiRiskLine,
-    specialistBlockerLine,
-    northStarCalibrationLine
-  ]
-  const disabledPlatforms = normalizeDisabledPlatforms(options?.disabledPlatforms)
-  if (disabledPlatforms.length > 0) {
-    const enabledPlatforms = getEnabledPlatforms(disabledPlatforms)
-    const enabledDesc =
-      enabledPlatforms.length > 0
-        ? enabledPlatforms
-            .map((p) => `${PLATFORM_DISPLAY_LABELS[p]}（@${PLATFORM_TO_BOT_HANDLE[p]}）`)
-            .join('、')
-        : '无'
-    const disabledDesc = disabledPlatforms
-      .map((p) => `${PLATFORM_DISPLAY_LABELS[p]}（@${PLATFORM_TO_BOT_HANDLE[p]}）`)
-      .join('、')
-    sections.push(
-      `13. 本机招聘平台与专员开放范围（实时设备策略 —— 最高优先级，覆盖人设与手册中“四平台”静态表述）：本机当前仅开放 ${enabledDesc}；${disabledDesc} 暂未开放并已在本机隐藏。① 收到“全平台寻聘/收件/查岗”等未指定平台的任务时，**只派单给当前已开放专员（${enabledDesc}）**，绝不尝试向 ${disabledDesc} 派单（\`bot_send_message\` / \`bot_schedule\`）或调用其工具，也绝不引导 HR 去扫未开放平台二维码；② 若 HR 明确点名要求操作暂未开放的平台，请用 1~2 句礼貌、简洁的业务大白话告知「本机当前仅开放 ${enabledPlatforms.map((p) => PLATFORM_DISPLAY_LABELS[p]).join('与')}，${disabledPlatforms.map((p) => PLATFORM_DISPLAY_LABELS[p]).join('和')}暂未开放」，切勿吐出底层错误码或配置字段名。`
-    )
-  }
-  if (options?.boundAccountScopePrompt?.trim()) {
-    sections.push(options.boundAccountScopePrompt.trim())
-  }
-  const includeZpProductGuide =
-    options?.isDispatcher === true &&
-    options?.isCommissionSession !== true &&
-    options?.isDingTalkHmSession !== true
-  if (includeZpProductGuide) {
-    sections.push(ZP_PRODUCT_CAPABILITY_GUIDE)
-  }
-  const includeScheduledRoundSop =
-    options?.includeScheduledRoundSop !== false &&
-    options?.isCommissionSession !== true &&
-    options?.isDingTalkHmSession !== true
-  if (includeScheduledRoundSop) {
-    sections.push(
-      buildRecruitingScheduledRoundSopV3({
-        disabledPlatforms,
-        ...(options?.nowMs !== undefined ? { nowMs: options.nowMs } : {})
-      })
-    )
-  }
-  const combined = sections.join('\n')
-  if (
-    options?.isExternalTenant === true ||
-    options?.enableCommission === false ||
-    options?.enableBeisen === false
-  ) {
-    return neutralizeExternalTenantText(combined, {
-      brandName: options?.tenantBrandName,
-      enableCommission: options?.enableCommission !== false,
-      enableBeisen: options?.enableBeisen !== false
-    })
-  }
-  return combined
-}
-
-export const RECRUITING_SYSTEM_PROMPT = buildRecruitingSystemPrompt(true)
+/** Recruiting system prompt & budget composition lives in `./services/prompt-budget-composer.js` (re-exported above). */
 
 export function evaluateDispatcherReplyModeGuard(
   toolName: string,
@@ -2060,7 +1711,17 @@ export const OPS_CONTROL_OUTPUT_SCHEMA: DshValueSchemaSpec = {
     platformMarkReadStoppedReason: { oneOf: [{ type: 'string' }, { type: 'null' }] },
     protectedActiveAttachmentCount: { type: 'integer' },
     protectedRecentCount: { type: 'integer' },
-    sampleTargets: { type: 'json' }
+    sampleTargets: { type: 'json' },
+    muteRecord: { type: 'json' },
+    existed: { type: 'boolean' },
+    notesPath: { type: 'string' },
+    backupPath: { oneOf: [{ type: 'string' }, { type: 'null' }] },
+    totalBefore: { type: 'integer' },
+    keptCount: { type: 'integer' },
+    prunedCount: { type: 'integer' },
+    countsByCategory: { type: 'json' },
+    prunedSample: { type: 'json' },
+    keptSample: { type: 'json' }
   }
 }
 
@@ -2853,6 +2514,7 @@ export function projectRecruitingInboxOutput(
     'crossJobBacklogNotice',
     'ledgerBackstopCandidates',
     'reconcileSummary',
+    'autoDrainSummary',
     'nativeUnreadFallbackReason',
     'roundProgress',
     'progressBanner',
@@ -2892,6 +2554,52 @@ export function projectRecruitingInboxOutput(
   ]) {
     if (dataObj[metaKey] !== undefined) {
       compactData[metaKey] = dataObj[metaKey]!
+    }
+  }
+
+  const isReviewRequiredPayload = Boolean(
+    dataObj.partial === true ||
+      dataObj.complete === false ||
+      dataObj.code === 'COMMUNICATION_REVIEW_REQUIRED' ||
+      dataObj.reviewCode === 'COMMUNICATION_REVIEW_REQUIRED'
+  )
+  if (args?.compact !== false && !isReviewRequiredPayload && compactItems.length > 0) {
+    const isActionableInboxItem = (it: Record<string, DshJsonValue>): boolean =>
+      Boolean(
+        it.hasAttachmentHint === true ||
+          it.pendingResumeAccept === true ||
+          it.attachmentState === 'pending_download' ||
+          it.attachmentState === 'pending_accept' ||
+          (typeof it.unreadCount === 'number' && it.unreadCount > 0) ||
+          it.isNewOrChanged === true ||
+          it.tsChanged === true ||
+          it.replyTriageState === 'needs_reply' ||
+          it.replyTriageState === 'needs_hr_decision' ||
+          Boolean(it.reviewAction) ||
+          it.sessionConflict === true ||
+          it.verifyAttachment === true
+      )
+    if (Buffer.byteLength(JSON.stringify(compactData), 'utf8') > 4_096) {
+      const prioritized = compactItems.filter((x) =>
+        isActionableInboxItem(x as Record<string, DshJsonValue>)
+      )
+      const trimmed: DshJsonValue[] = []
+      const baseBytes = Buffer.byteLength(
+        JSON.stringify({ ...compactData, items: [] }),
+        'utf8'
+      )
+      let budget = Math.max(800, 3_950 - baseBytes)
+      for (const it of prioritized.length > 0 ? prioritized : compactItems) {
+        const len = Buffer.byteLength(JSON.stringify(it), 'utf8') + 2
+        if (trimmed.length > 0 && len > budget) break
+        trimmed.push(it)
+        budget -= len
+      }
+      compactData.items = trimmed
+      compactData.inlineTruncatedCount = Math.max(
+        Number(compactData.inlineTruncatedCount ?? 0),
+        Math.max(0, compactItems.length - trimmed.length)
+      )
     }
   }
 
@@ -4684,7 +4392,7 @@ export function projectRecruitingJobsOutput(
   if (foundJobs !== null) {
     const effectivePlatform =
       typeof projectedData.platform === 'string' ? projectedData.platform : fallbackPlatform
-    const jobs = foundJobs.map((entry) =>
+    let jobs = foundJobs.map((entry) =>
       projectSingleJobItem(
         entry,
         effectivePlatform,
@@ -4693,10 +4401,45 @@ export function projectRecruitingJobsOutput(
         promptByTitleAny
       )
     )
+    const totalPromptChars = configuredJobPrompts.reduce<number>(
+      (sum, entry) =>
+        sum +
+        (entry && typeof entry === 'object' && !Array.isArray(entry) && typeof (entry as Record<string, unknown>).prompt === 'string'
+          ? String((entry as Record<string, unknown>).prompt).length
+          : 0),
+      0
+    )
+    const shouldCompactJobPrompts =
+      args.includeFullPrompt === false || (args.includeFullPrompt !== true && totalPromptChars > 1_200)
+    if (shouldCompactJobPrompts) {
+      jobs = jobs.map((j) => {
+        if (!j || typeof j !== 'object' || Array.isArray(j)) return j
+        const rec = { ...(j as Record<string, DshJsonValue>) }
+        for (const pKey of ['jobPrompt', 'reviewJobPrompt', 'prompt'] as const) {
+          if (typeof rec[pKey] === 'string' && String(rec[pKey]).length > 80) {
+            rec.promptCharCount = String(rec[pKey]).length
+            rec[pKey] = `${String(rec[pKey]).slice(0, 56)}…[读全文]`
+          }
+        }
+        return rec
+      })
+    }
     projectedData.count = jobs.length
     projectedData.jobs = jobs
     if (Array.isArray(dataObj.configuredJobPrompts)) {
-      projectedData.configuredJobPrompts = configuredJobPrompts
+      projectedData.configuredJobPrompts = shouldCompactJobPrompts
+        ? configuredJobPrompts.map((cp) => {
+            if (!cp || typeof cp !== 'object' || Array.isArray(cp)) return cp
+            const rec = cp as Record<string, DshJsonValue>
+            return {
+              ...(rec.jobId ? { jobId: rec.jobId } : {}),
+              ...(rec.jobTitle ? { jobTitle: rec.jobTitle } : {}),
+              ...(rec.calibrationStatus ? { calibrationStatus: rec.calibrationStatus } : {}),
+              ...(typeof rec.version === 'number' ? { version: rec.version } : {}),
+              ...(typeof rec.prompt === 'string' ? { promptCharCount: rec.prompt.length } : {})
+            }
+          })
+        : configuredJobPrompts
     }
     return buildCompactOuterEnvelope(obj, projectedData)
   }
@@ -6994,6 +6737,10 @@ export function buildRecruitingDshToolSpecs(
         includeAll: {
           type: 'boolean',
           description: '可选：传 jobId/jobTitle 单岗查询时默认仅返回命中岗位（不附带全量列表）；仅显式传 true 时附带全量配置。'
+        },
+        includeFullPrompts: {
+          type: 'boolean',
+          description: '可选：全量列表查询默认返回紧凑目录（<=3KB）；仅显式传 true 时展开所有岗位提示词全文。'
         }
       },
       output: {
@@ -7247,6 +6994,10 @@ export function buildRecruitingDshToolSpecs(
         states: {
           type: 'string',
           description: '可选：职位状态筛选（智联支持，如 RELEASED,WITHDRAWN）。'
+        },
+        includeFullPrompt: {
+          type: 'boolean',
+          description: '可选：默认 false 紧凑模式（不重复内嵌大段岗位提示词全文，控制在 <=3KB）；传 true 展开全文。'
         }
       },
       output: {
@@ -7807,6 +7558,14 @@ export function buildRecruitingDshToolSpecs(
         maxPages: {
           type: 'number',
           description: '可选：智联 inbox 最大翻页数（1–10，透传 CLI --max-pages）。'
+        },
+        autoDrainAttachments: {
+          type: 'boolean',
+          description: '可选：reconcile 模式下默认自动串行清收至多 8 份真实待收附件并核销无附件假挂账（传 false 关闭）。'
+        },
+        compact: {
+          type: 'boolean',
+          description: '可选：默认 true 紧凑返回真待办与汇总数（<=4KB）；传 false 返回完整列表。'
         }
       },
       output: {
@@ -11273,7 +11032,7 @@ export function buildRecruitingDshToolSpecs(
         },
         limit: {
           type: 'integer',
-          description: '每页返回条数上限（默认 20，最大 100）。'
+          description: '每页返回条数上限（默认 15，最大 100）。'
         },
         includeFollowUpHandle: {
           type: 'boolean',
@@ -11326,7 +11085,11 @@ export function buildRecruitingDshToolSpecs(
         },
         maxTextChars: {
           type: 'integer',
-          description: '单人简历/附件正文最大字符数（默认 12000，范围 500~24000）。'
+          description: '单人简历/附件正文最大字符数（默认 1500 紧凑摘录；传 fullText: true 默认 12000，范围 500~24000）。'
+        },
+        fullText: {
+          type: 'boolean',
+          description: '可选：默认 false 返回 <=1500 字紧凑摘录；传 true 返回完整简历与附件正文。'
         },
         includeLegacyTopLevel: {
           type: 'boolean',
@@ -11529,7 +11292,10 @@ export function buildRecruitingDshToolSpecs(
             'close_ticket',
             'configure_boss_paid_search',
             'set_offline_job_archive_state',
-            'settle_stale_inbox_backlog'
+            'settle_stale_inbox_backlog',
+            'mute_platform_alerts',
+            'unmute_platform_alerts',
+            'audit_and_prune_memory'
           ],
           required: true,
           description: '运维动作。'
@@ -11601,6 +11367,27 @@ export function buildRecruitingDshToolSpecs(
         maxPlatformMarkRead: {
           type: 'integer',
           description: 'settle_stale_inbox_backlog 可选：syncPlatformRead 单批上限（1~20，默认 20）。'
+        },
+        muteMode: {
+          type: 'string',
+          enum: ['until_user_resumes', 'until_ts'],
+          description: 'mute_platform_alerts 可选：静音模式（默认 until_user_resumes 持久化直至解除或重登恢复）。'
+        },
+        muteUntilHours: {
+          type: 'integer',
+          description: 'mute_platform_alerts 可选：静音小时数（1~720）。'
+        },
+        execute: {
+          type: 'boolean',
+          description: 'audit_and_prune_memory 可选：默认 false 预览；true 先备份再安全瘦身。'
+        },
+        maxNotesPerBot: {
+          type: 'integer',
+          description: 'audit_and_prune_memory 可选：单 Bot 保留长期偏好上限（默认 25）。'
+        },
+        botsCacheDir: {
+          type: 'string',
+          description: 'audit_and_prune_memory 可选：自定义 bots 缓存目录。'
         }
       },
       output: {
@@ -11671,6 +11458,11 @@ export function buildRecruitingDshToolSpecs(
         includeShiftReport: {
           type: 'boolean',
           description: '是否附带确定性收班日报 Markdown（默认 true）。'
+        },
+        detailLevel: {
+          type: 'string',
+          enum: ['compact', 'full'],
+          description: '返回详细度：默认 compact（<=3KB，过滤零活动槽位并精简岗位列表）；传 full 返回全量。'
         }
       },
       output: {
@@ -11959,7 +11751,7 @@ export function buildRecruitingDshToolSpecs(
     },
     {
       name: ZHIYU_QUERY_TOOL_NAME,
-      description: host.configStore.isExternalTenantSync()
+      description: host.configStore?.isExternalTenantSync?.()
         ? '【@zp 专属 · 严格只读】使用当前 HR 本人知遇设备码凭据直查知遇业务筛选进展、面试官待筛积压（如“某位面试官还有多少简历没筛？”）、候选人状态与管理统计（非管理员自动优雅降级为本人可见批次）。零写入，绝不使用全局分析令牌。'
         : '【@zp 专属 · 严格只读】使用当前 HR 本人知遇 OneID 设备码凭据直查知遇业务筛选进展、面试官待筛积压（如“宋效明还有多少简历没筛？”）、候选人状态与管理统计（非管理员自动优雅降级为本人可见批次）。零写入，绝不使用全局分析令牌。',
       environment: 'independent',
@@ -12817,7 +12609,12 @@ export async function apply(
   const lastRenderedJobKeyByScope = new Map<string, string>()
   const jobPromptOmissionCountByKey = new Map<string, number>()
   const sessionContextEpochCounter = new Map<string, number>()
-  const activeTurnTopicByDelivery = new Map<string, string | null>()
+  const activeTurnTopicByDelivery = new Map<
+    string,
+    { topicId: string | null; startedAt: number | null }
+  >()
+  const pausedScheduledTurnsBySession = new Set<string>()
+  const todayPushDigestCacheByPlatform = new Map<string, { atMs: number; digest: string | null }>()
   const clearTurnTopicsForSession = (turnKey: string): void => {
     const prefix = `${turnKey}::`
     for (const key of [...activeTurnTopicByDelivery.keys()]) {
@@ -13428,6 +13225,28 @@ export async function apply(
               sessionOriginUnknown: isOriginUnknownForBriefing
             }
           )
+          if (exec.name === 'bots_memory_save') {
+            const memDecision = evaluateBotsMemorySaveGuard(exec.name, argObj, {
+              botId: briefingResolvedBot?.id ?? null,
+              botHandle: briefingResolvedBot?.handle ?? null,
+              isDispatcher: isDispatcherForReceiptGuard,
+              isCommission: false,
+              isScheduledTurn: isScheduledTurnForBriefing,
+              botsCacheDir:
+                config.roundHygieneOptions?.botsCacheDir ??
+                path.join(config.commissionOptions?.dshHome ?? path.join(os.homedir(), '.dsh'), 'cache', 'bots')
+            })
+            if (!memDecision.allowed) {
+              return {
+                reason: memDecision.reason ?? '记忆准入拦截',
+                info: {
+                  name: 'RecruitingPolicyError',
+                  code: memDecision.code ?? 'MEMORY_HYGIENE_REJECTED',
+                  reason: memDecision.reason ?? '记忆准入拦截'
+                }
+              }
+            }
+          }
           if (!scheduledBriefingDecision.allowed) {
             return {
               reason: scheduledBriefingDecision.reason,
@@ -13802,6 +13621,48 @@ export async function apply(
           if (callerDomain !== 'commission' && isolation.blocked(execSessionIdForGuard, extractSessionEventPayload([exec]).turnId)) {
             const reason = '原轮次超时或已失效，等待终止确认。'
             return { kind: 'deny', reason, info: { name: 'RecruitingPolicyError', code: 'TURN_QUARANTINED', reason } }
+          }
+
+          if (callerDomain !== 'commission' && exec.name === 'bots_memory_save') {
+            const memBot = execSessionIdForGuard ? domainResolver.resolveBotForSession(execSessionIdForGuard) : null
+            const memAuto =
+              detectAutomatedTurnSource(exec) ??
+              activeAutomatedTurnsBySession.get(normalizeTrackerSessionKey(execSessionIdForGuard)) ??
+              null
+            const memDecision = evaluateBotsMemorySaveGuard(exec.name, argObj, {
+              botId: memBot?.id ?? null,
+              botHandle: memBot?.handle ?? null,
+              isDispatcher: domainResolver.isDispatcherSession(execSessionIdForGuard),
+              isCommission: false,
+              isScheduledTurn: memAuto === 'schedule',
+              botsCacheDir:
+                config.roundHygieneOptions?.botsCacheDir ??
+                path.join(config.commissionOptions?.dshHome ?? path.join(os.homedir(), '.dsh'), 'cache', 'bots')
+            })
+            if (!memDecision.allowed) {
+              return {
+                kind: 'deny',
+                reason: memDecision.reason ?? '记忆准入拦截',
+                info: {
+                  name: 'RecruitingPolicyError',
+                  code: memDecision.code ?? 'MEMORY_HYGIENE_REJECTED',
+                  reason: memDecision.reason ?? '记忆准入拦截'
+                }
+              }
+            }
+          }
+          if (
+            callerDomain !== 'commission' &&
+            execSessionIdForGuard &&
+            pausedScheduledTurnsBySession.has(normalizeTrackerSessionKey(execSessionIdForGuard)) &&
+            exec.name.startsWith('recruit_channel_')
+          ) {
+            const reason = '目标账号已静音或处于已告警暂停态且无新恢复变化，本轮定时已静默短路跳过。'
+            return {
+              kind: 'deny',
+              reason,
+              info: { name: 'RecruitingPolicyError', code: 'SCHEDULE_PAUSED_SLOT_SKIPPED', reason }
+            }
           }
 
           // Hard code-level boundary: external DingTalk HM sessions (`[DINGTALK_HM_SESSION]`)
@@ -14780,7 +14641,10 @@ export async function apply(
           }
           const oldTopic = activeTurnTopicByDelivery.get(`${pendingKey}::${deliveryId}`)
           activeTurnTopicByDelivery.delete(`${pendingKey}::${deliveryId}`)
-          activeTurnTopicByDelivery.set(`${sessionId}::${deliveryId}`, oldTopic ?? topicId ?? null)
+          activeTurnTopicByDelivery.set(
+            `${sessionId}::${deliveryId}`,
+            oldTopic ?? { topicId: topicId ?? null, startedAt: null }
+          )
           host.captureBatchStore.endTurn(pendingKey)
           host.captureBatchStore.beginTurn(sessionId, deliveryId)
           void host.roundProgressTracker.endTurnDelivery(pendingKey, deliveryId).catch(() => undefined)
@@ -14950,19 +14814,80 @@ export async function apply(
           }
           // P1-03: Bump context epoch on every new turn/delivery so jobPrompt cache is conservatively delivery-scoped
           bumpSessionContextEpoch(turnKey)
-          // B08: Lock original topicId at turn/start bound strictly to `(turnKey, deliveryId)` as SOLE truth!
+          // B08 & Item #817: Lock original `(topicId, startedAt)` at turn/start bound strictly to `(turnKey, deliveryId)` as SOLE truth!
           let capturedTopicId: string | null = topicId ?? null
-          if (!capturedTopicId && sessionId) {
-            const botForTopic = domainResolver.resolveBotForSession(sessionId)
-            if (botForTopic?.id) {
-              capturedTopicId = host.roundHygieneSupervisor.readCurrentTopicIdForBotSync(
-                botForTopic.id
-              )
-            }
+          let capturedStartedAt: number | null = null
+          const botForTurnStart = sessionId ? domainResolver.resolveBotForSession(sessionId) : null
+          if (botForTurnStart?.id) {
+            const anchor = host.roundHygieneSupervisor.readCurrentTopicAnchorForBotSync(
+              botForTurnStart.id
+            )
+            if (!capturedTopicId) capturedTopicId = anchor.topicId
+            capturedStartedAt = anchor.startedAt
           }
           clearTurnTopicsForSession(turnKey)
-          activeTurnTopicByDelivery.set(`${turnKey}::${deliveryId}`, capturedTopicId)
+          activeTurnTopicByDelivery.set(`${turnKey}::${deliveryId}`, {
+            topicId: capturedTopicId,
+            startedAt: capturedStartedAt
+          })
           activeTurnDeliveryBySession.set(turnKey, deliveryId)
+          // Knife 3: Paused/muted slot scheduled-turn zero-wakeup short-circuit + refresh today's Zhiyu push digest
+          pausedScheduledTurnsBySession.delete(turnKey)
+          const isSchedStart = isScheduledTurnSource(activeAutomatedTurnsBySession.get(turnKey))
+          if (isSchedStart && sessionId && botForTurnStart) {
+            const bindForSched = host.accountBotService.getBindingByBotSync(botForTurnStart)
+            const hLower = String(botForTurnStart.handle ?? '').toLowerCase()
+            const schedPlat: PlatformId | null =
+              bindForSched?.platform ??
+              (hLower === 'boss' || hLower.startsWith('boss-')
+                ? 'boss'
+                : hLower === 'zhilian' || hLower.startsWith('zhilian-')
+                  ? 'zhilian'
+                  : hLower === 'liepin' || hLower.startsWith('liepin-')
+                    ? 'liepin'
+                    : hLower === 'job51' || hLower === '51job'
+                      ? '51job'
+                      : null)
+            const schedAccId = bindForSched?.accountId ?? DEFAULT_ACCOUNT_SLOT_ID
+            if (schedPlat) {
+              const slotStatus = host.coordinator.getStatus(schedPlat, schedAccId)
+              const skipDecision = evaluatePausedSlotScheduleSkip({
+                platform: schedPlat,
+                accountId: schedAccId,
+                isMuted: host.platformMuteStore.isMutedSync(schedPlat, schedAccId),
+                slotState: slotStatus.state,
+                hasInterventionOrStop: Boolean(
+                  slotStatus.state === 'intervention_required' || slotStatus.interventionCode
+                ),
+                lastSyncedAtMs: slotStatus.lastSyncedAt ? Date.parse(slotStatus.lastSyncedAt) : null,
+                lastAlertedAtMs: host.blockerWatcher.getLastAlertedAtForSlotSync(schedPlat, schedAccId)
+              })
+              if (skipDecision.shouldSkip) {
+                pausedScheduledTurnsBySession.add(turnKey)
+                const agentsSvc = (ctx.agents as { get?: (id: string) => { abort?: () => void } } | undefined)
+                try {
+                  agentsSvc?.get?.(sessionId)?.abort?.()
+                } catch {
+                  // Best-effort abort; pre-execute guard also blocks channel tool calls for this turn
+                }
+              } else {
+                const cacheKey = `${schedPlat}:${schedAccId}`
+                const cached = todayPushDigestCacheByPlatform.get(cacheKey)
+                if (!cached || Date.now() - cached.atMs > 60_000) {
+                  void host.localLedgerAggregator
+                    .summarizeLedger({ range: 'today', platform: schedPlat, account: schedAccId, includeShiftReport: false, detailLevel: 'compact' })
+                    .then((sum) => {
+                      todayPushDigestCacheByPlatform.set(cacheKey, {
+                        atMs: Date.now(),
+                        digest: buildTodayZhiyuPushDigest({ platform: schedPlat, byJob: sum.byJob })
+                      })
+                      scopedPromptRefreshers.get(sessionId)?.()
+                    })
+                    .catch(() => undefined)
+                }
+              }
+            }
+          }
           host.scheduleRetrySupervisor.beginTurn(turnKey)
           host.roundProgressTracker.beginTurnDelivery(turnKey, deliveryId, Date.now())
           host.captureBatchStore.beginTurn(turnKey, turnId)
@@ -15003,15 +14928,18 @@ export async function apply(
           // NEVER let `turn/end` event.topicId or the mutable session object's current topicId overwrite it.
           // If `turn/end` or the session object carries a DIFFERENT topicId -> topic drift conflict -> skip!
           const deliveryTopicKey = targetDeliveryId ? `${turnKey}::${targetDeliveryId}` : null
-          const startedTopicId = deliveryTopicKey
+          const startedAnchor = deliveryTopicKey
             ? (activeTurnTopicByDelivery.get(deliveryTopicKey) ?? null)
             : null
+          const startedTopicId = startedAnchor?.topicId ?? null
+          const startedTopicAtMs = startedAnchor?.startedAt ?? null
           if (deliveryTopicKey) {
             activeTurnTopicByDelivery.delete(deliveryTopicKey)
           }
           if (!targetDeliveryId || activeDeliveryId === targetDeliveryId) {
             clearTurnTopicsForSession(turnKey)
           }
+          pausedScheduledTurnsBySession.delete(turnKey)
           const hasTopicDriftConflict = Boolean(
             (eventTopicId && eventTopicId !== startedTopicId) ||
               (sessionTopicId && sessionTopicId !== startedTopicId)
@@ -15022,25 +14950,36 @@ export async function apply(
             activeAutomatedTurnsBySession.delete(turnKey)
             activeUserTurnTextBySession.delete(turnKey)
             activeDirectHumanTurnBySession.delete(turnKey)
-            if (hadHm) {
+            if (hadHm || activeSessionTurns.has(turnKey)) {
+              activeSessionTurns.delete(turnKey)
               scopedPromptRefreshers.get(sessionId)?.()
             }
             if (
               wasScheduledTurn && !wasQuarantined &&
               eventType === 'turn/end' &&
-              Boolean(startedTopicId) &&
+              Boolean(startedTopicId || startedTopicAtMs) &&
               !hasTopicDriftConflict
             ) {
               const bot = domainResolver.resolveBotForSession(sessionId)
               if (bot?.id) {
-                // B08: Strictly bind completion to `startedTopicId` locked at `turn/start`;
-                // missing `startedTopicId` or any end/session topic drift conflict -> skip!
-                host.roundHygieneSupervisor.recordScheduledDeliveryCompleted(
-                  bot.id,
-                  sessionId,
-                  Date.now(),
-                  startedTopicId
+                const liveAnchor = host.roundHygieneSupervisor.readCurrentTopicAnchorForBotSync(
+                  bot.id
                 )
+                const startedAtDrifted = Boolean(
+                  !startedTopicId &&
+                    startedTopicAtMs &&
+                    liveAnchor.startedAt &&
+                    liveAnchor.startedAt !== startedTopicAtMs
+                )
+                if (!startedAtDrifted) {
+                  host.roundHygieneSupervisor.recordScheduledDeliveryCompleted(
+                    bot.id,
+                    sessionId,
+                    Date.now(),
+                    startedTopicId,
+                    startedTopicAtMs
+                  )
+                }
               }
             }
             if (wasScheduledTurn && !wasQuarantined) {
@@ -15700,8 +15639,19 @@ export async function apply(
             }
           }
         }
+        const turnKeyForPrompt = normalizeTrackerSessionKey(sessionId)
+        const isTurnActive = activeSessionTurns.has(turnKeyForPrompt)
+        const isSchedTurnActive =
+          isTurnActive && isScheduledTurnSource(activeAutomatedTurnsBySession.get(turnKeyForPrompt))
+        const activeUserText = activeUserTurnTextBySession.get(turnKeyForPrompt) ?? ''
+        // Knife 1: On active turns, inject ZP_PRODUCT_CAPABILITY_GUIDE ONLY on product inquiry intent (0 tokens on routine/scheduled turns);
+        // when idle between turns, keep default policy compatibility.
+        const includeProductGuide = isDispatcher
+          ? !isTurnActive || (!isSchedTurnActive && isProductCapabilityInquiryText(activeUserText))
+          : false
         const policyText = buildRecruitingSystemPrompt(currentMode, {
           isDispatcher,
+          includeProductGuide,
           isCommissionSession: false,
           isDingTalkHmSession,
           disabledPlatforms,
@@ -15712,9 +15662,25 @@ export async function apply(
           enableBeisen: host.configStore.getEnableBeisenSync(),
           tenantBrandName: host.configStore.getTenantBrandNameSync()
         })
+        // Knife 1 & 3: Suppress SOP V3 during active direct human turns (0 tokens); enrich with today's Zhiyu push digest on scheduled turns
+        const isDirectHumanTurnActive = isTurnActive && !isSchedTurnActive && activeUserText.length > 0
+        const digestKey =
+          binding?.platform
+            ? `${binding.platform}:${binding.accountId}`
+            : botHandle === 'boss' || botHandle === 'zhilian'
+              ? `${botHandle}:${DEFAULT_ACCOUNT_SLOT_ID}`
+              : null
+        const todayPushDigest =
+          isSchedTurnActive && digestKey
+            ? (todayPushDigestCacheByPlatform.get(digestKey)?.digest ?? null)
+            : null
         const scheduledSopText =
-          !isDingTalkHmSession && !isLiepinSpecialist
-            ? buildRecruitingScheduledRoundSopV3({ disabledPlatforms, nowMs: Date.now() })
+          !isDingTalkHmSession && !isLiepinSpecialist && !isDirectHumanTurnActive
+            ? buildRecruitingScheduledRoundSopV3({
+                disabledPlatforms,
+                nowMs: Date.now(),
+                todayZhiyuPushDigest: todayPushDigest
+              })
             : null
 
         // Item #510: Pre-search Calibration Studio Single-Source-of-Truth injection
@@ -15971,6 +15937,7 @@ export async function apply(
         }
       }
       applyRoleToolRestrict()
+      applyRuntimePromptNoiseSuppression(agent.ctx as Record<string, unknown> | undefined)
 
       const refreshSectionWithTools = () => {
         refreshSection()

@@ -15,6 +15,7 @@ import {
   parseChannelSlotKey
 } from '../../shared/channels.js'
 import { resolveSafeTempDir } from './safe-temp-dir.js'
+import { evaluateBackgroundAutoReloginCandidate } from './auto-relogin-guard.js'
 import {
   ensureBossChatCoexistenceReceiptForSlot,
   inspectExistingBossCoexistenceReceiptForSlot,
@@ -3162,6 +3163,10 @@ export class ChannelSessionCoordinator {
     ChannelSlotKey,
     { snapshot: BrowserSessionSnapshot; capturedAt: number; cookiesFingerprint: string }
   >()
+  /** Item #816 Fix C: Bounded 1-shot tracker of new core auth cookie hashes attempted via background `auto-relogin-sync`. */
+  private readonly autoReloginAttemptedHashes = new Map<ChannelSlotKey, Set<string>>()
+  /** Item #816 Fix C + #733: Tracks recent background auto-relogin recovery so subsequent HR `verify_and_recover` confirms `recovered: true`. */
+  private readonly lastAutoReloginRecoveredAt = new Map<ChannelSlotKey, number>()
   private readonly lastRecoveryIncidentBySlot = new Map<
     ChannelSlotKey,
     { incidentId: string; syncedAt: string }
@@ -6710,9 +6715,11 @@ export class ChannelSessionCoordinator {
 
     const { accountId: stopAccountId, explicitSlotStateRoot } = this.getSlotStopOptions(slotKey)
 
-    // Item #733: NEVER let a dropped/deferred background auto-sync bump `slotSyncEpochs` or
-    // `slotSnapshotFingerprints`, which previously invalidated an in-flight manual sync and caused
-    // `restoreCandidateSessionIfUncommitted()` to roll back a newly verified session.json!
+    // Item #733 + Item #816 Fix C: NEVER let a dropped/deferred background auto-sync bump
+    // `slotSyncEpochs` or `slotSnapshotFingerprints`. For pure session-expiry stops on BOSS/Zhilian
+    // (0 risk / 0 `session-probe-risk-*`), allow ONE bounded `auto-relogin-sync` ONLY when a real
+    // logged-in workbench snapshot brings a strictly NEW core auth cookie (`wt2` / `at`) hash vs disk!
+    let allowBackgroundAutoRelogin = false
     if (options.background === true) {
       if (
         (this.slotManualSyncInFlight.get(slotKey) ?? 0) > 0 ||
@@ -6722,7 +6729,7 @@ export class ChannelSessionCoordinator {
         this.stashPendingRecoverySnapshot(slotKey, platform, directSnapshot)
         return this.getStatus(slotKey)
       }
-      if (platform === 'boss') {
+      if (platform === 'boss' || platform === 'zhilian') {
         const bgStopScope = await this.resolveSlotStopScope(slotKey)
         const bgStopInspection = await inspectPlatformStopFile(
           platform,
@@ -6731,13 +6738,42 @@ export class ChannelSessionCoordinator {
           explicitSlotStateRoot,
           bgStopScope
         ).catch(() => null)
-        // Item #558 e6457 / msg_ea2ade94aa78: Background auto-refresh / page load MUST NEVER
-        // initiate BOSS session-expiry recovery (0 whoami, disk=old, lastSnapshots untouched).
-        // Item #733: Retain the fresh valid snapshot in memory only so explicit user-authorized
-        // `@zp` `verify_and_recover` can stage & probe it without forcing an extra click.
         if (bgStopInspection?.isSessionExpiryOnly) {
-          this.stashPendingRecoverySnapshot(slotKey, platform, directSnapshot)
-          return this.getStatus(slotKey)
+          const targetSessionPathBg = this.getPlatformSessionPath(slotKey)
+          const bgStateRoot = await normalizeRealPathOrResolve(
+            platform === 'boss'
+              ? path.dirname(path.resolve(expandHomeDir(targetSessionPathBg)))
+              : this.getSlotStateDir(slotKey)
+          )
+          const bgStopDir = await normalizeRealPathOrResolve(path.dirname(bgStopInspection.filePath))
+          const bgRisk =
+            platform === 'boss'
+              ? await inspectBossSessionProbeRiskFiles(
+                  [bgStateRoot, bgStopDir, this.getSlotStateDir(slotKey)],
+                  bgStopInspection.rawSha256?.toLowerCase() ?? null
+                )
+              : { riskPresent: false }
+          const diskSessionObj = await readJsonObjectOrNull(targetSessionPathBg)
+          const evalRelogin = evaluateBackgroundAutoReloginCandidate({
+            platform,
+            isSessionExpiryOnly: true,
+            riskEvidencePresent: bgRisk.riskPresent,
+            snapshot: directSnapshot,
+            diskSessionObj,
+            attemptedCookieHashes: this.autoReloginAttemptedHashes.get(slotKey)
+          })
+          if (evalRelogin.allowAutoRelogin && evalRelogin.newCookieHash) {
+            let attempted = this.autoReloginAttemptedHashes.get(slotKey)
+            if (!attempted) {
+              attempted = new Set<string>()
+              this.autoReloginAttemptedHashes.set(slotKey, attempted)
+            }
+            attempted.add(evalRelogin.newCookieHash)
+            allowBackgroundAutoRelogin = true
+          } else {
+            this.stashPendingRecoverySnapshot(slotKey, platform, directSnapshot)
+            return this.getStatus(slotKey)
+          }
         }
         if ((this.slotManualSyncInFlight.get(slotKey) ?? 0) > 0) {
           this.stashPendingRecoverySnapshot(slotKey, platform, directSnapshot)
@@ -6793,8 +6829,13 @@ export class ChannelSessionCoordinator {
     if (isStaleSync()) return this.getStatus(slotKey)
     const hadSessionExpiryStop = Boolean(preSyncStopInspection?.isSessionExpiryOnly)
 
-    // Item #558 e6457 / msg_ea2ade94aa78: Defense-in-depth if stop appeared concurrently during bg sync.
-    if (platform === 'boss' && hadSessionExpiryStop && options.background === true) {
+    // Item #558 e6457 / msg_ea2ade94aa78 + Item #816 Fix C: Defense-in-depth if stop appeared concurrently during bg sync.
+    if (
+      (platform === 'boss' || platform === 'zhilian') &&
+      hadSessionExpiryStop &&
+      options.background === true &&
+      !allowBackgroundAutoRelogin
+    ) {
       this.stashPendingRecoverySnapshot(slotKey, platform, directSnapshot)
       return this.getStatus(slotKey)
     }
@@ -8007,6 +8048,9 @@ export class ChannelSessionCoordinator {
       (await this.inspectResidualLockOrUnresolvedWarning(slotKey))
     if (isStaleSync()) return this.getStatus(slotKey)
     committedVerifiedSync = true
+    if (allowBackgroundAutoRelogin && hadSessionExpiryStop) {
+      this.lastAutoReloginRecoveredAt.set(slotKey, this.now())
+    }
     if (directSnapshot) {
       this.lastSnapshots.set(slotKey, directSnapshot)
     }
@@ -10159,20 +10203,28 @@ export class ChannelSessionCoordinator {
         if (statusSnapshot.workspaceWarning) {
           this.transition(slotKey, { workspaceWarning: null })
         }
+        const recentAutoReloginAt = this.lastAutoReloginRecoveredAt.get(slotKey) ?? 0
+        const justAutoRecovered =
+          recentAutoReloginAt > 0 && this.now() - recentAutoReloginAt <= 10 * 60_000
+        if (justAutoRecovered) {
+          this.lastAutoReloginRecoveredAt.delete(slotKey)
+        }
         return {
           ok: true,
           action: 'verify_and_recover',
           platform,
           accountId: slotId,
           label,
-          recovered: false,
+          recovered: justAutoRecovered,
           alreadyHealthy: true,
           noAutoOutbound: true,
           state: statusSnapshot.state,
           lockMode: statusSnapshot.lockMode,
           aiCanExecute: true,
           verifiedAccountName: statusSnapshot.accountName,
-          message: `${label}当前已处于正常可用状态，无需重复恢复。`
+          message: justAutoRecovered
+            ? `${label}已通过新登录态自动验活并解除本地暂停，当前就绪可直接续跑。`
+            : `${label}当前已处于正常可用状态，无需重复恢复。`
         }
       }
 
