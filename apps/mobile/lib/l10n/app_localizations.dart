@@ -7817,7 +7817,7 @@ abstract class AppLocalizations {
   /// No description provided for @jobPromptsOfflineBanner.
   ///
   /// In en, this message translates to:
-  /// **'Computer offline · read-only snapshot ({time}) · editing disabled'**
+  /// **'Computer offline · read-only snapshot (last synced {time}) · editing disabled'**
   String jobPromptsOfflineBanner(String time);
 
   /// No description provided for @jobPromptsOfflineBannerNoTime.
@@ -8069,13 +8069,13 @@ abstract class AppLocalizations {
   /// No description provided for @jobPromptsConflictTitle.
   ///
   /// In en, this message translates to:
-  /// **'Version conflict detected (v{current})'**
+  /// **'Version conflict (latest v{current})'**
   String jobPromptsConflictTitle(int current);
 
   /// No description provided for @jobPromptsConflictBody.
   ///
   /// In en, this message translates to:
-  /// **'This job was updated to v{current} elsewhere while you edited v{expected}. Choose whether to load the latest version or save your version as a newer revision.'**
+  /// **'This job was updated to v{current} elsewhere while you edited v{expected}. Load the latest version with your draft copied, or overwrite as a newer version (v{current} remains preserved in Version History and can be restored anytime).'**
   String jobPromptsConflictBody(int current, int expected);
 
   /// No description provided for @jobPromptsConflictLoadLatest.
@@ -8087,8 +8087,8 @@ abstract class AppLocalizations {
   /// No description provided for @jobPromptsConflictOverwrite.
   ///
   /// In en, this message translates to:
-  /// **'Overwrite as new version'**
-  String get jobPromptsConflictOverwrite;
+  /// **'Overwrite as new version (keeps v{current} in history)'**
+  String jobPromptsConflictOverwrite(int current);
 
   /// No description provided for @jobPromptsFinalizeSuccessTitle.
   ///

@@ -81,6 +81,7 @@ class JobPromptsEntryBar extends ConsumerWidget {
           builder: (_) => JobPromptDetailPage(
             initialEntry: entry,
             isOfflineSnapshot: isOffline || ref.read(recruitingApiProvider) == null,
+            snapshotSyncedAt: state.lastSyncedAt,
           ),
         ),
       );

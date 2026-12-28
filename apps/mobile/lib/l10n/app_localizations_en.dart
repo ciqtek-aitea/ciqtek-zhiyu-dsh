@@ -4673,7 +4673,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String jobPromptsOfflineBanner(String time) {
-    return 'Computer offline · read-only snapshot ($time) · editing disabled';
+    return 'Computer offline · read-only snapshot (last synced $time) · editing disabled';
   }
 
   @override
@@ -4822,12 +4822,12 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String jobPromptsConflictTitle(int current) {
-    return 'Version conflict detected (v$current)';
+    return 'Version conflict (latest v$current)';
   }
 
   @override
   String jobPromptsConflictBody(int current, int expected) {
-    return 'This job was updated to v$current elsewhere while you edited v$expected. Choose whether to load the latest version or save your version as a newer revision.';
+    return 'This job was updated to v$current elsewhere while you edited v$expected. Load the latest version with your draft copied, or overwrite as a newer version (v$current remains preserved in Version History and can be restored anytime).';
   }
 
   @override
@@ -4836,7 +4836,9 @@ class AppLocalizationsEn extends AppLocalizations {
   }
 
   @override
-  String get jobPromptsConflictOverwrite => 'Overwrite as new version';
+  String jobPromptsConflictOverwrite(int current) {
+    return 'Overwrite as new version (keeps v$current in history)';
+  }
 
   @override
   String jobPromptsFinalizeSuccessTitle(int version) {

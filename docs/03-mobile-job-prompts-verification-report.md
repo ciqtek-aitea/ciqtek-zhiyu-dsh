@@ -134,6 +134,26 @@
 
 ---
 
+## 5.1 Stage 4 Visual QA Round 1 修复与 Round 2 复验记录
+
+针对 `UI设计师-Gemini` Round 1 审图提出的 **4 项 P1 + 3 项 P2** 意见，仅在手机端 Flutter UI/文案/测试层完成精准闭环修复（`packages/dsh-plugin-recruiting/`、`bin/`、`services/`、4 上帝文件保持 **0 字节额外改动**）：
+
+| 编号 | 修复内容与触达文件 | Round 2 重采截图与实测验证 |
+|---|---|---|
+| **P1-1 & P1-2** | 新增统一 22px 护栏弹窗组件 `apps/mobile/lib/ui/job_prompt_guardrail_dialog.dart`（22px 圆角、`17px/w600` 自然断行标题、全宽纵向堆叠 `kRadius=14px`、`>=44px` 按钮组），替换 `job_prompt_detail_page.dart` 与 `job_prompt_history_sheet.dart` 全部 6 类护栏弹窗；409 冲突弹窗补齐「复制本地草稿并加载 vN」「仍以手机端覆盖保存（原 vN 留存历史）」「取消」三选一及历史留存可回滚中英双语文案（`app_zh.arb` / `app_en.arb` + `flutter gen-l10n`） | `13-conflict-409-modal-390.png` 目视 PASS；`job_prompts_ui_test.dart` 断言 3 个按钮均 `>=44px` 且「取消」安全关闭不丢草稿 |
+| **P1-3** | `job_prompt_detail_page.dart` 新增 `snapshotSyncedAt` 并透传自 `job_prompts_list_page.dart` / `job_prompts_entry_bar.dart`（支持回退读取 `listState.lastSyncedAt` / `_entry.updatedAt`），离线只读横幅完整显示 `上次同步 MM-DD HH:mm`（中英同步更新） | `12b-offline-readonly-390.png` 目视 PASS（显示 `上次同步 12-28 17:15` 且仍为 `2/2 开放平台` 无猎聘/51job）；`job_prompts_ui_test.dart` 断言 PASS |
+| **P1-4** | `job_prompt_detail_page.dart` 暗色模式底部 Dock 禁用态文字提亮至 `#8B92A0`（`#1F2229` 禁用底 + `#363A45` 描边，对比度 `> 5:1`），明暗双主题均清晰辨认 | `07-detail-dark-390.png`、`12b-offline-readonly-390.png` 目视 PASS |
+| **P2-1** | `job_prompt_detail_page.dart` 离线/禁用态下 `AI 优化 N` 右侧数字角标同步降饱和为中性灰底灰字，不再高亮主蓝 | `12b-offline-readonly-390.png` 目视 PASS |
+| **P2-2** | `job_prompts_list_page.dart` 卡片第 3 行改为 `CrossAxisAlignment.start` 顶对齐，360px 窄屏折行后右侧 `AI 建议 · N 条纠偏` 不再悬空 | `05-list-light-360.png` 目视 PASS |
+| **P2-3** | `job_prompt_detail_page.dart` 智联「一键拆分为 N 个单短词」按钮升级为 `44px` 最小高度 + `14px` 圆角，并在预警条内列出检出的问题词（最多前 3 个） | `08-detail-zhilian-split-390.png` 目视 PASS；`job_prompts_ui_test.dart` 断言问题词可见且按钮高度 `>=44px` |
+
+- **Round 2 复验命令实测**：
+  - `cd apps/mobile && flutter gen-l10n && flutter analyze`：**No issues found!**（0 error / 0 warning / 0 info）
+  - `cd apps/mobile && flutter test test/job_prompts_logic_test.dart test/job_prompts_ui_test.dart test/recruiting_calibration_test.dart test/beisen_ai_phone_test.dart test/zhiyu_embed_test.dart test/item_369_multi_account_test.dart test/item_358_zhiyu_feedback_test.dart`：**7/7 files, 57/57 tests PASSED**
+  - 已使用同一 2x Retina 真实系统字体管线覆盖更新 `05-list-light-360.png`、`06-detail-light-390.png`、`07-detail-dark-390.png`、`08-detail-zhilian-split-390.png`、`12b-offline-readonly-390.png`、`13-conflict-409-modal-390.png`，6/6 目视复核全部 **PASS**，就绪回交 `UI设计师-Gemini` Round 2 签收。
+
+---
+
 ## 6. 未验证边界与后续推进
 
 - **待完成环节**：

@@ -3186,7 +3186,7 @@
       }
     }
   },
-  "jobPromptsOfflineBanner": "Computer offline · read-only snapshot ({time}) · editing disabled",
+  "jobPromptsOfflineBanner": "Computer offline · read-only snapshot (last synced {time}) · editing disabled",
   "@jobPromptsOfflineBanner": {
     "placeholders": {
       "time": {
@@ -3290,7 +3290,7 @@
   "jobPromptsShrinkConfirm": "Confirm shrink",
   "jobPromptsIncompleteTitle": "Criteria incomplete for finalization",
   "jobPromptsIncompleteReturn": "Back to edit",
-  "jobPromptsConflictTitle": "Version conflict detected (v{current})",
+  "jobPromptsConflictTitle": "Version conflict (latest v{current})",
   "@jobPromptsConflictTitle": {
     "placeholders": {
       "current": {
@@ -3298,7 +3298,7 @@
       }
     }
   },
-  "jobPromptsConflictBody": "This job was updated to v{current} elsewhere while you edited v{expected}. Choose whether to load the latest version or save your version as a newer revision.",
+  "jobPromptsConflictBody": "This job was updated to v{current} elsewhere while you edited v{expected}. Load the latest version with your draft copied, or overwrite as a newer version (v{current} remains preserved in Version History and can be restored anytime).",
   "@jobPromptsConflictBody": {
     "placeholders": {
       "current": {
@@ -3317,7 +3317,14 @@
       }
     }
   },
-  "jobPromptsConflictOverwrite": "Overwrite as new version",
+  "jobPromptsConflictOverwrite": "Overwrite as new version (keeps v{current} in history)",
+  "@jobPromptsConflictOverwrite": {
+    "placeholders": {
+      "current": {
+        "type": "int"
+      }
+    }
+  },
   "jobPromptsFinalizeSuccessTitle": "Criteria finalized (v{version})",
   "@jobPromptsFinalizeSuccessTitle": {
     "placeholders": {

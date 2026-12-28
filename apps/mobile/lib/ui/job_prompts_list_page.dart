@@ -168,7 +168,12 @@ class _JobPromptsListPageState extends ConsumerState<JobPromptsListPage> {
 
     final warnBg = isDark ? const Color(0x26F5A524) : const Color(0xFFFEF4E2);
     final warnFg = isDark ? const Color(0xFFFCD34D) : const Color(0xFF9A5B06);
-    final syncedTime = _formatShortTime(state.lastSyncedAt);
+    final fallbackUpdatedAt = state.entries
+        .map((e) => e.updatedAt)
+        .whereType<String>()
+        .where((s) => s.trim().isNotEmpty)
+        .firstOrNull;
+    final syncedTime = _formatShortTime(state.lastSyncedAt ?? fallbackUpdatedAt);
     final accountSlots = state.accountFilterSlots(zh: zh);
     final filtered = state.entries.where(state.filter.matches).toList(growable: false);
 
@@ -441,6 +446,7 @@ class _JobPromptsListPageState extends ConsumerState<JobPromptsListPage> {
                                   builder: (_) => JobPromptDetailPage(
                                     initialEntry: entry,
                                     isOfflineSnapshot: isOffline,
+                                    snapshotSyncedAt: state.lastSyncedAt,
                                   ),
                                 ),
                               ),
@@ -606,6 +612,7 @@ class _JobPromptListRow extends StatelessWidget {
             const SizedBox(height: 6),
             // Line 3: Account/Platform badge + Lifecycle + Read-only AutoPush + AI Feedback tag
             Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Expanded(
                   child: Wrap(

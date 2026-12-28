@@ -14,6 +14,7 @@ import '../l10n/app_localizations.dart';
 import '../state/job_prompts_state.dart';
 import '../state/recruiting_state.dart';
 import 'job_prompt_calibrate_sheet.dart';
+import 'job_prompt_guardrail_dialog.dart';
 import 'job_prompt_history_sheet.dart';
 import 'recruiting_batches_view.dart';
 import 'theme.dart';
@@ -27,10 +28,12 @@ class JobPromptDetailPage extends ConsumerStatefulWidget {
     super.key,
     required this.initialEntry,
     this.isOfflineSnapshot = false,
+    this.snapshotSyncedAt,
   });
 
   final MobileJobPromptEntry initialEntry;
   final bool isOfflineSnapshot;
+  final String? snapshotSyncedAt;
 
   @override
   ConsumerState<JobPromptDetailPage> createState() => _JobPromptDetailPageState();
@@ -133,33 +136,31 @@ class _JobPromptDetailPageState extends ConsumerState<JobPromptDetailPage> {
       return;
     }
     final l = AppLocalizations.of(context);
-    final choice = await showDialog<String>(
+    final choice = await showJobPromptGuardrailDialog<String>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        key: const Key('jp_unsaved_leave_dialog'),
-        title: Text(l.jobPromptsLeaveTitle),
-        content: Text(l.jobPromptsLeaveBody),
-        actions: [
-          TextButton(
-            key: const Key('jp_leave_continue_btn'),
-            onPressed: () => Navigator.of(ctx).pop('continue'),
-            child: Text(l.jobPromptsLeaveContinue),
-          ),
-          TextButton(
-            key: const Key('jp_leave_discard_btn'),
-            onPressed: () => Navigator.of(ctx).pop('discard'),
-            child: Text(
-              l.jobPromptsLeaveDiscard,
-              style: TextStyle(color: Theme.of(ctx).colorScheme.error),
-            ),
-          ),
-          FilledButton(
-            key: const Key('jp_leave_save_btn'),
-            onPressed: () => Navigator.of(ctx).pop('save'),
-            child: Text(l.jobPromptsLeaveSave),
-          ),
-        ],
-      ),
+      dialogKey: const Key('jp_unsaved_leave_dialog'),
+      title: l.jobPromptsLeaveTitle,
+      content: Text(l.jobPromptsLeaveBody),
+      actions: [
+        GuardrailDialogAction<String>(
+          key: const Key('jp_leave_save_btn'),
+          label: l.jobPromptsLeaveSave,
+          value: 'save',
+          variant: GuardrailActionVariant.primary,
+        ),
+        GuardrailDialogAction<String>(
+          key: const Key('jp_leave_continue_btn'),
+          label: l.jobPromptsLeaveContinue,
+          value: 'continue',
+          variant: GuardrailActionVariant.secondary,
+        ),
+        GuardrailDialogAction<String>(
+          key: const Key('jp_leave_discard_btn'),
+          label: l.jobPromptsLeaveDiscard,
+          value: 'discard',
+          variant: GuardrailActionVariant.destructiveTertiary,
+        ),
+      ],
     );
     if (!mounted) return;
     if (choice == 'discard') {
@@ -416,110 +417,112 @@ class _JobPromptDetailPageState extends ConsumerState<JobPromptDetailPage> {
   Future<void> _showIncompleteDialog(List<String> reasons) {
     final l = AppLocalizations.of(context);
     final cs = Theme.of(context).colorScheme;
-    return showDialog<void>(
+    return showJobPromptGuardrailDialog<void>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        key: const Key('jp_incomplete_dialog'),
-        title: Text(l.jobPromptsIncompleteTitle),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            for (final r in reasons)
-              Padding(
-                padding: const EdgeInsets.only(bottom: 6),
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Icon(Icons.error_outline_rounded, size: 16, color: cs.error),
-                    const SizedBox(width: 6),
-                    Expanded(child: Text(r, style: const TextStyle(fontSize: 13.5, height: 1.4))),
-                  ],
-                ),
+      dialogKey: const Key('jp_incomplete_dialog'),
+      title: l.jobPromptsIncompleteTitle,
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          for (final r in reasons)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 6),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Icon(Icons.error_outline_rounded, size: 16, color: cs.error),
+                  const SizedBox(width: 6),
+                  Expanded(child: Text(r, style: const TextStyle(fontSize: 13.5, height: 1.4))),
+                ],
               ),
-          ],
-        ),
-        actions: [
-          FilledButton(
-            onPressed: () => Navigator.of(ctx).pop(),
-            child: Text(l.jobPromptsIncompleteReturn),
-          ),
+            ),
         ],
       ),
+      actions: [
+        GuardrailDialogAction<void>(
+          label: l.jobPromptsIncompleteReturn,
+          value: null,
+          variant: GuardrailActionVariant.primary,
+        ),
+      ],
     );
   }
 
   Future<bool> _showShrinkDialog(int existingChars, int incomingChars) async {
     final l = AppLocalizations.of(context);
-    final res = await showDialog<bool>(
+    final res = await showJobPromptGuardrailDialog<bool>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        key: const Key('jp_shrink_guard_dialog'),
-        title: Text(l.jobPromptsShrinkTitle),
-        content: Text(l.jobPromptsShrinkBody(existingChars, incomingChars)),
-        actions: [
-          TextButton(
-            key: const Key('jp_shrink_confirm_btn'),
-            onPressed: () => Navigator.of(ctx).pop(true),
-            child: Text(
-              l.jobPromptsShrinkConfirm,
-              style: TextStyle(color: Theme.of(ctx).colorScheme.error),
-            ),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.of(ctx).pop(false),
-            child: Text(l.jobPromptsShrinkKeepEditing),
-          ),
-        ],
-      ),
+      dialogKey: const Key('jp_shrink_guard_dialog'),
+      title: l.jobPromptsShrinkTitle,
+      content: Text(l.jobPromptsShrinkBody(existingChars, incomingChars)),
+      actions: [
+        GuardrailDialogAction<bool>(
+          label: l.jobPromptsShrinkKeepEditing,
+          value: false,
+          variant: GuardrailActionVariant.primary,
+        ),
+        GuardrailDialogAction<bool>(
+          key: const Key('jp_shrink_confirm_btn'),
+          label: l.jobPromptsShrinkConfirm,
+          value: true,
+          variant: GuardrailActionVariant.destructiveSecondary,
+        ),
+      ],
     );
     return res == true;
   }
 
   Future<String?> _showConflictDialog(int currentVer, int expectedVer) {
     final l = AppLocalizations.of(context);
-    return showDialog<String>(
+    return showJobPromptGuardrailDialog<String?>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        key: const Key('jp_conflict_409_dialog'),
-        title: Text(l.jobPromptsConflictTitle(currentVer)),
-        content: Text(l.jobPromptsConflictBody(currentVer, expectedVer)),
-        actions: [
-          TextButton(
-            key: const Key('jp_conflict_overwrite_btn'),
-            onPressed: () => Navigator.of(ctx).pop('overwrite'),
-            child: Text(l.jobPromptsConflictOverwrite),
-          ),
-          FilledButton(
-            key: const Key('jp_conflict_load_latest_btn'),
-            onPressed: () => Navigator.of(ctx).pop('load'),
-            child: Text(l.jobPromptsConflictLoadLatest(currentVer)),
-          ),
-        ],
-      ),
+      dialogKey: const Key('jp_conflict_409_dialog'),
+      title: l.jobPromptsConflictTitle(currentVer),
+      content: Text(l.jobPromptsConflictBody(currentVer, expectedVer)),
+      actions: [
+        GuardrailDialogAction<String?>(
+          key: const Key('jp_conflict_load_latest_btn'),
+          label: l.jobPromptsConflictLoadLatest(currentVer),
+          value: 'load',
+          variant: GuardrailActionVariant.primary,
+        ),
+        GuardrailDialogAction<String?>(
+          key: const Key('jp_conflict_overwrite_btn'),
+          label: l.jobPromptsConflictOverwrite(currentVer),
+          value: 'overwrite',
+          variant: GuardrailActionVariant.secondary,
+        ),
+        GuardrailDialogAction<String?>(
+          key: const Key('jp_conflict_cancel_btn'),
+          label: l.cancel,
+          value: null,
+          variant: GuardrailActionVariant.tertiary,
+        ),
+      ],
     );
   }
 
   Future<void> _showFinalizeSuccessDialog(int version) async {
     final l = AppLocalizations.of(context);
-    final goZp = await showDialog<bool>(
+    final goZp = await showJobPromptGuardrailDialog<bool>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        key: const Key('jp_finalize_success_dialog'),
-        title: Text(l.jobPromptsFinalizeSuccessTitle(version)),
-        content: Text(l.jobPromptsFinalizeSuccessBody),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(false),
-            child: Text(l.jobPromptsFinalizeStay),
-          ),
-          FilledButton(
-            key: const Key('jp_finalize_go_zp_btn'),
-            onPressed: () => Navigator.of(ctx).pop(true),
-            child: Text(l.jobPromptsFinalizeGoZp),
-          ),
-        ],
-      ),
+      dialogKey: const Key('jp_finalize_success_dialog'),
+      title: l.jobPromptsFinalizeSuccessTitle(version),
+      content: Text(l.jobPromptsFinalizeSuccessBody),
+      actions: [
+        GuardrailDialogAction<bool>(
+          key: const Key('jp_finalize_go_zp_btn'),
+          label: l.jobPromptsFinalizeGoZp,
+          value: true,
+          variant: GuardrailActionVariant.primary,
+        ),
+        GuardrailDialogAction<bool>(
+          label: l.jobPromptsFinalizeStay,
+          value: false,
+          variant: GuardrailActionVariant.secondary,
+        ),
+      ],
     );
     if (goZp == true && mounted) {
       _handoffToZp();
@@ -561,6 +564,16 @@ class _JobPromptDetailPageState extends ConsumerState<JobPromptDetailPage> {
         : null;
 
     final showHandoffPrimary = _entry.isCalibrated && !dirty;
+    final effectiveSyncedAt = widget.snapshotSyncedAt ?? listState.lastSyncedAt ?? _entry.updatedAt;
+    final syncedTime = (effectiveSyncedAt != null && effectiveSyncedAt.trim().isNotEmpty)
+        ? _formatTimestamp(effectiveSyncedAt)
+        : null;
+    final disabledFg = isDark ? const Color(0xFF8B92A0) : cs.onSurface.withValues(alpha: 0.44);
+    final disabledBg = isDark ? const Color(0xFF1F2229) : cs.surfaceContainerLow;
+    final disabledBorder = isDark ? const Color(0xFF363A45) : cs.outlineVariant;
+    final aiDisabled = isOffline || _saving;
+    final saveDisabled = isOffline || _saving || !dirty;
+    final primaryDisabled = isOffline || _saving;
 
     return PopScope(
       canPop: _allowPopOnce || isOffline || !dirty,
@@ -612,7 +625,9 @@ class _JobPromptDetailPageState extends ConsumerState<JobPromptDetailPage> {
                     const SizedBox(width: 6),
                     Expanded(
                       child: Text(
-                        l.jobPromptsOfflineBannerNoTime,
+                        syncedTime != null
+                            ? l.jobPromptsOfflineBanner(syncedTime)
+                            : l.jobPromptsOfflineBannerNoTime,
                         style: TextStyle(fontSize: 12, fontWeight: FontWeight.w500, color: warnFg),
                       ),
                     ),
@@ -1083,8 +1098,13 @@ class _JobPromptDetailPageState extends ConsumerState<JobPromptDetailPage> {
                                 key: const Key('jp_dock_ai_btn'),
                                 style: OutlinedButton.styleFrom(
                                   padding: const EdgeInsets.symmetric(horizontal: 8),
+                                  disabledForegroundColor: disabledFg,
+                                  disabledBackgroundColor: disabledBg,
+                                  side: BorderSide(
+                                    color: aiDisabled ? disabledBorder : cs.outlineVariant,
+                                  ),
                                 ),
-                                onPressed: (isOffline || _saving) ? null : () => unawaited(_openAiCalibrate()),
+                                onPressed: aiDisabled ? null : () => unawaited(_openAiCalibrate()),
                                 child: FittedBox(
                                   fit: BoxFit.scaleDown,
                                   child: Row(
@@ -1098,9 +1118,12 @@ class _JobPromptDetailPageState extends ConsumerState<JobPromptDetailPage> {
                                       if (_entry.feedbackSummary.totalCount > 0) ...[
                                         const SizedBox(width: 4),
                                         Container(
+                                          key: const Key('jp_dock_ai_count_badge'),
                                           padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
                                           decoration: BoxDecoration(
-                                            color: cs.primaryContainer,
+                                            color: aiDisabled
+                                                ? (isDark ? const Color(0xFF2B2F38) : cs.surfaceContainerHighest)
+                                                : cs.primaryContainer,
                                             borderRadius: BorderRadius.circular(999),
                                           ),
                                           child: Text(
@@ -1108,7 +1131,7 @@ class _JobPromptDetailPageState extends ConsumerState<JobPromptDetailPage> {
                                             style: TextStyle(
                                               fontSize: 10.5,
                                               fontWeight: FontWeight.w700,
-                                              color: cs.onPrimaryContainer,
+                                              color: aiDisabled ? disabledFg : cs.onPrimaryContainer,
                                               fontFeatures: const [FontFeature.tabularFigures()],
                                             ),
                                           ),
@@ -1129,11 +1152,13 @@ class _JobPromptDetailPageState extends ConsumerState<JobPromptDetailPage> {
                                 key: const Key('jp_dock_save_btn'),
                                 style: OutlinedButton.styleFrom(
                                   padding: const EdgeInsets.symmetric(horizontal: 8),
+                                  disabledForegroundColor: disabledFg,
+                                  disabledBackgroundColor: disabledBg,
                                   side: BorderSide(
-                                    color: dirty && !isOffline ? cs.primary : cs.outlineVariant,
+                                    color: saveDisabled ? disabledBorder : cs.primary,
                                   ),
                                 ),
-                                onPressed: (isOffline || _saving || !dirty)
+                                onPressed: saveDisabled
                                     ? null
                                     : () => unawaited(_executeSave(finalize: false)),
                                 child: _saving
@@ -1160,8 +1185,11 @@ class _JobPromptDetailPageState extends ConsumerState<JobPromptDetailPage> {
                                 key: const Key('jp_dock_primary_btn'),
                                 style: FilledButton.styleFrom(
                                   padding: const EdgeInsets.symmetric(horizontal: 10),
+                                  disabledForegroundColor: disabledFg,
+                                  disabledBackgroundColor:
+                                      isDark ? const Color(0xFF262A33) : cs.surfaceContainerHighest,
                                 ),
-                                onPressed: (isOffline || _saving)
+                                onPressed: primaryDisabled
                                     ? null
                                     : (showHandoffPrimary
                                         ? _handoffToZp
@@ -1266,7 +1294,7 @@ class _JobPromptDetailPageState extends ConsumerState<JobPromptDetailPage> {
             padding: const EdgeInsets.all(10),
             decoration: BoxDecoration(
               color: warnBg,
-              borderRadius: BorderRadius.circular(10),
+              borderRadius: BorderRadius.circular(12),
             ),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1277,9 +1305,26 @@ class _JobPromptDetailPageState extends ConsumerState<JobPromptDetailPage> {
                     Icon(Icons.warning_amber_rounded, size: 15, color: warnFg),
                     const SizedBox(width: 6),
                     Expanded(
-                      child: Text(
-                        l.jobPromptsZhilianWarn(zhilianAudit.issues.length),
-                        style: TextStyle(fontSize: 12, height: 1.4, color: warnFg),
+                      child: Builder(
+                        builder: (context) {
+                          final flagged = zhilianAudit.issues
+                              .map((i) => '「${i.original}」')
+                              .take(3)
+                              .join(zh ? '、' : ', ');
+                          final suffix = zhilianAudit.issues.length > 3
+                              ? (zh ? ' 等' : '…')
+                              : '';
+                          final baseWarn = l.jobPromptsZhilianWarn(zhilianAudit.issues.length);
+                          final detailText = flagged.isNotEmpty
+                              ? (zh
+                                  ? '$baseWarn（检出：$flagged$suffix）'
+                                  : '$baseWarn (Flagged: $flagged$suffix)')
+                              : baseWarn;
+                          return Text(
+                            detailText,
+                            style: TextStyle(fontSize: 12, height: 1.45, color: warnFg),
+                          );
+                        },
                       ),
                     ),
                   ],
@@ -1287,12 +1332,19 @@ class _JobPromptDetailPageState extends ConsumerState<JobPromptDetailPage> {
                 if (zhilianAudit.cleanedKeywords.isNotEmpty && !isOffline) ...[
                   const SizedBox(height: 8),
                   SizedBox(
-                    height: 36,
+                    height: 44,
                     child: OutlinedButton(
                       key: const Key('jp_zhilian_clean_btn'),
                       style: OutlinedButton.styleFrom(
+                        minimumSize: const Size.fromHeight(44),
                         foregroundColor: warnFg,
+                        backgroundColor: Theme.of(context).brightness == Brightness.dark
+                            ? const Color(0x1AF5A524)
+                            : cs.surfaceContainerLowest,
                         side: BorderSide(color: warnFg.withValues(alpha: 0.45)),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(kRadius),
+                        ),
                       ),
                       onPressed: () {
                         setState(() {
@@ -1301,7 +1353,7 @@ class _JobPromptDetailPageState extends ConsumerState<JobPromptDetailPage> {
                       },
                       child: Text(
                         l.jobPromptsZhilianCleanBtn(zhilianAudit.cleanedKeywords.length),
-                        style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600),
+                        style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
                       ),
                     ),
                   ),

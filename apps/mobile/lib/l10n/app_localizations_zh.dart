@@ -4560,7 +4560,7 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String jobPromptsConflictBody(int current, int expected) {
-    return '电脑端或其他入口已将本岗位更新至 v$current，当前手机端基于 v$expected 编辑。请选择加载最新版或以手机端覆盖生成新版本。';
+    return '电脑端或其他入口已将本岗位更新至 v$current，当前手机端基于 v$expected 编辑。你可以复制本地草稿并加载最新版，或以手机端覆盖生成新版本（电脑端 v$current 会留存历史记录，随时可一键回滚）。';
   }
 
   @override
@@ -4569,7 +4569,9 @@ class AppLocalizationsZh extends AppLocalizations {
   }
 
   @override
-  String get jobPromptsConflictOverwrite => '仍以手机端覆盖保存';
+  String jobPromptsConflictOverwrite(int current) {
+    return '仍以手机端覆盖保存（原 v$current 留存历史）';
+  }
 
   @override
   String jobPromptsFinalizeSuccessTitle(int version) {

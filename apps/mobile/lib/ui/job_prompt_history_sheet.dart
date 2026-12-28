@@ -8,6 +8,7 @@ import '../core/recruiting_api.dart';
 import '../core/recruiting_models.dart';
 import '../l10n/app_localizations.dart';
 import '../state/job_prompts_state.dart';
+import 'job_prompt_guardrail_dialog.dart';
 import 'theme.dart';
 
 /// Result returned from Sheet D when rollback succeeded or encountered a 409 conflict.
@@ -79,24 +80,24 @@ class _JobPromptHistorySheetState extends ConsumerState<JobPromptHistorySheet> {
     if (_rollingBack || widget.isOffline) return;
     final l = AppLocalizations.of(context);
     final nextVersion = (widget.entry.version > 0 ? widget.entry.version : 1) + 1;
-    final confirmed = await showDialog<bool>(
+    final confirmed = await showJobPromptGuardrailDialog<bool>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        key: const Key('history_rollback_confirm_dialog'),
-        title: Text(l.jobPromptsHistoryRollbackConfirmTitle(rev.version)),
-        content: Text(l.jobPromptsHistoryRollbackConfirmBody(rev.version, nextVersion)),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(false),
-            child: Text(l.cancel),
-          ),
-          FilledButton(
-            key: const Key('history_rollback_confirm_ok_btn'),
-            onPressed: () => Navigator.of(ctx).pop(true),
-            child: Text(l.jobPromptsHistoryRollbackBtn),
-          ),
-        ],
-      ),
+      dialogKey: const Key('history_rollback_confirm_dialog'),
+      title: l.jobPromptsHistoryRollbackConfirmTitle(rev.version),
+      content: Text(l.jobPromptsHistoryRollbackConfirmBody(rev.version, nextVersion)),
+      actions: [
+        GuardrailDialogAction<bool>(
+          key: const Key('history_rollback_confirm_ok_btn'),
+          label: l.jobPromptsHistoryRollbackBtn,
+          value: true,
+          variant: GuardrailActionVariant.primary,
+        ),
+        GuardrailDialogAction<bool>(
+          label: l.cancel,
+          value: false,
+          variant: GuardrailActionVariant.secondary,
+        ),
+      ],
     );
     if (confirmed != true || !mounted) return;
 

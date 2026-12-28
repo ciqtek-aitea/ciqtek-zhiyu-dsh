@@ -390,6 +390,8 @@ void main() {
       await tester.ensureVisible(find.byKey(const Key('jp_zhilian_clean_btn')));
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('jp_zhilian_audit_banner')), findsOneWidget);
+      expect(find.textContaining('低温 超导 硕士 27届'), findsWidgets);
+      expect(tester.getSize(find.byKey(const Key('jp_zhilian_clean_btn'))).height, greaterThanOrEqualTo(44.0));
       await tester.tap(find.byKey(const Key('jp_zhilian_clean_btn')));
       await tester.pumpAndSettle();
 
@@ -462,11 +464,24 @@ void main() {
       expect(find.byKey(const Key('ai_calibrate_diff_view')), findsOneWidget);
       expect(fakeApi.puts, isEmpty);
 
-      // Apply Draft -> triggers PUT -> receives 409 conflict -> shows 22px conflict dialog!
+      // Apply Draft -> triggers PUT -> receives 409 conflict -> shows 22px conflict dialog with 3 >=44px buttons including explicit Cancel!
       await tester.tap(find.byKey(const Key('ai_calibrate_apply_draft_btn')));
       await tester.pumpAndSettle();
       expect(fakeApi.puts.length, 1);
       expect(find.byKey(const Key('jp_conflict_409_dialog')), findsOneWidget);
+      expect(find.byKey(const Key('jp_conflict_load_latest_btn')), findsOneWidget);
+      expect(find.byKey(const Key('jp_conflict_overwrite_btn')), findsOneWidget);
+      expect(find.byKey(const Key('jp_conflict_cancel_btn')), findsOneWidget);
+      for (final btnKey in const [
+        Key('jp_conflict_load_latest_btn'),
+        Key('jp_conflict_overwrite_btn'),
+        Key('jp_conflict_cancel_btn'),
+      ]) {
+        expect(tester.getSize(find.byKey(btnKey)).height, greaterThanOrEqualTo(44.0));
+      }
+      await tester.tap(find.byKey(const Key('jp_conflict_cancel_btn')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('jp_conflict_409_dialog')), findsNothing);
     });
 
     testWidgets('History Sheet opens, expands v1, confirms 22px rollback dialog, and calls rollback API', (tester) async {
@@ -549,16 +564,21 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('job_prompts_upgrade_card')), findsOneWidget);
 
-      // Offline read-only detail view disables AI/Save/Finalize buttons and never leaks disabled platforms
+      // Offline read-only detail view disables AI/Save/Finalize buttons, shows last sync time, and never leaks disabled platforms
       final parsed = MobileJobPromptsResponse.parse(_sampleJobPromptsPayload());
       await tester.pumpWidget(
         _wrapApp(
           fakeApi: fakeApi, online: false,
-          child: JobPromptDetailPage(initialEntry: parsed.entries.first, isOfflineSnapshot: true),
+          child: JobPromptDetailPage(
+            initialEntry: parsed.entries.first,
+            isOfflineSnapshot: true,
+            snapshotSyncedAt: '2026-12-28T09:15:00.000Z',
+          ),
         ),
       );
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('jp_detail_offline_banner')), findsOneWidget);
+      expect(find.textContaining('上次同步'), findsOneWidget);
       expect(find.byKey(const Key('jp_kw_section_liepin')), findsNothing);
       expect(find.byKey(const Key('jp_kw_section_51job')), findsNothing);
       expect(tester.widget<OutlinedButton>(find.byKey(const Key('jp_dock_ai_btn'))).onPressed, isNull);
