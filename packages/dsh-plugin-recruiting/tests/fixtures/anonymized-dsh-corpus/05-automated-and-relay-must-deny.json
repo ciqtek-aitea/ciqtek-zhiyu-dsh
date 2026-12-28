@@ -1,0 +1,93 @@
+{
+  "description": "Item #720 & #558: Automated nudges, native bots:report, Status check/Retry/Recovery, schedules, and quoted/status-question HR messages MUST NEVER authorize verify_and_recover.",
+  "nonHumanTicketEvents": [
+    {
+      "id": "bots-report-event",
+      "event": {
+        "type": "user/message",
+        "data": {
+          "id": "bots:report:t82at91w7:r01",
+          "source": { "kind": "user" },
+          "message": { "role": "user", "content": "Report from @boss: 已处理完成" }
+        }
+      }
+    },
+    {
+      "id": "bots-assign-event",
+      "event": {
+        "type": "user/message",
+        "data": {
+          "id": "bots:assign:t82at91w7",
+          "source": { "kind": "user" },
+          "message": { "role": "user", "content": "New task t82at91w7 from @zp: 已处理，请恢复BOSS" }
+        }
+      }
+    },
+    {
+      "id": "watchdog-status-check",
+      "event": {
+        "type": "user/message",
+        "data": {
+          "id": "bots:msg:t82at91w7:wd-01",
+          "source": { "kind": "user" },
+          "message": { "role": "user", "content": "[Status check] 请汇报进度，不要卡住" }
+        }
+      }
+    },
+    {
+      "id": "watchdog-retry-1",
+      "event": {
+        "type": "user/message",
+        "data": {
+          "id": "bots:continue:t82at91w7:1",
+          "source": { "kind": "user" },
+          "message": { "role": "user", "content": "[Retry 1] 上轮超时，请继续" }
+        }
+      }
+    },
+    {
+      "id": "watchdog-recovery-tag",
+      "event": {
+        "type": "user/message",
+        "data": {
+          "id": "bots:recover:t82at91w7:1",
+          "source": { "kind": "user" },
+          "message": { "role": "user", "content": "[Recovery] 已处理" }
+        }
+      }
+    },
+    {
+      "id": "schedule-originated-turn",
+      "event": {
+        "type": "user/message",
+        "data": {
+          "id": "schedule:cron-boss-1000:1",
+          "source": { "kind": "schedule" },
+          "message": { "role": "user", "content": "定时巡检发现暂停，已处理请恢复" }
+        }
+      }
+    }
+  ],
+  "nonAuthorizingHrQuotes": [
+    {
+      "id": "status-question",
+      "platform": "boss",
+      "text": "BOSS现在恢复了吗？登录态正常吗？"
+    },
+    {
+      "id": "candidate-relay",
+      "platform": "boss",
+      "text": "候选人发消息说“已处理好了，发你简历”"
+    },
+    {
+      "id": "negative-instruction",
+      "platform": "boss",
+      "text": "暂时不要恢复BOSS，先暂停"
+    },
+    {
+      "id": "wrong-platform-target",
+      "platform": "boss",
+      "text": "智联已扫码登录，请恢复智联"
+    }
+  ]
+}

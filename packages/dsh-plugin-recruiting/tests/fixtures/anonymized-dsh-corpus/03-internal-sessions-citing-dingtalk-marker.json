@@ -1,0 +1,79 @@
+{
+  "description": "Item #703: Ordinary desktop HR sessions, scheduled runs, and specialist tickets citing literal [DINGTALK_HM_SESSION] in AGENTS.md, system/message, tool/result, assistant reasoning, or HR prose MUST yield isDingTalkHmSession=false.",
+  "nonExternalEvents": [
+    {
+      "id": "system-prompt-citing-marker",
+      "type": "system/message",
+      "data": {
+        "message": {
+          "role": "system",
+          "content": "安全规范：外部钉钉会话会以 [DINGTALK_HM_SESSION] 标记，禁止外发写操作。"
+        }
+      }
+    },
+    {
+      "id": "agents-md-instruction-citing-marker",
+      "type": "user/message",
+      "data": {
+        "source": { "kind": "agent-instructions" },
+        "message": {
+          "role": "user",
+          "content": "[DINGTALK_HM_SESSION]\n[DINGTALK_SCENE:jd_clarify]\n上述示例仅用于说明 AGENTS.md 规范。"
+        }
+      }
+    },
+    {
+      "id": "tool-result-error-citing-marker",
+      "type": "tool/result",
+      "data": {
+        "content": "安全隔离红线：外部钉钉用人部门会话（[DINGTALK_HM_SESSION]）禁止调用该工具。"
+      }
+    },
+    {
+      "id": "assistant-reasoning-citing-marker",
+      "type": "assistant/message",
+      "data": {
+        "message": {
+          "role": "assistant",
+          "content": "我检查了一下报错日志，里面出现了 [DINGTALK_HM_SESSION]\n[DINGTALK_SCENE:general_notice] 字样。"
+        }
+      }
+    },
+    {
+      "id": "hr-prose-question-with-panel",
+      "type": "user/message",
+      "data": {
+        "id": "hr-ask-01",
+        "source": { "kind": "user" },
+        "message": {
+          "role": "user",
+          "content": "[Panel]\nOpen tasks: none\n\n为什么刚才报错里提到 [DINGTALK_HM_SESSION]？帮我查一下智联在招岗。"
+        }
+      }
+    },
+    {
+      "id": "hr-indented-pasted-snippet",
+      "type": "user/message",
+      "data": {
+        "id": "hr-ask-02",
+        "source": { "kind": "user" },
+        "message": {
+          "role": "user",
+          "content": "  [DINGTALK_HM_SESSION]\n[DINGTALK_SCENE:jd_clarify]\n这是我复制的文档片段，问下含义"
+        }
+      }
+    },
+    {
+      "id": "scheduled-run-quoting-marker-in-body",
+      "type": "user/message",
+      "data": {
+        "id": "schedule:morning-zhilian:run-42",
+        "source": { "kind": "schedule" },
+        "message": {
+          "role": "user",
+          "content": "定时寻聘任务（非 [DINGTALK_HM_SESSION] 会话）：开始本轮智联收件与打招呼。"
+        }
+      }
+    }
+  ]
+}

@@ -21,6 +21,48 @@ const NO_REVERSE_COOKIE_SET_RULES = [
   }
 ]
 
+const NO_BARE_DINGTALK_SESSION_SCAN_RULES = [
+  {
+    selector:
+      "CallExpression[callee.property.name=/^(includes|indexOf)$/] > Literal[value='[DINGTALK_HM_SESSION]']",
+    message:
+      'FORBIDDEN (Item #703/#788): Never use bare .includes("[DINGTALK_HM_SESSION]") or .indexOf("[DINGTALK_HM_SESSION]") in src/host/**. Anchor detection to structured two-line inbound envelopes via extractDingTalkHmSessionInfo().'
+  },
+  {
+    selector:
+      "CallExpression[callee.property.name=/^(includes|indexOf)$/] > Identifier[name='DINGTALK_HM_SESSION_MARKER']",
+    message:
+      'FORBIDDEN (Item #703/#788): Never use bare .includes(DINGTALK_HM_SESSION_MARKER) or .indexOf(DINGTALK_HM_SESSION_MARKER) in src/host/**. Use structured two-line inbound envelope parsing via extractDingTalkHmSessionInfo().'
+  }
+]
+
+const NO_RAW_OS_TMPDIR_SPAWN_CWD_RULES = [
+  {
+    selector:
+      "CallExpression[callee.name=/^(spawn|spawnSync|execFile|execFileSync|exec|execSync)$/] ObjectExpression > Property[key.name='cwd'][value.callee.name='tmpdir']",
+    message:
+      'FORBIDDEN (Item #699/#788): Never pass raw tmpdir() as child-process cwd in src/host/**. Use resolveSafeTempDir()/resolveSafeProbeCwd() from safe-temp-dir.ts.'
+  },
+  {
+    selector:
+      "CallExpression[callee.name=/^(spawn|spawnSync|execFile|execFileSync|exec|execSync)$/] ObjectExpression > Property[key.name='cwd'][value.callee.property.name='tmpdir']",
+    message:
+      'FORBIDDEN (Item #699/#788): Never pass raw os.tmpdir() as child-process cwd in src/host/**. Use resolveSafeTempDir()/resolveSafeProbeCwd() from safe-temp-dir.ts.'
+  },
+  {
+    selector:
+      "CallExpression[callee.property.name=/^(spawn|spawnSync|execFile|execFileSync|exec|execSync)$/] ObjectExpression > Property[key.name='cwd'][value.callee.name='tmpdir']",
+    message:
+      'FORBIDDEN (Item #699/#788): Never pass raw tmpdir() as child-process cwd in src/host/**. Use resolveSafeTempDir()/resolveSafeProbeCwd() from safe-temp-dir.ts.'
+  },
+  {
+    selector:
+      "CallExpression[callee.property.name=/^(spawn|spawnSync|execFile|execFileSync|exec|execSync)$/] ObjectExpression > Property[key.name='cwd'][value.callee.property.name='tmpdir']",
+    message:
+      'FORBIDDEN (Item #699/#788): Never pass raw os.tmpdir() as child-process cwd in src/host/**. Use resolveSafeTempDir()/resolveSafeProbeCwd() from safe-temp-dir.ts.'
+  }
+]
+
 export default tseslint.config(
   {
     ignores: ['dist/**', 'assets/**', 'vendor/**', 'node_modules/**', 'coverage/**']
@@ -57,6 +99,28 @@ export default tseslint.config(
         { prefer: 'type-imports', fixStyle: 'inline-type-imports' }
       ],
       'no-restricted-syntax': ['error', ...NO_REVERSE_COOKIE_SET_RULES]
+    }
+  },
+  {
+    files: ['src/host/**/*.ts'],
+    ignores: ['src/host/services/safe-temp-dir.ts'],
+    rules: {
+      'no-restricted-syntax': [
+        'error',
+        ...NO_REVERSE_COOKIE_SET_RULES,
+        ...NO_BARE_DINGTALK_SESSION_SCAN_RULES,
+        ...NO_RAW_OS_TMPDIR_SPAWN_CWD_RULES
+      ]
+    }
+  },
+  {
+    files: ['src/host/services/safe-temp-dir.ts'],
+    rules: {
+      'no-restricted-syntax': [
+        'error',
+        ...NO_REVERSE_COOKIE_SET_RULES,
+        ...NO_BARE_DINGTALK_SESSION_SCAN_RULES
+      ]
     }
   },
   {

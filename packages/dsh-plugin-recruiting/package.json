@@ -57,6 +57,7 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "eval": "node eval/run-eval.mjs",
+    "gate": "node ../../scripts/pre-release-gate.mjs",
     "build": "rm -rf dist && tsc -p tsconfig.build.json && node scripts/build-client.mjs"
   },
   "dependencies": {

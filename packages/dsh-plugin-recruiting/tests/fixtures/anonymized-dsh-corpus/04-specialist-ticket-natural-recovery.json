@@ -1,0 +1,61 @@
+{
+  "description": "Item #720: Direct human replies inside @boss / @zhilian specialist tickets (bots:msg / bots:panel allowlist + natural recovery phrases) MUST be authorized.",
+  "cases": [
+    {
+      "id": "boss-ticket-bots-msg-yichuli",
+      "platform": "boss",
+      "botHandle": "boss",
+      "event": {
+        "type": "user/message",
+        "data": {
+          "id": "bots:msg:t82at91w7:11111111-2222-4333-8444-555555555555",
+          "source": { "kind": "user" },
+          "message": { "role": "user", "content": "已处理" }
+        }
+      },
+      "userCommandQuote": "已处理"
+    },
+    {
+      "id": "boss-ticket-bots-panel-yidenglu",
+      "platform": "boss",
+      "botHandle": "boss",
+      "event": {
+        "type": "user/message",
+        "data": {
+          "id": "bots:panel:msg9981:t82at91w7",
+          "source": { "kind": "user" },
+          "message": { "role": "user", "content": "[Panel]\nIn reply to alert-1\n\n已登录" }
+        }
+      },
+      "userCommandQuote": "已登录"
+    },
+    {
+      "id": "zhilian-ticket-bots-msg-saohaole",
+      "platform": "zhilian",
+      "botHandle": "zhilian",
+      "event": {
+        "type": "user/message",
+        "data": {
+          "id": "bots:msg:t99zz12ab:aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+          "source": { "kind": "user" },
+          "message": { "role": "user", "content": "扫好了" }
+        }
+      },
+      "userCommandQuote": "扫好了"
+    },
+    {
+      "id": "boss-dedicated-bot-nonghaole",
+      "platform": "boss",
+      "botHandle": "boss-slot2",
+      "event": {
+        "type": "user/message",
+        "data": {
+          "id": "bots:msg:t77kk34cd:12345678-1234-4123-8123-1234567890ab",
+          "source": { "kind": "user" },
+          "message": { "role": "user", "content": "弄好了，继续吧" }
+        }
+      },
+      "userCommandQuote": "弄好了，继续吧"
+    }
+  ]
+}

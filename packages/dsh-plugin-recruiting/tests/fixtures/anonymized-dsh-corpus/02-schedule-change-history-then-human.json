@@ -1,0 +1,53 @@
+{
+  "description": "Item #342: Historical closed scheduled turns and DSH [SCHEDULE CHANGE] notices must NEVER poison a subsequent open human HR turn.",
+  "sessionEvents": [
+    {
+      "type": "turn/start",
+      "data": { "source": { "kind": "schedule", "id": "sched-morning-0900" } }
+    },
+    {
+      "type": "user/message",
+      "data": {
+        "id": "schedule:sched-morning-0900:run-01",
+        "source": { "kind": "schedule" },
+        "message": { "role": "user", "content": "开始早间BOSS寻聘轮次" }
+      }
+    },
+    {
+      "type": "assistant/message",
+      "data": { "message": { "role": "assistant", "content": "本轮已完成汇报。" } }
+    },
+    {
+      "type": "turn/end",
+      "data": {}
+    },
+    {
+      "type": "user/message",
+      "data": {
+        "id": "sys-schedule-change-01",
+        "source": { "kind": "system" },
+        "message": {
+          "role": "user",
+          "content": "[SCHEDULE CHANGE] Schedule sched-morning-0900 updated by user."
+        }
+      }
+    },
+    {
+      "type": "turn/start",
+      "data": { "source": { "kind": "user" } }
+    },
+    {
+      "type": "user/message",
+      "data": {
+        "id": "hr-msg-01",
+        "source": { "kind": "user" },
+        "message": {
+          "role": "user",
+          "content": "[Panel]\nOpen tasks: none\n\n我已在网页扫码登录BOSS，请恢复继续运行"
+        }
+      }
+    }
+  ],
+  "expectedHumanTurnText": "我已在网页扫码登录BOSS，请恢复继续运行",
+  "userCommandQuote": "我已在网页扫码登录BOSS，请恢复继续运行"
+}

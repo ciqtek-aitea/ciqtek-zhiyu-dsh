@@ -1,0 +1,32 @@
+{
+  "description": "Item #605: Normal HR manual recovery commands prefixed by @kadaliao/dsh-bots [Panel] headers must NEVER be blocked by RECOVERY_QUOTE_OR_RELAY_RE.",
+  "cases": [
+    {
+      "id": "panel-boss-recovery-01",
+      "platform": "boss",
+      "account": "default",
+      "botHandle": "zp",
+      "rawUserTurnText": "[Panel]\nIn reply to msg-boss-alert-01\nOpen tasks: t9a1bc2de (@boss 寻聘暂停)\n\n已处理，继续BOSS",
+      "userCommandQuote": "已处理，继续BOSS",
+      "reason": "HR在主对话确认BOSS已完成处理并指令恢复"
+    },
+    {
+      "id": "panel-boss-recovery-02",
+      "platform": "boss",
+      "account": "slot-2",
+      "botHandle": "zp",
+      "rawUserTurnText": "[Panel] (thread thr-09)\nOpen needs: none\nCards named: boss-status\n\nBOSS副号我已扫码登录，请恢复",
+      "userCommandQuote": "BOSS副号我已扫码登录，请恢复",
+      "reason": "HR在带Panel头的主对话明确要求恢复BOSS副号"
+    },
+    {
+      "id": "panel-zhilian-recovery-03",
+      "platform": "zhilian",
+      "account": "default",
+      "botHandle": "zp",
+      "rawUserTurnText": "[Panel]\nOpen tasks: t8z3cd4ef (@zhilian 暂停)\n\n智联验证弄好了，继续跑",
+      "userCommandQuote": "智联验证弄好了，继续跑",
+      "reason": "HR确认智联验证已处理并要求恢复"
+    }
+  ]
+}

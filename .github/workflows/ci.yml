@@ -1,0 +1,32 @@
+name: Offline Anti-Regression Gate
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  pre-release-gate:
+    runs-on: ubuntu-latest
+    env:
+      CI: 'true'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: packages/dsh-plugin-recruiting/package-lock.json
+
+      - name: Install plugin dependencies
+        working-directory: packages/dsh-plugin-recruiting
+        run: npm ci
+
+      - name: Run offline pre-release anti-regression gate (hotfix-dist fast mode)
+        run: node scripts/pre-release-gate.mjs --mode hotfix-dist --fast

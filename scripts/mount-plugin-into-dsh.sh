@@ -23,6 +23,7 @@ PROFILE_NAME="desktop"
 PLUGIN_DIR="$REPO_ROOT/packages/dsh-plugin-recruiting"
 SKIP_BUILD=0
 DRY_RUN=0
+INCLUDE_BIN=0
 
 usage() {
   cat <<'EOF'
@@ -33,6 +34,8 @@ Options:
   --profile <name>     Target profile name under <dsh-home>/profiles/ (default: desktop)
   --plugin-dir <dir>   Path to @ciqtek/dsh-plugin-recruiting package (default: packages/dsh-plugin-recruiting)
   --skip-build         Skip running `npm run build` in the plugin package
+  --include-bin        Explicitly overwrite target `bin/` (DEFAULT: preserve existing `bin/` to prevent
+                       signed d737ce5 .app bootstrap-hr-desktop.mjs copyPackageClean rollback)
   --dry-run            Print actions without modifying the target profile
   -h, --help           Show this help
 EOF
@@ -54,6 +57,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --skip-build)
       SKIP_BUILD=1
+      shift
+      ;;
+    --include-bin)
+      INCLUDE_BIN=1
       shift
       ;;
     --dry-run)
@@ -114,6 +121,13 @@ done
 if [[ "$DRY_RUN" -eq 1 ]]; then
   echo "[dry-run] Would ensure profile dir $PROFILE_DIR (without touching $DSH_HOME_DIR/.credentials.yaml)"
   echo "[dry-run] Would copy built plugin into $LOCAL_PLUGIN_DIR"
+  if [[ "$INCLUDE_BIN" -eq 1 ]]; then
+    echo "[dry-run] --include-bin set: would overwrite $LOCAL_PLUGIN_DIR/bin"
+  elif [[ -d "$LOCAL_PLUGIN_DIR/bin" ]]; then
+    echo "[dry-run] Anti-rollback guard: would PRESERVE existing $LOCAL_PLUGIN_DIR/bin (pass --include-bin only when matching a rebuilt .app/DMG)"
+  else
+    echo "[dry-run] Target bin/ missing: would initialize $LOCAL_PLUGIN_DIR/bin"
+  fi
   echo "[dry-run] Would symlink $INSTALLED_PKG_DIR -> $LOCAL_PLUGIN_DIR"
   echo "[dry-run] Would set dependencies[\"$PLUGIN_NAME\"] = \"$LOCAL_PLUGIN_SPEC\" and ensure $PLUGIN_NAME + $BOTS_NAME in dsh.profile.bundles"
   exit 0
@@ -147,13 +161,27 @@ fi
 # 3. Sync freshly built plugin into `<profileDir>/.local-plugins/dsh-plugin-recruiting` (self-contained
 #    inside profileDir so Node ESM naturally resolves `<profileDir>/node_modules/zod` from realpath,
 #    and DSH Plugin Market `pnpm` updates never hit npm 404 on private `@ciqtek/dsh-plugin-recruiting`).
+#    Anti-rollback guard (Item #699 / #788): Signed d737ce5 .app bootstrap-hr-desktop.mjs byte-checks
+#    `bin/desktop-startup.mjs`; overwriting `bin/` during a hot-mount silently triggers copyPackageClean
+#    rollback on next restart. Preserve existing `bin/` in-place unless `--include-bin` is explicitly passed.
 echo "[mount-plugin] Syncing freshly built files into $LOCAL_PLUGIN_DIR..."
-rm -rf "$LOCAL_PLUGIN_DIR"
 mkdir -p "$LOCAL_PLUGIN_DIR"
+rm -rf "$LOCAL_PLUGIN_DIR/dist" "$LOCAL_PLUGIN_DIR/assets" "$LOCAL_PLUGIN_DIR/vendor" "$LOCAL_PLUGIN_DIR/src"
+rm -f "$LOCAL_PLUGIN_DIR/package.json" "$LOCAL_PLUGIN_DIR/cordis.patch.yml"
 cp -R "$PLUGIN_DIR/dist" "$LOCAL_PLUGIN_DIR/dist"
 if [[ -d "$PLUGIN_DIR/bin" ]]; then
-  cp -R "$PLUGIN_DIR/bin" "$LOCAL_PLUGIN_DIR/bin"
-  chmod +x "$LOCAL_PLUGIN_DIR/bin/"*.mjs 2>/dev/null || true
+  if [[ "$INCLUDE_BIN" -eq 1 ]]; then
+    echo "[mount-plugin] --include-bin enabled: updating $LOCAL_PLUGIN_DIR/bin (ensure .app shell matches bin/desktop-startup.mjs)."
+    rm -rf "$LOCAL_PLUGIN_DIR/bin"
+    cp -R "$PLUGIN_DIR/bin" "$LOCAL_PLUGIN_DIR/bin"
+    chmod +x "$LOCAL_PLUGIN_DIR/bin/"*.mjs 2>/dev/null || true
+  elif [[ ! -d "$LOCAL_PLUGIN_DIR/bin" ]]; then
+    echo "[mount-plugin] Initializing missing $LOCAL_PLUGIN_DIR/bin (first-time mount)."
+    cp -R "$PLUGIN_DIR/bin" "$LOCAL_PLUGIN_DIR/bin"
+    chmod +x "$LOCAL_PLUGIN_DIR/bin/"*.mjs 2>/dev/null || true
+  else
+    echo "[mount-plugin] Anti-rollback guard: preserved existing $LOCAL_PLUGIN_DIR/bin unchanged (d737ce5 .app byte-checks bin/desktop-startup.mjs; pass --include-bin only when rebuilding DMG)."
+  fi
 fi
 if [[ -d "$PLUGIN_DIR/assets" ]]; then
   cp -R "$PLUGIN_DIR/assets" "$LOCAL_PLUGIN_DIR/assets"
