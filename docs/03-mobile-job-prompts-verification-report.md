@@ -111,24 +111,24 @@
 
 所有 14 张 2x Retina 实渲染截图均通过 Flutter 真实 Skia 渲染管线加载 macOS 系统字体（`SFNS.ttf` + `Hiragino Sans GB.ttc` + `STHeiti Medium.ttc` + `MaterialIcons-Regular.otf`，**0 Ahem 方块乱码/缺字**），已输出至共享暂存目录（不污染 Git 工作区）：
 
-目录：`/Users/zhupeng/Library/Application Support/orca/chat-scratch/3b249ce43c6bb75cb462e6f364cf82c8/item810-visual-qa/`
+目录：`~/Library/Application Support/orca/chat-scratch/3b249ce43c6bb75cb462e6f364cf82c8/item810-visual-qa/`
 
 | # | 文件绝对路径 | 视口与主题 | 验收要点与自查结果 |
 |---|---|---|---|
-| 1 | `/Users/zhupeng/Library/Application Support/orca/chat-scratch/3b249ce43c6bb75cb462e6f364cf82c8/item810-visual-qa/01-entry-bar-light-390.png` | 390×844 Light | PASS：在线绿点 + 顶部三段栏无挤占 + `JobPromptsEntryBar` + 仅开放平台芯片 + 候选人批次卡 |
-| 2 | `/Users/zhupeng/Library/Application Support/orca/chat-scratch/3b249ce43c6bb75cb462e6f364cf82c8/item810-visual-qa/02-entry-bar-dark-390.png` | 390×844 Dark | PASS：暗黑表面与对比度清晰，入口条与下拉选择字体锐利 |
-| 3 | `/Users/zhupeng/Library/Application Support/orca/chat-scratch/3b249ce43c6bb75cb462e6f364cf82c8/item810-visual-qa/03-list-light-390.png` | 390×844 Light | PASS：屏 A 搜索 + 状态/开放平台（仅 BOSS/智联）/多账号芯片 + 4 张 3 行卡片 |
-| 4 | `/Users/zhupeng/Library/Application Support/orca/chat-scratch/3b249ce43c6bb75cb462e6f364cf82c8/item810-visual-qa/04-list-dark-390.png` | 390×844 Dark | PASS：暗黑主题屏 A 列表与彩色语义徽章清晰 |
-| 5 | `/Users/zhupeng/Library/Application Support/orca/chat-scratch/3b249ce43c6bb75cb462e6f364cf82c8/item810-visual-qa/05-list-light-360.png` | 360×780 Light | PASS：360px 窄屏 0 溢出、Group B 隐藏平台（无猎聘/51job） |
-| 6 | `/Users/zhupeng/Library/Application Support/orca/chat-scratch/3b249ce43c6bb75cb462e6f364cf82c8/item810-visual-qa/06-detail-light-390.png` | 390×844 Light | PASS：屏 B 返回箭头 + `历史 v3` + 只读自动推知遇条 + Item #803 实时自检卡 + 44px 三按钮吸底 Dock |
-| 7 | `/Users/zhupeng/Library/Application Support/orca/chat-scratch/3b249ce43c6bb75cb462e6f364cf82c8/item810-visual-qa/07-detail-dark-390.png` | 390×844 Dark | PASS：暗黑主题屏 B 详情与吸底 Dock 清晰无裁切 |
-| 8 | `/Users/zhupeng/Library/Application Support/orca/chat-scratch/3b249ce43c6bb75cb462e6f364cf82c8/item810-visual-qa/08-detail-zhilian-split-390.png` | 390×844 Light | PASS：仅展示 BOSS + 智联（`2/2 开放平台`）、智联单短词预警条 + 一键拆分按钮 + 硬排除公司芯片 |
-| 9 | `/Users/zhupeng/Library/Application Support/orca/chat-scratch/3b249ce43c6bb75cb462e6f364cf82c8/item810-visual-qa/09-calibrate-diff-light-390.png` | 390×844 Light | PASS：弹层 C 显性 `AI 建议 · claude-sonnet-4` 微标、修订摘要、建议检索词 Switch、红绿逐行 Diff、三选一 HITL Dock |
-| 10 | `/Users/zhupeng/Library/Application Support/orca/chat-scratch/3b249ce43c6bb75cb462e6f364cf82c8/item810-visual-qa/10-calibrate-diff-dark-390.png` | 390×844 Dark | PASS：暗黑主题 AI Diff 红绿底色与文字对比度清晰 |
-| 11 | `/Users/zhupeng/Library/Application Support/orca/chat-scratch/3b249ce43c6bb75cb462e6f364cf82c8/item810-visual-qa/11-history-rollback-light-390.png` | 390×844 Light | PASS：弹层 D 最近版本倒序列表、展开 v1 正文与检索词 + `回滚至此版本` 按钮 |
-| 12 | `/Users/zhupeng/Library/Application Support/orca/chat-scratch/3b249ce43c6bb75cb462e6f364cf82c8/item810-visual-qa/12a-fallback-upgrade-390.png` | 390×844 Light | PASS：旧版桌面插件降级升级卡（居中清晰，不报错，不阻断其他能力） |
-| 13 | `/Users/zhupeng/Library/Application Support/orca/chat-scratch/3b249ce43c6bb75cb462e6f364cf82c8/item810-visual-qa/12b-offline-readonly-390.png` | 390×844 Light | PASS：离线只读横幅 + 严格屏蔽隐藏平台（`2/2 开放平台`，0 猎聘/51job 泄漏）+ 吸底写按钮全部禁用 |
-| 14 | `/Users/zhupeng/Library/Application Support/orca/chat-scratch/3b249ce43c6bb75cb462e6f364cf82c8/item810-visual-qa/13-conflict-409-modal-390.png` | 390×844 Light | PASS：22px 圆角 409 版本冲突护栏弹窗（加载最新版 / 覆盖保存双选项清晰） |
+| 1 | `~/Library/Application Support/orca/chat-scratch/3b249ce43c6bb75cb462e6f364cf82c8/item810-visual-qa/01-entry-bar-light-390.png` | 390×844 Light | PASS：在线绿点 + 顶部三段栏无挤占 + `JobPromptsEntryBar` + 仅开放平台芯片 + 候选人批次卡 |
+| 2 | `~/Library/Application Support/orca/chat-scratch/3b249ce43c6bb75cb462e6f364cf82c8/item810-visual-qa/02-entry-bar-dark-390.png` | 390×844 Dark | PASS：暗黑表面与对比度清晰，入口条与下拉选择字体锐利 |
+| 3 | `~/Library/Application Support/orca/chat-scratch/3b249ce43c6bb75cb462e6f364cf82c8/item810-visual-qa/03-list-light-390.png` | 390×844 Light | PASS：屏 A 搜索 + 状态/开放平台（仅 BOSS/智联）/多账号芯片 + 4 张 3 行卡片 |
+| 4 | `~/Library/Application Support/orca/chat-scratch/3b249ce43c6bb75cb462e6f364cf82c8/item810-visual-qa/04-list-dark-390.png` | 390×844 Dark | PASS：暗黑主题屏 A 列表与彩色语义徽章清晰 |
+| 5 | `~/Library/Application Support/orca/chat-scratch/3b249ce43c6bb75cb462e6f364cf82c8/item810-visual-qa/05-list-light-360.png` | 360×780 Light | PASS：360px 窄屏 0 溢出、Group B 隐藏平台（无猎聘/51job） |
+| 6 | `~/Library/Application Support/orca/chat-scratch/3b249ce43c6bb75cb462e6f364cf82c8/item810-visual-qa/06-detail-light-390.png` | 390×844 Light | PASS：屏 B 返回箭头 + `历史 v3` + 只读自动推知遇条 + Item #803 实时自检卡 + 44px 三按钮吸底 Dock |
+| 7 | `~/Library/Application Support/orca/chat-scratch/3b249ce43c6bb75cb462e6f364cf82c8/item810-visual-qa/07-detail-dark-390.png` | 390×844 Dark | PASS：暗黑主题屏 B 详情与吸底 Dock 清晰无裁切 |
+| 8 | `~/Library/Application Support/orca/chat-scratch/3b249ce43c6bb75cb462e6f364cf82c8/item810-visual-qa/08-detail-zhilian-split-390.png` | 390×844 Light | PASS：仅展示 BOSS + 智联（`2/2 开放平台`）、智联单短词预警条 + 一键拆分按钮 + 硬排除公司芯片 |
+| 9 | `~/Library/Application Support/orca/chat-scratch/3b249ce43c6bb75cb462e6f364cf82c8/item810-visual-qa/09-calibrate-diff-light-390.png` | 390×844 Light | PASS：弹层 C 显性 `AI 建议 · claude-sonnet-4` 微标、修订摘要、建议检索词 Switch、红绿逐行 Diff、三选一 HITL Dock |
+| 10 | `~/Library/Application Support/orca/chat-scratch/3b249ce43c6bb75cb462e6f364cf82c8/item810-visual-qa/10-calibrate-diff-dark-390.png` | 390×844 Dark | PASS：暗黑主题 AI Diff 红绿底色与文字对比度清晰 |
+| 11 | `~/Library/Application Support/orca/chat-scratch/3b249ce43c6bb75cb462e6f364cf82c8/item810-visual-qa/11-history-rollback-light-390.png` | 390×844 Light | PASS：弹层 D 最近版本倒序列表、展开 v1 正文与检索词 + `回滚至此版本` 按钮 |
+| 12 | `~/Library/Application Support/orca/chat-scratch/3b249ce43c6bb75cb462e6f364cf82c8/item810-visual-qa/12a-fallback-upgrade-390.png` | 390×844 Light | PASS：旧版桌面插件降级升级卡（居中清晰，不报错，不阻断其他能力） |
+| 13 | `~/Library/Application Support/orca/chat-scratch/3b249ce43c6bb75cb462e6f364cf82c8/item810-visual-qa/12b-offline-readonly-390.png` | 390×844 Light | PASS：离线只读横幅 + 严格屏蔽隐藏平台（`2/2 开放平台`，0 猎聘/51job 泄漏）+ 吸底写按钮全部禁用 |
+| 14 | `~/Library/Application Support/orca/chat-scratch/3b249ce43c6bb75cb462e6f364cf82c8/item810-visual-qa/13-conflict-409-modal-390.png` | 390×844 Light | PASS：22px 圆角 409 版本冲突护栏弹窗（加载最新版 / 覆盖保存双选项清晰） |
 
 > 注：Visual QA 自查阶段额外发现并根治了 2 处真实代码边缘缺陷：（1）`job_prompt_detail_page.dart` 在冷启动离线快照（`loadedOnce == false`）时回退读取 `_entry.platforms` 而非全量 4 平台，杜绝离线态泄漏隐藏平台；（2）`recruiting_batches_view.dart` 岗位筛选下拉框改为继承 `Theme.of(context).textTheme.bodyMedium`，确保跨平台字体栈一致。
 
