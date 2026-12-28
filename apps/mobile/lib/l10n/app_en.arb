@@ -3111,5 +3111,293 @@
       }
     }
   },
-  "recruitingAccountLoggedOutEmptyBody": "Sign in to this account slot on your desktop DSH client to sync candidates."
+  "recruitingAccountLoggedOutEmptyBody": "Sign in to this account slot on your desktop DSH client to sync candidates.",
+  "jobPromptsTitle": "Screening Criteria",
+  "jobPromptsEntryManage": "Manage",
+  "jobPromptsEntryNeedsAttention": "{count} active need attention",
+  "@jobPromptsEntryNeedsAttention": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "jobPromptsEntryAllReady": "All active jobs ready",
+  "jobPromptsEntryDirectJump": "Open “{job}” · {status}",
+  "@jobPromptsEntryDirectJump": {
+    "placeholders": {
+      "job": {
+        "type": "String"
+      },
+      "status": {
+        "type": "String"
+      }
+    }
+  },
+  "jobPromptsEntryAllLink": "All",
+  "jobPromptsEntryLegacyHint": "Desktop plugin update needed",
+  "jobPromptsEntryOfflineHint": "Computer offline · read-only",
+  "jobPromptsSearchHint": "Search job title, keywords…",
+  "jobPromptsFilterAll": "All",
+  "jobPromptsFilterNeedsAttention": "Needs fix",
+  "jobPromptsFilterCalibrating": "Calibrating",
+  "jobPromptsFilterCalibrated": "Finalized",
+  "jobPromptsFilterOffline": "Offline",
+  "jobPromptsAllPlatforms": "All platforms",
+  "jobPromptsStatusMissing": "Unconfigured",
+  "jobPromptsStatusDraft": "Draft",
+  "jobPromptsStatusCalibrating": "Calibrating",
+  "jobPromptsStatusCalibrated": "Finalized",
+  "jobPromptsLifecycleActive": "Active",
+  "jobPromptsLifecycleOffline": "Offline",
+  "jobPromptsLifecycleUnknown": "Unknown",
+  "jobPromptsQualityOk": "Ready · {chars} chars",
+  "@jobPromptsQualityOk": {
+    "placeholders": {
+      "chars": {
+        "type": "int"
+      }
+    }
+  },
+  "jobPromptsQualityMissing": "No criteria · sourcing paused",
+  "jobPromptsQualityIncomplete": "Incomplete · {chars}/200 chars",
+  "@jobPromptsQualityIncomplete": {
+    "placeholders": {
+      "chars": {
+        "type": "int"
+      }
+    }
+  },
+  "jobPromptsConflictBadge": "Duplicate conflict · merge on desktop",
+  "jobPromptsAutoPushBadge": "Auto-push ON",
+  "jobPromptsAutoPushReadOnlyBanner": "Auto-push to Zhiyu is ON ({count} reviewers) · edit settings on desktop",
+  "@jobPromptsAutoPushReadOnlyBanner": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "jobPromptsFeedbackReadyTag": "AI Suggest · {count} notes",
+  "@jobPromptsFeedbackReadyTag": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "jobPromptsOfflineBanner": "Computer offline · read-only snapshot ({time}) · editing disabled",
+  "@jobPromptsOfflineBanner": {
+    "placeholders": {
+      "time": {
+        "type": "String"
+      }
+    }
+  },
+  "jobPromptsOfflineBannerNoTime": "Computer offline · read-only snapshot · editing disabled",
+  "jobPromptsUpgradeTitle": "Desktop plugin update needed",
+  "jobPromptsUpgradeBody": "“{name}” is running an older recruiting plugin that does not support editing screening criteria on mobile yet. Reviewing resumes and 24x7 Zhiyu continue to work normally.",
+  "@jobPromptsUpgradeBody": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "jobPromptsEmptyTitle": "No matching job criteria",
+  "jobPromptsEmptyBody": "Adjust filters or sync active jobs on desktop to manage criteria here.",
+  "jobPromptsHistoryBtn": "History",
+  "jobPromptsQualityGateReady": "Complete · ready to finalize",
+  "jobPromptsQualityGateIncomplete": "Not ready to finalize",
+  "jobPromptsQualityGateMissing": "Missing screening criteria",
+  "jobPromptsCheckChars": "{chars}/200 chars",
+  "@jobPromptsCheckChars": {
+    "placeholders": {
+      "chars": {
+        "type": "int"
+      }
+    }
+  },
+  "jobPromptsCheckCore": "Core reqs",
+  "jobPromptsCheckExcl": "Exclusions",
+  "jobPromptsPromptSectionTitle": "Master Screening Criteria",
+  "jobPromptsPromptPlaceholder": "Describe core requirements, must-haves, transferable background, and explicit exclusion redlines (>=200 chars)…",
+  "jobPromptsHideKeyboard": "Done",
+  "jobPromptsKeywordsSectionTitle": "Platform Search Keywords",
+  "jobPromptsKeywordsConfiguredCount": "{configured}/{total} platforms",
+  "@jobPromptsKeywordsConfiguredCount": {
+    "placeholders": {
+      "configured": {
+        "type": "int"
+      },
+      "total": {
+        "type": "int"
+      }
+    }
+  },
+  "jobPromptsKeywordsHint": "Separate with commas (up to 30)",
+  "jobPromptsZhilianHint": "Single short skill words only (e.g. STM32, C/C++, RTOS)",
+  "jobPromptsZhilianWarn": "Zhilian search accepts 1 short keyword at a time. {count} multi-word or noise entries detected.",
+  "@jobPromptsZhilianWarn": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "jobPromptsZhilianCleanBtn": "Split into {count} short words",
+  "@jobPromptsZhilianCleanBtn": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "jobPromptsExcludedTitle": "Excluded Companies (Optional)",
+  "jobPromptsExcludedCount": "{count}/50",
+  "@jobPromptsExcludedCount": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "jobPromptsExcludedHint": "Enter company name (>=2 chars)",
+  "jobPromptsExcludedAdd": "Add",
+  "jobPromptsDockAiRefine": "AI Refine",
+  "jobPromptsDockSave": "Save",
+  "jobPromptsDockFinalize": "Finalize",
+  "jobPromptsDockHandoff": "Send to @zp",
+  "jobPromptsOfflineDockNote": "Computer offline · read-only preview",
+  "jobPromptsLeaveTitle": "Unsaved changes",
+  "jobPromptsLeaveBody": "You have unsaved edits to this job's screening criteria.",
+  "jobPromptsLeaveContinue": "Keep editing",
+  "jobPromptsLeaveSave": "Save draft",
+  "jobPromptsLeaveDiscard": "Discard",
+  "jobPromptsShrinkTitle": "Protect complete criteria",
+  "jobPromptsShrinkBody": "Existing criteria has {existing} effective chars, while your edit has only {incoming} chars (below 200 or missing exclusions). Keep core thresholds or confirm shrinking.",
+  "@jobPromptsShrinkBody": {
+    "placeholders": {
+      "existing": {
+        "type": "int"
+      },
+      "incoming": {
+        "type": "int"
+      }
+    }
+  },
+  "jobPromptsShrinkKeepEditing": "Keep completing",
+  "jobPromptsShrinkConfirm": "Confirm shrink",
+  "jobPromptsIncompleteTitle": "Criteria incomplete for finalization",
+  "jobPromptsIncompleteReturn": "Back to edit",
+  "jobPromptsConflictTitle": "Version conflict detected (v{current})",
+  "@jobPromptsConflictTitle": {
+    "placeholders": {
+      "current": {
+        "type": "int"
+      }
+    }
+  },
+  "jobPromptsConflictBody": "This job was updated to v{current} elsewhere while you edited v{expected}. Choose whether to load the latest version or save your version as a newer revision.",
+  "@jobPromptsConflictBody": {
+    "placeholders": {
+      "current": {
+        "type": "int"
+      },
+      "expected": {
+        "type": "int"
+      }
+    }
+  },
+  "jobPromptsConflictLoadLatest": "Copy draft & load v{current}",
+  "@jobPromptsConflictLoadLatest": {
+    "placeholders": {
+      "current": {
+        "type": "int"
+      }
+    }
+  },
+  "jobPromptsConflictOverwrite": "Overwrite as new version",
+  "jobPromptsFinalizeSuccessTitle": "Criteria finalized (v{version})",
+  "@jobPromptsFinalizeSuccessTitle": {
+    "placeholders": {
+      "version": {
+        "type": "int"
+      }
+    }
+  },
+  "jobPromptsFinalizeSuccessBody": "Saved as finalized standard. Desktop auto-push settings remain untouched. You can prefill a sourcing instruction for @zp (not sent automatically).",
+  "jobPromptsFinalizeGoZp": "Sourcing in @zp",
+  "jobPromptsFinalizeStay": "Stay here",
+  "jobPromptsZpMissingFallback": "@zp bot was not found on this computer. Check your Bots list in Chat.",
+  "jobPromptsAiBadge": "AI Suggestion",
+  "jobPromptsAiTitle": "AI Calibration Refine",
+  "jobPromptsAiScopeNote": "Strictly scoped to this job and account (cross-job samples isolated).",
+  "jobPromptsAiSampleSummary": "Total {total} notes · sending top {selected} (max 20)",
+  "@jobPromptsAiSampleSummary": {
+    "placeholders": {
+      "total": {
+        "type": "int"
+      },
+      "selected": {
+        "type": "int"
+      }
+    }
+  },
+  "jobPromptsAiSampleEmpty": "No calibration feedback recorded for this job yet. Review candidates or enter a direction hint below.",
+  "jobPromptsAiExtraHintLabel": "Optional refinement hint",
+  "jobPromptsAiExtraHintPlaceholder": "e.g. Require hands-on mass production experience, exclude pure app-layer roles…",
+  "jobPromptsAiGenerateBtn": "Generate AI Diff Preview",
+  "jobPromptsAiGenerating": "Generating Diff preview…",
+  "jobPromptsAiPreviewNotice": "Preview only — nothing is saved until you confirm below.",
+  "jobPromptsAiMergeKeywords": "Merge suggested platform keywords",
+  "jobPromptsAiTabDiff": "Line Diff",
+  "jobPromptsAiTabEdit": "Edit Final",
+  "jobPromptsAiDiscard": "Discard",
+  "jobPromptsAiApplyDraft": "Save Draft",
+  "jobPromptsAiApplyFinalize": "Finalize",
+  "jobPromptsAiNoInputError": "Mark at least 1 candidate in Calibration or enter a short refinement hint first.",
+  "jobPromptsAiFailedHint": "Your existing screening criteria and hint were not modified.",
+  "jobPromptsHistoryTitle": "Version History (Last 15)",
+  "jobPromptsHistoryEmpty": "No saved revisions yet. Versions are recorded automatically on save.",
+  "jobPromptsHistoryCurrent": "Current",
+  "jobPromptsHistoryRollbackBtn": "Restore this version",
+  "jobPromptsHistoryRollbackConfirmTitle": "Restore to v{version}?",
+  "@jobPromptsHistoryRollbackConfirmTitle": {
+    "placeholders": {
+      "version": {
+        "type": "int"
+      }
+    }
+  },
+  "jobPromptsHistoryRollbackConfirmBody": "This creates a new version (v{next}) with v{version}'s criteria and keywords. Your current version stays in history.",
+  "@jobPromptsHistoryRollbackConfirmBody": {
+    "placeholders": {
+      "version": {
+        "type": "int"
+      },
+      "next": {
+        "type": "int"
+      }
+    }
+  },
+  "jobPromptsSavedToast": "Saved criteria v{version}",
+  "@jobPromptsSavedToast": {
+    "placeholders": {
+      "version": {
+        "type": "int"
+      }
+    }
+  },
+  "jobPromptsRolledBackToast": "Restored v{target} as new v{next}",
+  "@jobPromptsRolledBackToast": {
+    "placeholders": {
+      "target": {
+        "type": "int"
+      },
+      "next": {
+        "type": "int"
+      }
+    }
+  }
 }

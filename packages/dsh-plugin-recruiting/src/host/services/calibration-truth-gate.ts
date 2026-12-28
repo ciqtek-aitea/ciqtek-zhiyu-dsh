@@ -10,6 +10,7 @@ export const JOB_PROMPT_INCOMPLETE_BLOCKED_CODE = 'JOB_PROMPT_INCOMPLETE_BLOCKED
 export const JOB_PROMPT_DUPLICATE_CONFLICT_CODE = 'JOB_PROMPT_DUPLICATE_CONFLICT' as const
 export const JOB_PROMPT_SHORT_OVERWRITE_BLOCKED_CODE = 'JOB_PROMPT_SHORT_OVERWRITE_BLOCKED' as const
 export const CALIBRATED_PROMPT_INCOMPLETE_CODE = 'CALIBRATED_PROMPT_INCOMPLETE' as const
+export const JOB_PROMPT_VERSION_CONFLICT_CODE = 'JOB_PROMPT_VERSION_CONFLICT' as const
 
 const CORE_REQUIREMENT_MARKER_RE =
   /(?:核心要求|岗位要求|任职要求|任职资格|硬门槛|必须具备|硬性条件|硬性要求|能力要求|经验要求|学历要求|核心技能|工作经验|岗位职责|核心方向|目标画像|技能要求|专业要求|要求[：:]|熟悉|精通|熟练|具备|掌握|主导|负责|研发|设计|开发|工艺|工程|测试|销售|市场|硕士|博士|本科|大专|经验|经历|require|experience|must\s+have)/i

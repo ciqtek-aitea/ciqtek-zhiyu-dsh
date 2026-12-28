@@ -33,6 +33,11 @@ import {
 } from './configured-accounts-projector.js'
 import type { ConfigStore } from './config-store.js'
 import { JobPromptStore, normalizeJobTitleForMatch } from './job-prompt-store.js'
+import type { JobPromptGenerator } from './job-prompt-generator.js'
+import {
+  createMobileJobPromptsHandler,
+  type MobileJobPromptsHandler
+} from './mobile-job-prompts-handler.js'
 import type { TalentPoolStore } from './talent-pool-store.js'
 import {
   beisenPhoneReadbackBodySchema,
@@ -51,7 +56,8 @@ const BRIDGE_FEATURES = [
   'zhiyu_push',
   'pdf_stream',
   'beisen_phone_readback',
-  'zhiyu_feedback'
+  'zhiyu_feedback',
+  'job_prompts'
 ] as const
 
 export interface RecruitingMobileBridgeDescriptor {
@@ -70,12 +76,18 @@ export interface MobileCalibrationAuditEntry {
     | 'zhiyu_push'
     | 'beisen_phone_readback'
     | 'zhiyu_feedback_sync'
+    | 'job_prompt_save'
+    | 'job_prompt_finalize'
+    | 'job_prompt_calibrate'
+    | 'job_prompt_rollback'
   deviceId: string | null
   actorSub: string | null
   uid: string | null
   roundId: string | null
   resultCode: string
   batchId: string | null
+  jobKey?: string | null
+  version?: number | null
   isCrossJob?: boolean
 }
 
@@ -88,6 +100,7 @@ export interface RecruitingMobileBridgeOptions {
   zhiyuPushService?: ZhiyuPushService
   zhiyuFeedbackSyncService?: ZhiyuFeedbackSyncService
   jobPromptStore?: JobPromptStore
+  jobPromptGenerator?: JobPromptGenerator
   beisenMavensPhoneService?: BeisenMavensPhoneService
   beisenPhonePoller?: BeisenPhoneAutoPoller
   roundHygieneSupervisor?: RoundHygieneSupervisor
@@ -201,6 +214,7 @@ export class RecruitingMobileBridge {
   private readonly zhiyuPushService: ZhiyuPushService
   private readonly zhiyuFeedbackSyncService: ZhiyuFeedbackSyncService
   private readonly jobPromptStore: JobPromptStore
+  private readonly jobPromptsHandler: MobileJobPromptsHandler
   private readonly beisenMavensPhoneService?: BeisenMavensPhoneService
   private readonly beisenPhonePoller?: BeisenPhoneAutoPoller
   private readonly roundHygieneSupervisor?: RoundHygieneSupervisor
@@ -244,6 +258,20 @@ export class RecruitingMobileBridge {
         zhiyuClient: options.zhiyuClient
       })
     this.jobPromptStore = options.jobPromptStore ?? new JobPromptStore({ configStore: options.configStore })
+    this.jobPromptsHandler = createMobileJobPromptsHandler({
+      configStore: this.configStore,
+      jobPromptStore: this.jobPromptStore,
+      captureBatchStore: this.captureBatchStore,
+      zhiyuFeedbackSyncService: this.zhiyuFeedbackSyncService,
+      coordinator: this.coordinator,
+      jobPromptGenerator: options.jobPromptGenerator,
+      getMutationEpoch: () => this.batchesMutationEpoch,
+      bumpMutationEpoch: () => { this.batchesMutationEpoch += 1 },
+      appendRawAudit: (entry) => this.appendAuditEntry(entry),
+      mapErrorToResponse,
+      parseJsonBody: (req, res) => this.parseJsonBodyOrRespondError(req, res),
+      parseFailedSentinel: PARSE_FAILED
+    })
     this.beisenMavensPhoneService = options.beisenMavensPhoneService
     this.beisenPhonePoller = options.beisenPhonePoller
     this.roundHygieneSupervisor = options.roundHygieneSupervisor
@@ -399,6 +427,8 @@ export class RecruitingMobileBridge {
       roundId: entry.roundId ? entry.roundId.slice(0, 160) : null,
       resultCode: entry.resultCode.slice(0, 80),
       batchId: entry.batchId ? entry.batchId.slice(0, 160) : null,
+      ...(entry.jobKey !== undefined ? { jobKey: entry.jobKey ? entry.jobKey.slice(0, 200) : null } : {}),
+      ...(entry.version !== undefined ? { version: typeof entry.version === 'number' && Number.isFinite(entry.version) ? entry.version : null } : {}),
       ...(entry.isCrossJob !== undefined ? { isCrossJob: Boolean(entry.isCrossJob) } : {})
     }
     const line = `${JSON.stringify(sanitized)}\n`
@@ -453,7 +483,7 @@ export class RecruitingMobileBridge {
       const deviceId = readSingleHeader(req, 'x-recruiting-device-id')
       const actorSub = readSingleHeader(req, 'x-ciqtek-oneid-sub')
 
-      if (method === 'PATCH' || method === 'POST') {
+      if (method === 'PATCH' || method === 'POST' || method === 'PUT') {
         this.batchesMutationEpoch += 1
       }
 
@@ -492,6 +522,11 @@ export class RecruitingMobileBridge {
             features: [...BRIDGE_FEATURES, ...(this.roundHygieneSupervisor ? ['guarded_start'] : [])],
             disabledPlatforms: this.configStore.getDisabledPlatformsSync(),
             enabledPlatforms: this.configStore.getEnabledPlatformsSync(),
+            tenant: {
+              isExternalTenant: this.configStore.isExternalTenantSync(),
+              brandName: this.configStore.getTenantBrandNameSync(),
+              enableBeisen: this.configStore.getEnableBeisenSync()
+            },
             ...(hasColdStartSignal && coldStartSummary ? { coldStartTurnGuard: coldStartSummary } : {}),
             ...(redactedRoleTools.length > 0 ? { roleToolDiagnostics: redactedRoleTools } : {})
           })
@@ -1019,6 +1054,15 @@ export class RecruitingMobileBridge {
         }
         writeHttpResponseLike(res, jsonOk({ ok: true, data: detail, ...detail }))
         return
+      }
+
+      // 12. Mobile Job Prompts routes (strict 4-route whitelist delegated to standalone handler)
+      if (cleanPath === '/recruiting-mobile/job-prompts' || cleanPath.startsWith('/recruiting-mobile/job-prompts/')) {
+        const handled = await this.jobPromptsHandler.handle({ req, res, method, cleanPath, query, deviceId, actorSub })
+        if (handled) {
+          if (!res.headersSent) writeHttpResponseLike(res, handled)
+          return
+        }
       }
 
       // Strict whitelist: everything else returns 404 (including any mobile dial/preview/execute/continue/cancel routes)

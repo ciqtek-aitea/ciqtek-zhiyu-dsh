@@ -91,10 +91,17 @@ describe('RecruitingMobileBridge (E-MC-01, E-MC-02, E-MC-04, E-MC-05)', () => {
         'zhiyu_push',
         'pdf_stream',
         'beisen_phone_readback',
-        'zhiyu_feedback'
+        'zhiyu_feedback',
+        'job_prompts',
+        'guarded_start'
       ],
       disabledPlatforms: [],
-      enabledPlatforms: ['liepin', 'boss', 'zhilian', '51job']
+      enabledPlatforms: ['liepin', 'boss', 'zhilian', '51job'],
+      tenant: {
+        isExternalTenant: false,
+        brandName: '知遇 AI 招聘',
+        enableBeisen: true
+      }
     })
 
     // Strict whitelist: all high-risk desktop admin/channel/CLI/commission/relay routes return 404

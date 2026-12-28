@@ -1236,11 +1236,13 @@ class PendingChatNavigation {
     required this.botHandle,
     required this.prefillText,
     this.fallbackHandle = 'zp',
+    this.missingBotMessage,
   });
 
   final String botHandle;
   final String prefillText;
   final String fallbackHandle;
+  final String? missingBotMessage;
 }
 
 class PendingChatNavigationNotifier extends Notifier<PendingChatNavigation?> {
@@ -1251,11 +1253,13 @@ class PendingChatNavigationNotifier extends Notifier<PendingChatNavigation?> {
     required String botHandle,
     required String prefillText,
     String fallbackHandle = 'zp',
+    String? missingBotMessage,
   }) {
     state = PendingChatNavigation(
       botHandle: botHandle.trim().toLowerCase(),
       prefillText: maskMobilePhoneText(prefillText),
       fallbackHandle: fallbackHandle.trim().toLowerCase(),
+      missingBotMessage: missingBotMessage,
     );
   }
 

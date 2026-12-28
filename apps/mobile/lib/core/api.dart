@@ -57,6 +57,11 @@ abstract class BotsApi {
     throw const ApiException(ApiFailure.badResponse, 'PATCH not supported', 405);
   }
 
+  /// PUT JSON to `/__dsh_bots/<path>`; the answer, `{ ok, … }` or `{ ok: false, reason }`.
+  Future<Map<String, Object?>> put(String path, Map<String, Object?> body, {Duration? timeout, Map<String, String> extraHeaders = const {}}) {
+    throw const ApiException(ApiFailure.badResponse, 'PUT not supported', 405);
+  }
+
   /// GET `/__dsh_bots/<path>` as it comes (an event stream, a file): its status and headers once they arrive, then the
   /// body. Completing [abort] ends it; [extra] are headers of its own (`if-none-match`). 401 and 403 throw as [get]
   /// does; any other status is the caller's to read.
@@ -133,6 +138,20 @@ class HttpBotsApi extends BotsApi {
   Future<Map<String, Object?>> patch(String path, Map<String, Object?> body, {Duration? timeout, Map<String, String> extraHeaders = const {}}) async {
     final answer = await _send(
       () => _client.patch(
+        _url(path),
+        headers: {...extraHeaders, ...headers, 'accept': 'application/json', 'content-type': 'application/json'},
+        body: jsonEncode(body),
+      ),
+      timeout: timeout,
+    );
+    if (answer is Map) return answer.cast<String, Object?>();
+    throw const ApiException(ApiFailure.badResponse, 'not an object');
+  }
+
+  @override
+  Future<Map<String, Object?>> put(String path, Map<String, Object?> body, {Duration? timeout, Map<String, String> extraHeaders = const {}}) async {
+    final answer = await _send(
+      () => _client.put(
         _url(path),
         headers: {...extraHeaders, ...headers, 'accept': 'application/json', 'content-type': 'application/json'},
         body: jsonEncode(body),

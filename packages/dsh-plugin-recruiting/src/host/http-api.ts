@@ -38,7 +38,12 @@ import {
   normalizeAccountId,
   toCandidateAccountKey
 } from '../shared/account-display.js'
-import { parseCalibrationJobKey } from '../shared/calibration-scope.js'
+import {
+  CALIBRATED_PROMPT_INCOMPLETE_CODE,
+  JOB_PROMPT_SHORT_OVERWRITE_BLOCKED_CODE,
+  JOB_PROMPT_VERSION_CONFLICT_CODE
+} from './services/calibration-truth-gate.js'
+import { resolveCalibrateInputWithStoredScope } from './services/mobile-job-prompts-handler.js'
 import {
   buildConfiguredAccountsSnapshot,
   enrichCaptureBatchListWithAccounts,
@@ -59,7 +64,6 @@ import {
   type JobPromptListResponse,
   type JobPromptPlatform,
   type JobPromptPlatformSyncItem,
-  type JobPromptRecord,
   type LiepinOnlineExportFormat,
   type PlatformId,
   type RecruitingGuideReadinessResponse,
@@ -467,7 +471,17 @@ export function mapErrorToResponse(err: unknown): HttpResponseLike {
       errorObj.details ? { details: errorObj.details } : {}
     )
   }
+  if (code === CALIBRATED_PROMPT_INCOMPLETE_CODE) {
+    return jsonError(
+      422,
+      code,
+      errorObj.message,
+      errorObj.details ? { details: errorObj.details } : {}
+    )
+  }
   if (
+    code === JOB_PROMPT_SHORT_OVERWRITE_BLOCKED_CODE ||
+    code === JOB_PROMPT_VERSION_CONFLICT_CODE ||
     code === 'ACCOUNT_LOCK_ACTIVE_PID' ||
     code === 'RECONCILE_SUBMISSION_EXISTS' ||
     code === 'RECONCILE_CONFLICT_PLATFORM_ACCEPTED' ||
@@ -3010,140 +3024,13 @@ export function createRecruitingHttpRouter(
         // 20b. POST /api/recruiting/job-prompts/calibrate (HITL preview only; never writes disk)
         if (method === 'POST' && cleanPath === '/api/recruiting/job-prompts/calibrate') {
           const parsed = calibrateJobPromptInputSchema.parse(req.body)
-          // Item #573 R4 P0-4: Fail-closed authoritative lookup in JobPromptStore.
-          // (1) Never swallow store read errors; (2) Cross-check contradictory title/platform/accountId;
-          // (3) Inherit authoritative `(platform, accountId)` from stored record when omitted in request!
-          let effectiveInput = parsed
-          const reqJobKey = parsed.jobKey?.trim()
-          if (reqJobKey) {
-            let storedItems: JobPromptRecord[]
-            try {
-              storedItems = await jobPromptStore.list()
-            } catch {
-              return jsonError(
-                500,
-                'JOB_PROMPT_STORE_ERROR',
-                '读取岗位画像存储失败，为防止绕过归属约束已拦截校准请求，请稍后重试。'
-              )
-            }
-            let storedRec: JobPromptRecord | undefined = storedItems.find(
-              (it) => it.jobKey === reqJobKey
-            )
-            if (!storedRec) {
-              const parsedReqKey = parseCalibrationJobKey(reqJobKey)
-              if (
-                parsedReqKey &&
-                !parsedReqKey.isUnifiedAll &&
-                !parsedReqKey.isSyntheticTitleKey &&
-                parsedReqKey.comparableRealJobId
-              ) {
-                const realIdMatches = storedItems.filter((it) => {
-                  if (it.platform === 'all') return false
-                  const itRealId =
-                    parseCalibrationJobKey(it.jobKey)?.comparableRealJobId ??
-                    (it.jobId?.trim() && !it.jobId.trim().startsWith('title:')
-                      ? it.jobId.trim()
-                      : null)
-                  if (itRealId !== parsedReqKey.comparableRealJobId) return false
-                  if (parsedReqKey.platform && it.platform !== parsedReqKey.platform) return false
-                  if (
-                    parsed.platform &&
-                    parsed.platform !== 'all' &&
-                    it.platform !== parsed.platform
-                  ) {
-                    return false
-                  }
-                  return true
-                })
-                if (realIdMatches.length === 1) {
-                  storedRec = realIdMatches[0]
-                } else if (realIdMatches.length > 1) {
-                  const reqAccTrim = parsed.accountId?.trim()
-                  if (reqAccTrim && reqAccTrim !== 'all') {
-                    const accMatches = realIdMatches.filter(
-                      (it) =>
-                        it.accountId?.trim() &&
-                        normalizeAccountId(it.accountId) === normalizeAccountId(reqAccTrim)
-                    )
-                    if (accMatches.length === 1) {
-                      storedRec = accMatches[0]
-                    } else if (accMatches.length > 1) {
-                      return jsonError(
-                        400,
-                        'FEEDBACK_JOB_MISMATCH',
-                        `目标岗位键「${reqJobKey}」命中多条已存画像，存在归属歧义，请使用完整岗位键后重试。`
-                      )
-                    }
-                  } else {
-                    const distinctScopes = new Set(
-                      realIdMatches.map(
-                        (it) => `${it.platform}:${it.accountId?.trim() ? normalizeAccountId(it.accountId) : ''}`
-                      )
-                    )
-                    if (distinctScopes.size > 1) {
-                      return jsonError(
-                        400,
-                        'FEEDBACK_JOB_MISMATCH',
-                        `目标岗位键「${reqJobKey}」同时命中多个平台或账号的已存画像，请指定完整岗位键或单一账号后重试。`
-                      )
-                    }
-                    storedRec = realIdMatches[0]
-                  }
-                }
-              }
-            }
-            if (storedRec) {
-              const normStoredTitle = storedRec.jobTitle.trim().replace(/\s+/g, ' ').toLowerCase()
-              const normReqTitle = parsed.jobTitle.trim().replace(/\s+/g, ' ').toLowerCase()
-              if (normStoredTitle && normReqTitle && normStoredTitle !== normReqTitle) {
-                return jsonError(
-                  400,
-                  'FEEDBACK_JOB_MISMATCH',
-                  `目标岗位标识冲突：已存画像键「${reqJobKey}」对应岗位「${storedRec.jobTitle}」，与请求岗位「${parsed.jobTitle}」不一致，已拦截以防跨岗污染。`
-                )
-              }
-              if (
-                storedRec.platform !== 'all' &&
-                parsed.platform &&
-                parsed.platform !== 'all' &&
-                parsed.platform !== storedRec.platform
-              ) {
-                return jsonError(
-                  400,
-                  'FEEDBACK_JOB_MISMATCH',
-                  `目标岗位平台冲突：已存画像键「${reqJobKey}」属于「${storedRec.platform}」，与请求平台「${parsed.platform}」不一致，已拦截以防跨平台污染。`
-                )
-              }
-              if (
-                storedRec.platform !== 'all' &&
-                storedRec.accountId?.trim() &&
-                parsed.accountId?.trim() &&
-                normalizeAccountId(storedRec.accountId) !== normalizeAccountId(parsed.accountId)
-              ) {
-                return jsonError(
-                  400,
-                  'FEEDBACK_JOB_MISMATCH',
-                  `目标岗位账号冲突：已存画像键「${reqJobKey}」绑定账号「${storedRec.accountId}」，与请求账号「${parsed.accountId}」不一致，已拦截以防跨账号污染。`
-                )
-              }
-              if (storedRec.platform !== 'all') {
-                const inheritedPlatform =
-                  !parsed.platform || parsed.platform === 'all'
-                    ? storedRec.platform
-                    : parsed.platform
-                const inheritedAccountId =
-                  !parsed.accountId?.trim() && storedRec.accountId?.trim()
-                    ? storedRec.accountId.trim()
-                    : parsed.accountId
-                effectiveInput = {
-                  ...parsed,
-                  platform: inheritedPlatform,
-                  ...(inheritedAccountId ? { accountId: inheritedAccountId } : {})
-                }
-              }
-            }
+          const storedScope = await resolveCalibrateInputWithStoredScope(jobPromptStore, parsed)
+          if (!storedScope.ok) {
+            return jsonError(storedScope.status, storedScope.code, storedScope.message)
           }
-          const calibrated = await jobPromptGenerator.calibrateFromFeedback(effectiveInput)
+          const calibrated = await jobPromptGenerator.calibrateFromFeedback(
+            storedScope.effectiveInput
+          )
           return jsonOk({ ok: true, data: calibrated, ...calibrated })
         }
 

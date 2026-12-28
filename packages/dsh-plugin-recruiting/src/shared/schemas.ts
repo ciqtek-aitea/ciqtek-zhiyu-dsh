@@ -736,6 +736,7 @@ export const upsertJobPromptInputSchema = z.object({
   platformKeywords: platformKeywordsMapSchema,
   excludedCompanies: z.array(z.string().trim().min(2).max(60)).max(50).optional(),
   confirmShrink: z.boolean().optional(),
+  expectedVersion: z.number().int().min(0).optional(),
   calibrationStatus: jobCalibrationStatusSchema.optional(),
   revisionSummary: z.string().trim().max(500).optional(),
   feedbackCount: z.number().int().nonnegative().optional(),
@@ -755,8 +756,21 @@ export const upsertJobPromptInputSchema = z.object({
     .transform((v) => (typeof v === 'string' && v.trim() ? v.trim() : null))
 })
 
+export const mobileUpsertJobPromptInputSchema = upsertJobPromptInputSchema
+  .omit({
+    autoPushConfig: true,
+    handedOverAt: true
+  })
+  .extend({
+    prompt: z
+      .string()
+      .max(20_000, '岗位提示词长度不能超过 20,000 字')
+      .refine((v) => v.trim().length > 0, { message: '岗位筛选条件正文不能为空' })
+  })
+
 export const rollbackJobPromptInputSchema = z.object({
-  version: z.number().int().min(1)
+  version: z.number().int().min(1),
+  expectedVersion: z.number().int().min(1).optional()
 })
 
 export const calibrationFeedbackItemSchema = z.object({

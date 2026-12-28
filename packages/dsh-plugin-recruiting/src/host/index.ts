@@ -770,6 +770,7 @@ export function createRecruitingHostPlugin(
     zhiyuPushService,
     zhiyuFeedbackSyncService,
     jobPromptStore,
+    jobPromptGenerator,
     beisenMavensPhoneService,
     beisenPhonePoller,
     coldStartTurnWatchdog,

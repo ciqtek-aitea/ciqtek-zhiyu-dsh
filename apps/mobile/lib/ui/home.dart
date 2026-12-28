@@ -162,7 +162,7 @@ class _HomeShellState extends ConsumerState<HomeShell> {
           openChat(context, fallback.first.id, initialText: pending.prefillText);
         } else {
           ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-            SnackBar(content: Text(AppLocalizations.of(context).aiPhoneNoChatBotAvailable)),
+            SnackBar(content: Text(pending.missingBotMessage ?? AppLocalizations.of(context).aiPhoneNoChatBotAvailable)),
           );
         }
       });

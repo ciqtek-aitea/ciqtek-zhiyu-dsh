@@ -4571,4 +4571,384 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String get recruitingAccountLoggedOutEmptyBody =>
       'Sign in to this account slot on your desktop DSH client to sync candidates.';
+
+  @override
+  String get jobPromptsTitle => 'Screening Criteria';
+
+  @override
+  String get jobPromptsEntryManage => 'Manage';
+
+  @override
+  String jobPromptsEntryNeedsAttention(int count) {
+    return '$count active need attention';
+  }
+
+  @override
+  String get jobPromptsEntryAllReady => 'All active jobs ready';
+
+  @override
+  String jobPromptsEntryDirectJump(String job, String status) {
+    return 'Open “$job” · $status';
+  }
+
+  @override
+  String get jobPromptsEntryAllLink => 'All';
+
+  @override
+  String get jobPromptsEntryLegacyHint => 'Desktop plugin update needed';
+
+  @override
+  String get jobPromptsEntryOfflineHint => 'Computer offline · read-only';
+
+  @override
+  String get jobPromptsSearchHint => 'Search job title, keywords…';
+
+  @override
+  String get jobPromptsFilterAll => 'All';
+
+  @override
+  String get jobPromptsFilterNeedsAttention => 'Needs fix';
+
+  @override
+  String get jobPromptsFilterCalibrating => 'Calibrating';
+
+  @override
+  String get jobPromptsFilterCalibrated => 'Finalized';
+
+  @override
+  String get jobPromptsFilterOffline => 'Offline';
+
+  @override
+  String get jobPromptsAllPlatforms => 'All platforms';
+
+  @override
+  String get jobPromptsStatusMissing => 'Unconfigured';
+
+  @override
+  String get jobPromptsStatusDraft => 'Draft';
+
+  @override
+  String get jobPromptsStatusCalibrating => 'Calibrating';
+
+  @override
+  String get jobPromptsStatusCalibrated => 'Finalized';
+
+  @override
+  String get jobPromptsLifecycleActive => 'Active';
+
+  @override
+  String get jobPromptsLifecycleOffline => 'Offline';
+
+  @override
+  String get jobPromptsLifecycleUnknown => 'Unknown';
+
+  @override
+  String jobPromptsQualityOk(int chars) {
+    return 'Ready · $chars chars';
+  }
+
+  @override
+  String get jobPromptsQualityMissing => 'No criteria · sourcing paused';
+
+  @override
+  String jobPromptsQualityIncomplete(int chars) {
+    return 'Incomplete · $chars/200 chars';
+  }
+
+  @override
+  String get jobPromptsConflictBadge => 'Duplicate conflict · merge on desktop';
+
+  @override
+  String get jobPromptsAutoPushBadge => 'Auto-push ON';
+
+  @override
+  String jobPromptsAutoPushReadOnlyBanner(int count) {
+    return 'Auto-push to Zhiyu is ON ($count reviewers) · edit settings on desktop';
+  }
+
+  @override
+  String jobPromptsFeedbackReadyTag(int count) {
+    return 'AI Suggest · $count notes';
+  }
+
+  @override
+  String jobPromptsOfflineBanner(String time) {
+    return 'Computer offline · read-only snapshot ($time) · editing disabled';
+  }
+
+  @override
+  String get jobPromptsOfflineBannerNoTime =>
+      'Computer offline · read-only snapshot · editing disabled';
+
+  @override
+  String get jobPromptsUpgradeTitle => 'Desktop plugin update needed';
+
+  @override
+  String jobPromptsUpgradeBody(String name) {
+    return '“$name” is running an older recruiting plugin that does not support editing screening criteria on mobile yet. Reviewing resumes and 24x7 Zhiyu continue to work normally.';
+  }
+
+  @override
+  String get jobPromptsEmptyTitle => 'No matching job criteria';
+
+  @override
+  String get jobPromptsEmptyBody =>
+      'Adjust filters or sync active jobs on desktop to manage criteria here.';
+
+  @override
+  String get jobPromptsHistoryBtn => 'History';
+
+  @override
+  String get jobPromptsQualityGateReady => 'Complete · ready to finalize';
+
+  @override
+  String get jobPromptsQualityGateIncomplete => 'Not ready to finalize';
+
+  @override
+  String get jobPromptsQualityGateMissing => 'Missing screening criteria';
+
+  @override
+  String jobPromptsCheckChars(int chars) {
+    return '$chars/200 chars';
+  }
+
+  @override
+  String get jobPromptsCheckCore => 'Core reqs';
+
+  @override
+  String get jobPromptsCheckExcl => 'Exclusions';
+
+  @override
+  String get jobPromptsPromptSectionTitle => 'Master Screening Criteria';
+
+  @override
+  String get jobPromptsPromptPlaceholder =>
+      'Describe core requirements, must-haves, transferable background, and explicit exclusion redlines (>=200 chars)…';
+
+  @override
+  String get jobPromptsHideKeyboard => 'Done';
+
+  @override
+  String get jobPromptsKeywordsSectionTitle => 'Platform Search Keywords';
+
+  @override
+  String jobPromptsKeywordsConfiguredCount(int configured, int total) {
+    return '$configured/$total platforms';
+  }
+
+  @override
+  String get jobPromptsKeywordsHint => 'Separate with commas (up to 30)';
+
+  @override
+  String get jobPromptsZhilianHint =>
+      'Single short skill words only (e.g. STM32, C/C++, RTOS)';
+
+  @override
+  String jobPromptsZhilianWarn(int count) {
+    return 'Zhilian search accepts 1 short keyword at a time. $count multi-word or noise entries detected.';
+  }
+
+  @override
+  String jobPromptsZhilianCleanBtn(int count) {
+    return 'Split into $count short words';
+  }
+
+  @override
+  String get jobPromptsExcludedTitle => 'Excluded Companies (Optional)';
+
+  @override
+  String jobPromptsExcludedCount(int count) {
+    return '$count/50';
+  }
+
+  @override
+  String get jobPromptsExcludedHint => 'Enter company name (>=2 chars)';
+
+  @override
+  String get jobPromptsExcludedAdd => 'Add';
+
+  @override
+  String get jobPromptsDockAiRefine => 'AI Refine';
+
+  @override
+  String get jobPromptsDockSave => 'Save';
+
+  @override
+  String get jobPromptsDockFinalize => 'Finalize';
+
+  @override
+  String get jobPromptsDockHandoff => 'Send to @zp';
+
+  @override
+  String get jobPromptsOfflineDockNote =>
+      'Computer offline · read-only preview';
+
+  @override
+  String get jobPromptsLeaveTitle => 'Unsaved changes';
+
+  @override
+  String get jobPromptsLeaveBody =>
+      'You have unsaved edits to this job\'s screening criteria.';
+
+  @override
+  String get jobPromptsLeaveContinue => 'Keep editing';
+
+  @override
+  String get jobPromptsLeaveSave => 'Save draft';
+
+  @override
+  String get jobPromptsLeaveDiscard => 'Discard';
+
+  @override
+  String get jobPromptsShrinkTitle => 'Protect complete criteria';
+
+  @override
+  String jobPromptsShrinkBody(int existing, int incoming) {
+    return 'Existing criteria has $existing effective chars, while your edit has only $incoming chars (below 200 or missing exclusions). Keep core thresholds or confirm shrinking.';
+  }
+
+  @override
+  String get jobPromptsShrinkKeepEditing => 'Keep completing';
+
+  @override
+  String get jobPromptsShrinkConfirm => 'Confirm shrink';
+
+  @override
+  String get jobPromptsIncompleteTitle =>
+      'Criteria incomplete for finalization';
+
+  @override
+  String get jobPromptsIncompleteReturn => 'Back to edit';
+
+  @override
+  String jobPromptsConflictTitle(int current) {
+    return 'Version conflict detected (v$current)';
+  }
+
+  @override
+  String jobPromptsConflictBody(int current, int expected) {
+    return 'This job was updated to v$current elsewhere while you edited v$expected. Choose whether to load the latest version or save your version as a newer revision.';
+  }
+
+  @override
+  String jobPromptsConflictLoadLatest(int current) {
+    return 'Copy draft & load v$current';
+  }
+
+  @override
+  String get jobPromptsConflictOverwrite => 'Overwrite as new version';
+
+  @override
+  String jobPromptsFinalizeSuccessTitle(int version) {
+    return 'Criteria finalized (v$version)';
+  }
+
+  @override
+  String get jobPromptsFinalizeSuccessBody =>
+      'Saved as finalized standard. Desktop auto-push settings remain untouched. You can prefill a sourcing instruction for @zp (not sent automatically).';
+
+  @override
+  String get jobPromptsFinalizeGoZp => 'Sourcing in @zp';
+
+  @override
+  String get jobPromptsFinalizeStay => 'Stay here';
+
+  @override
+  String get jobPromptsZpMissingFallback =>
+      '@zp bot was not found on this computer. Check your Bots list in Chat.';
+
+  @override
+  String get jobPromptsAiBadge => 'AI Suggestion';
+
+  @override
+  String get jobPromptsAiTitle => 'AI Calibration Refine';
+
+  @override
+  String get jobPromptsAiScopeNote =>
+      'Strictly scoped to this job and account (cross-job samples isolated).';
+
+  @override
+  String jobPromptsAiSampleSummary(int total, int selected) {
+    return 'Total $total notes · sending top $selected (max 20)';
+  }
+
+  @override
+  String get jobPromptsAiSampleEmpty =>
+      'No calibration feedback recorded for this job yet. Review candidates or enter a direction hint below.';
+
+  @override
+  String get jobPromptsAiExtraHintLabel => 'Optional refinement hint';
+
+  @override
+  String get jobPromptsAiExtraHintPlaceholder =>
+      'e.g. Require hands-on mass production experience, exclude pure app-layer roles…';
+
+  @override
+  String get jobPromptsAiGenerateBtn => 'Generate AI Diff Preview';
+
+  @override
+  String get jobPromptsAiGenerating => 'Generating Diff preview…';
+
+  @override
+  String get jobPromptsAiPreviewNotice =>
+      'Preview only — nothing is saved until you confirm below.';
+
+  @override
+  String get jobPromptsAiMergeKeywords => 'Merge suggested platform keywords';
+
+  @override
+  String get jobPromptsAiTabDiff => 'Line Diff';
+
+  @override
+  String get jobPromptsAiTabEdit => 'Edit Final';
+
+  @override
+  String get jobPromptsAiDiscard => 'Discard';
+
+  @override
+  String get jobPromptsAiApplyDraft => 'Save Draft';
+
+  @override
+  String get jobPromptsAiApplyFinalize => 'Finalize';
+
+  @override
+  String get jobPromptsAiNoInputError =>
+      'Mark at least 1 candidate in Calibration or enter a short refinement hint first.';
+
+  @override
+  String get jobPromptsAiFailedHint =>
+      'Your existing screening criteria and hint were not modified.';
+
+  @override
+  String get jobPromptsHistoryTitle => 'Version History (Last 15)';
+
+  @override
+  String get jobPromptsHistoryEmpty =>
+      'No saved revisions yet. Versions are recorded automatically on save.';
+
+  @override
+  String get jobPromptsHistoryCurrent => 'Current';
+
+  @override
+  String get jobPromptsHistoryRollbackBtn => 'Restore this version';
+
+  @override
+  String jobPromptsHistoryRollbackConfirmTitle(int version) {
+    return 'Restore to v$version?';
+  }
+
+  @override
+  String jobPromptsHistoryRollbackConfirmBody(int version, int next) {
+    return 'This creates a new version (v$next) with v$version\'s criteria and keywords. Your current version stays in history.';
+  }
+
+  @override
+  String jobPromptsSavedToast(int version) {
+    return 'Saved criteria v$version';
+  }
+
+  @override
+  String jobPromptsRolledBackToast(int target, int next) {
+    return 'Restored v$target as new v$next';
+  }
 }

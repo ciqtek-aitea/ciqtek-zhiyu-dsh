@@ -7,10 +7,12 @@ import '../auth/oneid_auth.dart';
 import '../core/recruiting_api.dart';
 import '../core/recruiting_models.dart';
 import '../l10n/app_localizations.dart';
+import '../state/job_prompts_state.dart';
 import '../state/providers.dart';
 import '../state/recruiting_state.dart';
 import 'candidate_resume_page.dart';
 import 'computers_page.dart';
+import 'job_prompts_entry_bar.dart';
 import 'theme.dart';
 
 /// Screen 1: Calibration Workbench Segment (`校准台`).
@@ -217,14 +219,18 @@ class _RecruitingBatchesViewState extends ConsumerState<RecruitingBatchesView> {
           (b, matched),
     ];
 
+    final enabledPlatforms = ref.watch(recruitingEnabledPlatformsProvider);
+
     return Column(
       children: [
         _FilterHeader(
           searchCtrl: _searchCtrl,
           filter: state.filter,
           jobs: state.jobs,
+          enabledPlatforms: enabledPlatforms,
           accountSlots: accountSlots,
           unreviewedCount: state.unreviewedCount,
+          isOffline: isOffline,
           zh: zh,
           onChanged: notifier.updateFilter,
           onReset: notifier.resetFilters,
@@ -302,8 +308,10 @@ class _FilterHeader extends StatelessWidget {
     required this.searchCtrl,
     required this.filter,
     required this.jobs,
+    required this.enabledPlatforms,
     required this.accountSlots,
     required this.unreviewedCount,
+    required this.isOffline,
     required this.zh,
     required this.onChanged,
     required this.onReset,
@@ -312,8 +320,10 @@ class _FilterHeader extends StatelessWidget {
   final TextEditingController searchCtrl;
   final RecruitingFilter filter;
   final List<String> jobs;
+  final List<String> enabledPlatforms;
   final List<MobileAccountFilterSlot> accountSlots;
   final int unreviewedCount;
+  final bool isOffline;
   final bool zh;
   final void Function(RecruitingFilter) onChanged;
   final VoidCallback onReset;
@@ -371,7 +381,11 @@ class _FilterHeader extends StatelessWidget {
                     isDense: true,
                     isExpanded: true,
                     icon: Icon(Icons.keyboard_arrow_down_rounded, size: 16, color: cs.outline),
-                    style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: cs.onSurface),
+                    style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w600,
+                          color: cs.onSurface,
+                        ),
                     dropdownColor: cs.surfaceContainerLowest,
                     items: [
                       DropdownMenuItem<String>(
@@ -389,6 +403,13 @@ class _FilterHeader extends StatelessWidget {
                 ),
               ),
             ],
+          ),
+          const SizedBox(height: 8),
+          JobPromptsEntryBar(
+            selectedJobTitle: effectiveJob,
+            selectedPlatform: filter.platform,
+            selectedAccountScope: filter.accountScope,
+            isOffline: isOffline,
           ),
           const SizedBox(height: 8),
           // Single-line horizontal chip rail — strictly never wraps on 360px screens!
@@ -464,7 +485,7 @@ class _FilterHeader extends StatelessWidget {
                   )),
                 ),
                 _ChipDivider(color: cs.outlineVariant),
-                for (final p in kRecruitingPlatforms) ...[
+                for (final p in enabledPlatforms) ...[
                   _FilterPill(
                     label: platformDisplayLabel(p, zh: zh),
                     active: filter.platform == p,

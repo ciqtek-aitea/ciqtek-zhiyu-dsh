@@ -678,6 +678,22 @@ describe('Item #788 Performance Scale Gate (~6 MB index.json, 2,000 candidates, 
       expect(roundReads).toBe(roundReadsAfterWarmUp)
       expect(profileReads).toBeLessThanOrEqual(7) // only the 7 explicitly opened detail pages (1 warm-up + 1 warm + 5 concurrent)
       expect(originalResumeReads).toBeLessThanOrEqual(7)
+
+      // Gate E (Item #810 GE-14): Warm GET /recruiting-mobile/job-prompts < 350ms with 0 extra 6MB index.json parses
+      const jpStart = performance.now()
+      const jpRes = await fetch(`http://127.0.0.1:${desc.port}/recruiting-mobile/job-prompts`, {
+        headers: { 'x-recruiting-internal-token': desc.token }
+      })
+      const jpJson = (await jpRes.json()) as {
+        ok: boolean
+        data: { entries: unknown[]; summary: { totalCount: number } }
+      }
+      const jpElapsedMs = performance.now() - jpStart
+      expect(jpRes.status).toBe(200)
+      expect(jpJson.ok).toBe(true)
+      expect(jpElapsedMs).toBeLessThan(350)
+      expect(indexReads).toBe(indexReadsAfterWarmUp)
+      expect(roundReads).toBe(roundReadsAfterWarmUp)
     } finally {
       await bridge.close()
     }

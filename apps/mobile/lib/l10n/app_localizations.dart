@@ -7639,6 +7639,642 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Sign in to this account slot on your desktop DSH client to sync candidates.'**
   String get recruitingAccountLoggedOutEmptyBody;
+
+  /// No description provided for @jobPromptsTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Screening Criteria'**
+  String get jobPromptsTitle;
+
+  /// No description provided for @jobPromptsEntryManage.
+  ///
+  /// In en, this message translates to:
+  /// **'Manage'**
+  String get jobPromptsEntryManage;
+
+  /// No description provided for @jobPromptsEntryNeedsAttention.
+  ///
+  /// In en, this message translates to:
+  /// **'{count} active need attention'**
+  String jobPromptsEntryNeedsAttention(int count);
+
+  /// No description provided for @jobPromptsEntryAllReady.
+  ///
+  /// In en, this message translates to:
+  /// **'All active jobs ready'**
+  String get jobPromptsEntryAllReady;
+
+  /// No description provided for @jobPromptsEntryDirectJump.
+  ///
+  /// In en, this message translates to:
+  /// **'Open “{job}” · {status}'**
+  String jobPromptsEntryDirectJump(String job, String status);
+
+  /// No description provided for @jobPromptsEntryAllLink.
+  ///
+  /// In en, this message translates to:
+  /// **'All'**
+  String get jobPromptsEntryAllLink;
+
+  /// No description provided for @jobPromptsEntryLegacyHint.
+  ///
+  /// In en, this message translates to:
+  /// **'Desktop plugin update needed'**
+  String get jobPromptsEntryLegacyHint;
+
+  /// No description provided for @jobPromptsEntryOfflineHint.
+  ///
+  /// In en, this message translates to:
+  /// **'Computer offline · read-only'**
+  String get jobPromptsEntryOfflineHint;
+
+  /// No description provided for @jobPromptsSearchHint.
+  ///
+  /// In en, this message translates to:
+  /// **'Search job title, keywords…'**
+  String get jobPromptsSearchHint;
+
+  /// No description provided for @jobPromptsFilterAll.
+  ///
+  /// In en, this message translates to:
+  /// **'All'**
+  String get jobPromptsFilterAll;
+
+  /// No description provided for @jobPromptsFilterNeedsAttention.
+  ///
+  /// In en, this message translates to:
+  /// **'Needs fix'**
+  String get jobPromptsFilterNeedsAttention;
+
+  /// No description provided for @jobPromptsFilterCalibrating.
+  ///
+  /// In en, this message translates to:
+  /// **'Calibrating'**
+  String get jobPromptsFilterCalibrating;
+
+  /// No description provided for @jobPromptsFilterCalibrated.
+  ///
+  /// In en, this message translates to:
+  /// **'Finalized'**
+  String get jobPromptsFilterCalibrated;
+
+  /// No description provided for @jobPromptsFilterOffline.
+  ///
+  /// In en, this message translates to:
+  /// **'Offline'**
+  String get jobPromptsFilterOffline;
+
+  /// No description provided for @jobPromptsAllPlatforms.
+  ///
+  /// In en, this message translates to:
+  /// **'All platforms'**
+  String get jobPromptsAllPlatforms;
+
+  /// No description provided for @jobPromptsStatusMissing.
+  ///
+  /// In en, this message translates to:
+  /// **'Unconfigured'**
+  String get jobPromptsStatusMissing;
+
+  /// No description provided for @jobPromptsStatusDraft.
+  ///
+  /// In en, this message translates to:
+  /// **'Draft'**
+  String get jobPromptsStatusDraft;
+
+  /// No description provided for @jobPromptsStatusCalibrating.
+  ///
+  /// In en, this message translates to:
+  /// **'Calibrating'**
+  String get jobPromptsStatusCalibrating;
+
+  /// No description provided for @jobPromptsStatusCalibrated.
+  ///
+  /// In en, this message translates to:
+  /// **'Finalized'**
+  String get jobPromptsStatusCalibrated;
+
+  /// No description provided for @jobPromptsLifecycleActive.
+  ///
+  /// In en, this message translates to:
+  /// **'Active'**
+  String get jobPromptsLifecycleActive;
+
+  /// No description provided for @jobPromptsLifecycleOffline.
+  ///
+  /// In en, this message translates to:
+  /// **'Offline'**
+  String get jobPromptsLifecycleOffline;
+
+  /// No description provided for @jobPromptsLifecycleUnknown.
+  ///
+  /// In en, this message translates to:
+  /// **'Unknown'**
+  String get jobPromptsLifecycleUnknown;
+
+  /// No description provided for @jobPromptsQualityOk.
+  ///
+  /// In en, this message translates to:
+  /// **'Ready · {chars} chars'**
+  String jobPromptsQualityOk(int chars);
+
+  /// No description provided for @jobPromptsQualityMissing.
+  ///
+  /// In en, this message translates to:
+  /// **'No criteria · sourcing paused'**
+  String get jobPromptsQualityMissing;
+
+  /// No description provided for @jobPromptsQualityIncomplete.
+  ///
+  /// In en, this message translates to:
+  /// **'Incomplete · {chars}/200 chars'**
+  String jobPromptsQualityIncomplete(int chars);
+
+  /// No description provided for @jobPromptsConflictBadge.
+  ///
+  /// In en, this message translates to:
+  /// **'Duplicate conflict · merge on desktop'**
+  String get jobPromptsConflictBadge;
+
+  /// No description provided for @jobPromptsAutoPushBadge.
+  ///
+  /// In en, this message translates to:
+  /// **'Auto-push ON'**
+  String get jobPromptsAutoPushBadge;
+
+  /// No description provided for @jobPromptsAutoPushReadOnlyBanner.
+  ///
+  /// In en, this message translates to:
+  /// **'Auto-push to Zhiyu is ON ({count} reviewers) · edit settings on desktop'**
+  String jobPromptsAutoPushReadOnlyBanner(int count);
+
+  /// No description provided for @jobPromptsFeedbackReadyTag.
+  ///
+  /// In en, this message translates to:
+  /// **'AI Suggest · {count} notes'**
+  String jobPromptsFeedbackReadyTag(int count);
+
+  /// No description provided for @jobPromptsOfflineBanner.
+  ///
+  /// In en, this message translates to:
+  /// **'Computer offline · read-only snapshot ({time}) · editing disabled'**
+  String jobPromptsOfflineBanner(String time);
+
+  /// No description provided for @jobPromptsOfflineBannerNoTime.
+  ///
+  /// In en, this message translates to:
+  /// **'Computer offline · read-only snapshot · editing disabled'**
+  String get jobPromptsOfflineBannerNoTime;
+
+  /// No description provided for @jobPromptsUpgradeTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Desktop plugin update needed'**
+  String get jobPromptsUpgradeTitle;
+
+  /// No description provided for @jobPromptsUpgradeBody.
+  ///
+  /// In en, this message translates to:
+  /// **'“{name}” is running an older recruiting plugin that does not support editing screening criteria on mobile yet. Reviewing resumes and 24x7 Zhiyu continue to work normally.'**
+  String jobPromptsUpgradeBody(String name);
+
+  /// No description provided for @jobPromptsEmptyTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'No matching job criteria'**
+  String get jobPromptsEmptyTitle;
+
+  /// No description provided for @jobPromptsEmptyBody.
+  ///
+  /// In en, this message translates to:
+  /// **'Adjust filters or sync active jobs on desktop to manage criteria here.'**
+  String get jobPromptsEmptyBody;
+
+  /// No description provided for @jobPromptsHistoryBtn.
+  ///
+  /// In en, this message translates to:
+  /// **'History'**
+  String get jobPromptsHistoryBtn;
+
+  /// No description provided for @jobPromptsQualityGateReady.
+  ///
+  /// In en, this message translates to:
+  /// **'Complete · ready to finalize'**
+  String get jobPromptsQualityGateReady;
+
+  /// No description provided for @jobPromptsQualityGateIncomplete.
+  ///
+  /// In en, this message translates to:
+  /// **'Not ready to finalize'**
+  String get jobPromptsQualityGateIncomplete;
+
+  /// No description provided for @jobPromptsQualityGateMissing.
+  ///
+  /// In en, this message translates to:
+  /// **'Missing screening criteria'**
+  String get jobPromptsQualityGateMissing;
+
+  /// No description provided for @jobPromptsCheckChars.
+  ///
+  /// In en, this message translates to:
+  /// **'{chars}/200 chars'**
+  String jobPromptsCheckChars(int chars);
+
+  /// No description provided for @jobPromptsCheckCore.
+  ///
+  /// In en, this message translates to:
+  /// **'Core reqs'**
+  String get jobPromptsCheckCore;
+
+  /// No description provided for @jobPromptsCheckExcl.
+  ///
+  /// In en, this message translates to:
+  /// **'Exclusions'**
+  String get jobPromptsCheckExcl;
+
+  /// No description provided for @jobPromptsPromptSectionTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Master Screening Criteria'**
+  String get jobPromptsPromptSectionTitle;
+
+  /// No description provided for @jobPromptsPromptPlaceholder.
+  ///
+  /// In en, this message translates to:
+  /// **'Describe core requirements, must-haves, transferable background, and explicit exclusion redlines (>=200 chars)…'**
+  String get jobPromptsPromptPlaceholder;
+
+  /// No description provided for @jobPromptsHideKeyboard.
+  ///
+  /// In en, this message translates to:
+  /// **'Done'**
+  String get jobPromptsHideKeyboard;
+
+  /// No description provided for @jobPromptsKeywordsSectionTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Platform Search Keywords'**
+  String get jobPromptsKeywordsSectionTitle;
+
+  /// No description provided for @jobPromptsKeywordsConfiguredCount.
+  ///
+  /// In en, this message translates to:
+  /// **'{configured}/{total} platforms'**
+  String jobPromptsKeywordsConfiguredCount(int configured, int total);
+
+  /// No description provided for @jobPromptsKeywordsHint.
+  ///
+  /// In en, this message translates to:
+  /// **'Separate with commas (up to 30)'**
+  String get jobPromptsKeywordsHint;
+
+  /// No description provided for @jobPromptsZhilianHint.
+  ///
+  /// In en, this message translates to:
+  /// **'Single short skill words only (e.g. STM32, C/C++, RTOS)'**
+  String get jobPromptsZhilianHint;
+
+  /// No description provided for @jobPromptsZhilianWarn.
+  ///
+  /// In en, this message translates to:
+  /// **'Zhilian search accepts 1 short keyword at a time. {count} multi-word or noise entries detected.'**
+  String jobPromptsZhilianWarn(int count);
+
+  /// No description provided for @jobPromptsZhilianCleanBtn.
+  ///
+  /// In en, this message translates to:
+  /// **'Split into {count} short words'**
+  String jobPromptsZhilianCleanBtn(int count);
+
+  /// No description provided for @jobPromptsExcludedTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Excluded Companies (Optional)'**
+  String get jobPromptsExcludedTitle;
+
+  /// No description provided for @jobPromptsExcludedCount.
+  ///
+  /// In en, this message translates to:
+  /// **'{count}/50'**
+  String jobPromptsExcludedCount(int count);
+
+  /// No description provided for @jobPromptsExcludedHint.
+  ///
+  /// In en, this message translates to:
+  /// **'Enter company name (>=2 chars)'**
+  String get jobPromptsExcludedHint;
+
+  /// No description provided for @jobPromptsExcludedAdd.
+  ///
+  /// In en, this message translates to:
+  /// **'Add'**
+  String get jobPromptsExcludedAdd;
+
+  /// No description provided for @jobPromptsDockAiRefine.
+  ///
+  /// In en, this message translates to:
+  /// **'AI Refine'**
+  String get jobPromptsDockAiRefine;
+
+  /// No description provided for @jobPromptsDockSave.
+  ///
+  /// In en, this message translates to:
+  /// **'Save'**
+  String get jobPromptsDockSave;
+
+  /// No description provided for @jobPromptsDockFinalize.
+  ///
+  /// In en, this message translates to:
+  /// **'Finalize'**
+  String get jobPromptsDockFinalize;
+
+  /// No description provided for @jobPromptsDockHandoff.
+  ///
+  /// In en, this message translates to:
+  /// **'Send to @zp'**
+  String get jobPromptsDockHandoff;
+
+  /// No description provided for @jobPromptsOfflineDockNote.
+  ///
+  /// In en, this message translates to:
+  /// **'Computer offline · read-only preview'**
+  String get jobPromptsOfflineDockNote;
+
+  /// No description provided for @jobPromptsLeaveTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Unsaved changes'**
+  String get jobPromptsLeaveTitle;
+
+  /// No description provided for @jobPromptsLeaveBody.
+  ///
+  /// In en, this message translates to:
+  /// **'You have unsaved edits to this job\'s screening criteria.'**
+  String get jobPromptsLeaveBody;
+
+  /// No description provided for @jobPromptsLeaveContinue.
+  ///
+  /// In en, this message translates to:
+  /// **'Keep editing'**
+  String get jobPromptsLeaveContinue;
+
+  /// No description provided for @jobPromptsLeaveSave.
+  ///
+  /// In en, this message translates to:
+  /// **'Save draft'**
+  String get jobPromptsLeaveSave;
+
+  /// No description provided for @jobPromptsLeaveDiscard.
+  ///
+  /// In en, this message translates to:
+  /// **'Discard'**
+  String get jobPromptsLeaveDiscard;
+
+  /// No description provided for @jobPromptsShrinkTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Protect complete criteria'**
+  String get jobPromptsShrinkTitle;
+
+  /// No description provided for @jobPromptsShrinkBody.
+  ///
+  /// In en, this message translates to:
+  /// **'Existing criteria has {existing} effective chars, while your edit has only {incoming} chars (below 200 or missing exclusions). Keep core thresholds or confirm shrinking.'**
+  String jobPromptsShrinkBody(int existing, int incoming);
+
+  /// No description provided for @jobPromptsShrinkKeepEditing.
+  ///
+  /// In en, this message translates to:
+  /// **'Keep completing'**
+  String get jobPromptsShrinkKeepEditing;
+
+  /// No description provided for @jobPromptsShrinkConfirm.
+  ///
+  /// In en, this message translates to:
+  /// **'Confirm shrink'**
+  String get jobPromptsShrinkConfirm;
+
+  /// No description provided for @jobPromptsIncompleteTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Criteria incomplete for finalization'**
+  String get jobPromptsIncompleteTitle;
+
+  /// No description provided for @jobPromptsIncompleteReturn.
+  ///
+  /// In en, this message translates to:
+  /// **'Back to edit'**
+  String get jobPromptsIncompleteReturn;
+
+  /// No description provided for @jobPromptsConflictTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Version conflict detected (v{current})'**
+  String jobPromptsConflictTitle(int current);
+
+  /// No description provided for @jobPromptsConflictBody.
+  ///
+  /// In en, this message translates to:
+  /// **'This job was updated to v{current} elsewhere while you edited v{expected}. Choose whether to load the latest version or save your version as a newer revision.'**
+  String jobPromptsConflictBody(int current, int expected);
+
+  /// No description provided for @jobPromptsConflictLoadLatest.
+  ///
+  /// In en, this message translates to:
+  /// **'Copy draft & load v{current}'**
+  String jobPromptsConflictLoadLatest(int current);
+
+  /// No description provided for @jobPromptsConflictOverwrite.
+  ///
+  /// In en, this message translates to:
+  /// **'Overwrite as new version'**
+  String get jobPromptsConflictOverwrite;
+
+  /// No description provided for @jobPromptsFinalizeSuccessTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Criteria finalized (v{version})'**
+  String jobPromptsFinalizeSuccessTitle(int version);
+
+  /// No description provided for @jobPromptsFinalizeSuccessBody.
+  ///
+  /// In en, this message translates to:
+  /// **'Saved as finalized standard. Desktop auto-push settings remain untouched. You can prefill a sourcing instruction for @zp (not sent automatically).'**
+  String get jobPromptsFinalizeSuccessBody;
+
+  /// No description provided for @jobPromptsFinalizeGoZp.
+  ///
+  /// In en, this message translates to:
+  /// **'Sourcing in @zp'**
+  String get jobPromptsFinalizeGoZp;
+
+  /// No description provided for @jobPromptsFinalizeStay.
+  ///
+  /// In en, this message translates to:
+  /// **'Stay here'**
+  String get jobPromptsFinalizeStay;
+
+  /// No description provided for @jobPromptsZpMissingFallback.
+  ///
+  /// In en, this message translates to:
+  /// **'@zp bot was not found on this computer. Check your Bots list in Chat.'**
+  String get jobPromptsZpMissingFallback;
+
+  /// No description provided for @jobPromptsAiBadge.
+  ///
+  /// In en, this message translates to:
+  /// **'AI Suggestion'**
+  String get jobPromptsAiBadge;
+
+  /// No description provided for @jobPromptsAiTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'AI Calibration Refine'**
+  String get jobPromptsAiTitle;
+
+  /// No description provided for @jobPromptsAiScopeNote.
+  ///
+  /// In en, this message translates to:
+  /// **'Strictly scoped to this job and account (cross-job samples isolated).'**
+  String get jobPromptsAiScopeNote;
+
+  /// No description provided for @jobPromptsAiSampleSummary.
+  ///
+  /// In en, this message translates to:
+  /// **'Total {total} notes · sending top {selected} (max 20)'**
+  String jobPromptsAiSampleSummary(int total, int selected);
+
+  /// No description provided for @jobPromptsAiSampleEmpty.
+  ///
+  /// In en, this message translates to:
+  /// **'No calibration feedback recorded for this job yet. Review candidates or enter a direction hint below.'**
+  String get jobPromptsAiSampleEmpty;
+
+  /// No description provided for @jobPromptsAiExtraHintLabel.
+  ///
+  /// In en, this message translates to:
+  /// **'Optional refinement hint'**
+  String get jobPromptsAiExtraHintLabel;
+
+  /// No description provided for @jobPromptsAiExtraHintPlaceholder.
+  ///
+  /// In en, this message translates to:
+  /// **'e.g. Require hands-on mass production experience, exclude pure app-layer roles…'**
+  String get jobPromptsAiExtraHintPlaceholder;
+
+  /// No description provided for @jobPromptsAiGenerateBtn.
+  ///
+  /// In en, this message translates to:
+  /// **'Generate AI Diff Preview'**
+  String get jobPromptsAiGenerateBtn;
+
+  /// No description provided for @jobPromptsAiGenerating.
+  ///
+  /// In en, this message translates to:
+  /// **'Generating Diff preview…'**
+  String get jobPromptsAiGenerating;
+
+  /// No description provided for @jobPromptsAiPreviewNotice.
+  ///
+  /// In en, this message translates to:
+  /// **'Preview only — nothing is saved until you confirm below.'**
+  String get jobPromptsAiPreviewNotice;
+
+  /// No description provided for @jobPromptsAiMergeKeywords.
+  ///
+  /// In en, this message translates to:
+  /// **'Merge suggested platform keywords'**
+  String get jobPromptsAiMergeKeywords;
+
+  /// No description provided for @jobPromptsAiTabDiff.
+  ///
+  /// In en, this message translates to:
+  /// **'Line Diff'**
+  String get jobPromptsAiTabDiff;
+
+  /// No description provided for @jobPromptsAiTabEdit.
+  ///
+  /// In en, this message translates to:
+  /// **'Edit Final'**
+  String get jobPromptsAiTabEdit;
+
+  /// No description provided for @jobPromptsAiDiscard.
+  ///
+  /// In en, this message translates to:
+  /// **'Discard'**
+  String get jobPromptsAiDiscard;
+
+  /// No description provided for @jobPromptsAiApplyDraft.
+  ///
+  /// In en, this message translates to:
+  /// **'Save Draft'**
+  String get jobPromptsAiApplyDraft;
+
+  /// No description provided for @jobPromptsAiApplyFinalize.
+  ///
+  /// In en, this message translates to:
+  /// **'Finalize'**
+  String get jobPromptsAiApplyFinalize;
+
+  /// No description provided for @jobPromptsAiNoInputError.
+  ///
+  /// In en, this message translates to:
+  /// **'Mark at least 1 candidate in Calibration or enter a short refinement hint first.'**
+  String get jobPromptsAiNoInputError;
+
+  /// No description provided for @jobPromptsAiFailedHint.
+  ///
+  /// In en, this message translates to:
+  /// **'Your existing screening criteria and hint were not modified.'**
+  String get jobPromptsAiFailedHint;
+
+  /// No description provided for @jobPromptsHistoryTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Version History (Last 15)'**
+  String get jobPromptsHistoryTitle;
+
+  /// No description provided for @jobPromptsHistoryEmpty.
+  ///
+  /// In en, this message translates to:
+  /// **'No saved revisions yet. Versions are recorded automatically on save.'**
+  String get jobPromptsHistoryEmpty;
+
+  /// No description provided for @jobPromptsHistoryCurrent.
+  ///
+  /// In en, this message translates to:
+  /// **'Current'**
+  String get jobPromptsHistoryCurrent;
+
+  /// No description provided for @jobPromptsHistoryRollbackBtn.
+  ///
+  /// In en, this message translates to:
+  /// **'Restore this version'**
+  String get jobPromptsHistoryRollbackBtn;
+
+  /// No description provided for @jobPromptsHistoryRollbackConfirmTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Restore to v{version}?'**
+  String jobPromptsHistoryRollbackConfirmTitle(int version);
+
+  /// No description provided for @jobPromptsHistoryRollbackConfirmBody.
+  ///
+  /// In en, this message translates to:
+  /// **'This creates a new version (v{next}) with v{version}\'s criteria and keywords. Your current version stays in history.'**
+  String jobPromptsHistoryRollbackConfirmBody(int version, int next);
+
+  /// No description provided for @jobPromptsSavedToast.
+  ///
+  /// In en, this message translates to:
+  /// **'Saved criteria v{version}'**
+  String jobPromptsSavedToast(int version);
+
+  /// No description provided for @jobPromptsRolledBackToast.
+  ///
+  /// In en, this message translates to:
+  /// **'Restored v{target} as new v{next}'**
+  String jobPromptsRolledBackToast(int target, int next);
 }
 
 class _AppLocalizationsDelegate

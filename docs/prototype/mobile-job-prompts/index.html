@@ -1,0 +1,3132 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>知遇 DSH 手机端 · 校准台岗位筛选条件（Item #810 高保真交互原型）</title>
+<style>
+  /* =====================================================================
+     1:1 Flutter theme.dart Design Tokens (Light & Dark)
+     ===================================================================== */
+  :root, :root[data-theme="light"] {
+    --surface: #F3F4F7;
+    --surface-lowest: #FFFFFF;
+    --surface-low: #F9FAFB;
+    --surface-container: #EEF0F3;
+    --surface-high: #EAECF0;
+    --surface-highest: #E2E5EA;
+    --outline-variant: #E3E5EA;
+    --outline: #8A909B;
+    --on-surface: #1A1C21;
+    --on-surface-variant: #5E6470;
+    --primary: #4D6BFE;
+    --on-primary: #FFFFFF;
+    --primary-container: #E9EDFF;
+    --on-primary-container: #2440C8;
+
+    --ok-bg: #E7F7EE;
+    --ok-fg: #15733D;
+    --ok-line: #B7E4CA;
+    --warn-bg: #FEF4E2;
+    --warn-fg: #9A5B06;
+    --warn-icon: #C97A0A;
+    --warn-line: #F3D59B;
+    --err-bg: #FDECEC;
+    --err-fg: #B4232A;
+    --err-line: #E5484D;
+
+    --plat-boss: #0F766E;
+    --plat-boss-bg: rgba(15, 118, 110, 0.10);
+    --plat-zhilian: #1D4ED8;
+    --plat-zhilian-bg: rgba(29, 78, 216, 0.10);
+    --plat-liepin: #C2410C;
+    --plat-51job: #6D28D9;
+
+    --diff-add-bg: #E7F7EE;
+    --diff-add-fg: #15733D;
+    --diff-del-bg: #FDECEC;
+    --diff-del-fg: #B4232A;
+
+    --studio-bg: #E9ECF2;
+    --studio-panel: #FFFFFF;
+    --studio-border: #DCE0E8;
+    --phone-bezel: #1B1E26;
+    --scrim: rgba(15, 18, 25, 0.45);
+    --radius: 14px;
+    --radius-sheet: 22px;
+  }
+
+  :root[data-theme="dark"] {
+    --surface: #0F1013;
+    --surface-lowest: #1A1C21;
+    --surface-low: #16171B;
+    --surface-container: #1F2126;
+    --surface-high: #262930;
+    --surface-highest: #2F323A;
+    --outline-variant: #2B2E35;
+    --outline: #6E7480;
+    --on-surface: #ECEDEF;
+    --on-surface-variant: #A2A7B1;
+    --primary: #6E86FF;
+    --on-primary: #FFFFFF;
+    --primary-container: #222C5C;
+    --on-primary-container: #D6DDFF;
+
+    --ok-bg: rgba(52, 211, 153, 0.14);
+    --ok-fg: #6EE7B7;
+    --ok-line: rgba(52, 211, 153, 0.32);
+    --warn-bg: rgba(245, 165, 36, 0.15);
+    --warn-fg: #FCD34D;
+    --warn-icon: #F5A524;
+    --warn-line: rgba(245, 165, 36, 0.35);
+    --err-bg: #3B1719;
+    --err-fg: #FFB4B6;
+    --err-line: #FF6369;
+
+    --plat-boss: #2DD4BF;
+    --plat-boss-bg: rgba(45, 212, 191, 0.14);
+    --plat-zhilian: #60A5FA;
+    --plat-zhilian-bg: rgba(96, 165, 250, 0.14);
+    --plat-liepin: #FB923C;
+    --plat-51job: #A78BFA;
+
+    --diff-add-bg: rgba(52, 211, 153, 0.14);
+    --diff-add-fg: #6EE7B7;
+    --diff-del-bg: #3B1719;
+    --diff-del-fg: #FFB4B6;
+
+    --studio-bg: #090A0D;
+    --studio-panel: #14161B;
+    --studio-border: #252932;
+    --phone-bezel: #2C303B;
+    --scrim: rgba(0, 0, 0, 0.68);
+  }
+
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif;
+    background: var(--studio-bg);
+    color: var(--on-surface);
+    -webkit-font-smoothing: antialiased;
+    letter-spacing: 0;
+  }
+  button, input, textarea, select {
+    font-family: inherit;
+    letter-spacing: 0;
+    color: inherit;
+  }
+  button { cursor: pointer; border: none; background: none; padding: 0; }
+  .tnum { font-variant-numeric: tabular-nums; }
+
+  /* =====================================================================
+     Studio Layout (Desktop Showcase Console + Realistic Phone Frame)
+     ===================================================================== */
+  .studio-root {
+    min-height: 100vh;
+    display: flex;
+    align-items: flex-start;
+    justify-content: center;
+    gap: 28px;
+    padding: 20px 24px 32px;
+  }
+  .studio-panel {
+    width: 340px;
+    flex: 0 0 340px;
+    background: var(--studio-panel);
+    border: 1px solid var(--studio-border);
+    border-radius: 18px;
+    padding: 16px;
+    position: sticky;
+    top: 20px;
+    max-height: calc(100vh - 40px);
+    overflow-y: auto;
+  }
+  .studio-eyebrow {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--on-primary-container);
+    background: var(--primary-container);
+    padding: 3px 9px;
+    border-radius: 999px;
+    margin-bottom: 8px;
+  }
+  .studio-title {
+    margin: 0 0 4px;
+    font-size: 16px;
+    font-weight: 700;
+    line-height: 1.3;
+  }
+  .studio-sub {
+    margin: 0 0 14px;
+    font-size: 12px;
+    line-height: 1.5;
+    color: var(--on-surface-variant);
+  }
+  .ctrl-group {
+    margin-bottom: 14px;
+    padding-top: 12px;
+    border-top: 1px solid var(--outline-variant);
+  }
+  .ctrl-label {
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--on-surface-variant);
+    margin-bottom: 7px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .seg-row {
+    display: flex;
+    gap: 4px;
+    background: var(--surface-high);
+    padding: 3px;
+    border-radius: 10px;
+  }
+  .seg-btn {
+    flex: 1;
+    height: 30px;
+    border-radius: 8px;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--on-surface-variant);
+    transition: background .15s, color .15s;
+    white-space: nowrap;
+  }
+  .seg-btn.active {
+    background: var(--surface-lowest);
+    color: var(--on-surface);
+    font-weight: 600;
+  }
+  .env-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 6px;
+  }
+  .studio-pill {
+    padding: 7px 9px;
+    border-radius: 10px;
+    border: 1px solid var(--outline-variant);
+    background: var(--surface-low);
+    font-size: 11.5px;
+    font-weight: 500;
+    color: var(--on-surface);
+    text-align: left;
+    line-height: 1.3;
+    transition: border-color .15s, background .15s;
+  }
+  .studio-pill:hover { border-color: var(--primary); }
+  .studio-pill.active {
+    background: var(--primary-container);
+    border-color: var(--primary);
+    color: var(--on-primary-container);
+    font-weight: 600;
+  }
+  .shortcut-list {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .shortcut-chip {
+    padding: 5px 9px;
+    border-radius: 8px;
+    border: 1px solid var(--outline-variant);
+    background: var(--surface-lowest);
+    font-size: 11.5px;
+    font-weight: 500;
+    color: var(--on-surface);
+  }
+  .shortcut-chip:hover { border-color: var(--primary); color: var(--primary); }
+  .shortcut-chip.warn { border-color: var(--warn-line); background: var(--warn-bg); color: var(--warn-fg); }
+  .shortcut-chip.err { border-color: var(--err-line); background: var(--err-bg); color: var(--err-fg); }
+  .studio-note {
+    font-size: 11.5px;
+    line-height: 1.5;
+    color: var(--on-surface-variant);
+    background: var(--surface-low);
+    border: 1px solid var(--outline-variant);
+    border-radius: 10px;
+    padding: 9px 10px;
+  }
+
+  /* =====================================================================
+     Phone Device Shell (390x844 baseline / 360x780 compact)
+     ===================================================================== */
+  .stage-wrap {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 10px;
+  }
+  .device-meta {
+    font-size: 12px;
+    color: var(--on-surface-variant);
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .phone-shell {
+    width: 390px;
+    height: 844px;
+    background: var(--surface);
+    border-radius: 42px;
+    border: 8px solid var(--phone-bezel);
+    box-shadow: 0 24px 64px rgba(0, 0, 0, 0.22);
+    overflow: hidden;
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    transition: width .2s ease, height .2s ease;
+  }
+  .phone-shell.compact-360 {
+    width: 360px;
+    height: 780px;
+    border-radius: 36px;
+  }
+
+  /* iOS Status Bar */
+  .ios-status {
+    height: 36px;
+    padding: 8px 20px 0;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--on-surface);
+    background: var(--surface);
+    flex-shrink: 0;
+    user-select: none;
+  }
+  .ios-status-icons {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11px;
+  }
+
+  /* Screen Container */
+  .phone-screen {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    position: relative;
+    overflow: hidden;
+    background: var(--surface);
+  }
+  .scroll-body {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    overflow-x: hidden;
+    -webkit-overflow-scrolling: touch;
+  }
+  .scroll-body::-webkit-scrollbar { width: 3px; }
+  .scroll-body::-webkit-scrollbar-thumb { background: var(--outline-variant); border-radius: 3px; }
+
+  /* =====================================================================
+     Top Bars (40px 3-Segment Hub Bar & 48px Push AppBar)
+     ===================================================================== */
+  .hub-top-bar {
+    height: 40px;
+    padding: 0 10px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    border-bottom: 0.5px solid var(--outline-variant);
+    background: var(--surface);
+    flex-shrink: 0;
+  }
+  .hub-seg-track {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 2px;
+    border-radius: 999px;
+    background: var(--surface-high);
+    max-width: calc(100% - 86px);
+  }
+  .hub-seg-pill {
+    height: 28px;
+    padding: 0 9px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--on-surface-variant);
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    white-space: nowrap;
+  }
+  .hub-seg-pill.active {
+    background: var(--surface-lowest);
+    color: var(--on-surface);
+    font-weight: 600;
+  }
+  .hub-badge {
+    font-size: 10px;
+    font-weight: 700;
+    padding: 0 5px;
+    height: 15px;
+    line-height: 15px;
+    border-radius: 999px;
+    background: var(--primary);
+    color: var(--on-primary);
+  }
+  .comp-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 26px;
+    padding: 0 8px;
+    border-radius: 999px;
+    background: var(--surface-lowest);
+    border: 0.5px solid var(--outline-variant);
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--on-surface);
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+  .dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    flex-shrink: 0;
+  }
+  .dot-ok { background: #30B566; }
+  .dot-warn { background: var(--warn-icon); }
+  .dot-err { background: var(--err-line); }
+
+  .push-appbar {
+    height: 48px;
+    padding: 0 8px;
+    display: grid;
+    grid-template-columns: 76px minmax(0, 1fr) 76px;
+    align-items: center;
+    background: var(--surface);
+    border-bottom: 0.5px solid var(--outline-variant);
+    flex-shrink: 0;
+  }
+  .appbar-left { display: flex; align-items: center; justify-content: flex-start; }
+  .appbar-right { display: flex; align-items: center; justify-content: flex-end; }
+  .appbar-title {
+    text-align: center;
+    font-size: 16.5px;
+    font-weight: 600;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .icon-btn {
+    height: 36px;
+    min-width: 36px;
+    padding: 0 8px;
+    border-radius: 10px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 3px;
+    font-size: 14px;
+    font-weight: 500;
+    color: var(--on-surface);
+    white-space: nowrap;
+  }
+  .icon-btn:active { background: var(--surface-container); }
+  .appbar-pill-btn {
+    height: 30px;
+    padding: 0 9px;
+    border-radius: 999px;
+    background: var(--surface-lowest);
+    border: 0.5px solid var(--outline-variant);
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--primary);
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    white-space: nowrap;
+  }
+
+  /* =====================================================================
+     Shared Flutter iOS-Grouped Primitives (kRadius = 14px)
+     ===================================================================== */
+  .pad-x { padding-left: 14px; padding-right: 14px; }
+  .group-card {
+    background: var(--surface-lowest);
+    border-radius: var(--radius);
+    overflow: hidden;
+    border: 0.5px solid var(--outline-variant);
+  }
+  .group-row {
+    padding: 12px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    text-align: left;
+    width: 100%;
+    transition: background .12s;
+  }
+  .group-row + .group-row { border-top: 0.5px solid var(--outline-variant); }
+  .group-row.clickable:active { background: var(--surface-low); }
+
+  .search-input-wrap {
+    position: relative;
+    display: flex;
+    align-items: center;
+    flex: 1;
+    min-width: 0;
+  }
+  .search-input {
+    width: 100%;
+    height: 38px;
+    padding: 0 30px 0 32px;
+    border-radius: var(--radius);
+    border: 0.5px solid var(--outline-variant);
+    background: var(--surface-lowest);
+    font-size: 13.5px;
+    outline: none;
+  }
+  .search-input:focus { border-color: var(--primary); box-shadow: 0 0 0 1px var(--primary); }
+  .search-input::placeholder { color: var(--outline); }
+  .search-icon {
+    position: absolute;
+    left: 10px;
+    color: var(--outline);
+    font-size: 14px;
+    pointer-events: none;
+  }
+  .clear-btn {
+    position: absolute;
+    right: 6px;
+    width: 22px;
+    height: 22px;
+    border-radius: 50%;
+    background: var(--surface-high);
+    color: var(--on-surface-variant);
+    font-size: 11px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  /* Horizontal Chip Rail (0px overflow guarantee on 360px!) */
+  .chip-rail {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    overflow-x: auto;
+    scrollbar-width: none;
+    padding: 2px 14px;
+  }
+  .chip-rail::-webkit-scrollbar { display: none; }
+  .chip {
+    flex: 0 0 auto;
+    height: 30px;
+    padding: 0 11px;
+    border-radius: 999px;
+    background: var(--surface-lowest);
+    border: 0.5px solid var(--outline-variant);
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--on-surface);
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    white-space: nowrap;
+  }
+  .chip.active {
+    background: var(--primary);
+    border-color: var(--primary);
+    color: var(--on-primary);
+    font-weight: 600;
+  }
+  .chip-cnt {
+    font-size: 11px;
+    opacity: .78;
+  }
+  .chip.warn-dot::before {
+    content: "";
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--warn-icon);
+  }
+  .chip.active.warn-dot::before { background: #FFFFFF; }
+
+  /* Semantic Status & Account Badges */
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    padding: 2px 7px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+    line-height: 1.35;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+  .badge-ok { background: var(--ok-bg); color: var(--ok-fg); }
+  .badge-warn { background: var(--warn-bg); color: var(--warn-fg); }
+  .badge-err { background: var(--err-bg); color: var(--err-fg); }
+  .badge-muted { background: var(--surface-container); color: var(--on-surface-variant); }
+  .badge-primary { background: var(--primary-container); color: var(--on-primary-container); }
+
+  /* MobileAccountBadge (Solid Primary vs Dashed Secondary) */
+  .acct-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 1px 7px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+  .acct-badge.boss { color: var(--plat-boss); background: var(--plat-boss-bg); border: 1px solid var(--plat-boss); }
+  .acct-badge.zhilian { color: var(--plat-zhilian); background: var(--plat-zhilian-bg); border: 1px solid var(--plat-zhilian); }
+  .acct-badge.secondary { border-style: dashed; background: transparent; }
+  .acct-badge.merged { color: var(--on-surface-variant); background: var(--surface-container); border: 0.5px solid var(--outline-variant); }
+
+  /* Banners */
+  .banner {
+    margin: 8px 14px 0;
+    padding: 9px 12px;
+    border-radius: 12px;
+    font-size: 12px;
+    line-height: 1.45;
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+  }
+  .banner-warn { background: var(--warn-bg); color: var(--warn-fg); border: 0.5px solid var(--warn-line); }
+  .banner-err { background: var(--err-bg); color: var(--err-fg); border: 0.5px solid var(--err-line); }
+  .banner-primary { background: var(--primary-container); color: var(--on-primary-container); }
+  .banner-ok { background: var(--ok-bg); color: var(--ok-fg); border: 0.5px solid var(--ok-line); }
+
+  /* =====================================================================
+     Entry Strip in RecruitingBatchesView
+     ===================================================================== */
+  .entry-strip {
+    margin: 8px 14px 6px;
+    padding: 9px 12px;
+    border-radius: var(--radius);
+    background: var(--surface-lowest);
+    border: 0.5px solid var(--outline-variant);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    width: calc(100% - 28px);
+    text-align: left;
+  }
+  .entry-strip:active { background: var(--surface-low); }
+  .entry-strip-left {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    flex: 1;
+  }
+  .entry-icon {
+    width: 30px;
+    height: 30px;
+    border-radius: 9px;
+    background: var(--primary-container);
+    color: var(--on-primary-container);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 14px;
+    flex-shrink: 0;
+  }
+  .entry-text { min-width: 0; flex: 1; }
+  .entry-title-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 13.5px;
+    font-weight: 600;
+  }
+  .entry-sub {
+    font-size: 11.5px;
+    color: var(--on-surface-variant);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    margin-top: 1px;
+  }
+  .entry-cta {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--primary);
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  /* =====================================================================
+     Screen B: Detail / Edit Components
+     ===================================================================== */
+  .quality-card {
+    margin: 10px 14px 0;
+    padding: 10px 12px;
+    border-radius: var(--radius);
+    background: var(--surface-lowest);
+    border: 0.5px solid var(--outline-variant);
+  }
+  .quality-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .quality-status {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 12.5px;
+    font-weight: 600;
+  }
+  .quality-checks {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex-wrap: wrap;
+    margin-top: 8px;
+  }
+  .q-pill {
+    font-size: 11px;
+    font-weight: 600;
+    padding: 3px 8px;
+    border-radius: 999px;
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    white-space: nowrap;
+  }
+  .q-pill.pass { background: var(--ok-bg); color: var(--ok-fg); }
+  .q-pill.miss { background: var(--warn-bg); color: var(--warn-fg); }
+  .q-pill.fail { background: var(--err-bg); color: var(--err-fg); }
+  .quality-missing-hint {
+    margin-top: 7px;
+    font-size: 11.5px;
+    color: var(--warn-fg);
+    line-height: 1.45;
+  }
+
+  .section-card {
+    margin: 10px 14px 0;
+    border-radius: var(--radius);
+    background: var(--surface-lowest);
+    border: 0.5px solid var(--outline-variant);
+    overflow: hidden;
+  }
+  .section-head {
+    padding: 11px 13px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    width: 100%;
+    text-align: left;
+  }
+  .section-title {
+    font-size: 14px;
+    font-weight: 600;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .section-meta {
+    font-size: 12px;
+    color: var(--on-surface-variant);
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    white-space: nowrap;
+  }
+  .prompt-textarea {
+    width: 100%;
+    min-height: 200px;
+    padding: 0 13px 13px;
+    border: none;
+    outline: none;
+    resize: vertical;
+    background: transparent;
+    font-size: 14px;
+    line-height: 1.62;
+    color: var(--on-surface);
+  }
+  .prompt-textarea:disabled { color: var(--on-surface-variant); opacity: .82; }
+
+  .kw-block {
+    padding: 10px 13px 12px;
+    border-top: 0.5px solid var(--outline-variant);
+  }
+  .kw-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    margin-bottom: 6px;
+  }
+  .kw-input {
+    width: 100%;
+    min-height: 54px;
+    padding: 8px 10px;
+    border-radius: 10px;
+    border: 0.5px solid var(--outline-variant);
+    background: var(--surface-low);
+    font-size: 13px;
+    line-height: 1.45;
+    outline: none;
+    resize: none;
+  }
+  .kw-input:focus { border-color: var(--primary); }
+  .zhilian-lint {
+    margin-top: 7px;
+    padding: 8px 10px;
+    border-radius: 10px;
+    background: var(--warn-bg);
+    border: 0.5px solid var(--warn-line);
+    color: var(--warn-fg);
+    font-size: 11.5px;
+    line-height: 1.45;
+  }
+  .lint-btn {
+    margin-top: 6px;
+    height: 30px;
+    padding: 0 10px;
+    border-radius: 8px;
+    background: var(--surface-lowest);
+    border: 1px solid var(--warn-line);
+    color: var(--warn-fg);
+    font-size: 11.5px;
+    font-weight: 600;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .tag-wrap {
+    padding: 0 13px 10px;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .excl-tag {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 4px 9px;
+    border-radius: 999px;
+    background: var(--surface-container);
+    font-size: 12px;
+    color: var(--on-surface);
+  }
+  .excl-tag button {
+    font-size: 12px;
+    color: var(--on-surface-variant);
+    line-height: 1;
+  }
+  .excl-add-row {
+    padding: 0 13px 12px;
+    display: flex;
+    gap: 6px;
+  }
+  .excl-add-input {
+    flex: 1;
+    min-width: 0;
+    height: 36px;
+    padding: 0 10px;
+    border-radius: 10px;
+    border: 0.5px solid var(--outline-variant);
+    background: var(--surface-low);
+    font-size: 13px;
+    outline: none;
+  }
+  .excl-add-btn {
+    height: 36px;
+    padding: 0 12px;
+    border-radius: 10px;
+    background: var(--primary-container);
+    color: var(--on-primary-container);
+    font-size: 12.5px;
+    font-weight: 600;
+    white-space: nowrap;
+  }
+
+  /* =====================================================================
+     Sticky Bottom Dock (>= 44px touch targets, 360px safe!)
+     ===================================================================== */
+  .bottom-dock {
+    background: var(--surface-lowest);
+    border-top: 0.5px solid var(--outline-variant);
+    padding: 8px 12px 18px;
+    flex-shrink: 0;
+  }
+  .dock-offline-note {
+    font-size: 11px;
+    color: var(--warn-fg);
+    text-align: center;
+    margin-bottom: 6px;
+  }
+  .dock-row {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+  }
+  .btn {
+    min-height: 44px;
+    border-radius: var(--radius);
+    font-size: 14px;
+    font-weight: 600;
+    padding: 0 12px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    white-space: nowrap;
+    transition: opacity .15s, background .15s, border-color .15s;
+  }
+  .phone-shell.compact-360 .btn {
+    font-size: 13px;
+    padding: 0 9px;
+  }
+  .btn-primary { background: var(--primary); color: var(--on-primary); }
+  .btn-outline {
+    background: var(--surface-lowest);
+    color: var(--on-surface);
+    border: 1px solid var(--outline-variant);
+  }
+  .btn-outline.accent {
+    border-color: var(--primary);
+    color: var(--primary);
+    background: var(--primary-container);
+  }
+  .btn-danger {
+    background: var(--err-bg);
+    color: var(--err-fg);
+    border: 1px solid var(--err-line);
+  }
+  .btn:disabled {
+    opacity: .42;
+    cursor: not-allowed;
+  }
+  .btn-flex-1 { flex: 1; min-width: 0; }
+  .btn-flex-main { flex: 1.25; min-width: 0; }
+
+  /* Simulated iOS Soft Keyboard (Keyboard Avoidance Demo) */
+  .sim-keyboard {
+    background: var(--surface-high);
+    border-top: 0.5px solid var(--outline-variant);
+    padding: 6px 10px 14px;
+    flex-shrink: 0;
+  }
+  .kb-accessory {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 4px 2px 8px;
+    font-size: 12px;
+  }
+  .kb-keys {
+    display: grid;
+    grid-template-columns: repeat(10, 1fr);
+    gap: 5px;
+    margin-bottom: 6px;
+  }
+  .kb-key {
+    height: 34px;
+    border-radius: 6px;
+    background: var(--surface-lowest);
+    box-shadow: 0 1px 0 rgba(0,0,0,0.16);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--on-surface);
+  }
+
+  /* Bottom 5-Tab Navigation Bar (RecruitingHubTab & ChatTab) */
+  .bottom-nav {
+    height: 62px;
+    padding-bottom: 8px;
+    background: var(--surface-lowest);
+    border-top: 0.5px solid var(--outline-variant);
+    display: grid;
+    grid-template-columns: repeat(5, 1fr);
+    flex-shrink: 0;
+  }
+  .nav-item {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 2px;
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--on-surface-variant);
+  }
+  .nav-item.active { color: var(--primary); font-weight: 600; }
+  .nav-ico { font-size: 18px; line-height: 1; }
+
+  /* =====================================================================
+     Modal BottomSheets & Guardrail Dialogs (22px radius)
+     ===================================================================== */
+  .overlay-scrim {
+    position: absolute;
+    inset: 0;
+    background: var(--scrim);
+    z-index: 40;
+    display: flex;
+    flex-direction: column;
+    justify-content: flex-end;
+    animation: fadeIn .16s ease;
+  }
+  .overlay-scrim.center {
+    justify-content: center;
+    align-items: center;
+    padding: 18px;
+  }
+  @keyframes fadeIn { from { opacity: 0; } to { opacity: 1; } }
+
+  .sheet {
+    background: var(--surface-lowest);
+    border-radius: var(--radius-sheet) var(--radius-sheet) 0 0;
+    max-height: 90%;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    animation: slideUp .18s ease;
+  }
+  @keyframes slideUp { from { transform: translateY(24px); } to { transform: translateY(0); } }
+  .sheet-handle {
+    width: 36px;
+    height: 4px;
+    border-radius: 999px;
+    background: var(--outline-variant);
+    margin: 8px auto 4px;
+    flex-shrink: 0;
+  }
+  .sheet-header {
+    padding: 6px 14px 10px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    border-bottom: 0.5px solid var(--outline-variant);
+    flex-shrink: 0;
+  }
+  .sheet-title-wrap {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+  .sheet-title {
+    font-size: 16px;
+    font-weight: 600;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .sheet-body {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 12px 14px 14px;
+    background: var(--surface);
+  }
+  .sheet-footer {
+    padding: 10px 12px 18px;
+    background: var(--surface-lowest);
+    border-top: 0.5px solid var(--outline-variant);
+    flex-shrink: 0;
+  }
+
+  /* Diff Lines */
+  .diff-box {
+    border-radius: 12px;
+    background: var(--surface-lowest);
+    border: 0.5px solid var(--outline-variant);
+    overflow: hidden;
+    font-size: 12.5px;
+    line-height: 1.55;
+  }
+  .diff-line {
+    padding: 5px 10px;
+    display: flex;
+    gap: 6px;
+    overflow-wrap: anywhere;
+  }
+  .diff-line + .diff-line { border-top: 0.5px solid var(--outline-variant); }
+  .diff-line.add { background: var(--diff-add-bg); color: var(--diff-add-fg); }
+  .diff-line.del { background: var(--diff-del-bg); color: var(--diff-del-fg); text-decoration: line-through; opacity: .92; }
+  .diff-line.ctx { background: var(--surface-lowest); color: var(--on-surface-variant); }
+  .diff-sign { font-weight: 700; width: 12px; flex-shrink: 0; text-decoration: none; }
+
+  /* iOS Switch */
+  .ios-switch {
+    width: 44px;
+    height: 26px;
+    border-radius: 999px;
+    background: var(--surface-highest);
+    position: relative;
+    transition: background .15s;
+    flex-shrink: 0;
+  }
+  .ios-switch.on { background: #34C759; }
+  .ios-switch::after {
+    content: "";
+    position: absolute;
+    top: 2px;
+    left: 2px;
+    width: 22px;
+    height: 22px;
+    border-radius: 50%;
+    background: #FFFFFF;
+    box-shadow: 0 1px 3px rgba(0,0,0,0.2);
+    transition: transform .15s;
+  }
+  .ios-switch.on::after { transform: translateX(18px); }
+
+  /* Dialog (22px) */
+  .dialog-card {
+    width: 100%;
+    max-width: 332px;
+    background: var(--surface-lowest);
+    border-radius: var(--radius-sheet);
+    padding: 18px 16px 16px;
+    border: 0.5px solid var(--outline-variant);
+  }
+  .dialog-title {
+    margin: 0 0 8px;
+    font-size: 16px;
+    font-weight: 700;
+  }
+  .dialog-body {
+    margin: 0 0 14px;
+    font-size: 13.5px;
+    line-height: 1.55;
+    color: var(--on-surface-variant);
+  }
+  .dialog-list {
+    margin: 0 0 14px;
+    padding: 10px 12px;
+    border-radius: 12px;
+    background: var(--surface-low);
+    border: 0.5px solid var(--outline-variant);
+    font-size: 12.5px;
+    line-height: 1.55;
+  }
+  .dialog-actions {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  /* State Card (Legacy Upgrade / Empty / Error) */
+  .state-card {
+    margin: 24px 16px;
+    padding: 22px 18px;
+    border-radius: var(--radius);
+    background: var(--surface-lowest);
+    border: 0.5px solid var(--outline-variant);
+    text-align: center;
+  }
+  .state-ico {
+    width: 48px;
+    height: 48px;
+    border-radius: 14px;
+    margin: 0 auto 12px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 22px;
+  }
+  .state-title { margin: 0 0 6px; font-size: 16px; font-weight: 700; }
+  .state-body { margin: 0 0 16px; font-size: 13px; line-height: 1.55; color: var(--on-surface-variant); }
+
+  /* Tab 0 @zp Prefilled Chat Screen */
+  .chat-msg {
+    margin: 10px 14px;
+    padding: 10px 12px;
+    border-radius: 14px;
+    background: var(--surface-lowest);
+    border: 0.5px solid var(--outline-variant);
+    font-size: 13.5px;
+    line-height: 1.55;
+  }
+  .chat-composer {
+    padding: 8px 12px 10px;
+    background: var(--surface-lowest);
+    border-top: 0.5px solid var(--outline-variant);
+  }
+  .prefill-notice {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 5px 9px;
+    margin-bottom: 6px;
+    border-radius: 8px;
+    background: var(--ok-bg);
+    color: var(--ok-fg);
+    font-size: 11.5px;
+    font-weight: 600;
+  }
+  .composer-box {
+    display: flex;
+    align-items: flex-end;
+    gap: 8px;
+  }
+  .composer-textarea {
+    flex: 1;
+    min-width: 0;
+    min-height: 68px;
+    padding: 8px 10px;
+    border-radius: 12px;
+    border: 1px solid var(--primary);
+    background: var(--surface-low);
+    font-size: 13px;
+    line-height: 1.45;
+    resize: none;
+    outline: none;
+  }
+
+  /* Toast */
+  .phone-toast {
+    position: absolute;
+    left: 14px;
+    right: 14px;
+    bottom: 76px;
+    z-index: 60;
+    padding: 10px 13px;
+    border-radius: var(--radius);
+    background: #22252B;
+    color: #FFFFFF;
+    font-size: 13px;
+    line-height: 1.4;
+    box-shadow: 0 8px 24px rgba(0,0,0,0.28);
+    animation: fadeIn .15s ease;
+  }
+  :root[data-theme="dark"] .phone-toast { background: #33363E; }
+
+  @media (max-width: 820px) {
+    .studio-root { flex-direction: column; align-items: center; padding: 12px; }
+    .studio-panel { width: 100%; max-width: 420px; position: static; max-height: none; }
+  }
+</style>
+</head>
+<body>
+<div class="studio-root">
+  <!-- ===================================================================
+       Studio Interactive Control Console
+       =================================================================== -->
+  <aside class="studio-panel" aria-label="原型交互控制台">
+    <div class="studio-eyebrow">Item #810 · Stage 1.5 单主笔原型</div>
+    <h1 class="studio-title">校准台 · 岗位筛选条件（手机端）</h1>
+    <p class="studio-sub">1:1 复刻 Flutter <code>theme.dart</code> 视觉血统，全流程可点击体验：列表、编辑、Item #803 门禁、智联单短词一键拆分、AI 纠偏 Diff、版本回滚与移交 <code>@zp</code>。</p>
+
+    <div class="ctrl-group">
+      <div class="ctrl-label"><span>视口与主题</span><span class="tnum" id="metaViewport">390×844 · Light</span></div>
+      <div class="seg-row" style="margin-bottom:6px;">
+        <button class="seg-btn active" data-vp="390">390×844 基准</button>
+        <button class="seg-btn" data-vp="360">360×780 小屏</button>
+      </div>
+      <div class="seg-row" style="margin-bottom:6px;">
+        <button class="seg-btn active" data-theme-btn="light">亮色 Light</button>
+        <button class="seg-btn" data-theme-btn="dark">暗色 Dark</button>
+      </div>
+      <div class="seg-row">
+        <button class="seg-btn active" data-lang="zh">中文 ZH</button>
+        <button class="seg-btn" data-lang="en">English EN</button>
+      </div>
+    </div>
+
+    <div class="ctrl-group">
+      <div class="ctrl-label"><span>运行环境与租户态</span></div>
+      <div class="env-grid">
+        <button class="studio-pill active" data-env="online">在线正常<br><small style="opacity:.75;">禁猎聘/51job·多账号</small></button>
+        <button class="studio-pill" data-env="legacy">旧版电脑插件<br><small style="opacity:.75;">需升级降级卡</small></button>
+        <button class="studio-pill" data-env="offline">电脑离线<br><small style="opacity:.75;">只读快照·写置灰</small></button>
+        <button class="studio-pill" data-env="external">外部租户中性态<br><small style="opacity:.75;">知遇 AI 招聘品牌</small></button>
+      </div>
+    </div>
+
+    <div class="ctrl-group">
+      <div class="ctrl-label"><span>快捷直达核心界面</span></div>
+      <div class="shortcut-list">
+        <button class="shortcut-chip" data-jump="entry">0 校准台入口</button>
+        <button class="shortcut-chip" data-jump="list">屏 A · 岗位列表</button>
+        <button class="shortcut-chip" data-jump="detail-calib">屏 B · 校准中编辑</button>
+        <button class="shortcut-chip warn" data-jump="detail-incomplete">屏 B · 残缺定稿阻断</button>
+        <button class="shortcut-chip" data-jump="detail-keyboard">屏 B · 软键盘避让</button>
+        <button class="shortcut-chip" data-jump="sheet-ai">弹层 C · AI Diff</button>
+        <button class="shortcut-chip" data-jump="sheet-history">弹层 D · 版本历史</button>
+        <button class="shortcut-chip" data-jump="chat-zp">Tab 0 · @zp 预填</button>
+      </div>
+    </div>
+
+    <div class="ctrl-group">
+      <div class="ctrl-label"><span>一键触发关键护栏弹窗</span></div>
+      <div class="shortcut-list">
+        <button class="shortcut-chip warn" data-guard="unsaved">未保存离开</button>
+        <button class="shortcut-chip warn" data-guard="shrink">防短覆盖保护</button>
+        <button class="shortcut-chip err" data-guard="conflict409">409 并发冲突</button>
+        <button class="shortcut-chip err" data-guard="incomplete">定稿残缺阻断</button>
+        <button class="shortcut-chip" data-guard="finalized">定稿成功→@zp</button>
+      </div>
+    </div>
+
+    <div class="studio-note">
+      <strong>边界验证说明：</strong>当前模拟设备已配置 <code>disabledPlatforms = ['liepin','51job']</code>，列表、编辑页检索词、AI 建议词与历史预览均自动隐藏禁用平台；全程零内部专名、零外部 HR 系统词、零真实隐私。
+    </div>
+  </aside>
+
+  <!-- ===================================================================
+       Interactive Phone Frame
+       =================================================================== -->
+  <main class="stage-wrap">
+    <div class="device-meta">
+      <span id="stageStatusLabel">屏幕：校准台入口（RecruitingBatchesView）</span>
+      <span>·</span>
+      <span class="tnum" id="overflowBadge" style="color:var(--ok-fg);font-weight:600;">横向溢出：0px</span>
+    </div>
+    <div class="phone-shell" id="phoneShell">
+      <div class="ios-status">
+        <span class="tnum">16:35</span>
+        <span class="ios-status-icons"><span>5G</span><span>▪▪▪▪</span><span>96%</span></span>
+      </div>
+      <div class="phone-screen" id="phoneScreen"></div>
+    </div>
+  </main>
+</div>
+
+<script>
+(() => {
+  /* =====================================================================
+     I18n Dictionary (ZH / EN) - 100% Neutral Tenant Safe
+     ===================================================================== */
+  const I18N = {
+    zh: {
+      segCalib: '校准台', segZhiyu: '知遇', segVoice: '语音',
+      compOnline: 'HR-MacBook', compOffline: '电脑离线',
+      entryTitle: '岗位筛选条件', entryManage: '管理 ›',
+      entryAllOk: '全部在招岗标准已达标',
+      entryNeedFix: (n) => `${n} 个在招岗需补齐 · 点击立即处理`,
+      entryDirectJob: (title, st, v) => `直达「${title}」· ${st} v${v}`,
+      searchCandPlaceholder: '搜索候选人姓名、公司或关键词',
+      allJobs: '全部岗位',
+      listTitle: '岗位筛选条件',
+      listSearchPlaceholder: '搜索岗位名称或检索词',
+      stAll: '全部', stNeedsFix: '需补齐', stCalib: '校准中', stCalibrated: '已定稿', stClosed: '已下架',
+      allPlatforms: '全部平台', allAccounts: '全部账号',
+      platBoss: 'BOSS', platZhilian: '智联',
+      statusUnset: '未建标', statusDraft: '草稿', statusCalibrating: '校准中', statusCalibrated: '已定稿',
+      liveOpen: '在招', liveClosed: '已下架',
+      autoPushBadge: '自动推知遇',
+      autoPushReadonly: (n) => `自动推知遇已开启（绑定 ${n} 位面试官）· 复杂配置请前往电脑端修改`,
+      conflictWarn: '检出同作用域重名内容冲突，请在电脑端合并清理，避免寻源口径分叉。',
+      offlineBanner: '电脑未在线 · 只读快照（上次同步 16:12）· 写入与 AI 优化已禁用',
+      legacyTitle: '电脑端插件需升级',
+      legacyBody: '当前配对电脑的知遇 DSH 插件尚未支持手机端查看与编辑岗位筛选条件，请先在电脑端完成热更升级后重试。\n升级前仍可正常看简历、校准打标和使用 24×7 知遇。',
+      btnBackList: '返回名单', btnGoZhiyu: '去「知遇」', btnRetry: '重试',
+      back: '‹ 返回', historyBtn: (v) => `历史 v${v}`,
+      qPass: '已达标 · 可一键定稿', qWarn: '未达定稿门槛', qEmpty: '缺筛选标准（主动寻源已暂停）',
+      qChars: (n) => `有效字 ${n}/200`, qCore: '核心要求', qExcl: '排除红线',
+      mainPromptTitle: '主筛选标准正文', hideKb: '收起键盘',
+      kwCardTitle: '开放平台补充检索词', kwConfigured: (a, b) => `已配置 ${a}/${b} 开放平台`,
+      kwPlaceholder: '顿号、逗号或换行分隔，最多 30 词',
+      zlSplitBtn: (n) => `一键拆分为 ${n} 个单短词`,
+      exclCardTitle: '硬排除公司（选填）', exclCount: (n) => `已设 ${n}/50 项`,
+      exclPlaceholder: '输入需排除的公司全称或简称', add: '添加',
+      dockAi: 'AI 优化', dockDraft: '存草稿', dockFinalize: '一键定稿', dockHandoff: '移交 @zp 寻聘',
+      aiBadge: 'AI 建议', aiSheetTitle: 'AI 纠偏优化',
+      aiScopeNote: '严格作用域隔离：仅汇总当前岗位与当前账号样本，绝不串岗/串账号。',
+      aiHintLabel: '补充优化方向（选填，≤1,000 字）',
+      aiHintPlaceholder: '例：放宽学历至统招本科，但必须具备完整量产交付经验',
+      aiGenBtn: '生成 AI 修订建议与 Diff',
+      aiPreviewNote: '仅返回修订预览，绝不自动覆盖现有标准',
+      aiTabDiff: '逐行 Diff 对比', aiTabEdit: '微调终稿正文',
+      aiMergeKw: '同步合并建议的开放平台检索词',
+      aiDiscard: '放弃', aiApplyDraft: '采纳存草稿', aiApplyFinal: '采纳并定稿',
+      histTitle: '版本历史（最近 15 版）', currentVer: '当前版本',
+      rollbackBtn: '回滚至此版本',
+      navChat: '对话', navBoard: '看板', navRecruit: '招聘', navTodo: '待办', navMe: '我的',
+      zpPrefillTag: '已预填寻聘口令 · 请核对后手动发送（绝不自动发送）',
+      send: '发送',
+    },
+    en: {
+      segCalib: 'Review', segZhiyu: 'Zhiyu', segVoice: 'Voice',
+      compOnline: 'HR-MacBook', compOffline: 'Offline',
+      entryTitle: 'Job Screening Prompts', entryManage: 'Manage ›',
+      entryAllOk: 'All active jobs meet quality bar',
+      entryNeedFix: (n) => `${n} active job(s) need completion`,
+      entryDirectJob: (title, st, v) => `Open "${title}" · ${st} v${v}`,
+      searchCandPlaceholder: 'Search candidates, companies, keywords',
+      allJobs: 'All Jobs',
+      listTitle: 'Job Prompts',
+      listSearchPlaceholder: 'Search job title or keywords',
+      stAll: 'All', stNeedsFix: 'Needs Fix', stCalib: 'Calibrating', stCalibrated: 'Finalized', stClosed: 'Closed',
+      allPlatforms: 'All Platforms', allAccounts: 'All Accounts',
+      platBoss: 'BOSS', platZhilian: 'Zhilian',
+      statusUnset: 'Unset', statusDraft: 'Draft', statusCalibrating: 'Calibrating', statusCalibrated: 'Finalized',
+      liveOpen: 'Active', liveClosed: 'Closed',
+      autoPushBadge: 'Auto-Push',
+      autoPushReadonly: (n) => `Auto-Push enabled (${n} interviewers) · Edit settings on Desktop`,
+      conflictWarn: 'Duplicate prompt conflict detected in this scope. Please resolve on Desktop.',
+      offlineBanner: 'Desktop offline · Read-only snapshot (Synced 16:12) · Editing disabled',
+      legacyTitle: 'Desktop Plugin Update Needed',
+      legacyBody: 'Your paired desktop plugin does not support mobile job prompts yet. Update the desktop plugin and retry.\nResume review and 24×7 Zhiyu remain fully available.',
+      btnBackList: 'Back', btnGoZhiyu: 'Open Zhiyu', btnRetry: 'Retry',
+      back: '‹ Back', historyBtn: (v) => `History v${v}`,
+      qPass: 'Ready to Finalize', qWarn: 'Below Finalize Gate', qEmpty: 'Missing Prompt (Sourcing Paused)',
+      qChars: (n) => `Chars ${n}/200`, qCore: 'Core Reqs', qExcl: 'Exclusions',
+      mainPromptTitle: 'Main Screening Prompt', hideKb: 'Hide KB',
+      kwCardTitle: 'Platform Keywords', kwConfigured: (a, b) => `${a}/${b} enabled platforms`,
+      kwPlaceholder: 'Separate by comma or newline (max 30)',
+      zlSplitBtn: (n) => `Split into ${n} short terms`,
+      exclCardTitle: 'Excluded Companies (Optional)', exclCount: (n) => `${n}/50 set`,
+      exclPlaceholder: 'Enter company name to exclude', add: 'Add',
+      dockAi: 'AI Refine', dockDraft: 'Save', dockFinalize: 'Finalize', dockHandoff: 'Hand off @zp',
+      aiBadge: 'AI Advice', aiSheetTitle: 'AI Calibration Refine',
+      aiScopeNote: 'Strict scope isolation: only samples from this job & account are used.',
+      aiHintLabel: 'Extra Guidance (Optional, ≤1,000 chars)',
+      aiHintPlaceholder: 'e.g., Accept Bachelor degree if candidate led mass-production delivery',
+      aiGenBtn: 'Generate AI Suggestion & Diff',
+      aiPreviewNote: 'Preview only — never overwrites saved prompt silently',
+      aiTabDiff: 'Line Diff', aiTabEdit: 'Edit Draft',
+      aiMergeKw: 'Merge suggested platform keywords',
+      aiDiscard: 'Discard', aiApplyDraft: 'Save Draft', aiApplyFinal: 'Save & Finalize',
+      histTitle: 'Version History (Last 15)', currentVer: 'Current',
+      rollbackBtn: 'Rollback to This Version',
+      navChat: 'Chat', navBoard: 'Board', navRecruit: 'Recruit', navTodo: 'Todo', navMe: 'Me',
+      zpPrefillTag: 'Prefilled for @zp · Review before tapping Send (never auto-sent)',
+      send: 'Send',
+    }
+  };
+
+  /* =====================================================================
+     Neutral Mock JobPrompt Dataset (Zero Internal Brand / Zero PII)
+     Enabled Platforms: ['boss', 'zhilian'] (liepin & 51job disabled & hidden)
+     ===================================================================== */
+  const ENABLED_PLATFORMS = ['boss', 'zhilian'];
+
+  const INITIAL_JOBS = [
+    {
+      jobKey: 'boss@acct-east:job-9012',
+      title: '精密传感研发工程师',
+      platform: 'boss',
+      accountId: 'acct-east',
+      accountLabel: '主号·华东',
+      isPrimaryAccount: true,
+      liveStatus: 'open',
+      status: 'calibrating',
+      version: 3,
+      updatedAt: '今天 15:40',
+      autoPushCount: 2,
+      duplicateConflict: false,
+      prompt: `【核心要求】
+1. 统招本科及以上学历，电子工程、精密仪器、测控技术或物理相关专业，3 年以上工业级传感器或精密测量硬件研发经验；
+2. 熟练掌握微弱信号调理电路设计、ADC/DAC 采集链路与低噪声 PCB 布局，具备独立完成原理图到量产验证的闭环经历；
+3. 有电磁兼容（EMC）整改、温漂标定或高速 FPGA/MCU 协同调试实操经验者优先。
+
+【加分项】
+- 有高可靠性工业检测仪器、医疗影像前端或高端装备核心模块落地案例；
+- 具备扎实的英文技术文档阅读与跨部门联调沟通能力。
+
+【排除红线】
+- 排除纯消费电子外设、纯结构绘图、无硬件电路实操的纯销售/技术支持背景；
+- 排除近 3 年内连续跳槽超过 3 次（单段均不足 1 年）且无合理解释的候选人。`,
+      keywords: {
+        boss: '微弱信号调理、低噪声PCB、精密仪器、EMC整改',
+        zhilian: '低温 超导 硕士、精密传感 工程师、C/C++',
+      },
+      excludedCompanies: ['某外包人力咨询', '宏远劳务派遣'],
+      feedbackSamples: [
+        {
+          id: 'fb-1', type: 'zhiyu_reject', tag: '知遇业务驳回', actor: '业务面试官 · 陈工',
+          cand: '候选人 A（某自动化设备）', noteOrigin: 'human',
+          note: '仅做过PLC外围接线和整机装配，没有微弱信号前端模拟电路设计经验，不满足核心要求。',
+        },
+        {
+          id: 'fb-2', type: 'zhiyu_reject', tag: '知遇业务驳回', actor: '业务面试官 · 陈工',
+          cand: '候选人 B（某消费电子厂）', noteOrigin: 'human',
+          note: '偏消费类蓝牙耳机硬件，抗干扰和工业级温漂标定经验缺失。',
+        },
+        {
+          id: 'fb-3', type: 'fp', tag: 'HR 误报', actor: 'HR 校准',
+          cand: '候选人 C（某检测实验室）', noteOrigin: 'human',
+          note: '简历写了很多测试仪器使用，实际是操作员而非研发工程师，需明确排除纯测试操作岗。',
+        },
+        {
+          id: 'fb-4', type: 'fn', tag: 'HR 漏报', actor: 'HR 校准',
+          cand: '候选人 D（某科研装备企业）', noteOrigin: 'legacy_copied_ai',
+          note: '本科非985但有5年高精密仪器前端模拟板独立量产经验，AI原初筛过严误拒。',
+        },
+      ],
+      history: [
+        {
+          version: 3, time: '今天 15:40', summary: '补充 EMC 整改与温漂标定要求，明确消费电子外设排除项', feedbackCount: 2,
+          prompt: `【核心要求】\n1. 统招本科及以上学历，电子工程、精密仪器、测控技术或物理相关专业，3 年以上工业级传感器或精密测量硬件研发经验；\n2. 熟练掌握微弱信号调理电路设计、ADC/DAC 采集链路与低噪声 PCB 布局，具备独立完成原理图到量产验证的闭环经历；\n3. 有电磁兼容（EMC）整改、温漂标定或高速 FPGA/MCU 协同调试实操经验者优先。\n\n【排除红线】\n- 排除纯消费电子外设、纯结构绘图、无硬件电路实操的纯销售/技术支持背景；\n- 排除近 3 年内连续跳槽超过 3 次（单段均不足 1 年）且无合理解释的候选人。`,
+          keywords: { boss: '微弱信号调理、低噪声PCB、精密仪器、EMC整改', zhilian: '微弱信号、PCB、EMC' },
+        },
+        {
+          version: 2, time: '昨天 19:15', summary: '细化模拟前端电路与量产闭环要求', feedbackCount: 3,
+          prompt: `【核心要求】\n1. 电子、仪器或物理类本科及以上，3 年以上传感器或测控硬件研发经验；\n2. 具备微弱信号放大滤波电路与多层 PCB 独立设计及量产交付能力。\n\n【排除红线】\n- 排除纯软件、纯售前与无电路设计实操背景的候选人；\n- 排除频繁跳槽且无完整项目闭环经历者。`,
+          keywords: { boss: '传感器研发、模拟电路、PCB', zhilian: '模拟电路、传感器' },
+        },
+        {
+          version: 1, time: '12-22 11:05', summary: '初始创建岗位筛选标准', feedbackCount: 0,
+          prompt: `【核心要求】\n1. 电子工程或精密仪器相关专业，具备传感器硬件开发及调试经验；\n2. 熟悉常用电路仿真与示波器调试流程，具备良好团队协作能力。\n\n【排除红线】\n- 排除非研发岗位及无硬件工作经验者。`,
+          keywords: { boss: '传感器、硬件研发', zhilian: '硬件研发' },
+        },
+      ],
+    },
+    {
+      jobKey: 'boss@acct-south:job-9088',
+      title: '精密传感研发工程师',
+      platform: 'boss',
+      accountId: 'acct-south',
+      accountLabel: '副号·华南',
+      isPrimaryAccount: false,
+      liveStatus: 'open',
+      status: 'calibrated',
+      version: 5,
+      updatedAt: '今天 10:18',
+      autoPushCount: 1,
+      duplicateConflict: false,
+      prompt: `【核心要求】
+1. 统招本科及以上，电子信息、自动化或测控专业，4 年以上华南工业自动化传感器或光学探测模组研发量产经验；
+2. 精通低噪声运放电路、高速信号完整性分析及量产可靠性验证（高低温、振动、ESD）；
+3. 能够主导与供应链及结构团队协作，推动传感模组从样机顺利转入批量生产。
+
+【加分项】
+- 有激光测距、工业视觉光源驱动或高精度温控模块经验优先。
+
+【排除红线】
+- 排除仅做外采选型组装、无自主原理图与 PCB 设计实操的候选人；
+- 排除纯消费类小家电及驻场外包背景。`,
+      keywords: { boss: '光学探测、低噪声运放、传感模组量产' },
+      excludedCompanies: ['某驻场外包服务'],
+      feedbackSamples: [],
+      history: [
+        { version: 5, time: '今天 10:18', summary: '定稿华南区量产可靠性指标', feedbackCount: 2, prompt: '（当前定稿 v5 完整正文，共 268 有效字）', keywords: { boss: '光学探测、低噪声运放、传感模组量产' } },
+      ],
+    },
+    {
+      jobKey: 'all:title:embedded-firmware-8a1c2e',
+      title: '嵌入式固件工程师',
+      platform: 'all',
+      accountId: 'default',
+      accountLabel: 'BOSS · 智联',
+      isPrimaryAccount: true,
+      liveStatus: 'open',
+      status: 'draft',
+      version: 1,
+      updatedAt: '昨天 17:20',
+      autoPushCount: 0,
+      duplicateConflict: false,
+      prompt: `【核心要求】
+1. 计算机、电子或自动化相关专业，2 年以上 STM32 / ARM Cortex-M 固件开发经验；
+2. 精通 C/C++，熟悉 FreeRTOS、CAN、SPI、UART 等工业通信协议与底层驱动调试；
+3. 具备独立排查硬件与固件联调故障的能力。`,
+      keywords: { boss: 'STM32、FreeRTOS、嵌入式C', zhilian: 'STM32、FreeRTOS、C/C++' },
+      excludedCompanies: [],
+      feedbackSamples: [
+        { id: 'fb-e1', type: 'fp', tag: 'HR 误报', actor: 'HR 校准', cand: '候选人 E（纯上位机 C#）', noteOrigin: 'human', note: '只写过桌面软件，未接触 MCU 底层驱动。' },
+      ],
+      history: [
+        { version: 1, time: '昨天 17:20', summary: '保存初始草稿（待补充排除红线与字数）', feedbackCount: 0, prompt: '【核心要求】1. 2年以上 STM32 / ARM 固件开发经验...', keywords: { boss: 'STM32、FreeRTOS', zhilian: 'STM32' } },
+      ],
+    },
+    {
+      jobKey: 'boss@acct-east:job-9105',
+      title: '工业视觉算法工程师',
+      platform: 'boss',
+      accountId: 'acct-east',
+      accountLabel: '主号·华东',
+      isPrimaryAccount: true,
+      liveStatus: 'open',
+      status: 'unset',
+      version: 0,
+      updatedAt: '尚未建标',
+      autoPushCount: 0,
+      duplicateConflict: false,
+      prompt: '',
+      keywords: { boss: '' },
+      excludedCompanies: [],
+      feedbackSamples: [],
+      history: [],
+    },
+    {
+      jobKey: 'zhilian@default:job-7731',
+      title: '光学装调工艺工程师',
+      platform: 'zhilian',
+      accountId: 'default',
+      accountLabel: '智联',
+      isPrimaryAccount: true,
+      liveStatus: 'open',
+      status: 'calibrating',
+      version: 2,
+      updatedAt: '12-26 14:10',
+      autoPushCount: 0,
+      duplicateConflict: true,
+      prompt: `【核心要求】
+1. 光电信息、光学工程或机械制造相关专业本科及以上，3 年以上精密光路装调、干涉仪检测或激光器工艺落地经验；
+2. 熟悉光学元件洁净室装配规范、光轴校准与稳定性测试流程，能独立编写 SOP 作业指导书并指导产线技师；
+3. 具备定位装调良率瓶颈与推动工艺工装改进的实操能力。
+
+【排除红线】
+- 排除纯手机摄像头模组产线操作员及无精密光路装调经验者；
+- 排除仅从事光学镀膜设备销售或客服维护岗位背景。`,
+      keywords: { zhilian: '光学装调、干涉仪、光路校准' },
+      excludedCompanies: [],
+      feedbackSamples: [
+        { id: 'fb-o1', type: 'fp', tag: 'HR 误报', actor: 'HR 校准', cand: '候选人 F', noteOrigin: 'human', note: '仅为产线贴片操作员，缺少工艺 SOP 制定能力。' },
+      ],
+      history: [
+        { version: 2, time: '12-26 14:10', summary: '细化干涉仪检测与 SOP 编写要求', feedbackCount: 1, prompt: '【核心要求】...（v2 完整正文）', keywords: { zhilian: '光学装调、干涉仪、光路校准' } },
+      ],
+    },
+    {
+      jobKey: 'boss@acct-east:job-8804',
+      title: '自动化测试主管',
+      platform: 'boss',
+      accountId: 'acct-east',
+      accountLabel: '主号·华东',
+      isPrimaryAccount: true,
+      liveStatus: 'closed',
+      status: 'calibrated',
+      version: 4,
+      updatedAt: '12-18 16:05',
+      autoPushCount: 0,
+      duplicateConflict: false,
+      prompt: `【核心要求】
+1. 计算机或测控相关专业本科及以上，5 年以上工业装备自动化测试平台架构与团队管理经验；
+2. 精通 Python / LabVIEW 自动化测试框架，具备 HIL 硬件在环测试与 CI 持续验证落地能力；
+3. 曾带领 4 人以上测试团队完成复杂硬件产品量产导入与缺陷闭环管理。
+
+【排除红线】
+- 排除纯互联网 App 手工点测或无硬件测试平台搭建经验的候选人；
+- 排除无实际团队管理与质量体系落地经历者。`,
+      keywords: { boss: '自动化测试框架、Python、HIL测试' },
+      excludedCompanies: [],
+      feedbackSamples: [],
+      history: [
+        { version: 4, time: '12-18 16:05', summary: '定稿历史归档版', feedbackCount: 3, prompt: '（v4 已归档定稿正文）', keywords: { boss: '自动化测试框架、Python、HIL测试' } },
+      ],
+    },
+  ];
+
+  /* =====================================================================
+     Application State
+     ===================================================================== */
+  const state = {
+    vp: '390',
+    theme: 'light',
+    lang: 'zh',
+    env: 'online', // online | legacy | offline | external
+    screen: 'entry', // entry | list | detail | chat-zp
+    entryJobFilter: '', // selected job in RecruitingBatchesView dropdown
+    jobs: JSON.parse(JSON.stringify(INITIAL_JOBS)),
+
+    // List filters
+    listQuery: '',
+    listStatus: 'all', // all | needs_fix | calibrating | calibrated | closed
+    listPlatform: 'all', // all | boss | zhilian
+    listAccount: 'all', // all | acct-east | acct-south
+
+    // Detail editor state
+    activeJobKey: 'boss@acct-east:job-9012',
+    draftPrompt: '',
+    draftKeywords: {},
+    draftExcluded: [],
+    exclInput: '',
+    kwExpanded: true,
+    exclExpanded: false,
+    keyboardOpen: false,
+
+    // Overlays
+    sheet: null, // null | 'ai' | 'history'
+    aiPhase: 'pre', // pre | loading | diff | error
+    aiSimMode: 'ok', // ok | empty | timeout | unavailable
+    aiExtraHint: '',
+    aiSamplesExpanded: false,
+    aiResultTab: 'diff', // diff | edit
+    aiMergeKeywords: true,
+    aiRevisedPrompt: '',
+    aiSuggestedKeywords: { boss: '模拟前端电路、工业级传感器', zhilian: '微弱信号、低噪声、EMC、温漂标定' },
+    histExpandedVer: null,
+
+    // Guardrail Dialog
+    dialog: null, // null | 'unsaved' | 'shrink' | 'conflict409' | 'incomplete' | 'finalized' | 'rollback' | 'pauseAutoPush'
+    dialogPayload: null,
+
+    // Tab 0 @zp prefill
+    zpPrefillText: '',
+    toast: null,
+  };
+
+  let toastTimer = null;
+  function showToast(msg) {
+    state.toast = msg;
+    render();
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { state.toast = null; render(); }, 2800);
+  }
+
+  /* =====================================================================
+     Business Logic Helpers (1:1 Aligned with Item #803 & zhilian-keywords.ts)
+     ===================================================================== */
+  const t = (k, ...args) => {
+    const val = I18N[state.lang][k];
+    return typeof val === 'function' ? val(...args) : val;
+  };
+
+  function countEffectiveChars(str) {
+    return (str || '').replace(/\s+/g, '').length;
+  }
+
+  function assessQuality(prompt, excludedCompanies) {
+    const chars = countEffectiveChars(prompt);
+    const hasCore = /核心要求|任职要求|专业|经验|熟悉|精通|掌握|负责|能力/.test(prompt || '');
+    const hasExclText = /排除|红线|不接受|不考虑|拒绝|避开|禁止|勿推/.test(prompt || '');
+    const hasExclComp = (excludedCompanies || []).some(c => (c || '').trim().length >= 2);
+    const hasExcl = hasExclText || hasExclComp;
+    const missing = [];
+    if (chars === 0) missing.push(state.lang === 'zh' ? '尚未填写筛选标准正文' : 'Prompt text is empty');
+    else if (chars < 200) missing.push(state.lang === 'zh' ? `有效字数不足 200 字（当前 ${chars} 字，还差 ${200 - chars} 字）` : `Under 200 effective chars (${chars}/200)`);
+    if (!hasCore) missing.push(state.lang === 'zh' ? '缺少核心岗位要求描述（如专业/年限/关键技能）' : 'Missing core requirements');
+    if (!hasExcl) missing.push(state.lang === 'zh' ? '缺少明确排除红线（正文写明排除项或添加硬排除公司）' : 'Missing exclusion criteria');
+    return { chars, hasCore, hasExcl, isComplete: chars >= 200 && hasCore && hasExcl, missing };
+  }
+
+  const COMPOSED_WHITELIST = new Set(['c/c++', 'ui/ux', 'ac/dc', 'i/o', 'tcp/ip']);
+  const NOISE_WORDS = new Set(['硕士', '本科', '博士', '大专', '985', '211', '26届', '27届', '工程师', '研发', '北京', '上海', '合肥', '深圳']);
+
+  function inspectZhilianKeywords(raw) {
+    const tokens = (raw || '').split(/[、,，\n;；]+/).map(s => s.trim()).filter(Boolean);
+    const issues = [];
+    const cleaned = [];
+    const seen = new Set();
+    for (const tok of tokens) {
+      const lower = tok.toLowerCase();
+      if (COMPOSED_WHITELIST.has(lower)) {
+        if (!seen.has(lower)) { seen.add(lower); cleaned.push(tok); }
+        continue;
+      }
+      if (/[\s\/\\]+/.test(tok)) {
+        issues.push(`多词「${tok}」`);
+        const parts = tok.split(/[\s\/\\]+/).map(p => p.trim()).filter(Boolean);
+        for (const p of parts) {
+          if (NOISE_WORDS.has(p)) { issues.push(`泛词「${p}」`); continue; }
+          const pl = p.toLowerCase();
+          if (!seen.has(pl)) { seen.add(pl); cleaned.push(p); }
+        }
+      } else if (NOISE_WORDS.has(tok)) {
+        issues.push(`泛词「${tok}」`);
+      } else {
+        if (!seen.has(lower)) { seen.add(lower); cleaned.push(tok); }
+      }
+    }
+    return { count: tokens.length, issues: [...new Set(issues)], cleaned };
+  }
+
+  function getActiveJob() {
+    return state.jobs.find(j => j.jobKey === state.activeJobKey) || state.jobs[0];
+  }
+
+  function openJobDetail(jobKey) {
+    const job = state.jobs.find(j => j.jobKey === jobKey);
+    if (!job) return;
+    state.activeJobKey = job.jobKey;
+    state.draftPrompt = job.prompt;
+    state.draftKeywords = JSON.parse(JSON.stringify(job.keywords || {}));
+    state.draftExcluded = [...(job.excludedCompanies || [])];
+    state.exclInput = '';
+    state.keyboardOpen = false;
+    state.sheet = null;
+    state.dialog = null;
+    state.screen = 'detail';
+    render();
+  }
+
+  function isDirty() {
+    const job = getActiveJob();
+    if (!job) return false;
+    if (state.draftPrompt !== job.prompt) return true;
+    if (JSON.stringify(state.draftKeywords) !== JSON.stringify(job.keywords || {})) return true;
+    if (JSON.stringify(state.draftExcluded) !== JSON.stringify(job.excludedCompanies || [])) return true;
+    return false;
+  }
+
+  function statusLabel(st) {
+    return {
+      unset: t('statusUnset'),
+      draft: t('statusDraft'),
+      calibrating: t('statusCalibrating'),
+      calibrated: t('statusCalibrated'),
+    }[st] || st;
+  }
+
+  function statusBadgeClass(st) {
+    return {
+      unset: 'badge-err',
+      draft: 'badge-muted',
+      calibrating: 'badge-warn',
+      calibrated: 'badge-ok',
+    }[st] || 'badge-muted';
+  }
+
+  function countNeedsFixJobs() {
+    return state.jobs.filter(j => {
+      if (j.liveStatus !== 'open') return false;
+      const q = assessQuality(j.prompt, j.excludedCompanies);
+      return !q.isComplete || j.duplicateConflict;
+    }).length;
+  }
+
+  function buildZpPrefill(job) {
+    const acctPart = job.platform === 'all' ? '各开放平台' : `${job.platform === 'boss' ? 'BOSS' : '智联'}（${job.accountLabel}）`;
+    return state.lang === 'zh'
+      ? `请按已定稿的「${job.title}」最新筛选标准（v${job.version}，作用域：${acctPart}）启动本轮寻聘，严格执行排除红线并汇总首批推荐名单到校准台。`
+      : `Please start sourcing for "${job.title}" using finalized prompt v${job.version} (${acctPart}), enforcing all exclusion rules and delivering the first batch to Calibration Workbench.`;
+  }
+
+  function commitSave(targetStatus, { confirmShrink = false, summary = '', feedbackCount = 0 } = {}) {
+    const job = getActiveJob();
+    const oldQ = assessQuality(job.prompt, job.excludedCompanies);
+    const newQ = assessQuality(state.draftPrompt, state.draftExcluded);
+
+    // Item #803 Short Overwrite Guard
+    if (!confirmShrink && oldQ.chars >= 200) {
+      const ratio = newQ.chars / Math.max(1, oldQ.chars);
+      if (newQ.chars < 200 || (ratio < 0.35 && (!newQ.hasCore || !newQ.hasExcl))) {
+        state.dialog = 'shrink';
+        state.dialogPayload = { oldChars: oldQ.chars, newChars: newQ.chars, targetStatus };
+        render();
+        return;
+      }
+    }
+
+    // Item #803 Finalize Completeness Gate
+    if (targetStatus === 'calibrated' && !newQ.isComplete) {
+      state.dialog = 'incomplete';
+      state.dialogPayload = { missing: newQ.missing };
+      render();
+      return;
+    }
+
+    const nextVer = (job.version || 0) + 1;
+    job.prompt = state.draftPrompt;
+    job.keywords = JSON.parse(JSON.stringify(state.draftKeywords));
+    job.excludedCompanies = [...state.draftExcluded];
+    job.version = nextVer;
+    job.status = targetStatus;
+    job.updatedAt = state.lang === 'zh' ? '刚刚' : 'Just now';
+    job.history.unshift({
+      version: nextVer,
+      time: job.updatedAt,
+      summary: summary || (targetStatus === 'calibrated' ? '手动编辑并定稿（已通过完整度核查）' : '保存草稿微调'),
+      feedbackCount,
+      prompt: job.prompt,
+      keywords: JSON.parse(JSON.stringify(job.keywords)),
+    });
+    state.sheet = null;
+    state.dialog = null;
+
+    if (targetStatus === 'calibrated') {
+      state.dialog = 'finalized';
+      state.dialogPayload = { version: nextVer, autoPushCount: job.autoPushCount };
+      render();
+    } else {
+      showToast(state.lang === 'zh' ? `✓ 已保存草稿为 v${nextVer}（自动推知遇配置保持不变）` : `✓ Saved draft v${nextVer}`);
+      render();
+    }
+  }
+
+  /* =====================================================================
+     Render Functions
+     ===================================================================== */
+  function renderHubTopBar() {
+    const isExt = state.env === 'external';
+    const isOff = state.env === 'offline';
+    return `
+      <div class="hub-top-bar">
+        <div class="hub-seg-track">
+          <button class="hub-seg-pill active" type="button">
+            <span>${t('segCalib')}</span>
+            <span class="hub-badge tnum">12</span>
+          </button>
+          <button class="hub-seg-pill" type="button" data-toast-msg="已切至 24×7 知遇工作台（电脑离线仍可用）">
+            <span>${t('segZhiyu')}</span>
+          </button>
+          ${!isExt ? `
+            <button class="hub-seg-pill" type="button" data-toast-msg="外呼视图（内部租户可见，外部租户已自动隐藏）">
+              <span>${t('segVoice')}</span>
+            </button>
+          ` : ''}
+        </div>
+        <button class="comp-pill" type="button" data-toast-msg="${isOff ? '电脑离线：当前展示只读快照' : '已连接配对电脑 · job_prompts 能力就绪'}">
+          <span class="dot ${isOff ? 'dot-warn' : 'dot-ok'}"></span>
+          <span>${isOff ? t('compOffline') : t('compOnline')}</span>
+        </button>
+      </div>
+    `;
+  }
+
+  function renderBottomNav(activeKey) {
+    const items = [
+      ['chat', '💬', t('navChat')],
+      ['board', '▤', t('navBoard')],
+      ['recruit', '✦', t('navRecruit')],
+      ['todo', '☑', t('navTodo')],
+      ['me', '◯', t('navMe')],
+    ];
+    return `
+      <nav class="bottom-nav" aria-label="底部导航">
+        ${items.map(([k, ico, lbl]) => `
+          <button class="nav-item ${activeKey === k ? 'active' : ''}" type="button" data-nav="${k}">
+            <span class="nav-ico">${ico}</span>
+            <span>${lbl}</span>
+          </button>
+        `).join('')}
+      </nav>
+    `;
+  }
+
+  function renderEntryScreen() {
+    const needFix = countNeedsFixJobs();
+    const matchedJob = state.entryJobFilter ? state.jobs.find(j => j.title === state.entryJobFilter) : null;
+    const brandName = state.env === 'external' ? '知遇 AI 招聘' : '知遇招聘工作台';
+    return `
+      ${renderHubTopBar()}
+      <div class="scroll-body">
+        <!-- Existing RecruitingBatchesView Filter Row 1 -->
+        <div style="padding:8px 14px 4px;display:flex;gap:7px;">
+          <div class="search-input-wrap">
+            <span class="search-icon">⌕</span>
+            <input class="search-input" type="text" placeholder="${t('searchCandPlaceholder')}" readonly />
+          </div>
+          <select id="entryJobSelect" style="height:38px;max-width:128px;padding:0 8px;border-radius:14px;border:0.5px solid var(--outline-variant);background:var(--surface-lowest);font-size:12.5px;">
+            <option value="">${t('allJobs')}</option>
+            <option value="精密传感研发工程师" ${state.entryJobFilter === '精密传感研发工程师' ? 'selected' : ''}>精密传感研发工程师</option>
+            <option value="嵌入式固件工程师" ${state.entryJobFilter === '嵌入式固件工程师' ? 'selected' : ''}>嵌入式固件工程师</option>
+            <option value="工业视觉算法工程师" ${state.entryJobFilter === '工业视觉算法工程师' ? 'selected' : ''}>工业视觉算法工程师</option>
+          </select>
+        </div>
+
+        <!-- NEW: High-Visibility Lightweight Entry Strip (Zero crowding on 40px top bar!) -->
+        <button class="entry-strip" type="button" id="openJobPromptsEntry" data-testid="job-prompts-entry">
+          <div class="entry-strip-left">
+            <div class="entry-icon">⚙</div>
+            <div class="entry-text">
+              <div class="entry-title-row">
+                <span>${t('entryTitle')}</span>
+                ${needFix > 0 && !matchedJob ? `<span class="badge badge-warn tnum">● ${needFix}</span>` : ''}
+              </div>
+              <div class="entry-sub">
+                ${matchedJob
+                  ? t('entryDirectJob', matchedJob.title, statusLabel(matchedJob.status), matchedJob.version)
+                  : (needFix > 0 ? t('entryNeedFix', needFix) : t('entryAllOk'))}
+              </div>
+            </div>
+          </div>
+          <span class="entry-cta">${matchedJob ? (state.lang === 'zh' ? '直达 ›' : 'Open ›') : t('entryManage')}</span>
+        </button>
+
+        <!-- Existing Candidate Status Chip Rail -->
+        <div class="chip-rail" style="margin:4px 0 8px;">
+          <span class="chip active">待校准 <span class="chip-cnt tnum">12</span></span>
+          <span class="chip">全部 <span class="chip-cnt tnum">38</span></span>
+          <span class="chip">AI推荐 <span class="chip-cnt tnum">19</span></span>
+          <span class="chip">已推知遇 <span class="chip-cnt tnum">7</span></span>
+        </div>
+
+        <!-- Realistic Batch Preview Cards (Context for RecruitingBatchesView) -->
+        <div class="pad-x" style="padding-bottom:18px;">
+          <div style="font-size:12px;font-weight:600;color:var(--on-surface-variant);margin:6px 4px 6px;display:flex;justify-content:space-between;">
+            <span>今天 15:20 · 精密传感研发工程师（4人）</span>
+            <span class="acct-badge boss">● 主号·华东</span>
+          </div>
+          <div class="group-card">
+            <div class="group-row">
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+                <strong style="font-size:14.5px;">林某 · 6年 · 本科</strong>
+                <span class="badge badge-primary">AI 建议 · 推荐</span>
+              </div>
+              <div style="font-size:12.5px;color:var(--on-surface-variant);">工业传感器微弱信号调理 · 低噪声 PCB 量产经验</div>
+              <div style="font-size:11.5px;color:var(--on-surface-variant);display:flex;justify-content:space-between;">
+                <span>${brandName} · 待 HR 校准</span>
+                <span style="color:var(--primary);font-weight:600;">查看简历 ›</span>
+              </div>
+            </div>
+            <div class="group-row">
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+                <strong style="font-size:14.5px;">周某 · 4年 · 硕士</strong>
+                <span class="badge badge-warn">已标不合适 · 可反哺</span>
+              </div>
+              <div style="font-size:12.5px;color:var(--on-surface-variant);">消费电子硬件测试 · 缺少工业级 EMC 与模拟前端设计</div>
+            </div>
+          </div>
+
+          <div style="font-size:12px;font-weight:600;color:var(--on-surface-variant);margin:14px 4px 6px;display:flex;justify-content:space-between;">
+            <span>昨天 17:05 · 嵌入式固件工程师（3人）</span>
+            <span class="acct-badge merged">BOSS · 智联</span>
+          </div>
+          <div class="group-card">
+            <div class="group-row">
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+                <strong style="font-size:14.5px;">徐某 · 5年 · 本科</strong>
+                <span class="badge badge-warn">标准残缺 · 暂缓寻源</span>
+              </div>
+              <div style="font-size:12.5px;color:var(--on-surface-variant);">STM32 / FreeRTOS 固件开发 · 点上方「岗位筛选条件」立即补齐</div>
+            </div>
+          </div>
+        </div>
+      </div>
+      ${renderBottomNav('recruit')}
+    `;
+  }
+
+  function renderLegacyUpgradeCard() {
+    return `
+      <div class="push-appbar">
+        <div class="appbar-left"><button class="icon-btn" type="button" data-go="entry">${t('back')}</button></div>
+        <div class="appbar-title">${t('listTitle')}</div>
+        <div class="appbar-right"></div>
+      </div>
+      <div class="scroll-body">
+        <div class="state-card" data-testid="legacy-upgrade-card">
+          <div class="state-ico" style="background:var(--primary-container);color:var(--primary);">⬆</div>
+          <h2 class="state-title">${t('legacyTitle')}</h2>
+          <p class="state-body" style="white-space:pre-line;">${t('legacyBody')}</p>
+          <div style="display:flex;flex-direction:column;gap:8px;">
+            <button class="btn btn-primary" type="button" data-go="entry">${t('btnBackList')}</button>
+            <div style="display:flex;gap:8px;">
+              <button class="btn btn-outline btn-flex-1" type="button" data-toast-msg="已切换至 24×7 知遇工作台">${t('btnGoZhiyu')}</button>
+              <button class="btn btn-outline btn-flex-1" type="button" data-retry-legacy>${t('btnRetry')}</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderListScreen() {
+    if (state.env === 'legacy') return renderLegacyUpgradeCard();
+
+    const filtered = state.jobs.filter(j => {
+      const q = assessQuality(j.prompt, j.excludedCompanies);
+      if (state.listStatus === 'needs_fix' && !(j.liveStatus === 'open' && (!q.isComplete || j.duplicateConflict))) return false;
+      if (state.listStatus === 'calibrating' && !(j.liveStatus === 'open' && j.status === 'calibrating')) return false;
+      if (state.listStatus === 'calibrated' && !(j.liveStatus === 'open' && j.status === 'calibrated')) return false;
+      if (state.listStatus === 'closed' && j.liveStatus !== 'closed') return false;
+      if (state.listPlatform !== 'all') {
+        if (j.platform !== 'all' && j.platform !== state.listPlatform) return false;
+      }
+      if (state.listAccount !== 'all') {
+        if (j.accountId !== state.listAccount) return false;
+      }
+      if (state.listQuery.trim()) {
+        const kw = state.listQuery.trim().toLowerCase();
+        const kwStr = Object.values(j.keywords || {}).join(' ').toLowerCase();
+        if (!j.title.toLowerCase().includes(kw) && !kwStr.includes(kw)) return false;
+      }
+      return true;
+    });
+
+    const needFixCnt = countNeedsFixJobs();
+
+    return `
+      <div class="push-appbar">
+        <div class="appbar-left"><button class="icon-btn" type="button" data-go="entry">${t('back')}</button></div>
+        <div class="appbar-title">${t('listTitle')}</div>
+        <div class="appbar-right">
+          <button class="icon-btn" type="button" title="刷新" data-toast-msg="${state.env === 'offline' ? '电脑离线：展示本地只读快照' : '已同步电脑端最新岗位筛选条件'}">↻</button>
+        </div>
+      </div>
+
+      ${state.env === 'offline' ? `
+        <div class="banner banner-warn" data-testid="offline-banner">
+          <span>⚠</span>
+          <span>${t('offlineBanner')}</span>
+        </div>
+      ` : ''}
+
+      <div style="padding:8px 14px 6px;">
+        <div class="search-input-wrap">
+          <span class="search-icon">⌕</span>
+          <input class="search-input" id="listSearchInput" type="text" value="${escapeHtml(state.listQuery)}" placeholder="${t('listSearchPlaceholder')}" />
+          ${state.listQuery ? `<button class="clear-btn" type="button" id="clearListSearch">✕</button>` : ''}
+        </div>
+      </div>
+
+      <!-- Status Filter Chips -->
+      <div class="chip-rail" style="margin-bottom:5px;" data-testid="status-chip-rail">
+        <button class="chip ${state.listStatus === 'all' ? 'active' : ''}" data-st="all">${t('stAll')} <span class="chip-cnt tnum">${state.jobs.length}</span></button>
+        <button class="chip warn-dot ${state.listStatus === 'needs_fix' ? 'active' : ''}" data-st="needs_fix">${t('stNeedsFix')} <span class="chip-cnt tnum">${needFixCnt}</span></button>
+        <button class="chip ${state.listStatus === 'calibrating' ? 'active' : ''}" data-st="calibrating">${t('stCalib')}</button>
+        <button class="chip ${state.listStatus === 'calibrated' ? 'active' : ''}" data-st="calibrated">${t('stCalibrated')}</button>
+        <button class="chip ${state.listStatus === 'closed' ? 'active' : ''}" data-st="closed">${t('stClosed')}</button>
+      </div>
+
+      <!-- Enabled Platforms Only (liepin & 51job strictly hidden!) -->
+      <div class="chip-rail" style="margin-bottom:5px;" data-testid="platform-chip-rail">
+        <button class="chip ${state.listPlatform === 'all' ? 'active' : ''}" data-plat="all">${t('allPlatforms')}</button>
+        <button class="chip ${state.listPlatform === 'boss' ? 'active' : ''}" data-plat="boss"><span style="color:${state.listPlatform === 'boss' ? '#fff' : 'var(--plat-boss)'};">●</span> ${t('platBoss')}</button>
+        <button class="chip ${state.listPlatform === 'zhilian' ? 'active' : ''}" data-plat="zhilian"><span style="color:${state.listPlatform === 'zhilian' ? '#fff' : 'var(--plat-zhilian)'};">●</span> ${t('platZhilian')}</button>
+      </div>
+
+      <!-- Multi-Account Chips (Shown because BOSS has >= 2 accounts) -->
+      <div class="chip-rail" style="margin-bottom:8px;" data-testid="account-chip-rail">
+        <button class="chip ${state.listAccount === 'all' ? 'active' : ''}" data-acct="all">${t('allAccounts')}</button>
+        <button class="chip ${state.listAccount === 'acct-east' ? 'active' : ''}" data-acct="acct-east">● BOSS 主号·华东</button>
+        <button class="chip ${state.listAccount === 'acct-south' ? 'active' : ''}" data-acct="acct-south">○ BOSS 副号·华南</button>
+      </div>
+
+      <div class="scroll-body pad-x" style="padding-bottom:24px;">
+        ${filtered.length === 0 ? `
+          <div class="state-card" style="margin:12px 0;">
+            <div class="state-ico" style="background:var(--surface-container);color:var(--on-surface-variant);">⌕</div>
+            <div class="state-title">${state.lang === 'zh' ? '暂无匹配岗位' : 'No Matching Jobs'}</div>
+            <p class="state-body">${state.lang === 'zh' ? '可清空筛选条件查看全部岗位筛选标准。' : 'Reset filters to view all jobs.'}</p>
+            <button class="btn btn-outline" type="button" id="resetListFilters">${state.lang === 'zh' ? '重置筛选' : 'Reset Filters'}</button>
+          </div>
+        ` : `
+          <div class="group-card">
+            ${filtered.map(j => renderJobListCard(j)).join('')}
+          </div>
+        `}
+      </div>
+    `;
+  }
+
+  function renderJobListCard(j) {
+    const q = assessQuality(j.prompt, j.excludedCompanies);
+    const fbCount = j.feedbackSamples.length;
+    const acctHtml = j.platform === 'all'
+      ? `<span class="acct-badge merged">${j.accountLabel}</span>`
+      : `<span class="acct-badge ${j.platform} ${j.isPrimaryAccount ? '' : 'secondary'}">${j.isPrimaryAccount ? '●' : '○'} ${j.platform === 'boss' ? 'BOSS' : '智联'} ${j.accountLabel}</span>`;
+
+    let diagHtml = '';
+    if (j.duplicateConflict) {
+      diagHtml = `<span style="color:var(--err-fg);font-weight:600;">⚠ 重名冲突 · 请在电脑端合并</span>`;
+    } else if (q.chars === 0) {
+      diagHtml = `<span style="color:var(--err-fg);font-weight:600;">✕ 缺标准 · 主动寻源已暂停</span>`;
+    } else if (!q.isComplete) {
+      const reasons = [];
+      if (q.chars < 200) reasons.push(`差${200 - q.chars}字`);
+      if (!q.hasExcl) reasons.push('缺排除红线');
+      if (!q.hasCore) reasons.push('缺核心要求');
+      diagHtml = `<span style="color:var(--warn-fg);font-weight:500;">⚠ 残缺 · ${q.chars}/200字 · ${reasons.join(' / ')}</span>`;
+    } else {
+      diagHtml = `<span style="color:var(--ok-fg);">✓ 已达标 · <span class="tnum">${q.chars}</span> 有效字</span>`;
+    }
+
+    return `
+      <button class="group-row clickable" type="button" data-open-job="${j.jobKey}">
+        <!-- Line 1: Title + Status Badge + Version -->
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;width:100%;">
+          <strong style="font-size:15px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0;flex:1;">${escapeHtml(j.title)}</strong>
+          <div style="display:inline-flex;align-items:center;gap:5px;flex-shrink:0;">
+            <span class="badge ${statusBadgeClass(j.status)}">${statusLabel(j.status)}</span>
+            <span class="tnum" style="font-size:11.5px;color:var(--on-surface-variant);font-weight:600;">v${j.version}</span>
+          </div>
+        </div>
+        <!-- Line 2: Item #803 Completeness Diagnosis -->
+        <div style="font-size:12px;line-height:1.4;">${diagHtml}</div>
+        <!-- Line 3: Account Badge + Live Status + Auto-Push + Pending AI Feedback -->
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;width:100%;">
+          <div style="display:inline-flex;align-items:center;gap:5px;flex-wrap:wrap;">
+            ${acctHtml}
+            <span class="badge ${j.liveStatus === 'open' ? 'badge-ok' : 'badge-muted'}" style="font-weight:500;">${j.liveStatus === 'open' ? t('liveOpen') : t('liveClosed')}</span>
+            ${j.autoPushCount > 0 ? `<span class="badge badge-primary">${t('autoPushBadge')}</span>` : ''}
+          </div>
+          ${fbCount > 0 ? `<span class="badge badge-primary tnum">AI 建议 · ${fbCount}条纠偏</span>` : `<span style="font-size:11.5px;color:var(--outline);">${j.updatedAt}</span>`}
+        </div>
+      </button>
+    `;
+  }
+
+  function renderDetailScreen() {
+    if (state.env === 'legacy') return renderLegacyUpgradeCard();
+    const job = getActiveJob();
+    const q = assessQuality(state.draftPrompt, state.draftExcluded);
+    const dirty = isDirty();
+    const isOff = state.env === 'offline';
+    const fbCount = job.feedbackSamples.length;
+    const jobPlatforms = ENABLED_PLATFORMS;
+    const configuredKwCount = jobPlatforms.filter(p => (state.draftKeywords[p] || '').trim().length > 0).length;
+    const zhilianCheck = jobPlatforms.includes('zhilian') ? inspectZhilianKeywords(state.draftKeywords.zhilian || '') : null;
+
+    const acctHtml = job.platform === 'all'
+      ? `<span class="acct-badge merged">${job.accountLabel}</span>`
+      : `<span class="acct-badge ${job.platform} ${job.isPrimaryAccount ? '' : 'secondary'}">${job.isPrimaryAccount ? '●' : '○'} ${job.platform === 'boss' ? 'BOSS' : '智联'} ${job.accountLabel}</span>`;
+
+    const canHandoffDirect = job.status === 'calibrated' && !dirty && !isOff;
+
+    return `
+      <div class="push-appbar">
+        <div class="appbar-left"><button class="icon-btn" type="button" id="detailBackBtn">${t('back')}</button></div>
+        <div class="appbar-title">${escapeHtml(job.title)}</div>
+        <div class="appbar-right">
+          <button class="appbar-pill-btn tnum" type="button" id="openHistoryBtn" ${job.history.length === 0 ? 'disabled style="opacity:.45;"' : ''}>${t('historyBtn', job.version)}</button>
+        </div>
+      </div>
+
+      ${isOff ? `
+        <div class="banner banner-warn">
+          <span>⚠</span>
+          <span>${t('offlineBanner')}</span>
+        </div>
+      ` : ''}
+
+      <div class="scroll-body" id="detailScrollBody" style="padding-bottom:18px;">
+        <!-- Identity Meta Strip -->
+        <div style="padding:10px 14px 2px;display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;">
+          <div style="display:inline-flex;align-items:center;gap:5px;flex-wrap:wrap;">
+            ${acctHtml}
+            <span class="badge ${job.liveStatus === 'open' ? 'badge-ok' : 'badge-muted'}">${job.liveStatus === 'open' ? t('liveOpen') : t('liveClosed')}</span>
+            <span class="badge ${statusBadgeClass(job.status)}">${statusLabel(job.status)}</span>
+            ${dirty ? `<span class="badge badge-warn">未保存</span>` : ''}
+          </div>
+          <span style="font-size:11.5px;color:var(--on-surface-variant);">${job.updatedAt}</span>
+        </div>
+
+        <!-- Read-only Auto-Push Zhiyu Notice -->
+        ${job.autoPushCount > 0 ? `
+          <div class="banner banner-primary">
+            <span>⇄</span>
+            <span>${t('autoPushReadonly', job.autoPushCount)}</span>
+          </div>
+        ` : ''}
+
+        <!-- Duplicate Conflict Warning -->
+        ${job.duplicateConflict ? `
+          <div class="banner banner-err">
+            <span>⚠</span>
+            <span>${t('conflictWarn')}</span>
+          </div>
+        ` : ''}
+
+        <!-- Sticky-Top Compact Item #803 Completeness Bar -->
+        <div class="quality-card" data-testid="quality-check-bar">
+          <div class="quality-head">
+            <span class="quality-status" style="color:${q.isComplete ? 'var(--ok-fg)' : (q.chars === 0 ? 'var(--err-fg)' : 'var(--warn-fg)')};">
+              <span>${q.isComplete ? '✓' : (q.chars === 0 ? '✕' : '⚠')}</span>
+              <span>${q.isComplete ? t('qPass') : (q.chars === 0 ? t('qEmpty') : t('qWarn'))}</span>
+            </span>
+            <span style="font-size:11px;color:var(--on-surface-variant);">Item #803 门禁</span>
+          </div>
+          <div class="quality-checks">
+            <span class="q-pill tnum ${q.chars >= 200 ? 'pass' : (q.chars === 0 ? 'fail' : 'miss')}">${q.chars >= 200 ? '✓' : '!'} ${t('qChars', q.chars)}</span>
+            <span class="q-pill ${q.hasCore ? 'pass' : 'miss'}">${q.hasCore ? '✓' : '!'} ${t('qCore')}</span>
+            <span class="q-pill ${q.hasExcl ? 'pass' : 'miss'}">${q.hasExcl ? '✓' : '!'} ${t('qExcl')}</span>
+          </div>
+          ${!q.isComplete ? `<div class="quality-missing-hint">${q.missing.join('；')}</div>` : ''}
+        </div>
+
+        <!-- Main Prompt Editor Card -->
+        <div class="section-card">
+          <div class="section-head" style="padding-bottom:8px;">
+            <span class="section-title">${t('mainPromptTitle')}</span>
+            <span class="section-meta tnum">
+              <span>${state.draftPrompt.length} / 20,000</span>
+              ${state.keyboardOpen ? `<button type="button" id="hideKbBtn" style="color:var(--primary);font-weight:600;">${t('hideKb')}</button>` : ''}
+            </span>
+          </div>
+          <textarea
+            class="prompt-textarea"
+            id="promptTextarea"
+            ${isOff ? 'disabled' : ''}
+            placeholder="请输入清晰、可执行的岗位筛选标准：建议包含【核心要求】、【加分项】与【排除红线】，总有效字数不少于 200 字…"
+          >${escapeHtml(state.draftPrompt)}</textarea>
+        </div>
+
+        <!-- Enabled Platforms Keywords Collapsible Card -->
+        <div class="section-card" data-testid="keywords-card">
+          <button class="section-head" type="button" id="toggleKwCard">
+            <span class="section-title">${t('kwCardTitle')}</span>
+            <span class="section-meta tnum">
+              <span>${t('kwConfigured', configuredKwCount, jobPlatforms.length)}</span>
+              <span>${state.kwExpanded ? '▴' : '▾'}</span>
+            </span>
+          </button>
+          ${state.kwExpanded ? jobPlatforms.map(p => {
+            const pName = p === 'boss' ? t('platBoss') : t('platZhilian');
+            const pColor = p === 'boss' ? 'var(--plat-boss)' : 'var(--plat-zhilian)';
+            const rawVal = state.draftKeywords[p] || '';
+            const count = rawVal.split(/[、,，\n;；]+/).map(s => s.trim()).filter(Boolean).length;
+            const showZlLint = p === 'zhilian' && zhilianCheck && zhilianCheck.issues.length > 0;
+            return `
+              <div class="kw-block">
+                <div class="kw-head">
+                  <span style="display:inline-flex;align-items:center;gap:5px;font-size:13px;font-weight:600;">
+                    <span style="color:${pColor};">●</span>
+                    <span>${pName}</span>
+                    <span class="badge badge-ok" style="font-size:10px;padding:1px 6px;">在招</span>
+                  </span>
+                  <span class="tnum" style="font-size:11.5px;color:var(--on-surface-variant);">${count}/30</span>
+                </div>
+                <textarea class="kw-input" data-kw-plat="${p}" ${isOff ? 'disabled' : ''} placeholder="${t('kwPlaceholder')}">${escapeHtml(rawVal)}</textarea>
+                ${showZlLint ? `
+                  <div class="zhilian-lint" data-testid="zhilian-lint-box">
+                    <div>⚠ 智联仅支持单个独立技术/经验短词，检出：${zhilianCheck.issues.join('、')}（已自动保护 C/C++ 等合法复合词）</div>
+                    ${!isOff ? `<button class="lint-btn" type="button" id="splitZhilianBtn" data-testid="zhilian-split-btn">✂ ${t('zlSplitBtn', zhilianCheck.cleaned.length)}</button>` : ''}
+                  </div>
+                ` : ''}
+              </div>
+            `;
+          }).join('') : ''}
+        </div>
+
+        <!-- Excluded Companies Collapsible Card -->
+        <div class="section-card">
+          <button class="section-head" type="button" id="toggleExclCard">
+            <span class="section-title">${t('exclCardTitle')}</span>
+            <span class="section-meta tnum">
+              <span>${t('exclCount', state.draftExcluded.length)}</span>
+              <span>${state.exclExpanded ? '▴' : '▾'}</span>
+            </span>
+          </button>
+          ${state.exclExpanded ? `
+            <div class="tag-wrap">
+              ${state.draftExcluded.length === 0 ? `<span style="font-size:12px;color:var(--outline);">暂未设置硬排除公司；添加后自动满足「排除红线」检查项</span>` : state.draftExcluded.map((c, idx) => `
+                <span class="excl-tag">
+                  <span>${escapeHtml(c)}</span>
+                  ${!isOff ? `<button type="button" data-del-excl="${idx}" aria-label="移除">✕</button>` : ''}
+                </span>
+              `).join('')}
+            </div>
+            ${!isOff ? `
+              <div class="excl-add-row">
+                <input class="excl-add-input" id="exclAddInput" type="text" value="${escapeHtml(state.exclInput)}" placeholder="${t('exclPlaceholder')}" />
+                <button class="excl-add-btn" type="button" id="exclAddBtn">${t('add')}</button>
+              </div>
+            ` : ''}
+          ` : ''}
+        </div>
+      </div>
+
+      <!-- Keyboard Avoidance OR Sticky Bottom Dock (>= 44px) -->
+      ${state.keyboardOpen ? `
+        <div class="sim-keyboard" data-testid="sim-keyboard">
+          <div class="kb-accessory">
+            <span style="color:var(--on-surface-variant);" class="tnum">键盘避让已生效 · 有效字 ${q.chars}/200</span>
+            <div style="display:flex;gap:10px;">
+              <button type="button" id="kbSaveDraftBtn" style="color:var(--primary);font-weight:600;" ${isOff ? 'disabled' : ''}>${t('dockDraft')}</button>
+              <button type="button" id="kbDoneBtn" style="color:var(--on-surface);font-weight:600;">${t('hideKb')}</button>
+            </div>
+          </div>
+          <div class="kb-keys">
+            ${'QWERTYUIOP'.split('').map(k => `<div class="kb-key">${k}</div>`).join('')}
+          </div>
+          <div class="kb-keys" style="padding:0 12px;grid-template-columns:repeat(9,1fr);">
+            ${'ASDFGHJKL'.split('').map(k => `<div class="kb-key">${k}</div>`).join('')}
+          </div>
+          <div class="kb-keys" style="grid-template-columns:1.4fr repeat(7,1fr) 1.4fr;">
+            <div class="kb-key">⇧</div>
+            ${'ZXCVBNM'.split('').map(k => `<div class="kb-key">${k}</div>`).join('')}
+            <div class="kb-key">⌫</div>
+          </div>
+          <div style="display:grid;grid-template-columns:1.5fr 4fr 1.6fr;gap:6px;">
+            <div class="kb-key" style="font-size:12px;">123</div>
+            <div class="kb-key" style="font-size:12px;">空格</div>
+            <div class="kb-key" style="font-size:12px;background:var(--primary);color:#fff;">换行</div>
+          </div>
+        </div>
+      ` : `
+        <div class="bottom-dock" data-testid="detail-bottom-dock">
+          ${isOff ? `<div class="dock-offline-note">电脑离线只读模式 · 恢复连接后可保存、AI 优化与定稿</div>` : ''}
+          <div class="dock-row">
+            <button class="btn btn-outline btn-flex-1" type="button" id="openAiSheetBtn" ${isOff ? 'disabled' : ''}>
+              <span>${t('dockAi')}</span>
+              ${fbCount > 0 ? `<span class="badge badge-primary tnum" style="padding:0 5px;">${fbCount}</span>` : ''}
+            </button>
+            <button class="btn btn-outline ${dirty && !isOff ? 'accent' : ''} btn-flex-1" type="button" id="saveDraftBtn" ${isOff || !dirty ? 'disabled' : ''}>
+              ${t('dockDraft')}
+            </button>
+            ${canHandoffDirect ? `
+              <button class="btn btn-primary btn-flex-main" type="button" id="handoffZpBtn">${t('dockHandoff')}</button>
+            ` : `
+              <button class="btn btn-primary btn-flex-main" type="button" id="finalizeBtn" ${isOff ? 'disabled' : ''}>${t('dockFinalize')}</button>
+            `}
+          </div>
+        </div>
+      `}
+    `;
+  }
+
+  function renderZpChatScreen() {
+    const job = getActiveJob();
+    const prefill = state.zpPrefillText || buildZpPrefill(job);
+    const brand = state.env === 'external' ? '知遇 AI 招聘' : '知遇 DSH';
+    return `
+      <div class="push-appbar">
+        <div class="appbar-left"><button class="icon-btn" type="button" data-go="detail">${t('back')}</button></div>
+        <div class="appbar-title">@zp · 寻聘助手</div>
+        <div class="appbar-right"><span class="badge badge-ok">在线</span></div>
+      </div>
+      <div class="scroll-body" style="padding:8px 0 12px;">
+        <div class="chat-msg">
+          <div style="font-size:11.5px;color:var(--on-surface-variant);margin-bottom:4px;">@zp · ${brand}</div>
+          <div>已收到最新岗位标准更新通知。你可以直接核对下方预填口令，点击发送后我将按 <strong>${escapeHtml(job.title)}（v${job.version}）</strong> 启动常态寻聘。</div>
+        </div>
+      </div>
+      <div class="chat-composer" data-testid="zp-prefill-composer">
+        <div class="prefill-notice">
+          <span>✓ ${t('zpPrefillTag')}</span>
+        </div>
+        <div class="composer-box">
+          <textarea class="composer-textarea" id="zpComposerTextarea">${escapeHtml(prefill)}</textarea>
+          <button class="btn btn-primary" style="min-height:44px;padding:0 14px;" type="button" id="zpSendBtn">${t('send')}</button>
+        </div>
+      </div>
+      ${renderBottomNav('chat')}
+    `;
+  }
+
+  /* =====================================================================
+     Sheet C: AI Calibration Refine & HITL Diff
+     ===================================================================== */
+  function renderAiSheet() {
+    const job = getActiveJob();
+    const samples = job.feedbackSamples || [];
+    const cntReject = samples.filter(s => s.type === 'zhiyu_reject').length;
+    const cntFp = samples.filter(s => s.type === 'fp').length;
+    const cntFn = samples.filter(s => s.type === 'fn').length;
+    const cntOk = samples.filter(s => s.type === 'aligned').length;
+
+    const diffLines = [
+      { kind: 'ctx', text: '【核心要求】' },
+      { kind: 'del', text: '1. 统招本科及以上学历，电子工程、精密仪器、测控技术或物理相关专业，3 年以上工业级传感器或精密测量硬件研发经验；' },
+      { kind: 'add', text: '1. 统招本科及以上（不唯院校背景），电子工程、精密仪器或测控专业，3 年以上工业级传感器或模拟前端硬件量产研发经验；' },
+      { kind: 'ctx', text: '2. 熟练掌握微弱信号调理电路设计、ADC/DAC 采集链路与低噪声 PCB 布局，具备独立完成原理图到量产验证的闭环经历；' },
+      { kind: 'add', text: '3. 必须具备独立模拟前端电路设计能力，优先考虑有工业级温漂标定、EMC 整改实操者。' },
+      { kind: 'ctx', text: '【排除红线】' },
+      { kind: 'del', text: '- 排除纯消费电子外设、纯结构绘图、无硬件电路实操的纯销售/技术支持背景；' },
+      { kind: 'add', text: '- 明确排除仅做 PLC 外围接线、产线整机装配、纯测试仪器操作员及消费类蓝牙外设硬件背景；' },
+      { kind: 'ctx', text: '- 排除近 3 年内连续跳槽超过 3 次（单段均不足 1 年）且无合理解释的候选人。' },
+    ];
+
+    const bodyHtml = state.aiPhase === 'pre' ? `
+      <!-- Strict Scope Isolation Summary -->
+      <div class="group-card" style="padding:12px 13px;margin-bottom:10px;">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:6px;">
+          <strong style="font-size:13.5px;">本岗位待反哺纠偏样本</strong>
+          <span class="tnum" style="font-size:11.5px;color:var(--on-surface-variant);">全量 ${samples.length} 条 · 送审前 ${Math.min(20, samples.length)} 条</span>
+        </div>
+        <div style="font-size:11.5px;color:var(--on-surface-variant);margin-bottom:8px;line-height:1.45;">${t('aiScopeNote')}</div>
+        <div style="display:flex;flex-wrap:wrap;gap:5px;margin-bottom:8px;">
+          <span class="badge badge-err tnum">知遇业务驳回 ${cntReject}</span>
+          <span class="badge badge-warn tnum">HR 误报 ${cntFp}</span>
+          <span class="badge badge-primary tnum">HR 漏报 ${cntFn}</span>
+          <span class="badge badge-ok tnum">HR 认同 ${cntOk}</span>
+        </div>
+        ${samples.length > 0 ? `
+          <button type="button" id="toggleAiSamples" style="font-size:12px;font-weight:600;color:var(--primary);display:inline-flex;align-items:center;gap:4px;">
+            <span>${state.aiSamplesExpanded ? '收起样本明细 ▴' : `展开查看 ${samples.length} 条样本详情 ▾`}</span>
+          </button>
+          ${state.aiSamplesExpanded ? `
+            <div style="margin-top:8px;display:flex;flex-direction:column;gap:6px;">
+              ${samples.map(s => `
+                <div style="padding:8px 10px;border-radius:10px;background:var(--surface-low);border:0.5px solid var(--outline-variant);font-size:12px;line-height:1.45;">
+                  <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:3px;flex-wrap:wrap;">
+                    <span class="badge ${s.type === 'zhiyu_reject' ? 'badge-err' : (s.type === 'fp' ? 'badge-warn' : 'badge-primary')}">${s.tag}</span>
+                    <span style="font-size:11px;color:var(--on-surface-variant);">${s.actor}</span>
+                  </div>
+                  <div style="font-weight:600;margin-bottom:2px;">${s.cand}</div>
+                  <div style="color:var(--on-surface-variant);">${s.note}</div>
+                  ${s.noteOrigin === 'legacy_copied_ai' ? `<div style="margin-top:3px;font-size:11px;color:var(--warn-fg);">注：此条来源为 AI 原初筛依据（非 HR 手写纠偏理由）</div>` : ''}
+                </div>
+              `).join('')}
+            </div>
+          ` : ''}
+        ` : `<div style="font-size:12px;color:var(--warn-fg);">当前暂无纠偏样本，可在下方输入一句补充优化方向后生成。</div>`}
+      </div>
+
+      <!-- Optional Extra Hint -->
+      <div class="group-card" style="padding:12px 13px;margin-bottom:10px;">
+        <div style="display:flex;justify-content:space-between;font-size:12.5px;font-weight:600;margin-bottom:6px;">
+          <span>${t('aiHintLabel')}</span>
+          <span class="tnum" style="color:var(--on-surface-variant);font-weight:400;">${state.aiExtraHint.length}/1000</span>
+        </div>
+        <textarea id="aiHintInput" class="kw-input" style="min-height:66px;" placeholder="${t('aiHintPlaceholder')}">${escapeHtml(state.aiExtraHint)}</textarea>
+      </div>
+
+      <!-- Prototype Demo Switch for Degradation Modes -->
+      <div class="group-card" style="padding:10px 12px;">
+        <div style="font-size:11.5px;color:var(--on-surface-variant);margin-bottom:6px;">演练模拟分支（验证无样本 / 异常降级）：</div>
+        <div style="display:flex;flex-wrap:wrap;gap:5px;">
+          ${[
+            ['ok', '正常返回 Diff'],
+            ['empty', '无样本拦截'],
+            ['timeout', '504 模型超时'],
+            ['unavailable', '503 未挂载模型'],
+          ].map(([k, lbl]) => `
+            <button type="button" class="chip ${state.aiSimMode === k ? 'active' : ''}" style="height:26px;font-size:11.5px;" data-ai-sim="${k}">${lbl}</button>
+          `).join('')}
+        </div>
+      </div>
+    ` : state.aiPhase === 'error' ? `
+      <div class="state-card" style="margin:12px 0;" data-testid="ai-error-card">
+        <div class="state-ico" style="background:var(--warn-bg);color:var(--warn-icon);">⚠</div>
+        <div class="state-title">${state.aiSimMode === 'timeout' ? 'AI 优化生成超时（504）' : (state.aiSimMode === 'unavailable' ? '电脑端暂未挂载 AI 模型（503）' : '请先补充优化方向或纠偏样本')}</div>
+        <p class="state-body">
+          ${state.aiSimMode === 'timeout'
+            ? '模型响应超过 75 秒，原有筛选标准与已填写的补充说明均完好保留，未受任何影响。'
+            : (state.aiSimMode === 'unavailable'
+              ? '当前电脑端暂未启用大模型服务，您仍可返回直接手动修改并保存筛选条件。'
+              : '当前岗位暂无纠偏样本，请先在校准台审阅至少 1 位候选人，或返回输入一句补充优化方向。')}
+        </p>
+        <div style="display:flex;gap:8px;">
+          <button class="btn btn-outline btn-flex-1" type="button" id="aiBackToPreBtn">返回调整</button>
+          <button class="btn btn-primary btn-flex-1" type="button" id="aiRetryOkBtn">切换正常并重试</button>
+        </div>
+      </div>
+    ` : `
+      <!-- Post-Generation: Explicit AI Advice Summary + Model + Diff/Edit Toggle -->
+      <div class="group-card" style="padding:12px 13px;margin-bottom:10px;" data-testid="ai-diff-summary">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;margin-bottom:7px;">
+          <span class="badge badge-primary">✦ ${t('aiBadge')} · GPT-5.4 Calibrator</span>
+          <span class="tnum" style="font-size:12px;font-weight:600;">
+            <span style="color:var(--ok-fg);">+3 行</span> / <span style="color:var(--err-fg);">-2 行</span>
+          </span>
+        </div>
+        <ul style="margin:0;padding-left:16px;font-size:12.5px;line-height:1.55;color:var(--on-surface);">
+          <li>依据 2 条知遇业务驳回，明确排除 PLC 外围接线、整机装配及消费类蓝牙外设背景；</li>
+          <li>依据 HR 误报，补充排除纯测试仪器操作员；</li>
+          <li>依据 HR 漏报，取消院校门槛硬限制，突出独立模拟前端量产经验。</li>
+        </ul>
+      </div>
+
+      <!-- Enabled-Only Suggested Keywords Merge Switch -->
+      <div class="group-card" style="padding:10px 13px;margin-bottom:10px;display:flex;align-items:center;justify-content:space-between;gap:10px;">
+        <div style="min-width:0;flex:1;">
+          <div style="font-size:13px;font-weight:600;">${t('aiMergeKw')}</div>
+          <div style="font-size:11.5px;color:var(--on-surface-variant);margin-top:2px;">
+            BOSS +2 词 · 智联 +4 单短词（已自动过滤禁用平台）
+          </div>
+        </div>
+        <button type="button" class="ios-switch ${state.aiMergeKeywords ? 'on' : ''}" id="toggleAiMergeKw" role="switch" aria-checked="${state.aiMergeKeywords}"></button>
+      </div>
+
+      <!-- Diff vs Manual Fine-Tune Switcher -->
+      <div class="seg-row" style="margin-bottom:10px;">
+        <button class="seg-btn ${state.aiResultTab === 'diff' ? 'active' : ''}" type="button" data-ai-tab="diff">${t('aiTabDiff')}</button>
+        <button class="seg-btn ${state.aiResultTab === 'edit' ? 'active' : ''}" type="button" data-ai-tab="edit">${t('aiTabEdit')}</button>
+      </div>
+
+      ${state.aiResultTab === 'diff' ? `
+        <div class="diff-box" data-testid="ai-diff-lines">
+          ${diffLines.map(l => `
+            <div class="diff-line ${l.kind}">
+              <span class="diff-sign">${l.kind === 'add' ? '+' : (l.kind === 'del' ? '−' : ' ')}</span>
+              <span>${escapeHtml(l.text)}</span>
+            </div>
+          `).join('')}
+        </div>
+      ` : `
+        <div class="group-card" style="padding:10px 12px;">
+          <textarea id="aiFinalEditArea" class="prompt-textarea" style="padding:0;min-height:220px;">${escapeHtml(state.aiRevisedPrompt)}</textarea>
+        </div>
+      `}
+    `;
+
+    const footerHtml = state.aiPhase === 'pre' ? `
+      <div style="font-size:11px;color:var(--on-surface-variant);text-align:center;margin-bottom:7px;">${t('aiPreviewNote')}</div>
+      <button class="btn btn-primary" style="width:100%;" type="button" id="runAiCalibrateBtn">✦ ${t('aiGenBtn')}</button>
+    ` : state.aiPhase === 'diff' ? `
+      <div class="dock-row">
+        <button class="btn btn-outline" style="flex:0.75;" type="button" id="aiDiscardBtn">${t('aiDiscard')}</button>
+        <button class="btn btn-outline accent btn-flex-1" type="button" id="aiAcceptDraftBtn">${t('aiApplyDraft')}</button>
+        <button class="btn btn-primary btn-flex-main" type="button" id="aiAcceptFinalBtn">${t('aiApplyFinal')}</button>
+      </div>
+    ` : '';
+
+    return `
+      <div class="overlay-scrim" id="sheetScrim">
+        <div class="sheet" data-testid="ai-calibrate-sheet">
+          <div class="sheet-handle"></div>
+          <div class="sheet-header">
+            <div class="sheet-title-wrap">
+              <span class="badge badge-primary">✦ ${t('aiBadge')}</span>
+              <span class="sheet-title">${t('aiSheetTitle')}</span>
+            </div>
+            <button class="icon-btn" type="button" id="closeSheetBtn">✕</button>
+          </div>
+          <div class="sheet-body">${bodyHtml}</div>
+          ${footerHtml ? `<div class="sheet-footer">${footerHtml}</div>` : ''}
+        </div>
+      </div>
+    `;
+  }
+
+  /* =====================================================================
+     Sheet D: Version History & Lossless Rollback
+     ===================================================================== */
+  function renderHistorySheet() {
+    const job = getActiveJob();
+    const isOff = state.env === 'offline';
+    return `
+      <div class="overlay-scrim" id="sheetScrim">
+        <div class="sheet" data-testid="history-sheet">
+          <div class="sheet-handle"></div>
+          <div class="sheet-header">
+            <div class="sheet-title-wrap">
+              <span class="sheet-title">${t('histTitle')}</span>
+            </div>
+            <button class="icon-btn" type="button" id="closeSheetBtn">✕</button>
+          </div>
+          <div class="sheet-body">
+            <div class="group-card">
+              ${job.history.map((h, idx) => {
+                const isCur = idx === 0;
+                const expanded = state.histExpandedVer === h.version;
+                return `
+                  <div class="group-row">
+                    <button type="button" data-hist-toggle="${h.version}" style="text-align:left;width:100%;display:flex;flex-direction:column;gap:4px;">
+                      <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
+                        <div style="display:inline-flex;align-items:center;gap:6px;">
+                          <strong class="tnum" style="font-size:14.5px;">v${h.version}</strong>
+                          ${isCur ? `<span class="badge badge-ok">${t('currentVer')}</span>` : ''}
+                          ${h.feedbackCount > 0 ? `<span class="badge badge-primary tnum">基于 ${h.feedbackCount} 条纠偏</span>` : ''}
+                        </div>
+                        <span style="font-size:11.5px;color:var(--on-surface-variant);">${h.time} ${expanded ? '▴' : '▾'}</span>
+                      </div>
+                      <div style="font-size:12.5px;color:var(--on-surface-variant);">${escapeHtml(h.summary)}</div>
+                    </button>
+                    ${expanded ? `
+                      <div style="margin-top:8px;padding:10px;border-radius:10px;background:var(--surface-low);border:0.5px solid var(--outline-variant);font-size:12.5px;line-height:1.55;white-space:pre-line;">
+                        ${escapeHtml(h.prompt)}
+                        <div style="margin-top:8px;padding-top:7px;border-top:0.5px solid var(--outline-variant);font-size:11.5px;color:var(--on-surface-variant);">
+                          ${Object.entries(h.keywords || {}).filter(([p]) => ENABLED_PLATFORMS.includes(p)).map(([p, v]) => `${p === 'boss' ? 'BOSS' : '智联'}：${escapeHtml(v)}`).join(' ｜ ')}
+                        </div>
+                        ${!isCur ? `
+                          <button class="btn btn-outline accent" style="width:100%;margin-top:10px;" type="button" data-rollback-ver="${h.version}" ${isOff ? 'disabled' : ''}>
+                            ↺ ${t('rollbackBtn')}（v${h.version}）
+                          </button>
+                        ` : ''}
+                      </div>
+                    ` : ''}
+                  </div>
+                `;
+              }).join('')}
+            </div>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  /* =====================================================================
+     Guardrail Dialogs (22px rounded)
+     ===================================================================== */
+  function renderDialog() {
+    if (!state.dialog) return '';
+    const job = getActiveJob();
+    let title = '', body = '', listHtml = '', actionsHtml = '';
+
+    if (state.dialog === 'unsaved') {
+      title = '放弃未保存的修改？';
+      body = '当前岗位筛选条件有未保存修改，直接离开将丢失本次编辑内容。';
+      actionsHtml = `
+        <button class="btn btn-primary" type="button" data-dlg-act="stay">继续编辑</button>
+        <button class="btn btn-outline accent" type="button" data-dlg-act="saveAndLeave">先存草稿并离开</button>
+        <button class="btn btn-danger" type="button" data-dlg-act="discardLeave">放弃修改</button>
+      `;
+    } else if (state.dialog === 'shrink') {
+      const p = state.dialogPayload || { oldChars: 428, newChars: 96, targetStatus: 'calibrating' };
+      title = '触发防短文本误覆盖保护';
+      body = '检测到您正在用较短文本覆盖原有的完整筛选标准，已拦截以防误删关键要求：';
+      listHtml = `<div class="dialog-list tnum"><div>• 原完整标准：<strong>${p.oldChars} 有效字</strong></div><div>• 当前新稿：<strong>${p.newChars} 有效字</strong>（低于 200 字基线或不足原稿 35%）</div></div>`;
+      actionsHtml = `
+        <button class="btn btn-primary" type="button" data-dlg-act="stay">返回继续补充</button>
+        <button class="btn btn-danger" type="button" data-dlg-act="confirmShrink">确认精简重写（强制保存）</button>
+      `;
+    } else if (state.dialog === 'conflict409') {
+      title = '双端版本冲突（409）';
+      body = `电脑端或 @zp 已将「${job.title}」更新为 v${job.version + 1}（2 分钟前），手机端仍基于 v${job.version} 编辑，为防静默覆盖已拦截本次保存。`;
+      actionsHtml = `
+        <button class="btn btn-primary" type="button" data-dlg-act="loadLatest">加载电脑端最新版 v${job.version + 1}（先复制本地草稿）</button>
+        <button class="btn btn-outline" type="button" data-dlg-act="forceOverwrite">仍以手机端覆盖（生成 v${job.version + 2}，v${job.version + 1} 留存历史）</button>
+        <button class="btn btn-outline" type="button" data-dlg-act="stay">取消</button>
+      `;
+    } else if (state.dialog === 'incomplete') {
+      const missing = state.dialogPayload?.missing || ['有效字数不足 200 字', '缺少明确排除红线'];
+      title = '未达定稿完整度门槛';
+      body = '根据 Item #803 校准台门禁，残缺标准无法定稿并用于主动寻源，请先补齐以下缺项：';
+      listHtml = `<div class="dialog-list">${missing.map(m => `<div>• ${escapeHtml(m)}</div>`).join('')}</div>`;
+      actionsHtml = `<button class="btn btn-primary" type="button" data-dlg-act="stay">返回补齐缺项</button>`;
+    } else if (state.dialog === 'finalized') {
+      const v = state.dialogPayload?.version || job.version;
+      title = `已定稿为 v${v}`;
+      body = job.autoPushCount > 0
+        ? `岗位筛选标准已通过完整度核查并定稿，电脑端已绑定的「自动推知遇（${job.autoPushCount} 位面试官）」配置已完整保留。`
+        : '岗位筛选标准已通过完整度核查并定稿，现在可直接移交 @zp 按新标准启动常态寻聘。';
+      actionsHtml = `
+        <button class="btn btn-primary" type="button" data-dlg-act="goZpPrefill">去 @zp 按新标准寻聘（预填不自动发）</button>
+        <button class="btn btn-outline" type="button" data-dlg-act="stay">留在当前页</button>
+      `;
+    } else if (state.dialog === 'rollback') {
+      const v = state.dialogPayload?.version;
+      title = `确认回滚至 v${v}？`;
+      body = `将基于 v${v} 的正文与开放平台检索词无损生成新版本 v${job.version + 1}，当前 v${job.version} 仍会完整保留在历史记录中，随时可再切回。`;
+      actionsHtml = `
+        <button class="btn btn-primary" type="button" data-dlg-act="confirmRollback">确认无损回滚（生成 v${job.version + 1}）</button>
+        <button class="btn btn-outline" type="button" data-dlg-act="stay">取消</button>
+      `;
+    }
+
+    return `
+      <div class="overlay-scrim center" data-testid="guardrail-dialog">
+        <div class="dialog-card">
+          <h3 class="dialog-title">${title}</h3>
+          <p class="dialog-body">${body}</p>
+          ${listHtml}
+          <div class="dialog-actions">${actionsHtml}</div>
+        </div>
+      </div>
+    `;
+  }
+
+  function escapeHtml(s) {
+    return String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  }
+
+  /* =====================================================================
+     Main Render & Event Binding
+     ===================================================================== */
+  function render() {
+    document.documentElement.setAttribute('data-theme', state.theme);
+    const shell = document.getElementById('phoneShell');
+    shell.classList.toggle('compact-360', state.vp === '360');
+    document.getElementById('metaViewport').textContent = `${state.vp === '360' ? '360×780' : '390×844'} · ${state.theme === 'dark' ? 'Dark' : 'Light'}`;
+
+    const screenNames = {
+      entry: '校准台入口（RecruitingBatchesView）',
+      list: '屏 A · 岗位筛选条件列表',
+      detail: `屏 B · 详情编辑（${getActiveJob().title}）`,
+      'chat-zp': 'Tab 0 · @zp 寻聘口令预填（不自动发送）',
+    };
+    document.getElementById('stageStatusLabel').textContent = `屏幕：${screenNames[state.screen] || state.screen}`;
+
+    let html = '';
+    if (state.screen === 'entry') html = renderEntryScreen();
+    else if (state.screen === 'list') html = renderListScreen();
+    else if (state.screen === 'detail') html = renderDetailScreen();
+    else if (state.screen === 'chat-zp') html = renderZpChatScreen();
+
+    if (state.sheet === 'ai') html += renderAiSheet();
+    else if (state.sheet === 'history') html += renderHistorySheet();
+
+    if (state.dialog) html += renderDialog();
+    if (state.toast) html += `<div class="phone-toast">${escapeHtml(state.toast)}</div>`;
+
+    const screenEl = document.getElementById('phoneScreen');
+    screenEl.innerHTML = html;
+    bindScreenEvents(screenEl);
+
+    // Real-time 0px overflow telemetry
+    requestAnimationFrame(() => {
+      const ov = Math.max(0, screenEl.scrollWidth - screenEl.clientWidth);
+      const ob = document.getElementById('overflowBadge');
+      ob.textContent = `横向溢出：${ov}px`;
+      ob.style.color = ov === 0 ? 'var(--ok-fg)' : 'var(--err-fg)';
+    });
+  }
+
+  function bindScreenEvents(root) {
+    root.querySelectorAll('[data-toast-msg]').forEach(el => {
+      el.addEventListener('click', () => showToast(el.getAttribute('data-toast-msg')));
+    });
+    root.querySelectorAll('[data-go]').forEach(el => {
+      el.addEventListener('click', () => {
+        state.sheet = null;
+        state.dialog = null;
+        state.screen = el.getAttribute('data-go');
+        render();
+      });
+    });
+    root.querySelectorAll('[data-nav]').forEach(el => {
+      el.addEventListener('click', () => {
+        const k = el.getAttribute('data-nav');
+        if (k === 'recruit') { state.screen = 'entry'; render(); }
+        else if (k === 'chat') { state.screen = 'chat-zp'; render(); }
+        else showToast(`已切换到「${el.textContent.trim()}」Tab`);
+      });
+    });
+
+    // Entry screen
+    const entrySel = root.querySelector('#entryJobSelect');
+    if (entrySel) {
+      entrySel.addEventListener('change', (e) => {
+        state.entryJobFilter = e.target.value;
+        render();
+      });
+    }
+    const openEntryBtn = root.querySelector('#openJobPromptsEntry');
+    if (openEntryBtn) {
+      openEntryBtn.addEventListener('click', () => {
+        if (state.env === 'legacy') { state.screen = 'list'; render(); return; }
+        if (state.entryJobFilter) {
+          const matched = state.jobs.find(j => j.title === state.entryJobFilter);
+          if (matched) { openJobDetail(matched.jobKey); return; }
+        }
+        state.screen = 'list';
+        render();
+      });
+    }
+    const retryLegacy = root.querySelector('[data-retry-legacy]');
+    if (retryLegacy) {
+      retryLegacy.addEventListener('click', () => {
+        state.env = 'online';
+        syncStudioPills();
+        showToast('✓ 已检测到新版电脑插件（job_prompts 能力就绪）');
+        render();
+      });
+    }
+
+    // List screen
+    const listSearch = root.querySelector('#listSearchInput');
+    if (listSearch) {
+      listSearch.addEventListener('input', (e) => {
+        const pos = e.target.selectionStart;
+        state.listQuery = e.target.value;
+        render();
+        const inp = document.getElementById('listSearchInput');
+        if (inp) { inp.focus(); inp.setSelectionRange(pos, pos); }
+      });
+    }
+    root.querySelector('#clearListSearch')?.addEventListener('click', () => { state.listQuery = ''; render(); });
+    root.querySelector('#resetListFilters')?.addEventListener('click', () => {
+      state.listQuery = ''; state.listStatus = 'all'; state.listPlatform = 'all'; state.listAccount = 'all'; render();
+    });
+    root.querySelectorAll('[data-st]').forEach(b => b.addEventListener('click', () => { state.listStatus = b.getAttribute('data-st'); render(); }));
+    root.querySelectorAll('[data-plat]').forEach(b => b.addEventListener('click', () => { state.listPlatform = b.getAttribute('data-plat'); render(); }));
+    root.querySelectorAll('[data-acct]').forEach(b => b.addEventListener('click', () => { state.listAccount = b.getAttribute('data-acct'); render(); }));
+    root.querySelectorAll('[data-open-job]').forEach(b => b.addEventListener('click', () => openJobDetail(b.getAttribute('data-open-job'))));
+
+    // Detail screen
+    root.querySelector('#detailBackBtn')?.addEventListener('click', () => {
+      if (isDirty()) { state.dialog = 'unsaved'; render(); }
+      else { state.screen = 'list'; render(); }
+    });
+    root.querySelector('#openHistoryBtn')?.addEventListener('click', () => {
+      state.sheet = 'history';
+      state.histExpandedVer = getActiveJob().history[0]?.version || null;
+      render();
+    });
+    const promptTa = root.querySelector('#promptTextarea');
+    if (promptTa) {
+      promptTa.addEventListener('input', (e) => {
+        const pos = e.target.selectionStart;
+        state.draftPrompt = e.target.value;
+        render();
+        const nextTa = document.getElementById('promptTextarea');
+        if (nextTa) { nextTa.focus(); nextTa.setSelectionRange(pos, pos); }
+      });
+    }
+    root.querySelector('#hideKbBtn')?.addEventListener('click', () => { state.keyboardOpen = false; render(); });
+    root.querySelector('#kbDoneBtn')?.addEventListener('click', () => { state.keyboardOpen = false; render(); });
+    root.querySelector('#kbSaveDraftBtn')?.addEventListener('click', () => {
+      state.keyboardOpen = false;
+      const job = getActiveJob();
+      commitSave(job.status === 'unset' ? 'draft' : job.status);
+    });
+    root.querySelector('#toggleKwCard')?.addEventListener('click', () => { state.kwExpanded = !state.kwExpanded; render(); });
+    root.querySelector('#toggleExclCard')?.addEventListener('click', () => { state.exclExpanded = !state.exclExpanded; render(); });
+
+    root.querySelectorAll('[data-kw-plat]').forEach(el => {
+      el.addEventListener('input', (e) => {
+        const plat = el.getAttribute('data-kw-plat');
+        const pos = e.target.selectionStart;
+        state.draftKeywords[plat] = e.target.value;
+        render();
+        const nextEl = document.querySelector(`[data-kw-plat="${plat}"]`);
+        if (nextEl) { nextEl.focus(); nextEl.setSelectionRange(pos, pos); }
+      });
+    });
+
+    root.querySelector('#splitZhilianBtn')?.addEventListener('click', () => {
+      const check = inspectZhilianKeywords(state.draftKeywords.zhilian || '');
+      state.draftKeywords.zhilian = check.cleaned.join('、');
+      showToast(`✓ 已拆分为 ${check.cleaned.length} 个智联单短词（已剔除泛词并保留 C/C++）`);
+      render();
+    });
+
+    root.querySelectorAll('[data-del-excl]').forEach(b => {
+      b.addEventListener('click', () => {
+        state.draftExcluded.splice(Number(b.getAttribute('data-del-excl')), 1);
+        render();
+      });
+    });
+    const exclInp = root.querySelector('#exclAddInput');
+    if (exclInp) {
+      exclInp.addEventListener('input', (e) => { state.exclInput = e.target.value; });
+    }
+    root.querySelector('#exclAddBtn')?.addEventListener('click', () => {
+      const v = (state.exclInput || '').trim();
+      if (v.length < 2) { showToast('请输入至少 2 个字的公司名称'); return; }
+      if (!state.draftExcluded.includes(v)) state.draftExcluded.push(v);
+      state.exclInput = '';
+      render();
+    });
+
+    root.querySelector('#openAiSheetBtn')?.addEventListener('click', () => {
+      state.sheet = 'ai';
+      state.aiPhase = 'pre';
+      state.aiSamplesExpanded = false;
+      state.aiRevisedPrompt = `【核心要求】
+1. 统招本科及以上（不唯院校背景），电子工程、精密仪器或测控专业，3 年以上工业级传感器或模拟前端硬件量产研发经验；
+2. 熟练掌握微弱信号调理电路设计、ADC/DAC 采集链路与低噪声 PCB 布局，具备独立完成原理图到量产验证的闭环经历；
+3. 必须具备独立模拟前端电路设计能力，优先考虑有工业级温漂标定、EMC 整改实操者。
+
+【加分项】
+- 有高可靠性工业检测仪器、医疗影像前端或高端装备核心模块落地案例；
+- 具备扎实的英文技术文档阅读与跨部门联调沟通能力。
+
+【排除红线】
+- 明确排除仅做 PLC 外围接线、产线整机装配、纯测试仪器操作员及消费类蓝牙外设硬件背景；
+- 排除近 3 年内连续跳槽超过 3 次（单段均不足 1 年）且无合理解释的候选人。`;
+      render();
+    });
+    root.querySelector('#saveDraftBtn')?.addEventListener('click', () => {
+      const job = getActiveJob();
+      commitSave(job.status === 'unset' ? 'draft' : job.status);
+    });
+    root.querySelector('#finalizeBtn')?.addEventListener('click', () => {
+      commitSave('calibrated');
+    });
+    root.querySelector('#handoffZpBtn')?.addEventListener('click', () => {
+      state.zpPrefillText = buildZpPrefill(getActiveJob());
+      state.screen = 'chat-zp';
+      render();
+    });
+
+    // AI Sheet events
+    root.querySelector('#closeSheetBtn')?.addEventListener('click', () => { state.sheet = null; render(); });
+    root.querySelector('#sheetScrim')?.addEventListener('click', (e) => {
+      if (e.target.id === 'sheetScrim') { state.sheet = null; render(); }
+    });
+    root.querySelector('#toggleAiSamples')?.addEventListener('click', () => { state.aiSamplesExpanded = !state.aiSamplesExpanded; render(); });
+    root.querySelector('#aiHintInput')?.addEventListener('input', (e) => { state.aiExtraHint = e.target.value; });
+    root.querySelectorAll('[data-ai-sim]').forEach(b => {
+      b.addEventListener('click', () => { state.aiSimMode = b.getAttribute('data-ai-sim'); render(); });
+    });
+    root.querySelector('#runAiCalibrateBtn')?.addEventListener('click', () => {
+      const job = getActiveJob();
+      if (state.aiSimMode === 'empty' || (job.feedbackSamples.length === 0 && !state.aiExtraHint.trim())) {
+        state.aiSimMode = 'empty';
+        state.aiPhase = 'error';
+        render();
+        return;
+      }
+      if (state.aiSimMode === 'timeout' || state.aiSimMode === 'unavailable') {
+        state.aiPhase = 'error';
+        render();
+        return;
+      }
+      state.aiPhase = 'diff';
+      state.aiResultTab = 'diff';
+      render();
+    });
+    root.querySelector('#aiBackToPreBtn')?.addEventListener('click', () => { state.aiPhase = 'pre'; render(); });
+    root.querySelector('#aiRetryOkBtn')?.addEventListener('click', () => { state.aiSimMode = 'ok'; state.aiPhase = 'diff'; render(); });
+    root.querySelector('#toggleAiMergeKw')?.addEventListener('click', () => { state.aiMergeKeywords = !state.aiMergeKeywords; render(); });
+    root.querySelectorAll('[data-ai-tab]').forEach(b => b.addEventListener('click', () => { state.aiResultTab = b.getAttribute('data-ai-tab'); render(); }));
+    root.querySelector('#aiFinalEditArea')?.addEventListener('input', (e) => { state.aiRevisedPrompt = e.target.value; });
+    root.querySelector('#aiDiscardBtn')?.addEventListener('click', () => {
+      state.sheet = null;
+      showToast('已放弃本次 AI 建议，原筛选条件零改动');
+      render();
+    });
+    const applyAi = (targetStatus) => {
+      const job = getActiveJob();
+      state.draftPrompt = state.aiRevisedPrompt;
+      if (state.aiMergeKeywords) {
+        if (state.draftKeywords.boss !== undefined) state.draftKeywords.boss = '微弱信号调理、低噪声PCB、模拟前端电路、工业级传感器';
+        if (state.draftKeywords.zhilian !== undefined) state.draftKeywords.zhilian = '微弱信号、低噪声、EMC、温漂标定';
+      }
+      commitSave(targetStatus, {
+        summary: 'AI 纠偏优化：排除PLC接线/测试操作员，放宽院校门槛突出量产经验',
+        feedbackCount: job.feedbackSamples.length || 1,
+      });
+    };
+    root.querySelector('#aiAcceptDraftBtn')?.addEventListener('click', () => {
+      const job = getActiveJob();
+      applyAi(job.status === 'calibrated' ? 'calibrated' : 'calibrating');
+    });
+    root.querySelector('#aiAcceptFinalBtn')?.addEventListener('click', () => applyAi('calibrated'));
+
+    // History Sheet events
+    root.querySelectorAll('[data-hist-toggle]').forEach(b => {
+      b.addEventListener('click', () => {
+        const v = Number(b.getAttribute('data-hist-toggle'));
+        state.histExpandedVer = state.histExpandedVer === v ? null : v;
+        render();
+      });
+    });
+    root.querySelectorAll('[data-rollback-ver]').forEach(b => {
+      b.addEventListener('click', () => {
+        state.dialog = 'rollback';
+        state.dialogPayload = { version: Number(b.getAttribute('data-rollback-ver')) };
+        render();
+      });
+    });
+
+    // Dialog actions
+    root.querySelectorAll('[data-dlg-act]').forEach(b => {
+      b.addEventListener('click', () => {
+        const act = b.getAttribute('data-dlg-act');
+        const job = getActiveJob();
+        if (act === 'stay') { state.dialog = null; render(); }
+        else if (act === 'saveAndLeave') {
+          commitSave(job.status === 'unset' ? 'draft' : job.status);
+          if (!state.dialog) { state.screen = 'list'; render(); }
+        } else if (act === 'discardLeave') {
+          state.dialog = null; state.screen = 'list'; render();
+        } else if (act === 'confirmShrink') {
+          commitSave(state.dialogPayload?.targetStatus || 'calibrating', { confirmShrink: true, summary: '显式确认精简重写' });
+        } else if (act === 'loadLatest') {
+          job.version += 1;
+          job.updatedAt = '刚刚（电脑端）';
+          state.draftPrompt = job.prompt;
+          state.dialog = null;
+          showToast(`✓ 已复制本地草稿并加载电脑端最新版 v${job.version}`);
+          render();
+        } else if (act === 'forceOverwrite') {
+          job.version += 1;
+          commitSave(job.status === 'unset' ? 'draft' : job.status, { summary: '并发冲突后以手机端覆盖' });
+        } else if (act === 'goZpPrefill') {
+          state.dialog = null;
+          state.zpPrefillText = buildZpPrefill(job);
+          state.screen = 'chat-zp';
+          render();
+        } else if (act === 'confirmRollback') {
+          const targetV = state.dialogPayload?.version;
+          const snap = job.history.find(h => h.version === targetV);
+          if (snap) {
+            state.draftPrompt = snap.prompt;
+            state.draftKeywords = JSON.parse(JSON.stringify(snap.keywords || {}));
+            commitSave(job.status, { confirmShrink: true, summary: `无损回滚至历史版本 v${targetV}` });
+            showToast(`✓ 已回滚至 v${targetV}，无损生成新版本 v${job.version}`);
+          }
+        }
+      });
+    });
+
+    // Tab 0 @zp send
+    root.querySelector('#zpSendBtn')?.addEventListener('click', () => {
+      showToast('✓ 已由 HR 手动确认并发送给 @zp 启动寻聘');
+    });
+  }
+
+  /* =====================================================================
+     Studio Console Bindings
+     ===================================================================== */
+  function syncStudioPills() {
+    document.querySelectorAll('[data-env]').forEach(b => b.classList.toggle('active', b.getAttribute('data-env') === state.env));
+  }
+
+  document.querySelectorAll('[data-vp]').forEach(b => b.addEventListener('click', () => {
+    state.vp = b.getAttribute('data-vp');
+    document.querySelectorAll('[data-vp]').forEach(x => x.classList.toggle('active', x === b));
+    render();
+  }));
+  document.querySelectorAll('[data-theme-btn]').forEach(b => b.addEventListener('click', () => {
+    state.theme = b.getAttribute('data-theme-btn');
+    document.querySelectorAll('[data-theme-btn]').forEach(x => x.classList.toggle('active', x === b));
+    render();
+  }));
+  document.querySelectorAll('[data-lang]').forEach(b => b.addEventListener('click', () => {
+    state.lang = b.getAttribute('data-lang');
+    document.querySelectorAll('[data-lang]').forEach(x => x.classList.toggle('active', x === b));
+    render();
+  }));
+  document.querySelectorAll('[data-env]').forEach(b => b.addEventListener('click', () => {
+    state.env = b.getAttribute('data-env');
+    syncStudioPills();
+    if (state.env === 'legacy') { state.sheet = null; state.dialog = null; state.screen = 'list'; }
+    render();
+  }));
+
+  document.querySelectorAll('[data-jump]').forEach(b => b.addEventListener('click', () => {
+    const j = b.getAttribute('data-jump');
+    if (state.env === 'legacy') { state.env = 'online'; syncStudioPills(); }
+    state.sheet = null; state.dialog = null; state.keyboardOpen = false;
+    if (j === 'entry') { state.screen = 'entry'; render(); }
+    else if (j === 'list') { state.screen = 'list'; render(); }
+    else if (j === 'detail-calib') { openJobDetail('boss@acct-east:job-9012'); }
+    else if (j === 'detail-incomplete') {
+      openJobDetail('all:title:embedded-firmware-8a1c2e');
+      commitSave('calibrated');
+    } else if (j === 'detail-keyboard') {
+      openJobDetail('boss@acct-east:job-9012');
+      state.keyboardOpen = true;
+      render();
+    } else if (j === 'sheet-ai') {
+      openJobDetail('boss@acct-east:job-9012');
+      state.sheet = 'ai'; state.aiPhase = 'diff'; state.aiResultTab = 'diff';
+      state.aiRevisedPrompt = `【核心要求】
+1. 统招本科及以上（不唯院校背景），电子工程、精密仪器或测控专业，3 年以上工业级传感器或模拟前端硬件量产研发经验；
+2. 熟练掌握微弱信号调理电路设计、ADC/DAC 采集链路与低噪声 PCB 布局，具备独立完成原理图到量产验证的闭环经历；
+3. 必须具备独立模拟前端电路设计能力，优先考虑有工业级温漂标定、EMC 整改实操者。
+
+【加分项】
+- 有高可靠性工业检测仪器、医疗影像前端或高端装备核心模块落地案例；
+- 具备扎实的英文技术文档阅读与跨部门联调沟通能力。
+
+【排除红线】
+- 明确排除仅做 PLC 外围接线、产线整机装配、纯测试仪器操作员及消费类蓝牙外设硬件背景；
+- 排除近 3 年内连续跳槽超过 3 次（单段均不足 1 年）且无合理解释的候选人。`;
+      render();
+    } else if (j === 'sheet-history') {
+      openJobDetail('boss@acct-east:job-9012');
+      state.sheet = 'history'; state.histExpandedVer = 2;
+      render();
+    } else if (j === 'chat-zp') {
+      state.activeJobKey = 'boss@acct-south:job-9088';
+      state.zpPrefillText = buildZpPrefill(getActiveJob());
+      state.screen = 'chat-zp';
+      render();
+    }
+  }));
+
+  document.querySelectorAll('[data-guard]').forEach(b => b.addEventListener('click', () => {
+    const g = b.getAttribute('data-guard');
+    if (state.env === 'legacy' || state.env === 'offline') { state.env = 'online'; syncStudioPills(); }
+    openJobDetail('boss@acct-east:job-9012');
+    if (g === 'unsaved') { state.draftPrompt += '\n（测试未保存修改）'; state.dialog = 'unsaved'; }
+    else if (g === 'shrink') { state.dialog = 'shrink'; state.dialogPayload = { oldChars: 332, newChars: 84, targetStatus: 'calibrating' }; }
+    else if (g === 'conflict409') { state.dialog = 'conflict409'; }
+    else if (g === 'incomplete') {
+      openJobDetail('all:title:embedded-firmware-8a1c2e');
+      state.dialog = 'incomplete';
+      state.dialogPayload = { missing: assessQuality(state.draftPrompt, state.draftExcluded).missing };
+    } else if (g === 'finalized') {
+      state.dialog = 'finalized';
+      state.dialogPayload = { version: 4, autoPushCount: 2 };
+    }
+    render();
+  }));
+
+  render();
+})();
+</script>
+</body>
+</html>

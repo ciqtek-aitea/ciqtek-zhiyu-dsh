@@ -4310,4 +4310,371 @@ class AppLocalizationsZh extends AppLocalizations {
   @override
   String get recruitingAccountLoggedOutEmptyBody =>
       '该账号槽位当前未登录，请前往电脑端知遇 DSH 对应平台页签完成扫码登录后再同步简历。';
+
+  @override
+  String get jobPromptsTitle => '岗位筛选条件';
+
+  @override
+  String get jobPromptsEntryManage => '管理';
+
+  @override
+  String jobPromptsEntryNeedsAttention(int count) {
+    return '$count 个在招岗需补齐';
+  }
+
+  @override
+  String get jobPromptsEntryAllReady => '在招岗标准已全部达标';
+
+  @override
+  String jobPromptsEntryDirectJump(String job, String status) {
+    return '直达「$job」· $status';
+  }
+
+  @override
+  String get jobPromptsEntryAllLink => '全部';
+
+  @override
+  String get jobPromptsEntryLegacyHint => '电脑端插件需升级';
+
+  @override
+  String get jobPromptsEntryOfflineHint => '电脑未在线 · 只读快照';
+
+  @override
+  String get jobPromptsSearchHint => '搜岗位名称、检索词…';
+
+  @override
+  String get jobPromptsFilterAll => '全部';
+
+  @override
+  String get jobPromptsFilterNeedsAttention => '需补齐';
+
+  @override
+  String get jobPromptsFilterCalibrating => '校准中';
+
+  @override
+  String get jobPromptsFilterCalibrated => '已定稿';
+
+  @override
+  String get jobPromptsFilterOffline => '已下架';
+
+  @override
+  String get jobPromptsAllPlatforms => '全部平台';
+
+  @override
+  String get jobPromptsStatusMissing => '未建标';
+
+  @override
+  String get jobPromptsStatusDraft => '草稿';
+
+  @override
+  String get jobPromptsStatusCalibrating => '校准中';
+
+  @override
+  String get jobPromptsStatusCalibrated => '已定稿';
+
+  @override
+  String get jobPromptsLifecycleActive => '在招';
+
+  @override
+  String get jobPromptsLifecycleOffline => '已下架';
+
+  @override
+  String get jobPromptsLifecycleUnknown => '未知';
+
+  @override
+  String jobPromptsQualityOk(int chars) {
+    return '已达标 · $chars 有效字';
+  }
+
+  @override
+  String get jobPromptsQualityMissing => '缺标准 · 主动寻源已暂停';
+
+  @override
+  String jobPromptsQualityIncomplete(int chars) {
+    return '残缺 · $chars/200 字';
+  }
+
+  @override
+  String get jobPromptsConflictBadge => '存在重名冲突 · 请在电脑端合并';
+
+  @override
+  String get jobPromptsAutoPushBadge => '自动推知遇';
+
+  @override
+  String jobPromptsAutoPushReadOnlyBanner(int count) {
+    return '自动推知遇已开启（绑定 $count 位面试官）· 复杂配置请前往电脑端修改';
+  }
+
+  @override
+  String jobPromptsFeedbackReadyTag(int count) {
+    return 'AI 建议 · $count 条纠偏';
+  }
+
+  @override
+  String jobPromptsOfflineBanner(String time) {
+    return '电脑未在线 · 只读快照（上次同步 $time）· 仅可查看不可修改';
+  }
+
+  @override
+  String get jobPromptsOfflineBannerNoTime => '电脑未在线 · 只读快照 · 仅可查看不可修改';
+
+  @override
+  String get jobPromptsUpgradeTitle => '电脑端插件需升级';
+
+  @override
+  String jobPromptsUpgradeBody(String name) {
+    return '当前电脑「$name」的招聘插件尚未支持手机端编辑岗位筛选条件，请升级电脑端插件后重试。原有看简历、校准打标与 24×7 知遇不受影响。';
+  }
+
+  @override
+  String get jobPromptsEmptyTitle => '暂无匹配的岗位筛选条件';
+
+  @override
+  String get jobPromptsEmptyBody => '请调整筛选条件，或先在电脑端同步在招岗位后再来管理。';
+
+  @override
+  String get jobPromptsHistoryBtn => '历史';
+
+  @override
+  String get jobPromptsQualityGateReady => '已达标 · 可定稿';
+
+  @override
+  String get jobPromptsQualityGateIncomplete => '未达定稿门槛';
+
+  @override
+  String get jobPromptsQualityGateMissing => '缺筛选标准';
+
+  @override
+  String jobPromptsCheckChars(int chars) {
+    return '有效字 $chars/200';
+  }
+
+  @override
+  String get jobPromptsCheckCore => '核心要求';
+
+  @override
+  String get jobPromptsCheckExcl => '排除红线';
+
+  @override
+  String get jobPromptsPromptSectionTitle => '主筛选标准正文';
+
+  @override
+  String get jobPromptsPromptPlaceholder =>
+      '填写该岗位的核心硬门槛、可迁移背景、优先加分项与明确排除红线（完整标准不少于 200 有效字）…';
+
+  @override
+  String get jobPromptsHideKeyboard => '收起键盘';
+
+  @override
+  String get jobPromptsKeywordsSectionTitle => '各开放平台补充检索词';
+
+  @override
+  String jobPromptsKeywordsConfiguredCount(int configured, int total) {
+    return '已配置 $configured/$total 开放平台';
+  }
+
+  @override
+  String get jobPromptsKeywordsHint => '顿号或逗号分隔（最多 30 词）';
+
+  @override
+  String get jobPromptsZhilianHint => '每词独立单短词，如：低温、超导、C/C++、STM32';
+
+  @override
+  String jobPromptsZhilianWarn(int count) {
+    return '智联单次搜索仅认 1 个独立经验短词，检测到 $count 条多词或学历/城市泛词。';
+  }
+
+  @override
+  String jobPromptsZhilianCleanBtn(int count) {
+    return '一键拆分为 $count 个单短词';
+  }
+
+  @override
+  String get jobPromptsExcludedTitle => '硬排除公司（选填）';
+
+  @override
+  String jobPromptsExcludedCount(int count) {
+    return '已设 $count/50 项';
+  }
+
+  @override
+  String get jobPromptsExcludedHint => '输入排除公司名称（至少 2 字）';
+
+  @override
+  String get jobPromptsExcludedAdd => '添加';
+
+  @override
+  String get jobPromptsDockAiRefine => 'AI 优化';
+
+  @override
+  String get jobPromptsDockSave => '存草稿';
+
+  @override
+  String get jobPromptsDockFinalize => '一键定稿';
+
+  @override
+  String get jobPromptsDockHandoff => '移交 @zp';
+
+  @override
+  String get jobPromptsOfflineDockNote => '电脑离线 · 仅可只读浏览';
+
+  @override
+  String get jobPromptsLeaveTitle => '放弃未保存的修改？';
+
+  @override
+  String get jobPromptsLeaveBody => '当前岗位的筛选条件有未保存修改，直接离开将丢失本次编辑。';
+
+  @override
+  String get jobPromptsLeaveContinue => '继续编辑';
+
+  @override
+  String get jobPromptsLeaveSave => '先存草稿';
+
+  @override
+  String get jobPromptsLeaveDiscard => '放弃修改';
+
+  @override
+  String get jobPromptsShrinkTitle => '完整标准保护拦截';
+
+  @override
+  String jobPromptsShrinkBody(int existing, int incoming) {
+    return '原完整标准共 $existing 有效字，本次仅 $incoming 有效字（不足 200 字或丢失核心要求/排除红线）。建议保留原门槛后再增量修改。';
+  }
+
+  @override
+  String get jobPromptsShrinkKeepEditing => '继续补充完整';
+
+  @override
+  String get jobPromptsShrinkConfirm => '确认精简重写';
+
+  @override
+  String get jobPromptsIncompleteTitle => '未达到定稿完整度门槛';
+
+  @override
+  String get jobPromptsIncompleteReturn => '返回补齐';
+
+  @override
+  String jobPromptsConflictTitle(int current) {
+    return '检测到版本冲突（最新版 v$current）';
+  }
+
+  @override
+  String jobPromptsConflictBody(int current, int expected) {
+    return '电脑端或其他入口已将本岗位更新至 v$current，当前手机端基于 v$expected 编辑。请选择加载最新版或以手机端覆盖生成新版本。';
+  }
+
+  @override
+  String jobPromptsConflictLoadLatest(int current) {
+    return '复制本地草稿并加载 v$current';
+  }
+
+  @override
+  String get jobPromptsConflictOverwrite => '仍以手机端覆盖保存';
+
+  @override
+  String jobPromptsFinalizeSuccessTitle(int version) {
+    return '已定稿为 v$version';
+  }
+
+  @override
+  String get jobPromptsFinalizeSuccessBody =>
+      '新标准已生效（电脑端自动推知遇配置已无损保留）。可一键切回 @zp 聊天框预填常态寻聘口令，核对后手动发送。';
+
+  @override
+  String get jobPromptsFinalizeGoZp => '去 @zp 按新标准寻聘';
+
+  @override
+  String get jobPromptsFinalizeStay => '留在当前页';
+
+  @override
+  String get jobPromptsZpMissingFallback => '当前电脑未找到 @zp，请先在聊天页检查 Bot 列表。';
+
+  @override
+  String get jobPromptsAiBadge => 'AI 建议';
+
+  @override
+  String get jobPromptsAiTitle => 'AI 纠偏优化';
+
+  @override
+  String get jobPromptsAiScopeNote => '仅使用本岗位当前账号样本（已自动隔离其他账号与岗位）。';
+
+  @override
+  String jobPromptsAiSampleSummary(int total, int selected) {
+    return '全量 $total 条 · 本次送审前 $selected 条（上限 20）';
+  }
+
+  @override
+  String get jobPromptsAiSampleEmpty =>
+      '本岗位暂无纠偏样本；请先在校准台审阅至少 1 位候选人，或在下方输入一句补充优化方向。';
+
+  @override
+  String get jobPromptsAiExtraHintLabel => '补充优化方向（选填）';
+
+  @override
+  String get jobPromptsAiExtraHintPlaceholder => '例如：必须具备独立量产项目经验，排除纯业务应用层背景…';
+
+  @override
+  String get jobPromptsAiGenerateBtn => '生成 AI 修订建议与 Diff';
+
+  @override
+  String get jobPromptsAiGenerating => '正在生成修订建议与 Diff…';
+
+  @override
+  String get jobPromptsAiPreviewNotice => '仅作预览，未点击下方确认前绝不会修改现有标准。';
+
+  @override
+  String get jobPromptsAiMergeKeywords => '同步合并建议的开放平台检索词';
+
+  @override
+  String get jobPromptsAiTabDiff => '逐行 Diff 对比';
+
+  @override
+  String get jobPromptsAiTabEdit => '微调终稿正文';
+
+  @override
+  String get jobPromptsAiDiscard => '放弃';
+
+  @override
+  String get jobPromptsAiApplyDraft => '采纳存草稿';
+
+  @override
+  String get jobPromptsAiApplyFinalize => '采纳并定稿';
+
+  @override
+  String get jobPromptsAiNoInputError => '请先在校准台审阅至少 1 位候选人，或填写一句补充优化方向。';
+
+  @override
+  String get jobPromptsAiFailedHint => '原筛选条件与已填补充说明均未受影响。';
+
+  @override
+  String get jobPromptsHistoryTitle => '版本历史（最近 15 版）';
+
+  @override
+  String get jobPromptsHistoryEmpty => '暂无修订快照；保存或采纳 Diff 后会自动记录历史版本。';
+
+  @override
+  String get jobPromptsHistoryCurrent => '当前版本';
+
+  @override
+  String get jobPromptsHistoryRollbackBtn => '回滚至此版本';
+
+  @override
+  String jobPromptsHistoryRollbackConfirmTitle(int version) {
+    return '确认回滚至 v$version？';
+  }
+
+  @override
+  String jobPromptsHistoryRollbackConfirmBody(int version, int next) {
+    return '将无损生成新版本 v$next（恢复 v$version 正文与开放平台检索词），当前版本仍保留在历史记录中可随时切回。';
+  }
+
+  @override
+  String jobPromptsSavedToast(int version) {
+    return '已保存筛选条件 v$version';
+  }
+
+  @override
+  String jobPromptsRolledBackToast(int target, int next) {
+    return '已无损回滚至 v$target（生成新版本 v$next）';
+  }
 }

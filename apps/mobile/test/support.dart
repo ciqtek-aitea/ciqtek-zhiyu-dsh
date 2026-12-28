@@ -33,6 +33,10 @@ class FakeApi extends BotsApi {
   final patches = <(String, Map<String, Object?>)>[];
   final Map<String, Map<String, Object?> Function(Map<String, Object?> body)> patchAnswers = {};
 
+  /// PUTs made, in order, and how to answer them by path (else `{ok: true}`).
+  final puts = <(String, Map<String, Object?>)>[];
+  final Map<String, Map<String, Object?> Function(Map<String, Object?> body)> putAnswers = {};
+
   /// Extra headers recorded per call.
   final lastHeaders = <String, Map<String, String>>{};
 
@@ -75,6 +79,13 @@ class FakeApi extends BotsApi {
     patches.add((path, body));
     lastHeaders[path] = extraHeaders;
     return patchAnswers[path]?.call(body) ?? {'ok': true};
+  }
+
+  @override
+  Future<Map<String, Object?>> put(String path, Map<String, Object?> body, {Duration? timeout, Map<String, String> extraHeaders = const {}}) async {
+    puts.add((path, body));
+    lastHeaders[path] = extraHeaders;
+    return putAnswers[path]?.call(body) ?? {'ok': true};
   }
 
   @override

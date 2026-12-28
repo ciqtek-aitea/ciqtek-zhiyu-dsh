@@ -38,6 +38,8 @@ import type { ConfigStore } from './config-store.js'
 import type { TalentPoolStore } from './talent-pool-store.js'
 import {
   CALIBRATED_PROMPT_INCOMPLETE_CODE,
+  JOB_PROMPT_VERSION_CONFLICT_CODE,
+  MIN_COMPLETE_JOB_PROMPT_CHARS,
   assessJobPromptQuality,
   checkShortOverwriteOfCompletePrompt,
   compareJobPromptCandidatesForRead,
@@ -65,6 +67,7 @@ export interface UpsertJobPromptParams {
   platformKeywords?: PlatformKeywordsMap
   excludedCompanies?: string[]
   confirmShrink?: boolean
+  expectedVersion?: number
   enforceCalibratedCompleteness?: boolean
   calibrationStatus?: JobCalibrationStatus
   revisionSummary?: string
@@ -1240,6 +1243,34 @@ export class JobPromptStore {
         .filter((x): x is JobPromptRecord => Boolean(x))
         .sort(compareJobPromptCandidatesForRead)[0]
 
+      // Optimistic concurrency guard (Item #810): checked atomically inside runSerialized
+      if (params.expectedVersion !== undefined) {
+        const legacyMaxVersionForConflict = retiredMergeSources.reduce(
+          (max, item) => Math.max(max, item.version ?? 1),
+          0
+        )
+        const currentVersion = existingItem
+          ? existingItem.prompt.trim().length > 0
+            ? (existingItem.version ?? 1)
+            : (existingItem.version ?? 0)
+          : legacyMaxVersionForConflict
+        if (currentVersion !== params.expectedVersion) {
+          const conflictRef = existingItem ?? latestLegacy
+          const err = new Error(
+            `${JOB_PROMPT_VERSION_CONFLICT_CODE}: 当前岗位筛选条件已在其他端更新至 v${currentVersion}（期望 v${params.expectedVersion}），请刷新核对后再保存。`
+          ) as Error & { code?: string; details?: Record<string, unknown> }
+          err.code = JOB_PROMPT_VERSION_CONFLICT_CODE
+          err.details = {
+            expectedVersion: params.expectedVersion,
+            currentVersion,
+            currentUpdatedAt: conflictRef?.updatedAt ?? null,
+            currentCalibrationStatus: conflictRef?.calibrationStatus ?? null,
+            currentJobKey: conflictRef?.jobKey ?? effectiveJobKey
+          }
+          throw err
+        }
+      }
+
       const nextExcludedCompanies =
         params.excludedCompanies !== undefined
           ? normalizeExcludedCompanies(validated.excludedCompanies)
@@ -1259,8 +1290,16 @@ export class JobPromptStore {
           confirmShrink: params.confirmShrink === true
         })
         if (shrinkCheck.blocked) {
-          const err = new Error(shrinkCheck.reason) as Error & { code?: string }
+          const err = new Error(shrinkCheck.reason) as Error & {
+            code?: string
+            details?: Record<string, unknown>
+          }
           err.code = shrinkCheck.code
+          err.details = {
+            existingEffectiveChars: shrinkCheck.existingEffectiveChars,
+            incomingEffectiveChars: shrinkCheck.incomingEffectiveChars,
+            minCompleteChars: MIN_COMPLETE_JOB_PROMPT_CHARS
+          }
           throw err
         }
       }
@@ -1273,8 +1312,15 @@ export class JobPromptStore {
         if (!q.isComplete) {
           const err = new Error(
             `${CALIBRATED_PROMPT_INCOMPLETE_CODE}: 定稿（calibrated）岗位画像不完整（${q.missingReasons.join('；')}），请补齐完整核心要求与排除项后再定稿。`
-          ) as Error & { code?: string }
+          ) as Error & { code?: string; details?: Record<string, unknown> }
           err.code = CALIBRATED_PROMPT_INCOMPLETE_CODE
+          err.details = {
+            missingReasons: q.missingReasons,
+            effectiveCharCount: q.effectiveCharCount,
+            hasCoreRequirements: q.hasCoreRequirements,
+            hasExclusionCriteria: q.hasExclusionCriteria,
+            minCompleteChars: MIN_COMPLETE_JOB_PROMPT_CHARS
+          }
           throw err
         }
       }
@@ -1585,13 +1631,32 @@ export class JobPromptStore {
     })
   }
 
-  async rollback(jobKey: string, targetVersion: number): Promise<JobPromptRecord> {
+  async rollback(
+    jobKey: string,
+    targetVersion: number,
+    options?: { expectedVersion?: number }
+  ): Promise<JobPromptRecord> {
     const cleanKey = sanitizeExplicitJobKey(jobKey)
     return this.runSerialized(async () => {
       const file = await this.readFile()
       const existingItem = file.items.find((item) => item.jobKey === cleanKey)
       if (!existingItem) {
         throw new Error(`JOB_PROMPT_NOT_FOUND: ${cleanKey}`)
+      }
+      const currentVersion = Math.max(1, existingItem.version ?? 1)
+      if (options?.expectedVersion !== undefined && options.expectedVersion !== currentVersion) {
+        const err = new Error(
+          `${JOB_PROMPT_VERSION_CONFLICT_CODE}: 当前岗位筛选条件已在其他端更新至 v${currentVersion}（期望 v${options.expectedVersion}），请刷新后再回滚。`
+        ) as Error & { code?: string; details?: Record<string, unknown> }
+        err.code = JOB_PROMPT_VERSION_CONFLICT_CODE
+        err.details = {
+          expectedVersion: options.expectedVersion,
+          currentVersion,
+          currentUpdatedAt: existingItem.updatedAt,
+          currentCalibrationStatus: existingItem.calibrationStatus ?? null,
+          currentJobKey: existingItem.jobKey
+        }
+        throw err
       }
       const targetRev = (existingItem.revisions ?? []).find((r) => r.version === targetVersion)
       if (!targetRev) {

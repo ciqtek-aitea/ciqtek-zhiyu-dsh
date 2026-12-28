@@ -2,6 +2,7 @@ import 'dart:async';
 
 import '../auth/oneid_auth.dart' show OneIdRefreshOutcome;
 import 'api.dart';
+import 'job_prompt_models.dart';
 import 'json.dart';
 import 'recruiting_models.dart';
 import 'resume_cache_manager.dart';
@@ -11,10 +12,19 @@ enum RecruitingErrorKind {
   deviceUnauthorized,
   forbidden,
   bridgeUnavailable,
+  jobPromptsUnsupported,
   zhiyuAuthRequired,
   attachmentRequired,
   pushUnknownLocked,
   attachmentTooLarge,
+  promptShortOverwriteBlocked,
+  promptIncomplete,
+  promptVersionConflict,
+  feedbackScopeMismatch,
+  platformDisabled,
+  llmUnavailable,
+  llmTimeout,
+  llmFailed,
   notFound,
   validation,
   unreachable,
@@ -29,6 +39,7 @@ class RecruitingApiException implements Exception {
     this.status = 0,
     this.exitCode,
     this.requestId,
+    this.details,
   });
 
   final RecruitingErrorKind kind;
@@ -37,6 +48,7 @@ class RecruitingApiException implements Exception {
   final int status;
   final int? exitCode;
   final String? requestId;
+  final Map<String, Object?>? details;
 
   @override
   String toString() => 'RecruitingApiException(${kind.name}, code=$code, status=$status, message=$message)';
@@ -168,6 +180,15 @@ class RecruitingApi {
       );
     }
     if (e.failure == ApiFailure.forbidden) {
+      // Business-layer 403 for disabled platforms MUST NOT purge resume cache or revoke device pairing!
+      if (codeUpper == 'PLATFORM_DISABLED_ON_DEVICE') {
+        throw const RecruitingApiException(
+          kind: RecruitingErrorKind.platformDisabled,
+          code: 'PLATFORM_DISABLED_ON_DEVICE',
+          message: '该招聘平台已在电脑端停用或隐藏',
+          status: 403,
+        );
+      }
       await cacheManager.purgeAll();
       await onDeviceUnauthorized?.call();
       throw RecruitingApiException(
@@ -235,6 +256,8 @@ class RecruitingApi {
     final exitRaw = errObj['exitCode'] ?? m['exitCode'];
     final exitCode = exitRaw is num ? exitRaw.toInt() : null;
     final reqId = jStr(errObj['requestId']).isNotEmpty ? jStr(errObj['requestId']) : jStr(m['requestId']);
+    final rawDetails = errObj['details'] ?? m['details'];
+    final details = rawDetails is Map ? jMap(rawDetails) : null;
 
     if (codeUpper == 'ONEID_SESSION_REQUIRED') {
       throw RecruitingApiException(
@@ -300,20 +323,111 @@ class RecruitingApi {
         status: 413,
       );
     }
-    if (codeUpper == 'TALENT_NOT_FOUND' || codeUpper == 'ATTACHMENT_NOT_FOUND' || codeUpper == 'NOT_FOUND') {
+    if (codeUpper == 'PLATFORM_DISABLED_ON_DEVICE') {
+      throw RecruitingApiException(
+        kind: RecruitingErrorKind.platformDisabled,
+        code: codeUpper,
+        message: msg.isEmpty ? '该招聘平台已在电脑端停用或隐藏' : msg,
+        status: 403,
+        details: details,
+      );
+    }
+    if (codeUpper == 'JOB_PROMPT_SHORT_OVERWRITE_BLOCKED') {
+      throw RecruitingApiException(
+        kind: RecruitingErrorKind.promptShortOverwriteBlocked,
+        code: codeUpper,
+        message: msg.isEmpty ? '当前岗位已有完整筛选标准，不能用过短内容直接覆盖' : msg,
+        status: 409,
+        details: details,
+      );
+    }
+    if (codeUpper == 'CALIBRATED_PROMPT_INCOMPLETE') {
+      throw RecruitingApiException(
+        kind: RecruitingErrorKind.promptIncomplete,
+        code: codeUpper,
+        message: msg.isEmpty ? '筛选标准尚未达到定稿完整度要求，请补齐后再定稿' : msg,
+        status: 422,
+        details: details,
+      );
+    }
+    if (codeUpper == 'JOB_PROMPT_VERSION_CONFLICT') {
+      throw RecruitingApiException(
+        kind: RecruitingErrorKind.promptVersionConflict,
+        code: codeUpper,
+        message: msg.isEmpty ? '该岗位筛选条件已在其他端更新，请核对版本后再保存' : msg,
+        status: 409,
+        details: details,
+      );
+    }
+    if (codeUpper == 'FEEDBACK_JOB_MISMATCH') {
+      throw RecruitingApiException(
+        kind: RecruitingErrorKind.feedbackScopeMismatch,
+        code: codeUpper,
+        message: msg.isEmpty ? '检测到跨岗位或跨账号样本冲突，已拦截以防污染' : msg,
+        status: 400,
+        details: details,
+      );
+    }
+    if (codeUpper == 'LLM_UNAVAILABLE') {
+      throw RecruitingApiException(
+        kind: RecruitingErrorKind.llmUnavailable,
+        code: codeUpper,
+        message: msg.isEmpty ? '电脑端暂未配置可用 AI 模型服务，您仍可手动编辑保存' : msg,
+        status: 503,
+        details: details,
+      );
+    }
+    if (codeUpper == 'LLM_TIMEOUT') {
+      throw RecruitingApiException(
+        kind: RecruitingErrorKind.llmTimeout,
+        code: codeUpper,
+        message: msg.isEmpty ? 'AI 优化生成超时，原筛选条件未受影响，请重试' : msg,
+        status: 504,
+        details: details,
+      );
+    }
+    if (codeUpper == 'LLM_EMPTY_RESPONSE' ||
+        codeUpper == 'LLM_OUTPUT_INVALID' ||
+        codeUpper == 'LLM_REQUEST_FAILED') {
+      throw RecruitingApiException(
+        kind: RecruitingErrorKind.llmFailed,
+        code: codeUpper,
+        message: msg.isEmpty ? 'AI 优化生成失败，原筛选条件未受影响，请重试' : msg,
+        status: 502,
+        details: details,
+      );
+    }
+    if (codeUpper == 'ROUTE_NOT_FOUND') {
       throw RecruitingApiException(
         kind: RecruitingErrorKind.notFound,
         code: codeUpper,
         message: msg,
         status: 404,
+        details: details,
       );
     }
-    if (codeUpper == 'VALIDATION_ERROR' || codeUpper == 'USER_CONFIRMATION_REQUIRED') {
+    if (codeUpper == 'TALENT_NOT_FOUND' ||
+        codeUpper == 'ATTACHMENT_NOT_FOUND' ||
+        codeUpper == 'JOB_PROMPT_NOT_FOUND' ||
+        codeUpper == 'JOB_PROMPT_REVISION_NOT_FOUND' ||
+        codeUpper == 'NOT_FOUND') {
+      throw RecruitingApiException(
+        kind: RecruitingErrorKind.notFound,
+        code: codeUpper,
+        message: msg,
+        status: 404,
+        details: details,
+      );
+    }
+    if (codeUpper == 'VALIDATION_ERROR' ||
+        codeUpper == 'INVALID_JOB_KEY' ||
+        codeUpper == 'USER_CONFIRMATION_REQUIRED') {
       throw RecruitingApiException(
         kind: RecruitingErrorKind.validation,
         code: codeUpper,
         message: msg,
         status: 400,
+        details: details,
       );
     }
     throw RecruitingApiException(
@@ -322,6 +436,7 @@ class RecruitingApi {
       message: msg.isEmpty ? code : msg,
       exitCode: exitCode,
       requestId: reqId.isEmpty ? null : reqId,
+      details: details,
     );
   }
 
@@ -365,6 +480,12 @@ class RecruitingApi {
         final raw = await api.get('$_prefix/health', extraHeaders: headers);
         return _assertJsonOk(raw);
       });
+
+  /// 1b. Typed capabilities & tenant policy snapshot from `GET /__dsh_bots/recruiting/health`.
+  Future<RecruitingHealthCapabilities> getHealthCapabilities() async {
+    final map = await health();
+    return RecruitingHealthCapabilities.parse(map);
+  }
 
   /// 2. `GET /__dsh_bots/recruiting/batches`
   Future<RecruitingBatchesResponse> listBatches({
@@ -677,5 +798,99 @@ class RecruitingApi {
           );
         }
         return parsed;
+      });
+
+  // ==========================================================================
+  // Item #810: Mobile Job Prompts View / Edit / HITL AI Calibrate / Rollback
+  // ==========================================================================
+
+  /// 13. `GET /__dsh_bots/recruiting/job-prompts`
+  Future<MobileJobPromptsResponse> listJobPrompts({
+    String? platform,
+    String? accountId,
+  }) =>
+      _withOneIdRetry((headers) async {
+        try {
+          final params = <String, String>{
+            if (platform != null && platform.trim().isNotEmpty) 'platform': platform.trim(),
+            if (accountId != null && accountId.trim().isNotEmpty) 'accountId': accountId.trim(),
+          };
+          final qs = params.isEmpty ? '' : '?${Uri(queryParameters: params).query}';
+          final raw = await api.get('$_prefix/job-prompts$qs', extraHeaders: headers);
+          final okMap = await _assertJsonOk(raw);
+          return MobileJobPromptsResponse.parse(okMap);
+        } on RecruitingApiException catch (e) {
+          if (e.status == 404 || e.status == 501 || e.kind == RecruitingErrorKind.bridgeUnavailable) {
+            throw const RecruitingApiException(
+              kind: RecruitingErrorKind.jobPromptsUnsupported,
+              code: 'JOB_PROMPTS_UNSUPPORTED',
+              message: '当前电脑插件尚未支持手机端岗位筛选条件管理，请升级电脑端插件',
+              status: 404,
+            );
+          }
+          rethrow;
+        }
+      });
+
+  /// 14. `PUT /__dsh_bots/recruiting/job-prompts/:jobKey`
+  Future<MobileJobPromptSaveResult> saveJobPrompt(
+    String jobKey,
+    MobileJobPromptSaveRequest req,
+  ) =>
+      _withOneIdRetry((headers) async {
+        final encodedKey = Uri.encodeComponent(jobKey);
+        final raw = await api.put(
+          '$_prefix/job-prompts/$encodedKey',
+          req.toJson(),
+          timeout: const Duration(seconds: 30),
+          extraHeaders: headers,
+        );
+        final okMap = await _assertJsonOk(raw);
+        return MobileJobPromptSaveResult.parse(okMap);
+      });
+
+  /// 15. `POST /__dsh_bots/recruiting/job-prompts/calibrate` (HITL preview only; 105s timeout > 90s server LLM timeout)
+  Future<MobileJobPromptCalibrateResponse> calibrateJobPrompt(
+    MobileJobPromptCalibrateRequest req,
+  ) =>
+      _withOneIdRetry((headers) async {
+        final raw = await api.post(
+          '$_prefix/job-prompts/calibrate',
+          req.toJson(),
+          timeout: const Duration(seconds: 105),
+          extraHeaders: headers,
+        );
+        final okMap = await _assertJsonOk(raw);
+        final parsed = MobileJobPromptCalibrateResponse.parse(okMap);
+        if (parsed == null) {
+          throw const RecruitingApiException(
+            kind: RecruitingErrorKind.llmFailed,
+            code: 'LLM_EMPTY_RESPONSE',
+            message: 'AI 未返回有效的修订正文，原筛选条件未受影响，请重试',
+            status: 502,
+          );
+        }
+        return parsed;
+      });
+
+  /// 16. `POST /__dsh_bots/recruiting/job-prompts/:jobKey/rollback`
+  Future<MobileJobPromptSaveResult> rollbackJobPrompt(
+    String jobKey, {
+    required int version,
+    int? expectedVersion,
+  }) =>
+      _withOneIdRetry((headers) async {
+        final encodedKey = Uri.encodeComponent(jobKey);
+        final raw = await api.post(
+          '$_prefix/job-prompts/$encodedKey/rollback',
+          {
+            'version': version,
+            'expectedVersion': ?expectedVersion,
+          },
+          timeout: const Duration(seconds: 30),
+          extraHeaders: headers,
+        );
+        final okMap = await _assertJsonOk(raw);
+        return MobileJobPromptSaveResult.parse(okMap);
       });
 }
