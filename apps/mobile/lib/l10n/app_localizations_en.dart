@@ -4953,4 +4953,20 @@ class AppLocalizationsEn extends AppLocalizations {
   String jobPromptsRolledBackToast(int target, int next) {
     return 'Restored v$target as new v$next';
   }
+
+  @override
+  String recruitingLoadMoreBatches(int remaining) {
+    return 'Load more batches ($remaining remaining)';
+  }
+
+  @override
+  String get recruitingLoadingMore => 'Loading more batches…';
+
+  @override
+  String recruitingAllBatchesLoaded(int total) {
+    return 'All $total batches loaded';
+  }
+
+  @override
+  String get jobPromptsLoadingDetail => 'Loading criteria details…';
 }

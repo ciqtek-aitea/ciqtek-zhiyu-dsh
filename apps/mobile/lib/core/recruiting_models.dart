@@ -116,6 +116,17 @@ class ConfiguredAccountProjection {
         isLoggedOut: isLoggedOut,
       );
 
+  Map<String, Object?> toCacheJson() => {
+        'platform': platform,
+        'accountId': accountId,
+        if (accountLabel != null) 'accountLabel': accountLabel,
+        if (accountName != null) 'accountName': accountName,
+        if (displayName.isNotEmpty) 'displayName': displayName,
+        'isDefault': isDefault,
+        'state': state,
+        if (isLoggedOut) 'isLoggedOut': true,
+      };
+
   static ConfiguredAccountProjection? parse(Object? raw, {String? fallbackPlatform}) {
     final m = jMap(raw);
     if (m.isEmpty) return null;
@@ -326,6 +337,17 @@ class CandidateAttachmentInfo {
     return s.substring(0, 8);
   }
 
+  Map<String, Object?> toCacheJson() => {
+        'kind': kind,
+        'verified': verified,
+        if (filename != null) 'filename': filename,
+        if (mimeType != null) 'mimeType': mimeType,
+        if (sizeBytes != null) 'sizeBytes': sizeBytes,
+        if (sizeLabel != null) 'sizeLabel': sizeLabel,
+        if (sha256 != null) 'sha256': sha256,
+        if (reason != null) 'reason': reason,
+      };
+
   static CandidateAttachmentInfo parse(Object? raw) {
     final m = jMap(raw);
     if (m.isEmpty) return const CandidateAttachmentInfo();
@@ -402,6 +424,18 @@ class CandidatePushStateInfo {
         autoPushError: autoPushError ?? this.autoPushError,
         autoPushErrorCode: autoPushErrorCode ?? this.autoPushErrorCode,
       );
+
+  Map<String, Object?> toCacheJson() => {
+        'status': status,
+        if (requestId != null) 'requestId': requestId,
+        if (batchId != null) 'batchId': batchId,
+        if (reconciledAt != null) 'reconciledAt': reconciledAt,
+        if (lastError != null) 'lastError': lastError,
+        if (pushMode != null) 'pushMode': pushMode,
+        if (autoPushedAt != null) 'autoPushedAt': autoPushedAt,
+        if (autoPushError != null) 'autoPushError': autoPushError,
+        if (autoPushErrorCode != null) 'autoPushErrorCode': autoPushErrorCode,
+      };
 
   static CandidatePushStateInfo parse(Object? raw) {
     final m = jMap(raw);
@@ -500,6 +534,16 @@ class CandidateZhiyuScreening {
   final String? latestUpdatedAt;
   final List<ZhiyuReviewerFeedback> reviewers;
   final String? syncedAt;
+
+  Map<String, Object?> toCacheJson() => {
+        'batchId': batchId,
+        'aggregatedStatus': aggregatedStatus,
+        'reviewerCount': reviewerCount,
+        if (primaryReviewerName != null) 'primaryReviewerName': primaryReviewerName,
+        if (primaryNote != null) 'primaryNote': primaryNote,
+        if (latestUpdatedAt != null) 'latestUpdatedAt': latestUpdatedAt,
+        if (syncedAt != null) 'syncedAt': syncedAt,
+      };
 
   static CandidateZhiyuScreening? parse(Object? raw) {
     final m = jMap(raw);
@@ -691,6 +735,44 @@ class RecruitingCandidateCard {
       !pushState.isSucceeded &&
       !pushState.isPushing &&
       !pushState.isUnknownLocked;
+
+  Map<String, Object?> toCacheJson() => {
+        'uid': uid,
+        'name': name,
+        'platform': platform,
+        if (accountId != null) 'accountId': accountId,
+        if (accountLabel != null) 'accountLabel': accountLabel,
+        if (accountName != null) 'accountName': accountName,
+        if (accountDisplayName != null) 'accountDisplayName': accountDisplayName,
+        if (jobKey != null) 'jobKey': jobKey,
+        if (jobTitle != null) 'jobTitle': jobTitle,
+        if (roundId != null) 'roundId': roundId,
+        if (batchId != null) 'batchId': batchId,
+        if (batchNumber != null) 'batchNumber': batchNumber,
+        if (sourcingChannel != null) 'sourcingChannel': sourcingChannel,
+        if (decision != null) 'decision': decision,
+        if (aiDecision != null) 'aiDecision': aiDecision,
+        if (score != null) 'score': score,
+        if (summary.isNotEmpty) 'summary': summary,
+        if ((score == null || score! <= 0) && evidence.isNotEmpty)
+          'evidence': [
+            {'claim': evidence.first.claim, 'sourceQuote': ''}
+          ],
+        'humanVerdict': humanVerdict,
+        if (calibrationNote.isNotEmpty) 'calibrationNote': calibrationNote,
+        'attachment': attachment.toCacheJson(),
+        'pushState': pushState.toCacheJson(),
+        if (zhiyuScreening != null) 'zhiyuScreening': zhiyuScreening!.toCacheJson(),
+        if (currentTitle != null) 'currentTitle': currentTitle,
+        if (company != null) 'company': company,
+        if (salary != null) 'salary': salary,
+        if (experienceYears != null) 'experienceYears': experienceYears,
+        if (education != null) 'education': education,
+        if (city != null) 'city': city,
+        if (hasArchivedOriginalResume) 'hasArchivedOriginalResume': true,
+        if (capturedAt != null) 'capturedAt': capturedAt,
+        if (greetedAt != null) 'greetedAt': greetedAt,
+      };
 
   RecruitingCandidateCard copyWith({
     String? decision,
@@ -924,6 +1006,27 @@ class RecruitingBatch {
         candidates: candidates ?? this.candidates,
       );
 
+  Map<String, Object?> toCacheJson() => {
+        'batchId': batchId,
+        'batchNumber': batchNumber,
+        'platform': platform,
+        if (accountId != null) 'accountId': accountId,
+        if (accountLabel != null) 'accountLabel': accountLabel,
+        if (accountName != null) 'accountName': accountName,
+        if (accountDisplayName != null) 'accountDisplayName': accountDisplayName,
+        if (jobTitle != null) 'jobTitle': jobTitle,
+        if (roundId != null) 'roundId': roundId,
+        'source': source,
+        if (createdAt.isNotEmpty) 'createdAt': createdAt,
+        if (updatedAt.isNotEmpty) 'updatedAt': updatedAt,
+        'candidateCount': candidateCount,
+        if (isLatest) 'isLatest': true,
+        'status': status,
+        if (activityStage != null) 'activityStage': activityStage,
+        if (activityLabel != null) 'activityLabel': activityLabel,
+        'candidates': [for (final c in candidates) c.toCacheJson()],
+      };
+
   static RecruitingBatch? parse(Object? raw) {
     final m = jMap(raw);
     final batchId = jStr(m['batchId']).trim();
@@ -992,6 +1095,14 @@ class RecommendedJobOption {
 
   bool get isActive => jobStatus == 'active';
 
+  Map<String, Object?> toCacheJson() => {
+        'jobTitle': jobTitle,
+        if (jobKey != null) 'jobKey': jobKey,
+        'jobStatus': jobStatus,
+        if (hasPrompt) 'hasPrompt': true,
+        if (source.isNotEmpty) 'source': source,
+      };
+
   static RecommendedJobOption? parse(Object? raw) {
     final m = jMap(raw);
     final title = jStr(m['jobTitle']).trim();
@@ -1008,6 +1119,45 @@ class RecommendedJobOption {
   }
 }
 
+/// Server-side pagination metadata returned by desktop `GET /__dsh_bots/recruiting/batches` (Item #856).
+class RecruitingBatchesPagination {
+  const RecruitingBatchesPagination({
+    this.limit,
+    this.offset = 0,
+    this.totalBatches = 0,
+    this.returnedBatches = 0,
+    this.hasMore = false,
+  });
+
+  final int? limit;
+  final int offset;
+  final int totalBatches;
+  final int returnedBatches;
+  final bool hasMore;
+
+  Map<String, Object?> toCacheJson() => {
+        if (limit != null) 'limit': limit,
+        'offset': offset,
+        'totalBatches': totalBatches,
+        'returnedBatches': returnedBatches,
+        'hasMore': hasMore,
+      };
+
+  static RecruitingBatchesPagination? parse(Object? raw) {
+    if (raw is! Map) return null;
+    final m = jMap(raw);
+    if (m.isEmpty) return null;
+    final limitRaw = m['limit'];
+    return RecruitingBatchesPagination(
+      limit: limitRaw is num ? limitRaw.toInt() : null,
+      offset: jInt(m['offset']),
+      totalBatches: jInt(m['totalBatches']),
+      returnedBatches: jInt(m['returnedBatches']),
+      hasMore: jTrue(m['hasMore']),
+    );
+  }
+}
+
 /// Top-level response of `GET /__dsh_bots/recruiting/batches`.
 class RecruitingBatchesResponse {
   const RecruitingBatchesResponse({
@@ -1018,6 +1168,9 @@ class RecruitingBatchesResponse {
     this.jobs = const [],
     this.recommendedJobOptions = const [],
     this.configuredAccounts = const {},
+    this.observedAccountIdsByPlatform = const {},
+    this.accountSlotCounts = const {},
+    this.pagination,
     this.zhiyuLastSyncAt,
     this.zhiyuDegradedCode,
     this.zhiyuDegradedMessage,
@@ -1030,6 +1183,9 @@ class RecruitingBatchesResponse {
   final List<String> jobs;
   final List<RecommendedJobOption> recommendedJobOptions;
   final Map<String, List<ConfiguredAccountProjection>> configuredAccounts;
+  final Map<String, Set<String>> observedAccountIdsByPlatform;
+  final Map<String, int> accountSlotCounts;
+  final RecruitingBatchesPagination? pagination;
   final String? zhiyuLastSyncAt;
   final String? zhiyuDegradedCode;
   final String? zhiyuDegradedMessage;
@@ -1040,6 +1196,9 @@ class RecruitingBatchesResponse {
     List<String>? jobs,
     List<RecommendedJobOption>? recommendedJobOptions,
     Map<String, List<ConfiguredAccountProjection>>? configuredAccounts,
+    Map<String, Set<String>>? observedAccountIdsByPlatform,
+    Map<String, int>? accountSlotCounts,
+    RecruitingBatchesPagination? pagination,
     String? zhiyuLastSyncAt,
     String? zhiyuDegradedCode,
     String? zhiyuDegradedMessage,
@@ -1052,10 +1211,35 @@ class RecruitingBatchesResponse {
         jobs: jobs ?? this.jobs,
         recommendedJobOptions: recommendedJobOptions ?? this.recommendedJobOptions,
         configuredAccounts: configuredAccounts ?? this.configuredAccounts,
+        observedAccountIdsByPlatform: observedAccountIdsByPlatform ?? this.observedAccountIdsByPlatform,
+        accountSlotCounts: accountSlotCounts ?? this.accountSlotCounts,
+        pagination: pagination ?? this.pagination,
         zhiyuLastSyncAt: zhiyuLastSyncAt ?? this.zhiyuLastSyncAt,
         zhiyuDegradedCode: zhiyuDegradedCode ?? this.zhiyuDegradedCode,
         zhiyuDegradedMessage: zhiyuDegradedMessage ?? this.zhiyuDegradedMessage,
       );
+
+  Map<String, Object?> toCacheJson() => {
+        'batches': [for (final b in batches) b.toCacheJson()],
+        'totalUniqueCandidates': totalUniqueCandidates,
+        'totalBatchEntries': totalBatchEntries,
+        'unreviewedCount': unreviewedCount,
+        'totalUnreviewedCount': unreviewedCount,
+        'jobs': jobs,
+        'recommendedJobOptions': [for (final r in recommendedJobOptions) r.toCacheJson()],
+        'configuredAccounts': {
+          for (final entry in configuredAccounts.entries)
+            entry.key: [for (final s in entry.value) s.toCacheJson()],
+        },
+        if (observedAccountIdsByPlatform.isNotEmpty)
+          'observedAccountIdsByPlatform': {
+            for (final entry in observedAccountIdsByPlatform.entries)
+              entry.key: entry.value.toList(growable: false),
+          },
+        if (accountSlotCounts.isNotEmpty) 'accountSlotCounts': accountSlotCounts,
+        if (pagination != null) 'pagination': pagination!.toCacheJson(),
+        if (zhiyuLastSyncAt != null) 'zhiyuLastSyncAt': zhiyuLastSyncAt,
+      };
 
   static RecruitingBatchesResponse parse(Object? raw) {
     final top = jMap(raw);
@@ -1084,7 +1268,26 @@ class RecruitingBatchesResponse {
     final effectiveRecommendedOptions = parsedOptions.isNotEmpty
         ? parsedOptions
         : [for (final j in jobs) RecommendedJobOption(jobTitle: j, source: 'batches')];
-    final unreviewed = data['unreviewedCount'] is num ? (data['unreviewedCount'] as num).toInt() : computedUnreviewed;
+    final totalUnreviewedRaw = data['totalUnreviewedCount'] ?? data['unreviewedCount'];
+    final unreviewed = totalUnreviewedRaw is num ? totalUnreviewedRaw.toInt() : computedUnreviewed;
+    final observedRaw = jMap(data['observedAccountIdsByPlatform']);
+    final observedAccounts = <String, Set<String>>{};
+    for (final entry in observedRaw.entries) {
+      final plat = entry.key.trim().toLowerCase();
+      if (plat.isEmpty) continue;
+      final ids = <String>{
+        for (final v in jList(entry.value))
+          if (v is String && v.trim().isNotEmpty) normalizeRecruitingAccountId(v),
+      };
+      if (ids.isNotEmpty) observedAccounts[plat] = ids;
+    }
+    final slotCountsRaw = jMap(data['accountSlotCounts']);
+    final slotCounts = <String, int>{};
+    for (final entry in slotCountsRaw.entries) {
+      final v = entry.value;
+      if (v is num) slotCounts[entry.key] = v.toInt();
+    }
+    final pagination = RecruitingBatchesPagination.parse(data['pagination']);
     final zhiyuLastSync = jStr(data['zhiyuLastSyncAt']).trim();
     final zhiyuErrMap = jMap(data['zhiyuDegradedError']);
     final zhiyuDegradedCode = jStr(zhiyuErrMap['code']).trim();
@@ -1099,6 +1302,9 @@ class RecruitingBatchesResponse {
       jobs: jobs,
       recommendedJobOptions: effectiveRecommendedOptions,
       configuredAccounts: configuredAccounts,
+      observedAccountIdsByPlatform: observedAccounts,
+      accountSlotCounts: slotCounts,
+      pagination: pagination,
       zhiyuLastSyncAt: zhiyuLastSync.isEmpty ? null : zhiyuLastSync,
       zhiyuDegradedCode: zhiyuDegradedCode.isEmpty ? null : zhiyuDegradedCode,
       zhiyuDegradedMessage: zhiyuDegradedMsg.isEmpty ? null : zhiyuDegradedMsg,

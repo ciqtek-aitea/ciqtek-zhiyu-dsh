@@ -1,11 +1,29 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
+import 'dart:typed_data';
 
 import 'package:http/http.dart' as http;
 import 'package:http/io_client.dart';
 
 import 'models.dart';
+
+/// Payloads larger than 64 KB are decoded off the UI isolate via `Isolate.run`.
+const int kIsolateJsonDecodeThresholdBytes = 65536;
+
+Object? _decodeUtf8JsonBytes(Uint8List bytes) => jsonDecode(utf8.decode(bytes));
+
+/// Decodes UTF-8 JSON bytes off the main isolate whenever [bytes] exceeds [thresholdBytes].
+Future<Object?> decodeJsonBytesAsync(
+  Uint8List bytes, {
+  int thresholdBytes = kIsolateJsonDecodeThresholdBytes,
+}) async {
+  if (bytes.length > thresholdBytes) {
+    return Isolate.run(() => _decodeUtf8JsonBytes(bytes));
+  }
+  return _decodeUtf8JsonBytes(bytes);
+}
 
 /// The route prefix of every Bots route.
 const String kRoutePrefix = '/__dsh_bots/';
@@ -228,7 +246,7 @@ class HttpBotsApi extends BotsApi {
     if (res.statusCode == 403) throw ApiException(ApiFailure.forbidden, _extractErrorCode(res.bodyBytes), 403);
     Object? json;
     try {
-      json = jsonDecode(utf8.decode(res.bodyBytes));
+      json = await decodeJsonBytesAsync(res.bodyBytes);
     } on FormatException {
       throw ApiException(ApiFailure.badResponse, 'HTTP ${res.statusCode}, not JSON', res.statusCode);
     }

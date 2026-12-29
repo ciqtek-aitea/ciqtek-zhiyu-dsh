@@ -494,9 +494,12 @@ class RecruitingApi {
     String? jobTitle,
     String? sourceChannel,
     bool? hasOriginal,
+    String? humanFilter,
     String? calibration,
+    String? zhiyuStatus,
     String? q,
     int? limit,
+    int? offset,
   }) =>
       _withOneIdRetry((headers) async {
         final params = <String, String>{
@@ -505,9 +508,12 @@ class RecruitingApi {
           if (jobTitle != null && jobTitle.isNotEmpty) 'jobTitle': jobTitle,
           if (sourceChannel != null && sourceChannel.isNotEmpty) 'sourceChannel': sourceChannel,
           if (hasOriginal == true) 'hasOriginal': '1',
+          if (humanFilter != null && humanFilter.isNotEmpty) 'humanFilter': humanFilter,
           if (calibration != null && calibration.isNotEmpty) 'calibration': calibration,
+          if (zhiyuStatus != null && zhiyuStatus.isNotEmpty) 'zhiyuStatus': zhiyuStatus,
           if (q != null && q.trim().isNotEmpty) 'q': q.trim(),
           if (limit != null && limit > 0) 'limit': '$limit',
+          if (offset != null && offset > 0) 'offset': '$offset',
         };
         final qs = params.isEmpty ? '' : '?${Uri(queryParameters: params).query}';
         final raw = await api.get('$_prefix/batches$qs', extraHeaders: headers);
@@ -751,6 +757,7 @@ class RecruitingApi {
     String? status,
     String? q,
     bool sync = true,
+    bool forceSync = false,
     int limit = 60,
   }) =>
       _withOneIdRetry((headers) async {
@@ -758,6 +765,7 @@ class RecruitingApi {
           if (status != null && status.trim().isNotEmpty && status.trim() != 'all') 'status': status.trim(),
           if (q != null && q.trim().isNotEmpty) 'q': q.trim(),
           if (!sync) 'sync': '0',
+          if (sync && forceSync) 'forceSync': '1',
           'limit': '$limit',
         };
         final qs = params.isEmpty ? '' : '?${Uri(queryParameters: params).query}';
@@ -808,29 +816,39 @@ class RecruitingApi {
   Future<MobileJobPromptsResponse> listJobPrompts({
     String? platform,
     String? accountId,
-  }) =>
-      _withOneIdRetry((headers) async {
-        try {
-          final params = <String, String>{
-            if (platform != null && platform.trim().isNotEmpty) 'platform': platform.trim(),
-            if (accountId != null && accountId.trim().isNotEmpty) 'accountId': accountId.trim(),
-          };
-          final qs = params.isEmpty ? '' : '?${Uri(queryParameters: params).query}';
-          final raw = await api.get('$_prefix/job-prompts$qs', extraHeaders: headers);
-          final okMap = await _assertJsonOk(raw);
-          return MobileJobPromptsResponse.parse(okMap);
-        } on RecruitingApiException catch (e) {
-          if (e.status == 404 || e.status == 501 || e.kind == RecruitingErrorKind.bridgeUnavailable) {
-            throw const RecruitingApiException(
-              kind: RecruitingErrorKind.jobPromptsUnsupported,
-              code: 'JOB_PROMPTS_UNSUPPORTED',
-              message: '当前电脑插件尚未支持手机端岗位筛选条件管理，请升级电脑端插件',
-              status: 404,
-            );
-          }
-          rethrow;
-        }
+    bool summaryOnly = false,
+    String? jobKey,
+    String? entryKey,
+  }) async {
+    try {
+      return await _withOneIdRetry((headers) async {
+        final params = <String, String>{
+          if (platform != null && platform.trim().isNotEmpty) 'platform': platform.trim(),
+          if (accountId != null && accountId.trim().isNotEmpty) 'accountId': accountId.trim(),
+          if (summaryOnly) 'mode': 'summary',
+          if (jobKey != null && jobKey.trim().isNotEmpty) 'jobKey': jobKey.trim(),
+          if (entryKey != null && entryKey.trim().isNotEmpty) 'entryKey': entryKey.trim(),
+        };
+        final qs = params.isEmpty ? '' : '?${Uri(queryParameters: params).query}';
+        final raw = await api.get('$_prefix/job-prompts$qs', extraHeaders: headers);
+        final okMap = await _assertJsonOk(raw);
+        return MobileJobPromptsResponse.parse(okMap);
       });
+    } on RecruitingApiException catch (e) {
+      if (e.status == 404 ||
+          e.status == 501 ||
+          e.kind == RecruitingErrorKind.notFound ||
+          e.kind == RecruitingErrorKind.bridgeUnavailable) {
+        throw const RecruitingApiException(
+          kind: RecruitingErrorKind.jobPromptsUnsupported,
+          code: 'JOB_PROMPTS_UNSUPPORTED',
+          message: '当前电脑插件尚未支持手机端岗位筛选条件管理，请升级电脑端插件',
+          status: 404,
+        );
+      }
+      rethrow;
+    }
+  }
 
   /// 14. `PUT /__dsh_bots/recruiting/job-prompts/:jobKey`
   Future<MobileJobPromptSaveResult> saveJobPrompt(

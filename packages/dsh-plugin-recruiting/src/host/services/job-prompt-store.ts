@@ -888,7 +888,20 @@ export class JobPromptStore {
   private writeQueue: Promise<void> = Promise.resolve()
   private cachedFile: JobPromptFileData | null = null
   private cachedMtimeMs = -1
+  private asyncFileCache: {
+    filePath: string
+    mtimeNs: bigint
+    ctimeNs: bigint
+    size: bigint
+    ino: bigint
+    data: JobPromptFileData
+  } | null = null
+  private mutationVersion = 0
   private readonly changeListeners = new Set<() => void>()
+
+  getMutationVersion(): number {
+    return this.mutationVersion
+  }
 
   constructor(options: JobPromptStoreOptions) {
     this.configStore = options.configStore
@@ -1100,10 +1113,63 @@ export class JobPromptStore {
 
   private async readFile(): Promise<JobPromptFileData> {
     const filePath = this.getFilePath()
+    let stBefore: fsSync.BigIntStats | null = null
+    try {
+      stBefore = await fs.stat(filePath, { bigint: true })
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+        this.asyncFileCache = null
+        this.cachedFile = null
+        this.cachedMtimeMs = -1
+        return {
+          version: 1,
+          updatedAt: new Date().toISOString(),
+          items: [],
+          archivedJobs: [],
+          slotSyncMeta: {}
+        }
+      }
+      stBefore = null
+    }
+    if (
+      stBefore &&
+      this.asyncFileCache &&
+      this.asyncFileCache.filePath === filePath &&
+      this.asyncFileCache.mtimeNs === stBefore.mtimeNs &&
+      this.asyncFileCache.ctimeNs === stBefore.ctimeNs &&
+      this.asyncFileCache.size === stBefore.size &&
+      this.asyncFileCache.ino === stBefore.ino
+    ) {
+      return structuredClone(this.asyncFileCache.data)
+    }
+
     try {
       const raw = await fs.readFile(filePath, 'utf8')
       const parsed = jobPromptFileSchema.safeParse(JSON.parse(raw))
       if (parsed.success) {
+        this.cachedFile = parsed.data
+        if (stBefore) {
+          const stAfter = await fs.stat(filePath, { bigint: true }).catch(() => null)
+          if (
+            stAfter &&
+            stAfter.mtimeNs === stBefore.mtimeNs &&
+            stAfter.ctimeNs === stBefore.ctimeNs &&
+            stAfter.size === stBefore.size &&
+            stAfter.ino === stBefore.ino
+          ) {
+            this.asyncFileCache = {
+              filePath,
+              mtimeNs: stAfter.mtimeNs,
+              ctimeNs: stAfter.ctimeNs,
+              size: stAfter.size,
+              ino: stAfter.ino,
+              data: structuredClone(parsed.data)
+            }
+            this.cachedMtimeMs = Number(stAfter.mtimeNs / 1_000_000n)
+          } else {
+            this.asyncFileCache = null
+          }
+        }
         return parsed.data
       }
     } catch (err) {
@@ -1111,6 +1177,7 @@ export class JobPromptStore {
         // Graceful fallback on corrupted file
       }
     }
+    this.asyncFileCache = null
     return {
       version: 1,
       updatedAt: new Date().toISOString(),
@@ -1132,10 +1199,22 @@ export class JobPromptStore {
         ? { slotSyncMeta: data.slotSyncMeta }
         : {})
     }
-    await atomicWriteJson0600(this.getFilePath(), payload)
+    const filePath = this.getFilePath()
+    this.asyncFileCache = null
+    await atomicWriteJson0600(filePath, payload)
+    this.mutationVersion += 1
     this.cachedFile = payload
     try {
-      this.cachedMtimeMs = fsSync.statSync(this.getFilePath()).mtimeMs
+      const st = await fs.stat(filePath, { bigint: true })
+      this.asyncFileCache = {
+        filePath,
+        mtimeNs: st.mtimeNs,
+        ctimeNs: st.ctimeNs,
+        size: st.size,
+        ino: st.ino,
+        data: structuredClone(payload)
+      }
+      this.cachedMtimeMs = fsSync.statSync(filePath).mtimeMs
     } catch {
       this.cachedMtimeMs = -1
     }

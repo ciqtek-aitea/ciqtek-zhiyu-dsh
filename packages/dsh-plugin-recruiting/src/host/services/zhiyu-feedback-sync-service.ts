@@ -375,6 +375,10 @@ export class ZhiyuFeedbackSyncService {
     return path.join(this.configStore.getWorkbenchDir(), 'zhiyu-screening-cache.json')
   }
 
+  getCacheUpdatedAt(): string | null {
+    return this.cacheLoaded ? this.cache.updatedAt : null
+  }
+
   private async ensureCacheLoaded(): Promise<ZhiyuScreeningCacheFile> {
     if (this.cacheLoaded) return this.cache
     try {

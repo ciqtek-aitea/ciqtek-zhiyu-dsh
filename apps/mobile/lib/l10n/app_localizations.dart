@@ -8275,6 +8275,30 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Restored v{target} as new v{next}'**
   String jobPromptsRolledBackToast(int target, int next);
+
+  /// No description provided for @recruitingLoadMoreBatches.
+  ///
+  /// In en, this message translates to:
+  /// **'Load more batches ({remaining} remaining)'**
+  String recruitingLoadMoreBatches(int remaining);
+
+  /// No description provided for @recruitingLoadingMore.
+  ///
+  /// In en, this message translates to:
+  /// **'Loading more batches…'**
+  String get recruitingLoadingMore;
+
+  /// No description provided for @recruitingAllBatchesLoaded.
+  ///
+  /// In en, this message translates to:
+  /// **'All {total} batches loaded'**
+  String recruitingAllBatchesLoaded(int total);
+
+  /// No description provided for @jobPromptsLoadingDetail.
+  ///
+  /// In en, this message translates to:
+  /// **'Loading criteria details…'**
+  String get jobPromptsLoadingDetail;
 }
 
 class _AppLocalizationsDelegate

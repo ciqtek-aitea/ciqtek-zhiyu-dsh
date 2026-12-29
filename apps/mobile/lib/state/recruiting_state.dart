@@ -4,9 +4,12 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../auth/oneid_auth.dart';
 import '../core/recruiting_api.dart';
+import '../core/recruiting_cache_store.dart';
 import '../core/recruiting_models.dart';
 import '../core/resume_cache_manager.dart';
 import '../state/providers.dart';
+
+export '../core/recruiting_cache_store.dart' show recruitingBatchesCacheStoreProvider;
 
 /// Embedded Zhiyu mobile workbench URL injected at build time via:
 /// `--dart-define=ZHIYU_WEB_URL=https://your-zhiyu.example.com/m/`.
@@ -235,6 +238,7 @@ final recruitingApiProvider = Provider<RecruitingApi?>((ref) {
   final link = ref.watch(currentLinkProvider);
   if (link == null) return null;
   final cacheManager = ref.watch(resumeCacheManagerProvider);
+  final batchesCacheStore = ref.watch(recruitingBatchesCacheStoreProvider);
   final oneId = ref.read(oneIdAuthProvider.notifier);
   return RecruitingApi(
     api: link.api,
@@ -245,6 +249,7 @@ final recruitingApiProvider = Provider<RecruitingApi?>((ref) {
     onOneIdSessionExpired: () => oneId.handleSessionRevoked(message: '国仪 OneID 会话已过期，请重新登录'),
     onDeviceUnauthorized: () async {
       await cacheManager.purgeAll();
+      await batchesCacheStore.clear();
     },
   );
 });
@@ -399,9 +404,17 @@ class RecruitingBatchesState {
     this.jobs = const [],
     this.recommendedJobOptions = const [],
     this.configuredAccounts = const {},
+    this.observedAccounts = const {},
+    this.accountSlotCounts = const {},
     this.unreviewedCount = 0,
+    this.totalBatches = 0,
+    this.hasMore = false,
+    this.loadingMore = false,
+    this.serverPaginated = false,
     this.loading = false,
     this.loadedOnce = false,
+    this.isShowingCachedSnapshot = false,
+    this.refreshingInBackground = false,
     this.error,
     this.filter = const RecruitingFilter(),
     this.collapsedBatchIds = const {},
@@ -418,9 +431,17 @@ class RecruitingBatchesState {
   final List<String> jobs;
   final List<RecommendedJobOption> recommendedJobOptions;
   final Map<String, List<ConfiguredAccountProjection>> configuredAccounts;
+  final Map<String, Set<String>> observedAccounts;
+  final Map<String, int> accountSlotCounts;
   final int unreviewedCount;
+  final int totalBatches;
+  final bool hasMore;
+  final bool loadingMore;
+  final bool serverPaginated;
   final bool loading;
   final bool loadedOnce;
+  final bool isShowingCachedSnapshot;
+  final bool refreshingInBackground;
   final RecruitingApiException? error;
   final RecruitingFilter filter;
   final Set<String> collapsedBatchIds;
@@ -431,8 +452,13 @@ class RecruitingBatchesState {
   final String? zhiyuDegradedCode;
   final String? zhiyuDegradedMessage;
 
-  Map<String, Set<String>> get observedAccountIdsByPlatform {
-    final map = <String, Set<String>>{};
+  static Map<String, Set<String>> computeObservedAccounts(
+    List<RecruitingBatch> batches, [
+    Map<String, Set<String>> serverObserved = const {},
+  ]) {
+    final map = <String, Set<String>>{
+      for (final e in serverObserved.entries) e.key: {...e.value},
+    };
     for (final b in batches) {
       final bPlat = b.platform.trim().toLowerCase();
       if (bPlat.isNotEmpty) {
@@ -446,6 +472,12 @@ class RecruitingBatchesState {
       }
     }
     return map;
+  }
+
+  /// O(1) when precomputed in [observedAccounts] (eliminates O(B*N) scans inside `ListView.builder`).
+  Map<String, Set<String>> get observedAccountIdsByPlatform {
+    if (observedAccounts.isNotEmpty || batches.isEmpty) return observedAccounts;
+    return computeObservedAccounts(batches);
   }
 
   bool isPlatformMultiAccount(String platform) {
@@ -502,6 +534,7 @@ class RecruitingBatchesState {
       }
     }
 
+    final useServerSlotCounts = serverPaginated && accountSlotCounts.isNotEmpty;
     final result = <MobileAccountFilterSlot>[];
     for (final plat in targetPlatforms) {
       final seenAccIds = <String>{};
@@ -519,7 +552,7 @@ class RecruitingBatchesState {
             fullLabel: formatPlatformAccountCompact(plat, display, zh: zh),
             isDefault: slot.isDefault,
             isLoggedOut: slot.isLoggedOut,
-            count: countsBySlot[scopeKey]?.length ?? 0,
+            count: useServerSlotCounts ? (accountSlotCounts[scopeKey] ?? 0) : (countsBySlot[scopeKey]?.length ?? 0),
           ),
         );
       }
@@ -545,7 +578,7 @@ class RecruitingBatchesState {
             fullLabel: formatPlatformAccountCompact(plat, display, zh: zh),
             isDefault: accId == kDefaultRecruitingAccountId,
             isLoggedOut: false,
-            count: countsBySlot[scopeKey]?.length ?? 0,
+            count: useServerSlotCounts ? (accountSlotCounts[scopeKey] ?? 0) : (countsBySlot[scopeKey]?.length ?? 0),
           ),
         );
       }
@@ -604,9 +637,17 @@ class RecruitingBatchesState {
     List<String>? jobs,
     List<RecommendedJobOption>? recommendedJobOptions,
     Map<String, List<ConfiguredAccountProjection>>? configuredAccounts,
+    Map<String, Set<String>>? observedAccounts,
+    Map<String, int>? accountSlotCounts,
     int? unreviewedCount,
+    int? totalBatches,
+    bool? hasMore,
+    bool? loadingMore,
+    bool? serverPaginated,
     bool? loading,
     bool? loadedOnce,
+    bool? isShowingCachedSnapshot,
+    bool? refreshingInBackground,
     RecruitingApiException? error,
     bool clearError = false,
     RecruitingFilter? filter,
@@ -625,9 +666,17 @@ class RecruitingBatchesState {
         jobs: jobs ?? this.jobs,
         recommendedJobOptions: recommendedJobOptions ?? this.recommendedJobOptions,
         configuredAccounts: configuredAccounts ?? this.configuredAccounts,
+        observedAccounts: observedAccounts ?? this.observedAccounts,
+        accountSlotCounts: accountSlotCounts ?? this.accountSlotCounts,
         unreviewedCount: unreviewedCount ?? this.unreviewedCount,
+        totalBatches: totalBatches ?? this.totalBatches,
+        hasMore: hasMore ?? this.hasMore,
+        loadingMore: loadingMore ?? this.loadingMore,
+        serverPaginated: serverPaginated ?? this.serverPaginated,
         loading: loading ?? this.loading,
         loadedOnce: loadedOnce ?? this.loadedOnce,
+        isShowingCachedSnapshot: isShowingCachedSnapshot ?? this.isShowingCachedSnapshot,
+        refreshingInBackground: refreshingInBackground ?? this.refreshingInBackground,
         error: clearError ? null : (error ?? this.error),
         filter: filter ?? this.filter,
         collapsedBatchIds: collapsedBatchIds ?? this.collapsedBatchIds,
@@ -641,7 +690,11 @@ class RecruitingBatchesState {
 }
 
 class RecruitingBatchesNotifier extends Notifier<RecruitingBatchesState> {
+  static const int kPageSize = 30;
+  static const Duration kSearchDebounceDuration = Duration(milliseconds: 250);
+
   int _generation = 0;
+  Timer? _searchDebounce;
 
   /// In-memory last snapshot scoped strictly to `(computerId, oneIdSub, sessionEpoch)`.
   /// Immediately cleared on computer switch, logout, or OneID sessionEpoch change (zero cross-account leak).
@@ -652,94 +705,337 @@ class RecruitingBatchesNotifier extends Notifier<RecruitingBatchesState> {
   List<String> _cachedJobs = const [];
   List<RecommendedJobOption> _cachedRecommendedJobOptions = const [];
   Map<String, List<ConfiguredAccountProjection>> _cachedConfiguredAccounts = const {};
+  Map<String, Set<String>> _cachedObservedAccounts = const {};
+  Map<String, int> _cachedAccountSlotCounts = const {};
   int _cachedUnreviewedCount = 0;
+  int _cachedTotalBatches = 0;
+  bool _cachedHasMore = false;
+  bool _cachedServerPaginated = false;
   String? _cachedSyncedAt;
   String? _cachedZhiyuLastSyncAt;
 
-  void _clearCachedSnapshot() {
+  void _clearCachedSnapshot({bool clearDisk = false}) {
     _cachedBatches = const [];
     _cachedJobs = const [];
     _cachedRecommendedJobOptions = const [];
     _cachedConfiguredAccounts = const {};
+    _cachedObservedAccounts = const {};
+    _cachedAccountSlotCounts = const {};
     _cachedUnreviewedCount = 0;
+    _cachedTotalBatches = 0;
+    _cachedHasMore = false;
+    _cachedServerPaginated = false;
     _cachedSyncedAt = null;
     _cachedZhiyuLastSyncAt = null;
+    if (clearDisk) {
+      unawaited(ref.read(recruitingBatchesCacheStoreProvider).clear());
+    }
   }
 
   @override
   RecruitingBatchesState build() {
+    ref.onDispose(() {
+      _searchDebounce?.cancel();
+      _searchDebounce = null;
+    });
     final activeComputerId = ref.watch(computersProvider.select((c) => c.value?.activeId ?? ''));
     final authBinding = ref.watch(
       oneIdAuthProvider.select((s) => (s.isGateOpen, s.user?.sub ?? '', s.sessionEpoch)),
     );
     final api = ref.watch(recruitingApiProvider);
+    final cacheStore = ref.watch(recruitingBatchesCacheStoreProvider);
     _generation++;
     final gen = _generation;
+    _searchDebounce?.cancel();
+    _searchDebounce = null;
 
-    // Switching active computer or changing OneID account/sessionEpoch immediately purges any cached snapshot.
-    if (activeComputerId != _cachedComputerId ||
+    // Switching active computer or changing OneID account/sessionEpoch immediately purges memory & disk cache.
+    // Note: transitioning from initial unloaded `activeComputerId == ''` to the first resolved computer on
+    // cold start (with the same OneID identity & sessionEpoch) MUST NOT wipe disk cache before SWR hydration.
+    final scopeChanged = activeComputerId != _cachedComputerId ||
         authBinding.$2 != _cachedActorSub ||
-        authBinding.$3 != _cachedAuthEpoch) {
+        authBinding.$3 != _cachedAuthEpoch;
+    final switchedRealComputer = _cachedComputerId.isNotEmpty && activeComputerId != _cachedComputerId;
+    final switchedAuthIdentity = (_cachedActorSub.isNotEmpty && authBinding.$2 != _cachedActorSub) ||
+        (_cachedAuthEpoch >= 0 && authBinding.$3 != _cachedAuthEpoch);
+    if (scopeChanged) {
       _cachedComputerId = activeComputerId;
       _cachedActorSub = authBinding.$2;
       _cachedAuthEpoch = authBinding.$3;
-      _clearCachedSnapshot();
+      _clearCachedSnapshot(clearDisk: switchedRealComputer || switchedAuthIdentity);
     }
 
     if (!authBinding.$1) {
-      _clearCachedSnapshot();
+      _clearCachedSnapshot(clearDisk: true);
       return RecruitingBatchesState(computerId: activeComputerId);
     }
 
     if (api == null) {
-      // Paired computer is offline/connecting: preserve same-computer same-epoch in-memory snapshot for read-only view.
+      if (_cachedSyncedAt == null && activeComputerId.isNotEmpty) {
+        scheduleMicrotask(
+          () => _hydrateDiskCache(
+            cacheStore: cacheStore,
+            computerId: activeComputerId,
+            actorSub: authBinding.$2,
+            authEpoch: authBinding.$3,
+            gen: gen,
+            isOnline: false,
+          ),
+        );
+      }
+      // Paired computer is offline/connecting: preserve same-computer same-epoch snapshot for read-only view.
       return RecruitingBatchesState(
         computerId: activeComputerId,
         batches: _cachedBatches,
         jobs: _cachedJobs,
         recommendedJobOptions: _cachedRecommendedJobOptions,
         configuredAccounts: _cachedConfiguredAccounts,
+        observedAccounts: _cachedObservedAccounts,
+        accountSlotCounts: _cachedAccountSlotCounts,
         unreviewedCount: _cachedUnreviewedCount,
+        totalBatches: _cachedTotalBatches,
+        hasMore: _cachedHasMore,
+        serverPaginated: _cachedServerPaginated,
         lastSyncedAt: _cachedSyncedAt,
         zhiyuLastSyncAt: _cachedZhiyuLastSyncAt,
         loadedOnce: _cachedSyncedAt != null,
       );
     }
-    scheduleMicrotask(() => _load(api, activeComputerId, gen));
+
+    final hasRamSnapshot = _cachedSyncedAt != null;
+    if (!hasRamSnapshot && activeComputerId.isNotEmpty) {
+      scheduleMicrotask(
+        () => _hydrateDiskCache(
+          cacheStore: cacheStore,
+          computerId: activeComputerId,
+          actorSub: authBinding.$2,
+          authEpoch: authBinding.$3,
+          gen: gen,
+          isOnline: true,
+        ),
+      );
+    }
+    scheduleMicrotask(
+      () => _load(
+        api,
+        activeComputerId,
+        authBinding.$2,
+        authBinding.$3,
+        gen,
+        filter: const RecruitingFilter(),
+        offset: 0,
+      ),
+    );
     return RecruitingBatchesState(
       computerId: activeComputerId,
       batches: _cachedBatches,
       jobs: _cachedJobs,
       recommendedJobOptions: _cachedRecommendedJobOptions,
       configuredAccounts: _cachedConfiguredAccounts,
+      observedAccounts: _cachedObservedAccounts,
+      accountSlotCounts: _cachedAccountSlotCounts,
       unreviewedCount: _cachedUnreviewedCount,
+      totalBatches: _cachedTotalBatches,
+      hasMore: _cachedHasMore,
+      serverPaginated: _cachedServerPaginated,
       lastSyncedAt: _cachedSyncedAt,
       zhiyuLastSyncAt: _cachedZhiyuLastSyncAt,
-      loading: true,
-      loadedOnce: _cachedSyncedAt != null,
+      loading: !hasRamSnapshot,
+      loadedOnce: hasRamSnapshot,
+      isShowingCachedSnapshot: hasRamSnapshot,
+      refreshingInBackground: hasRamSnapshot,
     );
   }
 
-  Future<void> _load(RecruitingApi api, String computerId, int gen) async {
+  Future<void> _hydrateDiskCache({
+    required RecruitingBatchesCacheStore cacheStore,
+    required String computerId,
+    required String actorSub,
+    required int authEpoch,
+    required int gen,
+    required bool isOnline,
+  }) async {
+    final snap = await cacheStore.read(
+      computerId: computerId,
+      actorSub: actorSub,
+      authEpoch: authEpoch,
+    );
+    if (snap == null || !ref.mounted || gen != _generation) return;
+    // Do not overwrite fresher network data if it already landed.
+    if (state.loadedOnce && !state.isShowingCachedSnapshot) return;
+    final res = snap.response;
+    final observed = RecruitingBatchesState.computeObservedAccounts(
+      res.batches,
+      res.observedAccountIdsByPlatform,
+    );
+    final serverPag = res.pagination != null;
+    final hasMore = res.pagination?.hasMore ?? false;
+    final totalBatches = res.pagination?.totalBatches ?? res.batches.length;
+    _cachedBatches = res.batches;
+    _cachedJobs = res.jobs;
+    _cachedRecommendedJobOptions = res.recommendedJobOptions;
+    _cachedConfiguredAccounts = res.configuredAccounts;
+    _cachedObservedAccounts = observed;
+    _cachedAccountSlotCounts = res.accountSlotCounts;
+    _cachedUnreviewedCount = res.unreviewedCount;
+    _cachedTotalBatches = totalBatches;
+    _cachedHasMore = hasMore;
+    _cachedServerPaginated = serverPag;
+    _cachedSyncedAt = snap.savedAt;
+    _cachedZhiyuLastSyncAt = res.zhiyuLastSyncAt ?? _cachedZhiyuLastSyncAt;
+    state = state.copyWith(
+      computerId: computerId,
+      batches: res.batches,
+      jobs: res.jobs,
+      recommendedJobOptions: res.recommendedJobOptions,
+      configuredAccounts: res.configuredAccounts,
+      observedAccounts: observed,
+      accountSlotCounts: res.accountSlotCounts,
+      unreviewedCount: res.unreviewedCount,
+      totalBatches: totalBatches,
+      hasMore: hasMore,
+      serverPaginated: serverPag,
+      lastSyncedAt: snap.savedAt,
+      zhiyuLastSyncAt: res.zhiyuLastSyncAt ?? state.zhiyuLastSyncAt,
+      loading: false,
+      loadedOnce: true,
+      isShowingCachedSnapshot: isOnline,
+      refreshingInBackground: isOnline,
+    );
+  }
+
+  ({
+    String? platform,
+    String? accountId,
+    String? jobTitle,
+    String? sourceChannel,
+    bool? hasOriginal,
+    String? humanFilter,
+    String? zhiyuStatus,
+    String? q,
+  }) _buildServerFilterParams(RecruitingFilter filter) {
+    String? platform = filter.platform.trim().isNotEmpty ? filter.platform.trim() : null;
+    String? accountId;
+    final scope = filter.accountScope.trim();
+    if (scope.isNotEmpty) {
+      if (scope.contains(':')) {
+        final parts = scope.split(':');
+        platform ??= parts.first.trim().toLowerCase();
+        accountId = parts.sublist(1).join(':').trim();
+      } else {
+        accountId = scope;
+      }
+    }
+    String? humanFilter;
+    bool? hasOriginal;
+    String? zhiyuStatus;
+    switch (filter.quick) {
+      case RecruitingQuickFilter.all:
+        break;
+      case RecruitingQuickFilter.uncalibrated:
+        humanFilter = 'unreviewed';
+      case RecruitingQuickFilter.onlyOriginal:
+        hasOriginal = true;
+      case RecruitingQuickFilter.agreed:
+        humanFilter = 'suitable';
+      case RecruitingQuickFilter.rejected:
+        humanFilter = 'unsuitable';
+      case RecruitingQuickFilter.zhiyuInterview:
+        zhiyuStatus = 'interview';
+      case RecruitingQuickFilter.zhiyuReject:
+        zhiyuStatus = 'reject';
+    }
+    return (
+      platform: platform,
+      accountId: accountId,
+      jobTitle: filter.jobTitle.trim().isNotEmpty ? filter.jobTitle.trim() : null,
+      sourceChannel: filter.sourceChannel.trim().isNotEmpty ? filter.sourceChannel.trim() : null,
+      hasOriginal: hasOriginal,
+      humanFilter: humanFilter,
+      zhiyuStatus: zhiyuStatus,
+      q: filter.q.trim().isNotEmpty ? filter.q.trim() : null,
+    );
+  }
+
+  Future<void> _load(
+    RecruitingApi api,
+    String computerId,
+    String actorSub,
+    int authEpoch,
+    int gen, {
+    required RecruitingFilter filter,
+    int offset = 0,
+    bool append = false,
+  }) async {
     if (!ref.mounted || gen != _generation) return;
     try {
-      final res = await api.listBatches();
+      final fp = _buildServerFilterParams(filter);
+      final res = await api.listBatches(
+        platform: fp.platform,
+        accountId: fp.accountId,
+        jobTitle: fp.jobTitle,
+        sourceChannel: fp.sourceChannel,
+        hasOriginal: fp.hasOriginal,
+        humanFilter: fp.humanFilter,
+        zhiyuStatus: fp.zhiyuStatus,
+        q: fp.q,
+        limit: kPageSize,
+        offset: offset,
+      );
       if (!ref.mounted || gen != _generation) return;
       final nowIso = DateTime.now().toIso8601String();
-      _cachedBatches = res.batches;
-      _cachedJobs = res.jobs;
-      _cachedRecommendedJobOptions = res.recommendedJobOptions;
-      _cachedConfiguredAccounts = res.configuredAccounts;
-      _cachedUnreviewedCount = res.unreviewedCount;
-      _cachedSyncedAt = nowIso;
-      _cachedZhiyuLastSyncAt = res.zhiyuLastSyncAt ?? _cachedZhiyuLastSyncAt;
+      final mergedBatches = append
+          ? [
+              ...state.batches,
+              for (final b in res.batches)
+                if (!state.batches.any((existing) => existing.batchId == b.batchId)) b,
+            ]
+          : res.batches;
+      final serverPag = res.pagination != null;
+      final hasMore = res.pagination?.hasMore ?? false;
+      final totalBatches = res.pagination?.totalBatches ?? mergedBatches.length;
+      final observed = RecruitingBatchesState.computeObservedAccounts(
+        mergedBatches,
+        res.observedAccountIdsByPlatform.isNotEmpty
+            ? res.observedAccountIdsByPlatform
+            : state.observedAccounts,
+      );
+      if (!append && !filter.hasActiveFilters) {
+        _cachedBatches = mergedBatches;
+        _cachedJobs = res.jobs;
+        _cachedRecommendedJobOptions = res.recommendedJobOptions;
+        _cachedConfiguredAccounts = res.configuredAccounts;
+        _cachedObservedAccounts = observed;
+        _cachedAccountSlotCounts = res.accountSlotCounts;
+        _cachedUnreviewedCount = res.unreviewedCount;
+        _cachedTotalBatches = totalBatches;
+        _cachedHasMore = hasMore;
+        _cachedServerPaginated = serverPag;
+        _cachedSyncedAt = nowIso;
+        _cachedZhiyuLastSyncAt = res.zhiyuLastSyncAt ?? _cachedZhiyuLastSyncAt;
+        unawaited(
+          ref.read(recruitingBatchesCacheStoreProvider).write(
+                computerId: computerId,
+                actorSub: actorSub,
+                authEpoch: authEpoch,
+                response: res,
+                savedAt: nowIso,
+              ),
+        );
+      }
       state = state.copyWith(
         computerId: computerId,
-        batches: res.batches,
+        batches: mergedBatches,
         jobs: res.jobs,
         recommendedJobOptions: res.recommendedJobOptions,
         configuredAccounts: res.configuredAccounts,
+        observedAccounts: observed,
+        accountSlotCounts: res.accountSlotCounts,
         unreviewedCount: res.unreviewedCount,
+        totalBatches: totalBatches,
+        hasMore: hasMore,
+        loadingMore: false,
+        serverPaginated: serverPag,
         lastSyncedAt: nowIso,
         zhiyuLastSyncAt: res.zhiyuLastSyncAt,
         zhiyuDegradedCode: res.zhiyuDegradedCode,
@@ -747,6 +1043,8 @@ class RecruitingBatchesNotifier extends Notifier<RecruitingBatchesState> {
         clearZhiyuDegraded: res.zhiyuDegradedCode == null,
         loading: false,
         loadedOnce: true,
+        isShowingCachedSnapshot: false,
+        refreshingInBackground: false,
         clearError: true,
       );
     } on RecruitingApiException catch (e) {
@@ -754,21 +1052,32 @@ class RecruitingBatchesNotifier extends Notifier<RecruitingBatchesState> {
       if (e.kind == RecruitingErrorKind.oneIdSessionRequired ||
           e.kind == RecruitingErrorKind.deviceUnauthorized ||
           e.kind == RecruitingErrorKind.forbidden) {
-        _clearCachedSnapshot();
+        _clearCachedSnapshot(clearDisk: true);
+        state = RecruitingBatchesState(
+          computerId: computerId,
+          loading: false,
+          loadedOnce: true,
+          error: e,
+        );
+        return;
       }
       state = state.copyWith(
         computerId: computerId,
         loading: false,
+        loadingMore: false,
         loadedOnce: true,
-        error: e,
+        refreshingInBackground: false,
+        error: append ? null : e,
       );
     } catch (e) {
       if (!ref.mounted || gen != _generation) return;
       state = state.copyWith(
         computerId: computerId,
         loading: false,
+        loadingMore: false,
         loadedOnce: true,
-        error: RecruitingApiException(kind: RecruitingErrorKind.other, message: '$e'),
+        refreshingInBackground: false,
+        error: append ? null : RecruitingApiException(kind: RecruitingErrorKind.other, message: '$e'),
       );
     }
   }
@@ -802,7 +1111,16 @@ class RecruitingBatchesNotifier extends Notifier<RecruitingBatchesState> {
       );
       if (!res.degraded) {
         _generation++;
-        await _load(api, computerId, _generation);
+        final auth = ref.read(oneIdAuthProvider);
+        await _load(
+          api,
+          computerId,
+          auth.user?.sub ?? '',
+          auth.sessionEpoch,
+          _generation,
+          filter: state.filter,
+          offset: 0,
+        );
       }
       return res;
     } on RecruitingApiException catch (e) {
@@ -824,18 +1142,97 @@ class RecruitingBatchesNotifier extends Notifier<RecruitingBatchesState> {
     final api = ref.read(recruitingApiProvider);
     if (api == null) return;
     final computerId = ref.read(computersProvider).value?.activeId ?? '';
+    final auth = ref.read(oneIdAuthProvider);
+    _searchDebounce?.cancel();
     _generation++;
     final gen = _generation;
-    state = state.copyWith(loading: true, clearError: true);
-    await _load(api, computerId, gen);
+    state = state.copyWith(
+      loading: !state.loadedOnce,
+      refreshingInBackground: state.loadedOnce,
+      clearError: true,
+    );
+    await _load(
+      api,
+      computerId,
+      auth.user?.sub ?? '',
+      auth.sessionEpoch,
+      gen,
+      filter: state.filter,
+      offset: 0,
+    );
+  }
+
+  Future<void> loadMore() async {
+    if (!state.hasMore || state.loadingMore || state.loading) return;
+    final api = ref.read(recruitingApiProvider);
+    if (api == null) return;
+    final computerId = ref.read(computersProvider).value?.activeId ?? '';
+    final auth = ref.read(oneIdAuthProvider);
+    final gen = _generation;
+    state = state.copyWith(loadingMore: true);
+    await _load(
+      api,
+      computerId,
+      auth.user?.sub ?? '',
+      auth.sessionEpoch,
+      gen,
+      filter: state.filter,
+      offset: state.batches.length,
+      append: true,
+    );
+  }
+
+  void _triggerServerFilterFetch(RecruitingFilter next, {bool debounce = false}) {
+    if (!state.serverPaginated) return;
+    final api = ref.read(recruitingApiProvider);
+    if (api == null) return;
+    _searchDebounce?.cancel();
+    void run() {
+      if (!ref.mounted) return;
+      final activeApi = ref.read(recruitingApiProvider);
+      if (activeApi == null) return;
+      final computerId = ref.read(computersProvider).value?.activeId ?? '';
+      final auth = ref.read(oneIdAuthProvider);
+      _generation++;
+      final gen = _generation;
+      state = state.copyWith(refreshingInBackground: true, clearError: true);
+      unawaited(
+        _load(
+          activeApi,
+          computerId,
+          auth.user?.sub ?? '',
+          auth.sessionEpoch,
+          gen,
+          filter: next,
+          offset: 0,
+        ),
+      );
+    }
+
+    if (debounce) {
+      _searchDebounce = Timer(kSearchDebounceDuration, run);
+    } else {
+      run();
+    }
   }
 
   void updateFilter(RecruitingFilter next) {
+    final prev = state.filter;
     state = state.copyWith(filter: next);
+    if (!state.serverPaginated) return;
+    final onlyQueryChanged = next.q != prev.q &&
+        next.jobTitle == prev.jobTitle &&
+        next.platform == prev.platform &&
+        next.accountScope == prev.accountScope &&
+        next.sourceChannel == prev.sourceChannel &&
+        next.quick == prev.quick;
+    _triggerServerFilterFetch(next, debounce: onlyQueryChanged);
   }
 
   void resetFilters() {
-    state = state.copyWith(filter: const RecruitingFilter());
+    const empty = RecruitingFilter();
+    state = state.copyWith(filter: empty);
+    _triggerServerFilterFetch(empty, debounce: false);
   }
 
   void toggleBatchCollapsed(String batchId) {
@@ -1079,6 +1476,7 @@ class BeisenAiPhoneNotifier extends Notifier<BeisenAiPhoneState> {
   /// Strictly cleared whenever switching active computer or changing OneID auth session epoch.
   String _cachedComputerId = '';
   int _cachedAuthEpoch = -1;
+  bool _remoteSyncedOnce = false;
   List<BeisenPhoneCallItem> _cachedItems = const [];
   BeisenPhoneCounts _cachedCounts = const BeisenPhoneCounts();
   String? _cachedSyncedAt;
@@ -1095,12 +1493,14 @@ class BeisenAiPhoneNotifier extends Notifier<BeisenAiPhoneState> {
     if (activeComputerId != _cachedComputerId || authBinding.$2 != _cachedAuthEpoch) {
       _cachedComputerId = activeComputerId;
       _cachedAuthEpoch = authBinding.$2;
+      _remoteSyncedOnce = false;
       _cachedItems = const [];
       _cachedCounts = const BeisenPhoneCounts();
       _cachedSyncedAt = null;
     }
 
     if (!authBinding.$1) {
+      _remoteSyncedOnce = false;
       return BeisenAiPhoneState(computerId: activeComputerId);
     }
 
@@ -1115,7 +1515,10 @@ class BeisenAiPhoneNotifier extends Notifier<BeisenAiPhoneState> {
       );
     }
 
-    scheduleMicrotask(() => _load(api, activeComputerId, gen, sync: true));
+    // Item #856: Passive badge read uses fast local ledger (`sync=false`, <3ms) so entering
+    // Calibration NEVER triggers 15 sequential Beisen remote HTTPS calls. Remote sync happens
+    // only when switching to the AI Phone segment (`ensureRemoteSynced`) or pull-to-refresh.
+    scheduleMicrotask(() => _load(api, activeComputerId, gen, sync: false));
     return BeisenAiPhoneState(
       computerId: activeComputerId,
       items: _cachedItems,
@@ -1126,10 +1529,16 @@ class BeisenAiPhoneNotifier extends Notifier<BeisenAiPhoneState> {
     );
   }
 
-  Future<void> _load(RecruitingApi api, String computerId, int gen, {bool sync = true}) async {
+  Future<void> _load(
+    RecruitingApi api,
+    String computerId,
+    int gen, {
+    bool sync = true,
+    bool forceSync = false,
+  }) async {
     if (!ref.mounted || gen != _generation) return;
     try {
-      final res = await api.listBeisenPhoneCalls(sync: sync);
+      final res = await api.listBeisenPhoneCalls(sync: sync, forceSync: forceSync);
       if (!ref.mounted || gen != _generation) return;
       final syncedAt = res.syncedAt.isNotEmpty ? res.syncedAt : DateTime.now().toIso8601String();
       _cachedItems = res.items;
@@ -1168,14 +1577,24 @@ class BeisenAiPhoneNotifier extends Notifier<BeisenAiPhoneState> {
     }
   }
 
-  Future<void> refresh({bool sync = true}) async {
+  /// Triggers a remote Beisen sync once the user explicitly opens the AI Phone segment.
+  Future<void> ensureRemoteSynced() async {
+    if (_remoteSyncedOnce) return;
+    final api = ref.read(recruitingApiProvider);
+    if (api == null) return;
+    _remoteSyncedOnce = true;
+    await refresh(sync: true, forceSync: false);
+  }
+
+  Future<void> refresh({bool sync = true, bool forceSync = false}) async {
     final api = ref.read(recruitingApiProvider);
     if (api == null) return;
     final computerId = ref.read(computersProvider).value?.activeId ?? '';
+    if (sync) _remoteSyncedOnce = true;
     _generation++;
     final gen = _generation;
     state = state.copyWith(loading: true, clearError: true);
-    await _load(api, computerId, gen, sync: sync);
+    await _load(api, computerId, gen, sync: sync, forceSync: forceSync);
   }
 
   void setFilter(BeisenPhoneFilterStatus next) {

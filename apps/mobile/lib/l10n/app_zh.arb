@@ -1362,5 +1362,9 @@
   "jobPromptsHistoryRollbackConfirmTitle": "确认回滚至 v{version}？",
   "jobPromptsHistoryRollbackConfirmBody": "将无损生成新版本 v{next}（恢复 v{version} 正文与开放平台检索词），当前版本仍保留在历史记录中可随时切回。",
   "jobPromptsSavedToast": "已保存筛选条件 v{version}",
-  "jobPromptsRolledBackToast": "已无损回滚至 v{target}（生成新版本 v{next}）"
+  "jobPromptsRolledBackToast": "已无损回滚至 v{target}（生成新版本 v{next}）",
+  "recruitingLoadMoreBatches": "加载更多历史批次（还有 {remaining} 批）",
+  "recruitingLoadingMore": "正在加载更多批次…",
+  "recruitingAllBatchesLoaded": "已展示全部 {total} 个批次",
+  "jobPromptsLoadingDetail": "正在加载筛选标准详情…"
 }

@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../l10n/app_localizations.dart';
+import '../state/job_prompts_state.dart';
 import '../state/providers.dart';
 import '../state/recruiting_state.dart';
 import 'beisen_ai_phone_view.dart';
@@ -37,6 +38,9 @@ class _RecruitingHubTabState extends ConsumerState<RecruitingHubTab> {
     final targetBatch = ref.watch(zhiyuTargetBatchProvider);
     final unreviewed = ref.watch(recruitingUnreviewedCountProvider);
     final callingCount = ref.watch(beisenPhoneCallingCountProvider);
+    // Start lightweight `job-prompts?mode=summary` (~1.5 KB gzip) in parallel with `/batches`
+    // rather than waiting for `/batches` to complete first.
+    ref.watch(jobPromptsProvider.select((s) => s.loadedOnce));
     final immersive = ref.watch(zhiyuImmersiveProvider);
     final activeName = ref.watch(computersProvider.select((c) => c.value?.active?.name ?? ''));
     final isDark = Theme.of(context).brightness == Brightness.dark;

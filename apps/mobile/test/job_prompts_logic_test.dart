@@ -224,13 +224,14 @@ void main() {
       );
       addTearDown(container.dispose);
 
-      // 1. Legacy desktop -> unsupportedLegacyDesktop == true (never hits /job-prompts)
+      // 1. Legacy desktop -> 404 on /job-prompts?mode=summary degrades cleanly via /health fallback
       container.read(jobPromptsProvider);
       await Future<void>.delayed(const Duration(milliseconds: 20));
       final legacyState = container.read(jobPromptsProvider);
       expect(legacyState.unsupportedLegacyDesktop, isTrue);
       expect(legacyState.enabledPlatforms, ['boss', 'zhilian']);
-      expect(fakeApi.calls.any((c) => c.contains('job-prompts')), isFalse);
+      expect(fakeApi.calls.any((c) => c.contains('job-prompts?mode=summary')), isTrue);
+      expect(fakeApi.calls.any((c) => c == 'recruiting/health'), isTrue);
 
       // 2. Upgraded desktop -> loads entries into in-memory snapshot
       fakeApi.gets['recruiting/health'] = () => {

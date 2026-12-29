@@ -12,7 +12,6 @@ import type {
 } from '../../shared/types.js'
 import {
   executeZhiyuPush,
-  filterAndProjectCaptureBatches,
   jsonError,
   jsonOk,
   mapErrorToResponse,
@@ -20,6 +19,14 @@ import {
   streamVerifiedAttachment,
   type HttpResponseLike
 } from '../http-api.js'
+import {
+  MobileBridgeResponseCache,
+  computePathsStatFingerprint,
+  encodeHttpResponsePayload,
+  projectMobileBatchesResponse,
+  writeCompressedHttpResponse,
+  type CachedHttpPayload
+} from './mobile-bridge-perf.js'
 import type { CaptureBatchStore } from './capture-batch-store.js'
 import {
   redactRoleToolDiagnostics,
@@ -185,10 +192,12 @@ async function readJsonBodyWithLimit(req: IncomingMessage, maxBytes: number): Pr
   return JSON.parse(raw) as unknown
 }
 
-function writeHttpResponseLike(res: ServerResponse, response: HttpResponseLike): void {
-  if (res.headersSent) return
-  res.writeHead(response.status, response.headers)
-  res.end(JSON.stringify(response.body))
+function writeHttpResponseLike(
+  req: IncomingMessage,
+  res: ServerResponse,
+  response: HttpResponseLike | CachedHttpPayload
+): Promise<void> {
+  return writeCompressedHttpResponse(req, res, response)
 }
 
 function extractResponseErrorCode(response: HttpResponseLike): string {
@@ -229,7 +238,9 @@ export class RecruitingMobileBridge {
   private exitHandlerRegistered = false
   private auditWriteQueue: Promise<void> = Promise.resolve()
   private batchesMutationEpoch = 0
-  private readonly inFlightBatchesByKey = new Map<string, Promise<HttpResponseLike>>()
+  private readonly inFlightBatchesByKey = new Map<string, Promise<CachedHttpPayload>>()
+  private readonly inFlightJobPromptsByKey = new Map<string, Promise<CachedHttpPayload>>()
+  private readonly responseCache = new MobileBridgeResponseCache()
 
   private readonly handleProcessExit = (): void => {
     this.removeDescriptorIfOwnedSync()
@@ -266,7 +277,10 @@ export class RecruitingMobileBridge {
       coordinator: this.coordinator,
       jobPromptGenerator: options.jobPromptGenerator,
       getMutationEpoch: () => this.batchesMutationEpoch,
-      bumpMutationEpoch: () => { this.batchesMutationEpoch += 1 },
+      bumpMutationEpoch: () => {
+        this.batchesMutationEpoch += 1
+        this.responseCache.clear()
+      },
       appendRawAudit: (entry) => this.appendAuditEntry(entry),
       mapErrorToResponse,
       parseJsonBody: (req, res) => this.parseJsonBodyOrRespondError(req, res),
@@ -451,11 +465,38 @@ export class RecruitingMobileBridge {
     return this.auditWriteQueue
   }
 
+  private async computeBridgeCacheFingerprint(): Promise<string> {
+    const statPaths: string[] = [
+      this.captureBatchStore.getIndexFilePath(),
+      this.talentPoolStore.getIndexFilePath(),
+      this.jobPromptStore.getFilePath(),
+      this.zhiyuFeedbackSyncService.getCachePath(),
+      this.configStore.getConfigPath(),
+      this.configStore.getRoundsDir(),
+      this.configStore.getPushTransactionsDir()
+    ]
+    if (this.coordinator) {
+      for (const plat of ['liepin', 'boss', 'zhilian', '51job'] as const) {
+        statPaths.push(this.coordinator.getSlotStateDir(`${plat}:default`))
+      }
+    }
+    const statFp = await computePathsStatFingerprint(statPaths)
+    return [
+      `me=${this.batchesMutationEpoch}`,
+      `bs=${this.captureBatchStore.getStateRevision()}`,
+      `cs=${this.configStore.getMutationVersion()}`,
+      `jp=${this.jobPromptStore.getMutationVersion()}`,
+      `zy=${this.zhiyuFeedbackSyncService.getCacheUpdatedAt() ?? ''}`,
+      statFp
+    ].join('#')
+  }
+
   private async handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
     try {
       // 1. Strict loopback check
       if (!isLoopbackAddress(req.socket?.remoteAddress)) {
-        writeHttpResponseLike(
+        await writeHttpResponseLike(
+          req,
           res,
           jsonError(403, 'FORBIDDEN_NON_LOOPBACK', '仅允许本机回环地址访问移动校准子服务。')
         )
@@ -465,7 +506,8 @@ export class RecruitingMobileBridge {
       // 2. Strict constant-time internal token check
       const presentedToken = readSingleHeader(req, 'x-recruiting-internal-token') ?? undefined
       if (!safeEqualToken(presentedToken, this.token)) {
-        writeHttpResponseLike(
+        await writeHttpResponseLike(
+          req,
           res,
           jsonError(401, 'UNAUTHORIZED_INTERNAL_TOKEN', '内部访问令牌无效或缺失。')
         )
@@ -485,17 +527,18 @@ export class RecruitingMobileBridge {
 
       if (method === 'PATCH' || method === 'POST' || method === 'PUT') {
         this.batchesMutationEpoch += 1
+        this.responseCache.clear()
       }
 
       const action = /^\/recruiting-mobile\/(topic\/new|send|schedules\/run)$/.exec(cleanPath)?.[1]
       if (method === 'POST' && action && this.roundHygieneSupervisor) {
         const body = await readJsonBodyWithLimit(req, MAX_JSON_BODY_BYTES)
         if (!deviceId || !body || typeof body !== 'object' || Array.isArray(body)) {
-          writeHttpResponseLike(res, jsonError(400, 'INVALID_MOBILE_ACTION', '缺少设备或任务信息。'))
+          await writeHttpResponseLike(req, res, jsonError(400, 'INVALID_MOBILE_ACTION', '缺少设备或任务信息。'))
           return
         }
         const reply = await this.roundHygieneSupervisor.runMobileAction(action, body as Record<string, unknown>)
-        writeHttpResponseLike(res, jsonOk(reply))
+        await writeHttpResponseLike(req, res, jsonOk(reply))
         return
       }
 
@@ -519,7 +562,8 @@ export class RecruitingMobileBridge {
           ...BRIDGE_FEATURES.filter((f) => enableBeisen || f !== 'beisen_phone_readback'),
           ...(this.roundHygieneSupervisor ? ['guarded_start'] : [])
         ]
-        writeHttpResponseLike(
+        await writeHttpResponseLike(
+          req,
           res,
           jsonOk({
             ok: true,
@@ -546,10 +590,21 @@ export class RecruitingMobileBridge {
           .sort(([a], [b]) => a.localeCompare(b))
           .map(([k, v]) => `${k}=${v ?? ''}`)
           .join('&')
-        const inflightKey = `${this.batchesMutationEpoch}::${canonicalQueryKey}`
+        const cacheKey = `batches::${canonicalQueryKey}`
+        const fingerprint = await this.computeBridgeCacheFingerprint()
+        const cachedPayload = this.responseCache.get(cacheKey, fingerprint)
+        if (cachedPayload) {
+          await writeHttpResponseLike(req, res, cachedPayload)
+          return
+        }
+
+        const inflightKey = `${fingerprint}::${canonicalQueryKey}`
         let responsePromise = this.inFlightBatchesByKey.get(inflightKey)
         if (!responsePromise) {
-          responsePromise = (async (): Promise<HttpResponseLike> => {
+          const epochBefore = this.batchesMutationEpoch
+          const jpVerBefore = this.jobPromptStore.getMutationVersion()
+          responsePromise = (async (): Promise<CachedHttpPayload> => {
+            // Item #856: NEVER pass talentPoolStore to listAvailableJobs() here — avoids redundant 18.5MB index.json read!
             const [list, configuredAccounts, availableJobs] = await Promise.all([
               this.captureBatchStore.listCaptureBatches(),
               buildConfiguredAccountsSnapshot({
@@ -557,26 +612,51 @@ export class RecruitingMobileBridge {
                 coordinator: this.coordinator
               }),
               this.jobPromptStore
-                .listAvailableJobs({ talentPoolStore: this.talentPoolStore })
+                .listAvailableJobs({ includeUnconfiguredOffline: false })
                 .catch(() => [] as AvailableJobOption[])
             ])
             const zhiyuEnriched = await this.zhiyuFeedbackSyncService.enrichCaptureBatches(list)
             const enriched = enrichCaptureBatchListWithAccounts(zhiyuEnriched, configuredAccounts)
-            const projected = filterAndProjectCaptureBatches(enriched, query, {
-              stripRawResumeText: true
-            })
+            const batchJobsForRec: string[] = []
+            const seenBatchJob = new Set<string>()
+            for (const b of enriched.batches) {
+              if (b.jobTitle?.trim() && !seenBatchJob.has(b.jobTitle.trim())) {
+                seenBatchJob.add(b.jobTitle.trim())
+                batchJobsForRec.push(b.jobTitle.trim())
+              }
+              for (const c of b.candidates) {
+                const jt =
+                  c.jobTitleSource === 'batch_inferred' || c.jobTitleSource === 'unattributed'
+                    ? ''
+                    : (c.jobTitle ?? '').trim()
+                if (jt && !seenBatchJob.has(jt)) {
+                  seenBatchJob.add(jt)
+                  batchJobsForRec.push(jt)
+                }
+              }
+            }
             const recommendedJobOptions = await this.buildRecommendedJobOptions(
-              projected.jobs,
+              batchJobsForRec,
               availableJobs
             )
-            return jsonOk({
-              ok: true,
-              data: {
-                ...projected,
-                configuredAccounts,
-                recommendedJobOptions
-              }
+            const projected = projectMobileBatchesResponse(enriched, query, {
+              configuredAccounts,
+              recommendedJobOptions
             })
+            const encoded = await encodeHttpResponsePayload(
+              jsonOk({
+                ok: true,
+                data: projected
+              })
+            )
+            if (
+              this.batchesMutationEpoch === epochBefore &&
+              this.jobPromptStore.getMutationVersion() === jpVerBefore
+            ) {
+              const fpAfter = await this.computeBridgeCacheFingerprint()
+              this.responseCache.set(cacheKey, fpAfter, encoded)
+            }
+            return encoded
           })().finally(() => {
             if (this.inFlightBatchesByKey.get(inflightKey) === responsePromise) {
               this.inFlightBatchesByKey.delete(inflightKey)
@@ -584,7 +664,7 @@ export class RecruitingMobileBridge {
           })
           this.inFlightBatchesByKey.set(inflightKey, responsePromise)
         }
-        writeHttpResponseLike(res, await responsePromise)
+        await writeHttpResponseLike(req, res, await responsePromise)
         return
       }
 
@@ -624,7 +704,7 @@ export class RecruitingMobileBridge {
             query.onlyWithAttachment === '1' || query.onlyWithAttachment === 'true'
         })
         const enriched = await this.zhiyuFeedbackSyncService.enrichTalentPoolList(list)
-        writeHttpResponseLike(res, jsonOk({ ok: true, data: enriched }))
+        await writeHttpResponseLike(req, res, jsonOk({ ok: true, data: enriched }))
         return
       }
 
@@ -640,7 +720,8 @@ export class RecruitingMobileBridge {
           accountIdHint
         )
         if (!resolved) {
-          writeHttpResponseLike(
+          await writeHttpResponseLike(
+            req,
             res,
             jsonError(
               404,
@@ -682,7 +763,8 @@ export class RecruitingMobileBridge {
               resultCode: 'TALENT_NOT_FOUND',
               batchId: patch.batchId ?? null
             })
-            writeHttpResponseLike(
+            await writeHttpResponseLike(
+              req,
               res,
               jsonError(404, 'TALENT_NOT_FOUND', `留痕人才库中未找到候选人：${uid}`)
             )
@@ -722,7 +804,7 @@ export class RecruitingMobileBridge {
             resultCode: 'ok',
             batchId: patch.batchId ?? null
           })
-          writeHttpResponseLike(res, jsonOk({ ok: true, data: updatedEntry }))
+          await writeHttpResponseLike(req, res, jsonOk({ ok: true, data: updatedEntry }))
         } catch (err) {
           const mapped = mapErrorToResponse(err)
           await this.appendAuditEntry({
@@ -735,7 +817,7 @@ export class RecruitingMobileBridge {
             resultCode: extractResponseErrorCode(mapped),
             batchId: null
           })
-          writeHttpResponseLike(res, mapped)
+          await writeHttpResponseLike(req, res, mapped)
         }
         return
       }
@@ -752,14 +834,15 @@ export class RecruitingMobileBridge {
           accountIdHint
         )
         if (!detail) {
-          writeHttpResponseLike(
+          await writeHttpResponseLike(
+            req,
             res,
             jsonError(404, 'TALENT_NOT_FOUND', `留痕人才库中未找到候选人：${uid}`)
           )
           return
         }
         const enrichedDetail = await this.zhiyuFeedbackSyncService.enrichTalentPoolDetail(detail)
-        writeHttpResponseLike(res, jsonOk({ ok: true, data: enrichedDetail }))
+        await writeHttpResponseLike(req, res, jsonOk({ ok: true, data: enrichedDetail }))
         return
       }
 
@@ -818,7 +901,8 @@ export class RecruitingMobileBridge {
             resultCode: 'ok',
             batchId: patch.batchId ?? null
           })
-          writeHttpResponseLike(
+          await writeHttpResponseLike(
+            req,
             res,
             jsonOk({
               ok: true,
@@ -840,7 +924,7 @@ export class RecruitingMobileBridge {
             resultCode: extractResponseErrorCode(mapped),
             batchId: null
           })
-          writeHttpResponseLike(res, mapped)
+          await writeHttpResponseLike(req, res, mapped)
         }
         return
       }
@@ -859,7 +943,7 @@ export class RecruitingMobileBridge {
         const page = query.page ? Math.max(1, Number(query.page) || 1) : 1
         const { reviewers, source } =
           await this.zhiyuPushService.searchReviewersWithSourceForHttp(q, page)
-        writeHttpResponseLike(res, jsonOk({ ok: true, data: { reviewers, source } }))
+        await writeHttpResponseLike(req, res, jsonOk({ ok: true, data: { reviewers, source } }))
         return
       }
 
@@ -897,7 +981,7 @@ export class RecruitingMobileBridge {
             batchId: result.transaction.batchId,
             isCrossJob: Boolean(result.transaction.isCrossJob)
           })
-          writeHttpResponseLike(res, jsonOk({ ok: true, data: result }))
+          await writeHttpResponseLike(req, res, jsonOk({ ok: true, data: result }))
         } catch (err) {
           const mapped = mapErrorToResponse(err)
           await this.appendAuditEntry({
@@ -910,7 +994,7 @@ export class RecruitingMobileBridge {
             resultCode: extractResponseErrorCode(mapped),
             batchId: null
           })
-          writeHttpResponseLike(res, mapped)
+          await writeHttpResponseLike(req, res, mapped)
         }
         return
       }
@@ -939,7 +1023,7 @@ export class RecruitingMobileBridge {
           })
           // Always return HTTP 200 for business-layer Zhiyu 401/403/network degradation so mobile
           // never confuses Zhiyu auth expiry with device pairing revocation.
-          writeHttpResponseLike(res, jsonOk({ ok: true, data: result }))
+          await writeHttpResponseLike(req, res, jsonOk({ ok: true, data: result }))
         } catch (err) {
           const mapped = mapErrorToResponse(err)
           await this.appendAuditEntry({
@@ -952,7 +1036,7 @@ export class RecruitingMobileBridge {
             resultCode: extractResponseErrorCode(mapped),
             batchId: null
           })
-          writeHttpResponseLike(res, mapped)
+          await writeHttpResponseLike(req, res, mapped)
         }
         return
       }
@@ -963,7 +1047,8 @@ export class RecruitingMobileBridge {
           cleanPath.startsWith('/recruiting-mobile/beisen/')) &&
         !this.configStore.getEnableBeisenSync()
       ) {
-        writeHttpResponseLike(
+        await writeHttpResponseLike(
+          req,
           res,
           jsonError(403, 'BEISEN_FEATURE_DISABLED', '当前租户未启用该功能')
         )
@@ -973,7 +1058,8 @@ export class RecruitingMobileBridge {
       // 9. GET /recruiting-mobile/beisen/phone/calls (STRICTLY read-only ledger for mobile)
       if (method === 'GET' && cleanPath === '/recruiting-mobile/beisen/phone/calls') {
         if (!this.beisenMavensPhoneService) {
-          writeHttpResponseLike(
+          await writeHttpResponseLike(
+            req,
             res,
             jsonError(503, 'BEISEN_PHONE_SERVICE_UNAVAILABLE', '当前环境未启用北森 AI 电话台账服务')
           )
@@ -981,14 +1067,16 @@ export class RecruitingMobileBridge {
         }
         const syncRaw = query.sync
         const sync = syncRaw === '0' || syncRaw === 'false' ? false : true
+        const forceSync = query.forceSync === '1' || query.forceSync === 'true'
         const limitRaw = query.limit ? Number(query.limit) : undefined
         const data = await this.beisenMavensPhoneService.listCalls({
           status: query.status,
           q: query.q,
           sync,
+          forceSync,
           limit: Number.isFinite(limitRaw) ? limitRaw : undefined
         })
-        writeHttpResponseLike(res, jsonOk({ ok: true, data, ...data }))
+        await writeHttpResponseLike(req, res, jsonOk({ ok: true, data, ...data }))
         return
       }
 
@@ -998,7 +1086,8 @@ export class RecruitingMobileBridge {
       )
       if (method === 'POST' && mobilePhoneReadbackMatch) {
         if (!this.beisenMavensPhoneService) {
-          writeHttpResponseLike(
+          await writeHttpResponseLike(
+            req,
             res,
             jsonError(503, 'BEISEN_PHONE_SERVICE_UNAVAILABLE', '当前环境未启用北森 AI 电话台账服务')
           )
@@ -1031,7 +1120,7 @@ export class RecruitingMobileBridge {
             slotMismatch: rb.slotMismatch,
             notifiedNow: manualOut?.notifiedNow ?? false
           }
-          writeHttpResponseLike(res, jsonOk({ ok: true, data: payload, ...payload }))
+          await writeHttpResponseLike(req, res, jsonOk({ ok: true, data: payload, ...payload }))
         } catch (err) {
           const mapped = mapErrorToResponse(err)
           await this.appendAuditEntry({
@@ -1044,7 +1133,7 @@ export class RecruitingMobileBridge {
             resultCode: extractResponseErrorCode(mapped),
             batchId: null
           })
-          writeHttpResponseLike(res, mapped)
+          await writeHttpResponseLike(req, res, mapped)
         }
         return
       }
@@ -1055,7 +1144,8 @@ export class RecruitingMobileBridge {
       )
       if (method === 'GET' && mobilePhoneDetailMatch) {
         if (!this.beisenMavensPhoneService) {
-          writeHttpResponseLike(
+          await writeHttpResponseLike(
+            req,
             res,
             jsonError(503, 'BEISEN_PHONE_SERVICE_UNAVAILABLE', '当前环境未启用北森 AI 电话台账服务')
           )
@@ -1064,32 +1154,86 @@ export class RecruitingMobileBridge {
         const callId = decodeURIComponent(mobilePhoneDetailMatch[1])
         const detail = await this.beisenMavensPhoneService.getCallDetail(callId)
         if (!detail) {
-          writeHttpResponseLike(
+          await writeHttpResponseLike(
+            req,
             res,
             jsonError(404, 'BEISEN_PHONE_CALL_NOT_FOUND', `未找到北森 AI 外呼记录：${callId}`)
           )
           return
         }
-        writeHttpResponseLike(res, jsonOk({ ok: true, data: detail, ...detail }))
+        await writeHttpResponseLike(req, res, jsonOk({ ok: true, data: detail, ...detail }))
         return
       }
 
       // 12. Mobile Job Prompts routes (strict 4-route whitelist delegated to standalone handler)
       if (cleanPath === '/recruiting-mobile/job-prompts' || cleanPath.startsWith('/recruiting-mobile/job-prompts/')) {
+        if (method === 'GET' && cleanPath === '/recruiting-mobile/job-prompts') {
+          const canonicalQueryKey = Object.entries(query)
+            .filter(([, v]) => v !== undefined)
+            .sort(([a], [b]) => a.localeCompare(b))
+            .map(([k, v]) => `${k}=${v ?? ''}`)
+            .join('&')
+          const cacheKey = `job-prompts::${canonicalQueryKey}`
+          const fingerprint = await this.computeBridgeCacheFingerprint()
+          const cachedPayload = this.responseCache.get(cacheKey, fingerprint)
+          if (cachedPayload) {
+            await writeHttpResponseLike(req, res, cachedPayload)
+            return
+          }
+          const inflightKey = `${fingerprint}::${canonicalQueryKey}`
+          let pending = this.inFlightJobPromptsByKey.get(inflightKey)
+          if (!pending) {
+            const epochBefore = this.batchesMutationEpoch
+            const jpVerBefore = this.jobPromptStore.getMutationVersion()
+            pending = (async (): Promise<CachedHttpPayload> => {
+              const handled = await this.jobPromptsHandler.handle({
+                req,
+                res,
+                method,
+                cleanPath,
+                query,
+                deviceId,
+                actorSub
+              })
+              const finalResp =
+                handled ??
+                jsonError(404, 'ROUTE_NOT_FOUND', `移动校准子服务未开放该路由：${method} ${cleanPath}`)
+              const encoded = await encodeHttpResponsePayload(finalResp)
+              if (
+                finalResp.status === 200 &&
+                this.batchesMutationEpoch === epochBefore &&
+                this.jobPromptStore.getMutationVersion() === jpVerBefore
+              ) {
+                const fpAfter = await this.computeBridgeCacheFingerprint()
+                this.responseCache.set(cacheKey, fpAfter, encoded)
+              }
+              return encoded
+            })().finally(() => {
+              if (this.inFlightJobPromptsByKey.get(inflightKey) === pending) {
+                this.inFlightJobPromptsByKey.delete(inflightKey)
+              }
+            })
+            this.inFlightJobPromptsByKey.set(inflightKey, pending)
+          }
+          await writeHttpResponseLike(req, res, await pending)
+          return
+        }
+
         const handled = await this.jobPromptsHandler.handle({ req, res, method, cleanPath, query, deviceId, actorSub })
         if (handled) {
-          if (!res.headersSent) writeHttpResponseLike(res, handled)
+          if (!res.headersSent) await writeHttpResponseLike(req, res, handled)
           return
         }
       }
 
       // Strict whitelist: everything else returns 404 (including any mobile dial/preview/execute/continue/cancel routes)
-      writeHttpResponseLike(
+      await writeHttpResponseLike(
+        req,
         res,
         jsonError(404, 'ROUTE_NOT_FOUND', `移动校准子服务未开放该路由：${method} ${cleanPath}`)
       )
     } catch (err) {
-      writeHttpResponseLike(res, mapErrorToResponse(err))
+      await writeHttpResponseLike(req, res, mapErrorToResponse(err))
     }
   }
 
@@ -1100,7 +1244,7 @@ export class RecruitingMobileBridge {
     const available =
       preloadedAvailableJobs ??
       (await this.jobPromptStore
-        .listAvailableJobs({ talentPoolStore: this.talentPoolStore })
+        .listAvailableJobs({ includeUnconfiguredOffline: false })
         .catch(() => []))
     const byNormTitle = new Map<string, RecommendedJobOption>()
     for (const opt of available) {
@@ -1162,10 +1306,10 @@ export class RecruitingMobileBridge {
       return await readJsonBodyWithLimit(req, MAX_JSON_BODY_BYTES)
     } catch (err) {
       if ((err as { code?: string }).code === 'PAYLOAD_TOO_LARGE') {
-        writeHttpResponseLike(res, jsonError(413, 'PAYLOAD_TOO_LARGE', '请求体超过 1MB 上限。'))
+        await writeHttpResponseLike(req, res, jsonError(413, 'PAYLOAD_TOO_LARGE', '请求体超过 1MB 上限。'))
         return PARSE_FAILED
       }
-      writeHttpResponseLike(res, jsonError(400, 'INVALID_JSON_BODY', '请求体不是有效的 JSON'))
+      await writeHttpResponseLike(req, res, jsonError(400, 'INVALID_JSON_BODY', '请求体不是有效的 JSON'))
       return PARSE_FAILED
     }
   }

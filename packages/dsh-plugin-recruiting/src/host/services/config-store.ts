@@ -160,6 +160,21 @@ export class ConfigStore {
       round: ReviewRoundFile
     }
   >()
+  private readonly pushTransactionFileCache = new Map<
+    string,
+    {
+      mtimeNs: bigint
+      ctimeNs: bigint
+      size: bigint
+      ino: bigint
+      tx: PushTransaction
+    }
+  >()
+  private mutationVersion = 0
+
+  getMutationVersion(): number {
+    return this.mutationVersion
+  }
 
   constructor(options: ConfigStoreOptions = {}) {
     if (
@@ -464,6 +479,7 @@ export class ConfigStore {
       attachmentPolicy: 'original-attachment-only'
     })
     await atomicWriteJson0600(this.getConfigPath(), validated)
+    this.mutationVersion += 1
     this.cachedDispatcherSummaryOnly = validated.dispatcherSummaryOnly
     this.cachedDisabledPlatforms = normalizeDisabledPlatforms(validated.disabledPlatforms)
     this.cachedAutoOpenBotsOnStartup = validated.autoOpenBotsOnStartup
@@ -820,6 +836,7 @@ export class ConfigStore {
     const filePath = this.getRoundFilePath(validated.roundId)
     this.roundFileCache.delete(filePath)
     await atomicWriteJson0600(filePath, validated)
+    this.mutationVersion += 1
     const st = await fs.stat(filePath, { bigint: true }).catch(() => null)
     if (st) {
       this.roundFileCache.set(filePath, {
@@ -884,7 +901,7 @@ export class ConfigStore {
     return this.writeRound(nextRound)
   }
 
-  async listRounds(): Promise<RoundSummary[]> {
+  async readAllRounds(): Promise<ReviewRoundFile[]> {
     const roundsDir = this.getRoundsDir()
     let entries: fsSync.Dirent[]
     try {
@@ -896,27 +913,13 @@ export class ConfigStore {
       throw err
     }
 
-    const summaries: RoundSummary[] = []
+    const rounds: ReviewRoundFile[] = []
     const activeRoundPaths = new Set<string>()
     for (const entry of entries) {
       if (!entry.isDirectory()) continue
       activeRoundPaths.add(this.getRoundFilePath(entry.name))
       try {
-        const round = await this.readRound(entry.name)
-        summaries.push({
-          roundId: round.roundId,
-          platform: round.platform,
-          jobTitle: round.jobContext.title,
-          jobKey: round.jobContext.key,
-          updatedAt: round.updatedAt,
-          candidateCount: round.candidates.length,
-          recommendCount: round.candidates.filter((c) => c.decision === 'recommend').length,
-          verifiedAttachmentCount: round.candidates.filter(
-            (c) => c.attachment.kind === 'original_attachment' && c.attachment.verified
-          ).length,
-          pushedCount: round.candidates.filter((c) => c.pushState.status === 'succeeded').length,
-          unknownCount: round.candidates.filter((c) => c.pushState.status === 'unknown').length
-        })
+        rounds.push(await this.readRound(entry.name))
       } catch {
         // Skip invalid/incomplete round directories safely
       }
@@ -927,9 +930,26 @@ export class ConfigStore {
         this.roundFileCache.delete(cachedPath)
       }
     }
+    rounds.sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))
+    return rounds
+  }
 
-    summaries.sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))
-    return summaries
+  async listRounds(): Promise<RoundSummary[]> {
+    const rounds = await this.readAllRounds()
+    return rounds.map((round) => ({
+      roundId: round.roundId,
+      platform: round.platform,
+      jobTitle: round.jobContext.title,
+      jobKey: round.jobContext.key,
+      updatedAt: round.updatedAt,
+      candidateCount: round.candidates.length,
+      recommendCount: round.candidates.filter((c) => c.decision === 'recommend').length,
+      verifiedAttachmentCount: round.candidates.filter(
+        (c) => c.attachment.kind === 'original_attachment' && c.attachment.verified
+      ).length,
+      pushedCount: round.candidates.filter((c) => c.pushState.status === 'succeeded').length,
+      unknownCount: round.candidates.filter((c) => c.pushState.status === 'unknown').length
+    }))
   }
 
   onRoundChanged(listener: RoundChangeListener): () => void {
@@ -985,7 +1005,19 @@ export class ConfigStore {
   async savePushTransaction(tx: PushTransaction): Promise<PushTransaction> {
     const validated = pushTransactionSchema.parse(tx)
     const filePath = this.getPushTransactionPath(validated.requestId)
+    this.pushTransactionFileCache.delete(filePath)
     await atomicWriteJson0600(filePath, validated)
+    this.mutationVersion += 1
+    const st = await fs.stat(filePath, { bigint: true }).catch(() => null)
+    if (st) {
+      this.pushTransactionFileCache.set(filePath, {
+        mtimeNs: st.mtimeNs,
+        ctimeNs: st.ctimeNs,
+        size: st.size,
+        ino: st.ino,
+        tx: structuredClone(validated)
+      })
+    }
     return validated
   }
 
@@ -1009,21 +1041,68 @@ export class ConfigStore {
       files = await fs.readdir(dir)
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+        this.pushTransactionFileCache.clear()
         return []
       }
       throw err
     }
 
-    const transactions: PushTransaction[] = []
-    for (const file of files) {
-      if (!file.endsWith('.json')) continue
-      try {
-        const raw = await fs.readFile(path.join(dir, file), 'utf8')
-        transactions.push(pushTransactionSchema.parse(JSON.parse(raw)))
-      } catch {
-        // Ignore malformed files
+    const activePaths = new Set<string>()
+    const jsonFiles = files.filter((file) => file.endsWith('.json'))
+    const loaded = await Promise.all(
+      jsonFiles.map(async (file): Promise<PushTransaction | null> => {
+        const filePath = path.join(dir, file)
+        activePaths.add(filePath)
+        try {
+          const stBefore = await fs.stat(filePath, { bigint: true })
+          const cached = this.pushTransactionFileCache.get(filePath)
+          if (
+            cached &&
+            cached.mtimeNs === stBefore.mtimeNs &&
+            cached.ctimeNs === stBefore.ctimeNs &&
+            cached.size === stBefore.size &&
+            cached.ino === stBefore.ino
+          ) {
+            return { ...cached.tx, candidateUids: [...cached.tx.candidateUids] }
+          }
+          const raw = await fs.readFile(filePath, 'utf8')
+          const parsed = pushTransactionSchema.parse(JSON.parse(raw))
+          const stAfter = await fs.stat(filePath, { bigint: true }).catch(() => null)
+          if (
+            stAfter &&
+            stAfter.mtimeNs === stBefore.mtimeNs &&
+            stAfter.ctimeNs === stBefore.ctimeNs &&
+            stAfter.size === stBefore.size &&
+            stAfter.ino === stBefore.ino
+          ) {
+            if (this.pushTransactionFileCache.size >= 2000 && !this.pushTransactionFileCache.has(filePath)) {
+              const oldest = this.pushTransactionFileCache.keys().next().value
+              if (oldest !== undefined) this.pushTransactionFileCache.delete(oldest)
+            }
+            this.pushTransactionFileCache.set(filePath, {
+              mtimeNs: stAfter.mtimeNs,
+              ctimeNs: stAfter.ctimeNs,
+              size: stAfter.size,
+              ino: stAfter.ino,
+              tx: structuredClone(parsed)
+            })
+          }
+          return parsed
+        } catch {
+          this.pushTransactionFileCache.delete(filePath)
+          return null
+        }
+      })
+    )
+
+    const dirPrefix = `${dir}${path.sep}`
+    for (const cachedPath of this.pushTransactionFileCache.keys()) {
+      if (cachedPath.startsWith(dirPrefix) && !activePaths.has(cachedPath)) {
+        this.pushTransactionFileCache.delete(cachedPath)
       }
     }
+
+    const transactions = loaded.filter((t): t is PushTransaction => t !== null)
     transactions.sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))
     return transactions
   }

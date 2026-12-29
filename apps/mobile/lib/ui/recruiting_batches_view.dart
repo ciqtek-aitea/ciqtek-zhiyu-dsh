@@ -32,7 +32,25 @@ class _RecruitingBatchesViewState extends ConsumerState<RecruitingBatchesView> {
   bool _offlineSnapshotExpanded = false;
 
   @override
+  void initState() {
+    super.initState();
+    _scrollCtrl.addListener(_onScroll);
+  }
+
+  void _onScroll() {
+    if (!_scrollCtrl.hasClients) return;
+    final pos = _scrollCtrl.position;
+    if (pos.pixels >= pos.maxScrollExtent - 320) {
+      final state = ref.read(recruitingBatchesProvider);
+      if (state.hasMore && !state.loadingMore && !state.loading) {
+        unawaited(ref.read(recruitingBatchesProvider.notifier).loadMore());
+      }
+    }
+  }
+
+  @override
   void dispose() {
+    _scrollCtrl.removeListener(_onScroll);
     _searchCtrl.dispose();
     _scrollCtrl.dispose();
     super.dispose();
@@ -220,9 +238,19 @@ class _RecruitingBatchesViewState extends ConsumerState<RecruitingBatchesView> {
     ];
 
     final enabledPlatforms = ref.watch(recruitingEnabledPlatformsProvider);
+    // Precompute once per build (O(1) lookup inside ListView.builder instead of O(B*N)).
+    final multiAccountByPlatform = <String, bool>{
+      for (final (b, _) in filteredBatches) b.platform: state.isPlatformMultiAccount(b.platform),
+    };
+    final showPaginationFooter = state.hasMore || state.loadingMore;
 
     return Column(
       children: [
+        if (state.refreshingInBackground && state.loadedOnce)
+          const LinearProgressIndicator(
+            key: Key('recruiting_bg_refresh_bar'),
+            minHeight: 2,
+          ),
         _FilterHeader(
           searchCtrl: _searchCtrl,
           filter: state.filter,
@@ -256,8 +284,16 @@ class _RecruitingBatchesViewState extends ConsumerState<RecruitingBatchesView> {
                     controller: _scrollCtrl,
                     physics: const AlwaysScrollableScrollPhysics(),
                     padding: const EdgeInsets.fromLTRB(16, 2, 16, 28),
-                    itemCount: filteredBatches.length,
+                    itemCount: filteredBatches.length + (showPaginationFooter ? 1 : 0),
                     itemBuilder: (context, idx) {
+                      if (idx >= filteredBatches.length) {
+                        final remaining = (state.totalBatches - state.batches.length).clamp(0, 99999);
+                        return _BatchesPaginationFooter(
+                          loadingMore: state.loadingMore,
+                          remaining: remaining,
+                          onLoadMore: () => unawaited(notifier.loadMore()),
+                        );
+                      }
                       final (batch, items) = filteredBatches[idx];
                       final collapsed = state.collapsedBatchIds.contains(batch.batchId);
                       return Padding(
@@ -268,7 +304,7 @@ class _RecruitingBatchesViewState extends ConsumerState<RecruitingBatchesView> {
                           collapsed: collapsed,
                           zh: zh,
                           configuredAccounts: state.configuredAccounts,
-                          multiAccount: state.isPlatformMultiAccount(batch.platform),
+                          multiAccount: multiAccountByPlatform[batch.platform] ?? false,
                           onToggle: () => notifier.toggleBatchCollapsed(batch.batchId),
                           onOpenCandidate: (cand) => _openDetail(context, cand),
                         ),
@@ -1350,6 +1386,60 @@ class RecruitingStatusBadge extends StatelessWidget {
         l.recruitingZhiyuPending,
       ),
   };
+}
+
+class _BatchesPaginationFooter extends StatelessWidget {
+  const _BatchesPaginationFooter({
+    required this.loadingMore,
+    required this.remaining,
+    required this.onLoadMore,
+  });
+
+  final bool loadingMore;
+  final int remaining;
+  final VoidCallback onLoadMore;
+
+  @override
+  Widget build(BuildContext context) {
+    final l = AppLocalizations.of(context);
+    final cs = Theme.of(context).colorScheme;
+    if (loadingMore) {
+      return Padding(
+        key: const Key('recruiting_loading_more_indicator'),
+        padding: const EdgeInsets.symmetric(vertical: 16),
+        child: Row(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            const SizedBox(
+              width: 16,
+              height: 16,
+              child: CircularProgressIndicator(strokeWidth: 2),
+            ),
+            const SizedBox(width: 8),
+            Text(
+              l.recruitingLoadingMore,
+              style: TextStyle(fontSize: 12.5, color: cs.onSurfaceVariant),
+            ),
+          ],
+        ),
+      );
+    }
+    return Padding(
+      padding: const EdgeInsets.only(top: 12, bottom: 8),
+      child: SizedBox(
+        height: 44,
+        child: OutlinedButton(
+          key: const Key('recruiting_load_more_btn'),
+          onPressed: onLoadMore,
+          child: Text(
+            l.recruitingLoadMoreBatches(remaining),
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+          ),
+        ),
+      ),
+    );
+  }
 }
 
 class _EmptyMatchesCard extends StatelessWidget {

@@ -3406,5 +3406,23 @@
         "type": "int"
       }
     }
-  }
+  },
+  "recruitingLoadMoreBatches": "Load more batches ({remaining} remaining)",
+  "@recruitingLoadMoreBatches": {
+    "placeholders": {
+      "remaining": {
+        "type": "int"
+      }
+    }
+  },
+  "recruitingLoadingMore": "Loading more batches…",
+  "recruitingAllBatchesLoaded": "All {total} batches loaded",
+  "@recruitingAllBatchesLoaded": {
+    "placeholders": {
+      "total": {
+        "type": "int"
+      }
+    }
+  },
+  "jobPromptsLoadingDetail": "Loading criteria details…"
 }

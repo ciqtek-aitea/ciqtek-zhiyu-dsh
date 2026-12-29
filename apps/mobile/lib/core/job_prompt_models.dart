@@ -431,6 +431,7 @@ class MobileJobPromptEntry {
     required this.quality,
     this.duplicateConflict = const JobPromptDuplicateInfo(),
     this.feedbackSummary = const JobPromptFeedbackSummary(),
+    this.isSummaryOnly = false,
   });
 
   final String entryKey;
@@ -458,10 +459,11 @@ class MobileJobPromptEntry {
   final JobPromptQualityAssessment quality;
   final JobPromptDuplicateInfo duplicateConflict;
   final JobPromptFeedbackSummary feedbackSummary;
+  final bool isSummaryOnly;
 
   bool get isOffline => jobStatus == 'offline';
   bool get isCalibrated => hasPrompt && calibrationStatus == 'calibrated';
-  bool get isMissingPrompt => !hasPrompt || prompt.trim().isEmpty;
+  bool get isMissingPrompt => isSummaryOnly ? !hasPrompt : (!hasPrompt || prompt.trim().isEmpty);
   bool get needsAttention => !isOffline && (isMissingPrompt || !quality.isComplete || duplicateConflict.hasBlockingConflict);
 
   String get shortJobIdSuffix {
@@ -533,6 +535,7 @@ class MobileJobPromptEntry {
       quality: JobPromptQualityAssessment.parse(m['quality']),
       duplicateConflict: JobPromptDuplicateInfo.parse(m['duplicateConflict']),
       feedbackSummary: JobPromptFeedbackSummary.parse(m['feedbackSummary']),
+      isSummaryOnly: jTrue(m['summaryOnly']),
     );
   }
 }
@@ -577,6 +580,7 @@ class MobileJobPromptsResponse {
     this.configuredAccounts = const {},
     this.summary = const MobileJobPromptListSummary(),
     this.entries = const [],
+    this.isSummaryMode = false,
   });
 
   final String? syncedAt;
@@ -586,6 +590,7 @@ class MobileJobPromptsResponse {
   final Map<String, List<ConfiguredAccountProjection>> configuredAccounts;
   final MobileJobPromptListSummary summary;
   final List<MobileJobPromptEntry> entries;
+  final bool isSummaryMode;
 
   static MobileJobPromptsResponse parse(Object? raw) {
     final root = jMap(raw);
@@ -602,6 +607,12 @@ class MobileJobPromptsResponse {
         ? enabledRaw
         : kRecruitingPlatforms.where((p) => !disabled.contains(p)).toList(growable: false);
     final synced = jStr(data['syncedAt']).trim();
+    final entries = [
+      for (final e in jList(data['entries'])) ?MobileJobPromptEntry.parse(e),
+    ];
+    final isSummaryMode =
+        jStr(data['mode']).trim().toLowerCase() == 'summary' ||
+        entries.any((e) => e.isSummaryOnly);
     return MobileJobPromptsResponse(
       syncedAt: synced.isEmpty ? null : synced,
       disabledPlatforms: disabled,
@@ -609,9 +620,8 @@ class MobileJobPromptsResponse {
       tenant: RecruitingTenantInfo.parse(data['tenant']),
       configuredAccounts: parseConfiguredAccountsMap(data['configuredAccounts']),
       summary: MobileJobPromptListSummary.parse(data['summary']),
-      entries: [
-        for (final e in jList(data['entries'])) ?MobileJobPromptEntry.parse(e),
-      ],
+      entries: entries,
+      isSummaryMode: isSummaryMode,
     );
   }
 }

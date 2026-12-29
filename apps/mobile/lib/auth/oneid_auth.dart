@@ -7,6 +7,7 @@ import 'package:url_launcher/url_launcher.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 
 import '../core/json.dart';
+import '../core/recruiting_cache_store.dart';
 import '../core/resume_cache_manager.dart';
 import '../core/stores.dart';
 import '../state/providers.dart';
@@ -1106,6 +1107,9 @@ class OneIdAuthNotifier extends Notifier<OneIdAuthState> {
   Future<void> _purgeSensitiveCaches() async {
     try {
       await ref.read(resumeCacheManagerProvider).purgeAll();
+    } catch (_) {}
+    try {
+      await ref.read(recruitingBatchesCacheStoreProvider).clear();
     } catch (_) {}
     try {
       await ref.read(zhiyuSessionCleanerProvider)();

@@ -48,6 +48,7 @@ class _JobPromptDetailPageState extends ConsumerState<JobPromptDetailPage> {
 
   bool _keywordsExpanded = false;
   bool _excludedExpanded = false;
+  bool _loadingDetail = false;
   bool _saving = false;
   bool _allowPopOnce = false;
 
@@ -64,6 +65,33 @@ class _JobPromptDetailPageState extends ConsumerState<JobPromptDetailPage> {
     }
     _keywordsExpanded = _entry.platformKeywords.isNotEmpty;
     _excludedExpanded = _excludedCompanies.isNotEmpty;
+    if (_entry.isSummaryOnly && !widget.isOfflineSnapshot) {
+      _loadingDetail = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) unawaited(_loadFullEntryDetail());
+      });
+    }
+  }
+
+  Future<void> _loadFullEntryDetail() async {
+    try {
+      final full = await ref.read(jobPromptsProvider.notifier).loadEntryDetail(
+            _entry.jobKey,
+            entryKey: _entry.entryKey,
+          );
+      if (!mounted) return;
+      setState(() {
+        _loadingDetail = false;
+        if (full != null) {
+          _syncFromEntry(full);
+          _keywordsExpanded = _entry.platformKeywords.isNotEmpty;
+          _excludedExpanded = _excludedCompanies.isNotEmpty;
+        }
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _loadingDetail = false);
+    }
   }
 
   @override
@@ -571,9 +599,9 @@ class _JobPromptDetailPageState extends ConsumerState<JobPromptDetailPage> {
     final disabledFg = isDark ? const Color(0xFF8B92A0) : cs.onSurface.withValues(alpha: 0.44);
     final disabledBg = isDark ? const Color(0xFF1F2229) : cs.surfaceContainerLow;
     final disabledBorder = isDark ? const Color(0xFF363A45) : cs.outlineVariant;
-    final aiDisabled = isOffline || _saving;
-    final saveDisabled = isOffline || _saving || !dirty;
-    final primaryDisabled = isOffline || _saving;
+    final aiDisabled = isOffline || _saving || _loadingDetail;
+    final saveDisabled = isOffline || _saving || _loadingDetail || !dirty;
+    final primaryDisabled = isOffline || _saving || _loadingDetail;
 
     return PopScope(
       canPop: _allowPopOnce || isOffline || !dirty,
@@ -611,7 +639,22 @@ class _JobPromptDetailPageState extends ConsumerState<JobPromptDetailPage> {
             ),
           ],
         ),
-        body: Column(
+        body: _loadingDetail
+            ? Center(
+                key: const Key('jp_detail_loading'),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const CircularProgressIndicator(),
+                    const SizedBox(height: 14),
+                    Text(
+                      l.jobPromptsLoadingDetail,
+                      style: tt.bodyMedium?.copyWith(color: cs.onSurfaceVariant),
+                    ),
+                  ],
+                ),
+              )
+            : Column(
           children: [
             if (isOffline)
               Container(

@@ -25,6 +25,16 @@ class _JobPromptsListPageState extends ConsumerState<JobPromptsListPage> {
   final TextEditingController _searchCtrl = TextEditingController();
 
   @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) {
+        unawaited(ref.read(jobPromptsProvider.notifier).ensureFullLoaded());
+      }
+    });
+  }
+
+  @override
   void dispose() {
     _searchCtrl.dispose();
     super.dispose();

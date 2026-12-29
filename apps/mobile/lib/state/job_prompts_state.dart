@@ -100,7 +100,9 @@ class JobPromptsState {
     this.configuredAccounts = const {},
     this.filter = const JobPromptsFilter(),
     this.loading = false,
+    this.loadingFull = false,
     this.loadedOnce = false,
+    this.isSummaryOnly = false,
     this.unsupportedLegacyDesktop = false,
     this.lastSyncedAt,
     this.error,
@@ -115,7 +117,9 @@ class JobPromptsState {
   final Map<String, List<ConfiguredAccountProjection>> configuredAccounts;
   final JobPromptsFilter filter;
   final bool loading;
+  final bool loadingFull;
   final bool loadedOnce;
+  final bool isSummaryOnly;
   final bool unsupportedLegacyDesktop;
   final String? lastSyncedAt;
   final RecruitingApiException? error;
@@ -241,7 +245,9 @@ class JobPromptsState {
     Map<String, List<ConfiguredAccountProjection>>? configuredAccounts,
     JobPromptsFilter? filter,
     bool? loading,
+    bool? loadingFull,
     bool? loadedOnce,
+    bool? isSummaryOnly,
     bool? unsupportedLegacyDesktop,
     String? lastSyncedAt,
     RecruitingApiException? error,
@@ -257,7 +263,9 @@ class JobPromptsState {
         configuredAccounts: configuredAccounts ?? this.configuredAccounts,
         filter: filter ?? this.filter,
         loading: loading ?? this.loading,
+        loadingFull: loadingFull ?? this.loadingFull,
         loadedOnce: loadedOnce ?? this.loadedOnce,
+        isSummaryOnly: isSummaryOnly ?? this.isSummaryOnly,
         unsupportedLegacyDesktop: unsupportedLegacyDesktop ?? this.unsupportedLegacyDesktop,
         lastSyncedAt: lastSyncedAt ?? this.lastSyncedAt,
         error: clearError ? null : (error ?? this.error),
@@ -279,6 +287,7 @@ class JobPromptsNotifier extends Notifier<JobPromptsState> {
   RecruitingTenantInfo _cachedTenant = const RecruitingTenantInfo();
   Map<String, List<ConfiguredAccountProjection>> _cachedConfiguredAccounts = const {};
   String? _cachedSyncedAt;
+  bool _cachedIsSummaryOnly = false;
   bool _cachedUnsupportedLegacy = false;
 
   void _clearCachedSnapshot() {
@@ -289,6 +298,7 @@ class JobPromptsNotifier extends Notifier<JobPromptsState> {
     _cachedTenant = const RecruitingTenantInfo();
     _cachedConfiguredAccounts = const {};
     _cachedSyncedAt = null;
+    _cachedIsSummaryOnly = false;
     _cachedUnsupportedLegacy = false;
   }
 
@@ -326,13 +336,16 @@ class JobPromptsNotifier extends Notifier<JobPromptsState> {
         enabledPlatforms: _cachedEnabledPlatforms,
         tenant: _cachedTenant,
         configuredAccounts: _cachedConfiguredAccounts,
+        isSummaryOnly: _cachedIsSummaryOnly,
         unsupportedLegacyDesktop: _cachedUnsupportedLegacy,
         lastSyncedAt: _cachedSyncedAt,
         loadedOnce: _cachedSyncedAt != null || _cachedUnsupportedLegacy,
       );
     }
 
-    scheduleMicrotask(() => _load(api, activeComputerId, gen));
+    // Item #856: Request lightweight `?mode=summary` directly (~1.5 KB gzip) without blocking on
+    // a serial `/health` pre-call; 404/501 gracefully falls back to `/health` for legacy desktops.
+    scheduleMicrotask(() => _load(api, activeComputerId, gen, summaryOnly: true));
     return JobPromptsState(
       computerId: activeComputerId,
       entries: _cachedEntries,
@@ -341,6 +354,7 @@ class JobPromptsNotifier extends Notifier<JobPromptsState> {
       enabledPlatforms: _cachedEnabledPlatforms,
       tenant: _cachedTenant,
       configuredAccounts: _cachedConfiguredAccounts,
+      isSummaryOnly: _cachedIsSummaryOnly,
       unsupportedLegacyDesktop: _cachedUnsupportedLegacy,
       lastSyncedAt: _cachedSyncedAt,
       loading: true,
@@ -348,57 +362,51 @@ class JobPromptsNotifier extends Notifier<JobPromptsState> {
     );
   }
 
-  Future<void> _load(RecruitingApi api, String computerId, int gen) async {
+  Future<void> _load(
+    RecruitingApi api,
+    String computerId,
+    int gen, {
+    bool summaryOnly = true,
+  }) async {
     if (!ref.mounted || gen != _generation) return;
     try {
-      final caps = await api.getHealthCapabilities();
-      if (!ref.mounted || gen != _generation) return;
-      _cachedDisabledPlatforms = caps.disabledPlatforms;
-      _cachedEnabledPlatforms = caps.enabledPlatforms;
-      _cachedTenant = caps.tenant;
-
-      if (!caps.supportsJobPrompts) {
-        _cachedUnsupportedLegacy = true;
-        _cachedEntries = const [];
-        _cachedSummary = const MobileJobPromptListSummary();
-        state = state.copyWith(
-          computerId: computerId,
-          entries: const [],
-          summary: const MobileJobPromptListSummary(),
-          disabledPlatforms: caps.disabledPlatforms,
-          enabledPlatforms: caps.enabledPlatforms,
-          tenant: caps.tenant,
-          unsupportedLegacyDesktop: true,
-          loading: false,
-          loadedOnce: true,
-          clearError: true,
-        );
-        return;
-      }
-
-      final res = await api.listJobPrompts();
+      final res = await api.listJobPrompts(summaryOnly: summaryOnly);
       if (!ref.mounted || gen != _generation) return;
       final nowIso = res.syncedAt ?? DateTime.now().toIso8601String();
+      // Preserve any already-fetched full entries when a summary refresh runs.
+      final mergedEntries = summaryOnly
+          ? [
+              for (final incoming in res.entries)
+                if (incoming.isSummaryOnly)
+                  _reuseFullIfUnchanged(incoming)
+                else
+                  incoming,
+            ]
+          : res.entries;
+      final effectiveSummaryOnly = mergedEntries.any((e) => e.isSummaryOnly);
       _cachedUnsupportedLegacy = false;
-      _cachedEntries = res.entries;
+      _cachedEntries = mergedEntries;
       _cachedSummary = res.summary;
       _cachedDisabledPlatforms = res.disabledPlatforms;
       _cachedEnabledPlatforms = res.enabledPlatforms;
       _cachedTenant = res.tenant;
       _cachedConfiguredAccounts = res.configuredAccounts;
       _cachedSyncedAt = nowIso;
+      _cachedIsSummaryOnly = effectiveSummaryOnly;
 
       state = state.copyWith(
         computerId: computerId,
-        entries: res.entries,
+        entries: mergedEntries,
         summary: res.summary,
         disabledPlatforms: res.disabledPlatforms,
         enabledPlatforms: res.enabledPlatforms,
         tenant: res.tenant,
         configuredAccounts: res.configuredAccounts,
+        isSummaryOnly: effectiveSummaryOnly,
         unsupportedLegacyDesktop: false,
         lastSyncedAt: nowIso,
         loading: false,
+        loadingFull: false,
         loadedOnce: true,
         clearError: true,
       );
@@ -418,11 +426,37 @@ class JobPromptsNotifier extends Notifier<JobPromptsState> {
       }
       if (e.kind == RecruitingErrorKind.jobPromptsUnsupported ||
           e.kind == RecruitingErrorKind.bridgeUnavailable) {
+        // Legacy desktop fallback: read `/health` once so disabledPlatforms & tenant remain accurate.
+        List<String> disabled = _cachedDisabledPlatforms;
+        List<String> enabled = _cachedEnabledPlatforms;
+        RecruitingTenantInfo tenant = _cachedTenant;
+        try {
+          final caps = await api.getHealthCapabilities();
+          if (!ref.mounted || gen != _generation) return;
+          disabled = caps.disabledPlatforms;
+          enabled = caps.enabledPlatforms;
+          tenant = caps.tenant;
+        } catch (_) {
+          // Keep existing defaults when legacy desktop health also fails.
+        }
         _cachedUnsupportedLegacy = true;
+        _cachedEntries = const [];
+        _cachedSummary = const MobileJobPromptListSummary();
+        _cachedDisabledPlatforms = disabled;
+        _cachedEnabledPlatforms = enabled;
+        _cachedTenant = tenant;
+        _cachedIsSummaryOnly = false;
         state = state.copyWith(
           computerId: computerId,
+          entries: const [],
+          summary: const MobileJobPromptListSummary(),
+          disabledPlatforms: disabled,
+          enabledPlatforms: enabled,
+          tenant: tenant,
+          isSummaryOnly: false,
           unsupportedLegacyDesktop: true,
           loading: false,
+          loadingFull: false,
           loadedOnce: true,
           clearError: true,
         );
@@ -431,6 +465,7 @@ class JobPromptsNotifier extends Notifier<JobPromptsState> {
       state = state.copyWith(
         computerId: computerId,
         loading: false,
+        loadingFull: false,
         loadedOnce: true,
         error: e,
       );
@@ -439,20 +474,70 @@ class JobPromptsNotifier extends Notifier<JobPromptsState> {
       state = state.copyWith(
         computerId: computerId,
         loading: false,
+        loadingFull: false,
         loadedOnce: true,
         error: RecruitingApiException(kind: RecruitingErrorKind.other, message: '$e'),
       );
     }
   }
 
-  Future<void> refresh() async {
+  MobileJobPromptEntry _reuseFullIfUnchanged(MobileJobPromptEntry summaryEntry) {
+    for (final existing in _cachedEntries) {
+      if (!existing.isSummaryOnly &&
+          existing.entryKey == summaryEntry.entryKey &&
+          existing.version == summaryEntry.version &&
+          existing.updatedAt == summaryEntry.updatedAt) {
+        return existing;
+      }
+    }
+    return summaryEntry;
+  }
+
+  /// On-demand full upgrade when opening the Job Prompts management list page.
+  Future<void> ensureFullLoaded() async {
+    if (!state.isSummaryOnly || state.loadingFull || state.unsupportedLegacyDesktop) return;
+    final api = ref.read(recruitingApiProvider);
+    if (api == null) return;
+    final computerId = ref.read(computersProvider).value?.activeId ?? '';
+    _generation++;
+    final gen = _generation;
+    state = state.copyWith(loadingFull: true);
+    await _load(api, computerId, gen, summaryOnly: false);
+  }
+
+  /// On-demand single-job full fetch (complete `prompt`, `revisions`, `platformKeywords`, `feedbackSummary.items`)
+  /// when opening `JobPromptDetailPage` directly from a summary entry.
+  Future<MobileJobPromptEntry?> loadEntryDetail(String jobKey, {String? entryKey}) async {
+    final existing = (entryKey != null ? state.findByEntryKey(entryKey) : null) ??
+        state.entries.where((e) => e.jobKey == jobKey).firstOrNull;
+    if (existing != null && !existing.isSummaryOnly) return existing;
+    final api = ref.read(recruitingApiProvider);
+    if (api == null) return existing;
+    final gen = _generation;
+    final res = await api.listJobPrompts(
+      summaryOnly: false,
+      jobKey: jobKey,
+      entryKey: entryKey,
+    );
+    if (!ref.mounted || gen != _generation) return null;
+    final matched = res.entries.where((e) =>
+            (entryKey != null && e.entryKey == entryKey) || e.jobKey == jobKey).firstOrNull ??
+        res.entries.firstOrNull;
+    if (matched != null) {
+      applyUpdatedEntry(matched);
+      return matched;
+    }
+    return existing;
+  }
+
+  Future<void> refresh({bool summaryOnly = false}) async {
     final api = ref.read(recruitingApiProvider);
     if (api == null) return;
     final computerId = ref.read(computersProvider).value?.activeId ?? '';
     _generation++;
     final gen = _generation;
     state = state.copyWith(loading: true, clearError: true);
-    await _load(api, computerId, gen);
+    await _load(api, computerId, gen, summaryOnly: summaryOnly);
   }
 
   void updateFilter(JobPromptsFilter next) {
@@ -500,12 +585,15 @@ class JobPromptsNotifier extends Notifier<JobPromptsState> {
       conflictCount: conflictCount,
     );
     final nowIso = DateTime.now().toIso8601String();
+    final stillSummaryOnly = nextEntries.any((e) => e.isSummaryOnly);
     _cachedEntries = nextEntries;
     _cachedSummary = nextSummary;
     _cachedSyncedAt = nowIso;
+    _cachedIsSummaryOnly = stillSummaryOnly;
     state = state.copyWith(
       entries: nextEntries,
       summary: nextSummary,
+      isSummaryOnly: stillSummaryOnly,
       lastSyncedAt: nowIso,
     );
   }

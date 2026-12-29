@@ -4679,4 +4679,20 @@ class AppLocalizationsZh extends AppLocalizations {
   String jobPromptsRolledBackToast(int target, int next) {
     return '已无损回滚至 v$target（生成新版本 v$next）';
   }
+
+  @override
+  String recruitingLoadMoreBatches(int remaining) {
+    return '加载更多历史批次（还有 $remaining 批）';
+  }
+
+  @override
+  String get recruitingLoadingMore => '正在加载更多批次…';
+
+  @override
+  String recruitingAllBatchesLoaded(int total) {
+    return '已展示全部 $total 个批次';
+  }
+
+  @override
+  String get jobPromptsLoadingDetail => '正在加载筛选标准详情…';
 }

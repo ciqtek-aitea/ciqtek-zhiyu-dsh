@@ -78,6 +78,7 @@ export const BEISEN_PHONE_MAX_RESERVABLE_SLOTS = 15 as const
 export const BEISEN_PHONE_CALLING_WINDOW_START_HOUR = 9 as const
 export const BEISEN_PHONE_CALLING_WINDOW_END_HOUR = 21 as const
 export const BEISEN_PHONE_CONFIRM_TOKEN_TTL_MS = 5 * 60 * 1_000
+export const BEISEN_PHONE_REMOTE_STATUS_CACHE_TTL_MS = 60_000
 
 const GUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const OPERATION_ID_RE = /^[a-zA-Z0-9_-]{8,100}$/
@@ -1408,6 +1409,14 @@ export class BeisenMavensPhoneService {
     { readonly intentHash: string; readonly promise: Promise<BeisenPhoneCallResult> }
   >()
   private readonly initiatedListeners = new Set<BeisenPhoneCallInitiatedListener>()
+  private cachedRemoteStatus: {
+    readonly fetchedAtMs: number
+    readonly result: BeisenPhoneStatusResult
+  } | null = null
+
+  invalidateRemoteStatusCache(): void {
+    this.cachedRemoteStatus = null
+  }
 
   constructor(options: BeisenMavensPhoneServiceOptions = {}) {
     this.stateDir = options.stateDir ?? defaultBeisenWebStateDir()
@@ -2105,6 +2114,7 @@ export class BeisenMavensPhoneService {
       updatedAt: new Date(this.nowFn()).toISOString()
     }
     await writeJsonFileAtomically0600(filePath, next)
+    this.cachedRemoteStatus = null
     return next
   }
 
@@ -3439,6 +3449,7 @@ export class BeisenMavensPhoneService {
     status?: string
     q?: string
     sync?: boolean
+    forceSync?: boolean
     limit?: number
   }): Promise<BeisenPhoneCallsListResponse> {
     const clock = getAsiaShanghaiClock(this.nowFn())
@@ -3465,7 +3476,18 @@ export class BeisenMavensPhoneService {
 
     if (options?.sync !== false) {
       try {
-        const statusRes = await this.getStatus({ maxTasks: 12 })
+        const nowMs = this.nowFn()
+        const cacheValid =
+          !options?.forceSync &&
+          this.cachedRemoteStatus !== null &&
+          nowMs - this.cachedRemoteStatus.fetchedAtMs >= 0 &&
+          nowMs - this.cachedRemoteStatus.fetchedAtMs < BEISEN_PHONE_REMOTE_STATUS_CACHE_TTL_MS
+        const statusRes = cacheValid
+          ? this.cachedRemoteStatus!.result
+          : await this.getStatus({ maxTasks: 12 })
+        if (!cacheValid) {
+          this.cachedRemoteStatus = { fetchedAtMs: nowMs, result: statusRes }
+        }
         beisenLoggedIn = statusRes.loggedIn && statusRes.aiRecruiterAccessible
         if (!statusRes.ok && statusRes.remediation) {
           degradedReason = statusRes.remediation

@@ -28,6 +28,16 @@ class BeisenAiPhoneView extends ConsumerStatefulWidget {
 class _BeisenAiPhoneViewState extends ConsumerState<BeisenAiPhoneView> {
   bool _showOfflineCached = false;
 
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) {
+        unawaited(ref.read(beisenAiPhoneProvider.notifier).ensureRemoteSynced());
+      }
+    });
+  }
+
   void _openDetail(BeisenPhoneCallItem item, {bool isOfflineSnapshot = false}) {
     unawaited(
       Navigator.of(context).push(
@@ -239,7 +249,7 @@ class _BeisenAiPhoneViewState extends ConsumerState<BeisenAiPhoneView> {
     final filtered = state.filteredItems;
 
     return RefreshIndicator(
-      onRefresh: () => notifier.refresh(sync: true),
+      onRefresh: () => notifier.refresh(sync: true, forceSync: true),
       child: ListView(
         key: const Key('beisen_phone_list_view'),
         physics: const AlwaysScrollableScrollPhysics(),

@@ -323,6 +323,8 @@ function buildFeedbackCompositeKey(item: {
 
 function collectScopedFeedbackForEntry(params: {
   candidates: readonly ReviewCandidate[]
+  precomputedDeduped?: readonly ReviewCandidate[]
+  precomputedLocalByPlatformUid?: ReadonlyMap<string, readonly ReviewCandidate[]>
   zhiyuSummarySamples: readonly ZhiyuRejectFeedbackSample[]
   jobTitle: string
   jobKey: string
@@ -359,10 +361,11 @@ function collectScopedFeedbackForEntry(params: {
   }
   const scope = scopeRes.scope
 
-  const enabledCandidates = params.candidates.filter(
-    (c) => !c.platform || params.enabledSet.has(c.platform)
-  )
-  const dedupedAll = dedupeCandidatesForCalibration(enabledCandidates)
+  const dedupedAll =
+    params.precomputedDeduped ??
+    dedupeCandidatesForCalibration(
+      params.candidates.filter((c) => !c.platform || params.enabledSet.has(c.platform))
+    )
   const scopedMatched: ReviewCandidate[] = []
   for (const c of dedupedAll) {
     if (!isCandidateJobTitleTrusted(c)) continue
@@ -403,13 +406,19 @@ function collectScopedFeedbackForEntry(params: {
   }
 
   // Local lookup for unique attribution recovery on pre-aggregated Zhiyu reject samples
-  const localByPlatformUid = new Map<string, ReviewCandidate[]>()
-  for (const c of dedupedAll) {
-    if (!c.platform || !c.uid) continue
-    const key = `${c.platform}:${c.uid}`
-    const arr = localByPlatformUid.get(key)
-    if (arr) arr.push(c)
-    else localByPlatformUid.set(key, [c])
+  let localByPlatformUid: ReadonlyMap<string, readonly ReviewCandidate[]>
+  if (params.precomputedLocalByPlatformUid) {
+    localByPlatformUid = params.precomputedLocalByPlatformUid
+  } else {
+    const built = new Map<string, ReviewCandidate[]>()
+    for (const c of dedupedAll) {
+      if (!c.platform || !c.uid) continue
+      const key = `${c.platform}:${c.uid}`
+      const arr = built.get(key)
+      if (arr) arr.push(c)
+      else built.set(key, [c])
+    }
+    localByPlatformUid = built
   }
 
   const businessItems: CalibrationFeedbackItem[] = []
@@ -894,6 +903,9 @@ export class MobileJobPromptsHandler {
       ? jobPromptPlatformSchema.parse(query.platform)
       : undefined
     const accountId = query.accountId?.trim() || undefined
+    const mode = query.mode?.trim().toLowerCase() === 'summary' ? 'summary' : 'full'
+    const targetJobKey = query.jobKey?.trim() || undefined
+    const targetEntryKey = query.entryKey?.trim() || undefined
 
     const disabledPlatforms = normalizeDisabledPlatforms(
       this.opts.configStore.getDisabledPlatformsSync()
@@ -906,11 +918,15 @@ export class MobileJobPromptsHandler {
       )
     }
 
-    const canonicalQueryKey = `platform=${platform ?? ''}&accountId=${accountId ?? ''}`
+    const canonicalQueryKey = `platform=${platform ?? ''}&accountId=${accountId ?? ''}&mode=${mode}&jobKey=${targetJobKey ?? ''}&entryKey=${targetEntryKey ?? ''}`
     const inflightKey = `${this.opts.getMutationEpoch()}::${canonicalQueryKey}`
     let pending = this.inFlightListByKey.get(inflightKey)
     if (!pending) {
-      pending = this.computeListResponse(platform, accountId).finally(() => {
+      pending = this.computeListResponse(platform, accountId, {
+        summaryMode: mode === 'summary',
+        targetJobKey,
+        targetEntryKey
+      }).finally(() => {
         if (this.inFlightListByKey.get(inflightKey) === pending) {
           this.inFlightListByKey.delete(inflightKey)
         }
@@ -920,9 +936,60 @@ export class MobileJobPromptsHandler {
     return pending
   }
 
+  private projectSummaryEntry(entry: MobileJobPromptEntry): Record<string, unknown> {
+    return {
+      entryKey: entry.entryKey,
+      jobKey: entry.jobKey,
+      jobTitle: entry.jobTitle,
+      platform: entry.platform,
+      ...(entry.isScopedAccount ? { isScopedAccount: true } : {}),
+      ...(entry.accountId ? { accountId: entry.accountId } : {}),
+      ...(entry.accountDisplayName ? { accountDisplayName: entry.accountDisplayName } : {}),
+      ...(entry.jobId ? { jobId: entry.jobId } : {}),
+      ...(entry.platforms.length > 0 ? { platforms: entry.platforms } : {}),
+      ...(Object.keys(entry.platformStatus).length > 0
+        ? { platformStatus: entry.platformStatus }
+        : {}),
+      jobStatus: entry.jobStatus,
+      hasPrompt: entry.hasPrompt,
+      calibrationStatus: entry.calibrationStatus,
+      version: entry.version,
+      ...(entry.updatedAt ? { updatedAt: entry.updatedAt } : {}),
+      ...(entry.autoPushReadOnly ? { autoPushReadOnly: entry.autoPushReadOnly } : {}),
+      quality: {
+        isComplete: entry.quality.isComplete,
+        effectiveCharCount: entry.quality.effectiveCharCount,
+        hasCoreRequirements: entry.quality.hasCoreRequirements,
+        hasExclusionCriteria: entry.quality.hasExclusionCriteria
+      },
+      ...(entry.duplicateConflict.hasDuplicates || entry.duplicateConflict.hasBlockingConflict
+        ? { duplicateConflict: entry.duplicateConflict }
+        : {}),
+      ...(entry.feedbackSummary.totalCount > 0 || entry.feedbackSummary.ambiguousMultiAccountBlocked
+        ? {
+            feedbackSummary: {
+              totalCount: entry.feedbackSummary.totalCount,
+              selectedCount: entry.feedbackSummary.selectedCount,
+              ...(entry.feedbackSummary.truncated ? { truncated: true } : {}),
+              ...(entry.feedbackSummary.ambiguousMultiAccountBlocked
+                ? { ambiguousMultiAccountBlocked: true }
+                : {}),
+              breakdown: entry.feedbackSummary.breakdown
+            }
+          }
+        : {}),
+      summaryOnly: true
+    }
+  }
+
   private async computeListResponse(
     platform?: JobPromptPlatform,
-    accountId?: string
+    accountId?: string,
+    options?: {
+      summaryMode?: boolean
+      targetJobKey?: string
+      targetEntryKey?: string
+    }
   ): Promise<MobileJobPromptHttpResponseLike> {
     const disabledPlatforms = normalizeDisabledPlatforms(
       this.opts.configStore.getDisabledPlatformsSync()
@@ -997,7 +1064,9 @@ export class MobileJobPromptsHandler {
       allCandidates,
       zhiyuSamplesByNormTitle,
       enabledPlatforms,
-      enabledSet
+      enabledSet,
+      targetJobKey: options?.targetJobKey,
+      targetEntryKey: options?.targetEntryKey
     })
 
     let activeCount = 0
@@ -1028,16 +1097,22 @@ export class MobileJobPromptsHandler {
       conflictCount
     }
 
+    const isSummaryMode = Boolean(options?.summaryMode)
+    const serializedEntries = isSummaryMode
+      ? entries.map((e) => this.projectSummaryEntry(e))
+      : entries
+
     return jsonOkLocal({
       ok: true,
       data: {
+        ...(isSummaryMode ? { mode: 'summary' } : {}),
         syncedAt: new Date().toISOString(),
         disabledPlatforms,
         enabledPlatforms,
         tenant: buildTenantInfo(this.opts.configStore),
         configuredAccounts,
         summary,
-        entries
+        entries: serializedEntries
       }
     })
   }
@@ -1050,6 +1125,8 @@ export class MobileJobPromptsHandler {
     zhiyuSamplesByNormTitle: ReadonlyMap<string, readonly ZhiyuRejectFeedbackSample[]>
     enabledPlatforms: readonly PlatformId[]
     enabledSet: ReadonlySet<PlatformId>
+    targetJobKey?: string
+    targetEntryKey?: string
   }): MobileJobPromptEntry[] {
     const { items, availableJobs, configuredAccounts, enabledPlatforms, enabledSet } = params
 
@@ -1324,6 +1401,20 @@ export class MobileJobPromptsHandler {
       }
     }
 
+    // Item #856: Hoist candidate dedupe + platform:uid lookup map ONCE outside the per-job loop
+    const enabledCandidates = params.allCandidates.filter(
+      (c) => !c.platform || enabledSet.has(c.platform)
+    )
+    const precomputedDeduped = dedupeCandidatesForCalibration(enabledCandidates)
+    const precomputedLocalByPlatformUid = new Map<string, ReviewCandidate[]>()
+    for (const c of precomputedDeduped) {
+      if (!c.platform || !c.uid) continue
+      const key = `${c.platform}:${c.uid}`
+      const arr = precomputedLocalByPlatformUid.get(key)
+      if (arr) arr.push(c)
+      else precomputedLocalByPlatformUid.set(key, [c])
+    }
+
     const projected: MobileJobPromptEntry[] = []
     for (const draft of draftMap.values()) {
       const activeRecord = draft.masterRecord ?? draft.legacyRecord
@@ -1339,6 +1430,17 @@ export class MobileJobPromptsHandler {
           ))
         : (draft.masterRecord?.jobKey ??
           buildJobPromptKeyShared('all', null, draft.jobTitle, null))
+
+      if (params.targetEntryKey && draft.entryKey !== params.targetEntryKey) {
+        continue
+      }
+      if (
+        params.targetJobKey &&
+        canonicalJobKey !== params.targetJobKey &&
+        activeRecord?.jobKey !== params.targetJobKey
+      ) {
+        continue
+      }
 
       const promptText = activeRecord?.prompt ?? ''
       const hasPrompt = promptText.trim().length > 0
@@ -1408,6 +1510,8 @@ export class MobileJobPromptsHandler {
 
       const feedbackSummary = collectScopedFeedbackForEntry({
         candidates: params.allCandidates,
+        precomputedDeduped,
+        precomputedLocalByPlatformUid,
         zhiyuSummarySamples: params.zhiyuSamplesByNormTitle.get(draft.normTitle) ?? [],
         jobTitle: draft.jobTitle,
         jobKey: canonicalJobKey,

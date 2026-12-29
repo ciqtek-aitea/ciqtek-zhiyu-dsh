@@ -575,6 +575,15 @@ export class CaptureBatchStore {
     ino: bigint
     index: CaptureBatchIndexFile
   } | null = null
+  private stateRevision = 0
+
+  getStateRevision(): number {
+    return this.stateRevision
+  }
+
+  getIndexFilePath(): string {
+    return this.getIndexPath()
+  }
 
   constructor(options: CaptureBatchStoreOptions) {
     this.configStore = options.configStore
@@ -866,6 +875,7 @@ export class CaptureBatchStore {
     accountId?: string | null
     activityStage?: CaptureBatchActivityStage | null
   }): void {
+    this.stateRevision += 1
     if (this.listeners.size === 0) return
     const event: CaptureBatchChangeEvent = {
       type: 'batch_update',
@@ -1294,6 +1304,7 @@ export class CaptureBatchStore {
     index.batches = deduped.batches
     index.updatedAt = deduped.updatedAt
     await atomicWriteJson0600(filePath, deduped)
+    this.stateRevision += 1
     const st = await fs.stat(filePath, { bigint: true }).catch(() => null)
     if (st) {
       this.indexCache = {
@@ -1981,20 +1992,10 @@ export class CaptureBatchStore {
     // Drain any in-flight serialized batch writes before taking a consistent snapshot
     await this.writeQueue.catch(() => undefined)
 
-    const loadRounds = async (): Promise<ReviewRoundFile[]> => {
-      const roundSummaries = await this.configStore.listRounds().catch(() => [])
-      const loaded: ReviewRoundFile[] = []
-      for (const summary of roundSummaries) {
-        const round = await this.configStore.readRoundIfExists(summary.roundId).catch(() => null)
-        if (round) loaded.push(round)
-      }
-      return loaded
-    }
-
     const [persistedIndex, poolResponse, rounds, pushTransactions] = await Promise.all([
       this.readIndex(),
       this.talentPoolStore.listTalentPool({ foregroundOnly: false }),
-      loadRounds(),
+      this.configStore.readAllRounds().catch(() => [] as ReviewRoundFile[]),
       this.configStore.listPushTransactions().catch(() => [] as PushTransaction[])
     ])
 
