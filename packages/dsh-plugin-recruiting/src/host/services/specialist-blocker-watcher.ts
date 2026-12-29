@@ -142,6 +142,31 @@ export interface DispatcherDeliveryInput {
 
 export type BlockerEventListener = (event: BlockerSseEvent) => void
 
+export type CalibrationGateBlockerCode =
+  | 'JOB_PROMPT_DUPLICATE_CONFLICT'
+  | 'JOB_PROMPT_REQUIRED_BEFORE_SOURCING'
+  | 'JOB_PROMPT_INCOMPLETE_BLOCKED'
+
+const CALIBRATION_GATE_BLOCKER_CODES = new Set<string>([
+  'JOB_PROMPT_DUPLICATE_CONFLICT',
+  'JOB_PROMPT_REQUIRED_BEFORE_SOURCING',
+  'JOB_PROMPT_INCOMPLETE_BLOCKED'
+])
+
+export interface CalibrationGateBlockerEventInput {
+  sessionId?: string | null
+  platform: PlatformId
+  accountSlotId?: string | null
+  jobId?: string | null
+  jobKey?: string | null
+  jobTitle?: string | null
+  blockerCode: CalibrationGateBlockerCode
+  promptRevision?: string | number | null
+  action?: 'recommend' | 'search' | 'greet'
+  actionCueZh?: string | null
+  conflictingJobKeys?: readonly string[]
+}
+
 export interface SpecialistAccountBotBindingInfo {
   platform: PlatformId
   accountId: string
@@ -663,6 +688,8 @@ export class SpecialistBlockerWatcher {
     string,
     { atMs: number; stopHash: string | null; ticketId: string | null; source: BlockerAlertItem['source'] }
   >()
+  /** Item #845: Deduplicates structured calibration gate blockers strictly by `(jobScope, blockerCode, promptRevision)`. */
+  private readonly seenCalibrationGateBlockers = new Map<string, number>()
 
   private cachedBotsMtimeMs = -1
   private cachedBots: RawBotRecord[] = []
@@ -962,6 +989,20 @@ export class SpecialistBlockerWatcher {
         ? ` account: "${alert.accountSlotId}",`
         : ''
     const step3Lines: string[] = []
+    if (alert.source === 'calibration_gate_blocked') {
+      return [
+        BLOCKER_ESCALATION_MARKER,
+        `来源专员：${who}${ticketSuffix}`,
+        `涉及渠道：${platName}${slotLabel}`,
+        `卡点摘要：${alert.summary}`,
+        `建议指引：${alert.recommendedAction}`,
+        ...(extraNote ? [`补充说明：${extraNote}`] : []),
+        '',
+        '【强制要求（校准台门禁卡点即时提醒）】',
+        '1. 请立即用 1 句大白话提醒 HR 该岗位当前的校准台门禁原因与处理方式（禁止吐出工单ID、工具名或底层错误码），绝不忽略或编造「调度重心偏移」等借口。',
+        '2. 该岗位解堵前切勿再向该岗派注定撞墙的加急单（其他未受阻岗位与收件箱不受影响）。'
+      ].join('\n')
+    }
     if (isSessionOrPauseBlocker && (alert.platform === 'boss' || alert.platform === 'zhilian')) {
       step3Lines.push(
         `3. 【先核验恢复再续跑铁律】后续用户回复「已登录/已处理/继续」时，必须先调用 recruit_channel_handover_control({ action: "verify_and_recover", platform: "${alert.platform}",${accArgSnippet} confirmedByUser: true, userCommandQuote: "<原样引用HR回复>", reason: "HR已重新登录申请核验恢复" }) 解除本地暂停并确认新会话有效；严禁跳过 verify_and_recover 直接向专员派单！仅待核验恢复成功后${
@@ -2540,6 +2581,14 @@ export class SpecialistBlockerWatcher {
     isAutoMarkRead?: boolean
     lockDetails?: CliLockDetails | null
     errorMeta?: CliErrorMeta | null
+    calibrationGateDetails?: {
+      jobId?: string | null
+      jobKey?: string | null
+      jobTitle?: string | null
+      promptRevision?: string | number | null
+      action?: 'recommend' | 'search' | 'greet'
+      conflictingJobKeys?: readonly string[]
+    } | null
   }): void {
     if (this.disposed) return
     if (params.isAutoMarkRead === true) return
@@ -2547,6 +2596,30 @@ export class SpecialistBlockerWatcher {
       return
     }
     const upperParamCode = (params.errorCode ?? '').trim().toUpperCase()
+    // Item #845: Structured calibration gate blockers are strictly routed by exact `errorCode` +
+    // structured metadata (NEVER blind substring scanning on arbitrary errorMessage text!).
+    if (
+      upperParamCode &&
+      CALIBRATION_GATE_BLOCKER_CODES.has(upperParamCode) &&
+      params.platform &&
+      isKnownPlatformId(params.platform) &&
+      params.calibrationGateDetails
+    ) {
+      this.observeCalibrationGateBlocker({
+        sessionId: params.sessionId,
+        platform: params.platform,
+        accountSlotId: params.accountSlotId,
+        jobId: params.calibrationGateDetails.jobId,
+        jobKey: params.calibrationGateDetails.jobKey,
+        jobTitle: params.calibrationGateDetails.jobTitle,
+        blockerCode: upperParamCode as CalibrationGateBlockerCode,
+        promptRevision: params.calibrationGateDetails.promptRevision,
+        action: params.calibrationGateDetails.action,
+        actionCueZh: params.errorMessage,
+        conflictingJobKeys: params.calibrationGateDetails.conflictingJobKeys
+      })
+      return
+    }
     if (
       upperParamCode &&
       (CANDIDATE_PRIOR_ACTION_SKIP_CODES.has(upperParamCode) ||
@@ -2775,6 +2848,133 @@ export class SpecialistBlockerWatcher {
             }
           : {})
       }
+    )
+  }
+
+  /**
+   * Item #845: Structured host-side escalation for pre-sourcing Calibration Studio gate blockers
+   * (`JOB_PROMPT_DUPLICATE_CONFLICT` / `JOB_PROMPT_REQUIRED_BEFORE_SOURCING` / `JOB_PROMPT_INCOMPLETE_BLOCKED`).
+   *
+   * - Strictly driven by structured gate results (zero blind text substring scanning).
+   * - Deduplicated deterministically by `(jobScope, blockerCode, promptRevision)` so repeated turns
+   *   never spam `@zp`, while a changed prompt revision re-notifies once if still blocked.
+   * - Strictly isolated from `@xs` (commission) and external `[DINGTALK_HM_SESSION]`.
+   */
+  observeCalibrationGateBlocker(params: CalibrationGateBlockerEventInput): boolean {
+    if (this.disposed) return false
+    if (!CALIBRATION_GATE_BLOCKER_CODES.has(params.blockerCode)) return false
+    if (this.configStore.isPlatformDisabledSync(params.platform)) return false
+    if (params.sessionId) {
+      if (this.isCommissionSession?.(params.sessionId)) return false
+      if (this.isDingTalkHmSession?.(params.sessionId)) return false
+      const zpBot = this.resolveDispatcherBot()
+      if (zpBot?.sessionId && params.sessionId === zpBot.sessionId) return false
+    }
+
+    const nowMs = this.now()
+    const resolvedSlotId =
+      typeof params.accountSlotId === 'string' && params.accountSlotId.trim()
+        ? params.accountSlotId.trim()
+        : DEFAULT_ACCOUNT_SLOT_ID
+    if (this.platformMuteStore?.isMutedSync(params.platform, resolvedSlotId, nowMs)) {
+      return false
+    }
+
+    const cleanJobId = typeof params.jobId === 'string' && params.jobId.trim() ? params.jobId.trim() : null
+    const cleanJobKey = typeof params.jobKey === 'string' && params.jobKey.trim() ? params.jobKey.trim() : null
+    const cleanJobTitle =
+      typeof params.jobTitle === 'string' && params.jobTitle.trim() ? params.jobTitle.trim() : null
+    const normalizedJobIdentifier =
+      cleanJobId ??
+      cleanJobKey ??
+      (cleanJobTitle ? cleanJobTitle.replace(/\s+/g, ' ').toLowerCase() : 'unknown')
+    const jobScope = `${params.platform}:${resolvedSlotId}:${normalizedJobIdentifier}`
+    const promptRevision =
+      params.promptRevision !== undefined &&
+      params.promptRevision !== null &&
+      String(params.promptRevision).trim()
+        ? String(params.promptRevision).trim()
+        : 'rev0'
+
+    const dedupKey = `cal_gate::${jobScope}::${params.blockerCode}::${promptRevision}`
+    if (this.seenCalibrationGateBlockers.has(dedupKey)) {
+      return false
+    }
+    this.seenCalibrationGateBlockers.set(dedupKey, nowMs)
+    if (this.seenCalibrationGateBlockers.size > 500) {
+      const oldest = this.seenCalibrationGateBlockers.keys().next().value
+      if (oldest) this.seenCalibrationGateBlockers.delete(oldest)
+    }
+
+    const platName = platformLabel(params.platform)
+    const jobDisplay = cleanJobTitle || cleanJobId || '目标岗位'
+    const ticketIdMatch = params.sessionId ? /^ticket-(t[a-z0-9]{8})$/.exec(params.sessionId) : null
+    const ticketId = ticketIdMatch?.[1] ?? null
+
+    let title: string
+    let summary: string
+    let recommendedAction: string
+    if (params.blockerCode === 'JOB_PROMPT_DUPLICATE_CONFLICT') {
+      const countLabel =
+        params.conflictingJobKeys && params.conflictingJobKeys.length >= 2
+          ? `${params.conflictingJobKeys.length} 份`
+          : '多份'
+      title = `${platName}「${jobDisplay}」校准台重名画像冲突`
+      summary = `${platName}「${jobDisplay}」在校准台存在 ${countLabel}内容冲突的重名完整画像，主动寻源与打招呼已被门禁暂停（收件箱不受影响）。`
+      recommendedAction = '请通知 HR 在校准台合并保留唯一标准（或发最终口径由 @zp 整理入台），完成后即可恢复该岗寻源。'
+    } else if (params.blockerCode === 'JOB_PROMPT_INCOMPLETE_BLOCKED') {
+      title = `${platName}「${jobDisplay}」校准台画像残缺`
+      summary = clipText(
+        params.actionCueZh?.trim() ||
+          `${platName}「${jobDisplay}」的校准台画像字数不足或缺少核心要求/排除红线，主动寻源与打招呼已被门禁暂停。`,
+        220
+      )
+      recommendedAction = '请通知 HR 在校准台点「AI 润色」补齐核心门槛与排除项（或由 @zp 拉取在招 JD 补全初稿），保存后即可恢复寻源。'
+    } else {
+      title = `${platName}「${jobDisplay}」缺少校准台岗位标准`
+      summary = `${platName}「${jobDisplay}」尚未在校准台配置筛选画像与排除红线，主动寻源与打招呼已被门禁暂停（收件箱不受影响）。`
+      recommendedAction = '请通知 HR 在校准台点「AI 起草」或由 @zp 拉取该岗在招 JD 生成初稿确认后即可恢复寻源。'
+    }
+
+    const alert: BlockerAlertItem = {
+      alertId: `blk_${randomUUID().replace(/-/g, '').slice(0, 12)}`,
+      fingerprint: dedupKey,
+      source: 'calibration_gate_blocked',
+      severity: 'action_required',
+      platform: params.platform,
+      accountSlotId: resolvedSlotId,
+      accountLabel: null,
+      specialistHandle:
+        this.resolveBotHandleForSlot?.(params.platform, resolvedSlotId) ??
+        (params.platform === '51job' ? 'job51' : params.platform),
+      ticketId,
+      errorCode: params.blockerCode,
+      title,
+      summary,
+      recommendedAction,
+      targetView: 'calibration',
+      occurredAt: new Date(nowMs).toISOString(),
+      acknowledgedAt: null,
+      resolvedAt: null,
+      zpNotifiedAt: null,
+      zpDeliveryMode: 'pending'
+    }
+
+    void this.escalateAlert(alert, {
+      healthyNativeRoute: false,
+      cooldownKey: dedupKey
+    })
+    return true
+  }
+
+  /**
+   * Resolves active calibration-gate blocker alerts (e.g. after HR updates or deletes a conflicting prompt).
+   */
+  resolveCalibrationGateBlockers(
+    predicate?: (alert: BlockerAlertItem) => boolean
+  ): void {
+    this.resolveAlertsMatching(
+      (a) => a.source === 'calibration_gate_blocked' && (!predicate || predicate(a))
     )
   }
 

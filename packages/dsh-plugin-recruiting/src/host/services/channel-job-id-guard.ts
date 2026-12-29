@@ -339,7 +339,7 @@ export async function resolveUniqueSaveReviewAuditPrompt(params: {
         records: allForSlot,
         platform: params.platform,
         accountId: params.accountId,
-        jobId: jobId ?? resolved.matched.jobId ?? null,
+        jobId: jobId ?? null,
         jobTitle: titleForDup,
         hasDistinctRecruitmentTracks: distinctTracks
       })

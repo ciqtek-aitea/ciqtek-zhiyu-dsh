@@ -169,6 +169,7 @@ export * from './services/inbox-reconciler.js'
 export * from './services/round-progress-tracker.js'
 export * from './services/candidate-hard-redline.js'
 export * from './services/calibration-truth-gate.js'
+export * from './services/zp-gate-visibility.js'
 export * from './services/channel-job-id-guard.js'
 export * from './services/inbox-stale-settler.js'
 export * from './services/search-slice-planner.js'
@@ -696,6 +697,9 @@ export function createRecruitingHostPlugin(
     },
     getLastCliActivityAt: (p) => cliRunner.getLastCliActivityAt(p),
     getActiveCliCount: (p) => cliRunner.getActiveCliCount(p),
+    onTicketSettled: (ticketId) => {
+      blockerWatcher.resolveAlertsByTicketId(ticketId)
+    },
     resolveAccountBot: (bot) => {
       const binding = accountBotService.getBindingByBotSync(bot)
       if (!binding) return null
@@ -706,6 +710,10 @@ export function createRecruitingHostPlugin(
       }
     },
     ...(options.roundHygieneOptions ?? {})
+  })
+
+  const unsubJobPromptCalibrationAlerts = jobPromptStore.onChange(() => {
+    blockerWatcher.resolveCalibrationGateBlockers()
   })
 
   const coldStartTurnWatchdog = new ColdStartTurnWatchdog({
@@ -905,6 +913,7 @@ export function createRecruitingHostPlugin(
       accountBotService.dispose()
       beisenPhonePoller.dispose()
       roundHygieneSupervisor.dispose()
+      unsubJobPromptCalibrationAlerts()
       blockerWatcher.dispose()
       incidentReporter.dispose()
       cliRunner.abortActive()

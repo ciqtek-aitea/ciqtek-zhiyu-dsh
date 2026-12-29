@@ -2198,6 +2198,13 @@ export class JobPromptStore {
       if (!masterByTitle) return legacyCandidate
       const masterMs = Date.parse(masterByTitle.updatedAt)
       const legacyMs = Date.parse(legacyCandidate.updatedAt)
+      // Item #845 Rule A guard: never let an incomplete `all:title:*` stub shadow a complete concrete jobId prompt!
+      if (
+        assessJobPromptQuality(legacyCandidate.prompt, legacyCandidate.excludedCompanies).isComplete &&
+        !assessJobPromptQuality(masterByTitle.prompt, masterByTitle.excludedCompanies).isComplete
+      ) {
+        return legacyCandidate
+      }
       if (Number.isFinite(masterMs) && Number.isFinite(legacyMs) && masterMs > legacyMs) {
         if (masterByTitle.autoPushConfig === undefined && legacyCandidate.autoPushConfig != null) {
           return {

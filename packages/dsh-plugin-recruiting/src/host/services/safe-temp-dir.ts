@@ -196,3 +196,87 @@ export function sanitizeProcessTempEnv(
     repairedKeys
   }
 }
+
+export const VITEST_NON_TMP_PLATFORM_STATE_FORBIDDEN_CODE =
+  'VITEST_NON_TMP_PLATFORM_STATE_FORBIDDEN'
+
+const MODULE_LOAD_OS_TMPDIR = os.tmpdir()
+
+export function isVitestRuntime(env: NodeJS.ProcessEnv = process.env): boolean {
+  const raw = String(env.VITEST ?? '').trim().toLowerCase()
+  return raw === 'true' || raw === '1'
+}
+
+function expandLeadingTilde(targetPath: string): string {
+  const trimmed = targetPath.trim()
+  if (trimmed === '~') return os.homedir()
+  if (trimmed.startsWith('~/') || trimmed.startsWith('~\\')) {
+    return path.join(os.homedir(), trimmed.slice(2))
+  }
+  return trimmed
+}
+
+function resolveRealpathBestEffortSync(targetPath: string): string {
+  const resolved = path.resolve(expandLeadingTilde(targetPath))
+  try {
+    return fsSync.realpathSync(resolved)
+  } catch {
+    const suffix: string[] = []
+    let current = resolved
+    while (true) {
+      const parent = path.dirname(current)
+      if (parent === current) return resolved
+      suffix.unshift(path.basename(current))
+      current = parent
+      try {
+        const realAncestor = fsSync.realpathSync(current)
+        return path.join(realAncestor, ...suffix)
+      } catch {
+        // Keep walking up to the nearest existing ancestor
+      }
+    }
+  }
+}
+
+export function isPathInsideDirSync(candidatePath: string, parentDir: string): boolean {
+  const realParent = resolveRealpathBestEffortSync(parentDir)
+  const realCandidate = resolveRealpathBestEffortSync(candidatePath)
+  const normalizedParent = realParent.endsWith(path.sep) ? realParent : `${realParent}${path.sep}`
+  return realCandidate === realParent || realCandidate.startsWith(normalizedParent)
+}
+
+/**
+ * Item #845 permanent host-protection guard (same contract as `ConfigStore`):
+ * Whenever Vitest is active (`process.env.VITEST` is truthy), refuse any platform state root,
+ * session.json, or platform-stop.json path outside `os.tmpdir()` so a mis-invoked test runner
+ * can NEVER touch real host `$HOME/.local/state/*-operations` files.
+ */
+export function assertSafePlatformStatePathInVitest(
+  targetPath: string,
+  contextLabel = 'PlatformState'
+): string {
+  if (typeof targetPath !== 'string' || !targetPath.trim()) {
+    return ''
+  }
+  const resolved = path.resolve(expandLeadingTilde(targetPath))
+  if (!isVitestRuntime()) {
+    return resolved
+  }
+  const tmpRoot = os.tmpdir()
+  const allowedTmpRoots = [
+    tmpRoot,
+    MODULE_LOAD_OS_TMPDIR,
+    process.env.DSH_VITEST_SANDBOX_ROOT,
+    ...(process.platform !== 'win32' ? ['/tmp'] : [])
+  ].filter((root): root is string => typeof root === 'string' && root.trim().length > 0)
+  for (const allowedRoot of allowedTmpRoots) {
+    if (isPathInsideDirSync(resolved, allowedRoot)) {
+      return resolved
+    }
+  }
+  const err = new Error(
+    `[${contextLabel}] Refusing to access non-tmp platform state path inside VITEST: ${resolved} (tmpdir=${tmpRoot})`
+  ) as Error & { code: string }
+  err.code = VITEST_NON_TMP_PLATFORM_STATE_FORBIDDEN_CODE
+  throw err
+}

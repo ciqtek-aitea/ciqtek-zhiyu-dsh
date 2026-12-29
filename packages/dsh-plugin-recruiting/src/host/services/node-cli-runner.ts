@@ -48,7 +48,11 @@ import type {
   ResolvedChannelAccountSlot
 } from '../../shared/types.js'
 import { redactSecrets } from './secret-store.js'
-import { isUnsafeEphemeralTempPath, resolveSafeTempDir } from './safe-temp-dir.js'
+import {
+  assertSafePlatformStatePathInVitest,
+  isUnsafeEphemeralTempPath,
+  resolveSafeTempDir
+} from './safe-temp-dir.js'
 export { isUnsafeEphemeralTempPath, resolveSafeTempDir }
 import { sniffAttachmentFormatFromFile } from './talent-pool-store.js'
 import {
@@ -1308,7 +1312,9 @@ export interface DefaultPlatformSessionPathOptions {
 
 export function defaultPlatformStateRoot(homeDir?: string): string {
   const baseHome = homeDir ? path.resolve(expandHomeDir(homeDir)) : os.homedir()
-  return path.join(baseHome, '.local', 'state')
+  const resolved = path.join(baseHome, '.local', 'state')
+  assertSafePlatformStatePathInVitest(resolved, 'PlatformStateRoot')
+  return resolved
 }
 
 export function defaultPlatformSessionPath(
@@ -1319,16 +1325,23 @@ export function defaultPlatformSessionPath(
   const stateBase = options?.stateBaseDir
     ? path.resolve(expandHomeDir(options.stateBaseDir))
     : path.join(baseHome, '.local', 'state')
+  let resolved: string
   switch (platform) {
     case 'liepin':
-      return path.join(baseHome, '.local', 'share', 'recruiting-skills', 'sessions', 'liepin.json')
+      resolved = path.join(baseHome, '.local', 'share', 'recruiting-skills', 'sessions', 'liepin.json')
+      break
     case 'boss':
-      return path.join(stateBase, 'boss-operations', 'session.json')
+      resolved = path.join(stateBase, 'boss-operations', 'session.json')
+      break
     case 'zhilian':
-      return path.join(stateBase, 'zhilian-operations', 'session.json')
+      resolved = path.join(stateBase, 'zhilian-operations', 'session.json')
+      break
     case '51job':
-      return path.join(baseHome, '.local', 'share', 'recruiting-skills', 'sessions', '51job.json')
+      resolved = path.join(baseHome, '.local', 'share', 'recruiting-skills', 'sessions', '51job.json')
+      break
   }
+  assertSafePlatformStatePathInVitest(resolved, 'PlatformSessionPath')
+  return resolved
 }
 
 export async function readPlatformSessionCacheFromWorkspaceConfig(

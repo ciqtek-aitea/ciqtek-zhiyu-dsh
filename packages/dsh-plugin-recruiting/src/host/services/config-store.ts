@@ -47,6 +47,7 @@ import {
   resolveBundledRecruitingSkillsPath
 } from './cli-runtime-manager.js'
 import { defaultPlatformSessionPath } from './node-cli-runner.js'
+import { assertSafePlatformStatePathInVitest } from './safe-temp-dir.js'
 
 export { resolveBundledRecruitingSkillsPath }
 
@@ -181,12 +182,21 @@ export class ConfigStore {
     this.defaultLiepinSessionPath =
       options.defaultLiepinSessionPath ??
       path.join(os.homedir(), '.local', 'share', 'recruiting-skills', 'sessions', 'liepin.json')
+    assertSafePlatformStatePathInVitest(this.defaultLiepinSessionPath, 'ConfigStore')
     this.platformStateRoot = options.platformStateRoot
       ? path.resolve(options.platformStateRoot)
       : undefined
+    if (this.platformStateRoot) {
+      assertSafePlatformStatePathInVitest(this.platformStateRoot, 'ConfigStore')
+    }
     this.platformSessionPaths = options.platformSessionPaths
       ? { ...options.platformSessionPaths }
       : undefined
+    if (this.platformSessionPaths) {
+      for (const sessionPath of Object.values(this.platformSessionPaths)) {
+        if (sessionPath) assertSafePlatformStatePathInVitest(sessionPath, 'ConfigStore')
+      }
+    }
     this.hydrateCachedPreferencesSync()
   }
 

@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import type { JobPromptPlatform, JobPromptRecord, PlatformId } from '../../shared/types.js'
 import type { CliExecutionResult } from './node-cli-runner.js'
 import { DEFAULT_ACCOUNT_SLOT_ID } from '../../shared/channels.js'
@@ -40,6 +41,9 @@ export interface DuplicateJobPromptInspection {
   preferredRecord: JobPromptRecord | null
   conflictingRecords: JobPromptRecord[]
   warningMessage: string | null
+  /** Non-blocking hint when an exact `(platform, accountId, jobId)` prompt supersedes legacy `all:title:*` prompt(s). */
+  shadowedLegacyAllPromptKey?: string | null
+  shadowedLegacyAllPromptKeys?: string[]
 }
 
 export interface PreSourcingCalibrationGateResult {
@@ -51,6 +55,7 @@ export interface PreSourcingCalibrationGateResult {
   matched: JobPromptRecord | null
   quality?: JobPromptQualityAssessment
   duplicateWarning?: string | null
+  shadowedLegacyAllPromptKey?: string | null
   message?: string
   actionCueZh?: string
   details?: Record<string, unknown>
@@ -250,6 +255,82 @@ export function inspectDuplicateJobPrompts(params: {
     return normalizeAccountScope(item.accountId) === targetAcc
   })
 
+  // Item #845 Rule A & Rule B:
+  // When caller specifies an explicit real platform `jobId` and that exact `(platform, accountId, jobId)`
+  // already has its own directly bound prompt:
+  // - Rule A: A valid complete exact-jobId prompt (`calibrated` or directly bound complete `calibrating`)
+  //   ALWAYS beats historical generic `all:title:*` prompts (never reverse-locked; reports non-blocking
+  //   `shadowedLegacyAllPromptKey` for optional cleanup).
+  // - Rule B: Other distinct active `jobId` postings sharing the same title are independent jobs and
+  //   NEVER falsely conflict with this exact `jobId`!
+  if (cleanJobId) {
+    const exactJobRecords = sameTitleActive.filter(
+      (item) =>
+        item.platform === params.platform &&
+        normalizeAccountScope(item.accountId) === targetAcc &&
+        item.jobId === cleanJobId
+    )
+    if (exactJobRecords.length > 0) {
+      const sortedExact = [...exactJobRecords].sort(compareJobPromptCandidatesForRead)
+      const exactComplete = sortedExact.filter((r) => {
+        const st = r.calibrationStatus ?? 'calibrating'
+        return st !== 'draft' && assessJobPromptQuality(r.prompt, r.excludedCompanies).isComplete
+      })
+      const distinctExactComplete: JobPromptRecord[] = []
+      const seenExactBodies = new Set<string>()
+      for (const rec of exactComplete) {
+        const normBody = normalizePromptBodyForDiff(rec.prompt)
+        if (seenExactBodies.has(normBody)) continue
+        seenExactBodies.add(normBody)
+        distinctExactComplete.push(rec)
+      }
+
+      if (distinctExactComplete.length >= 2) {
+        return {
+          hasDuplicates: true,
+          hasBlockingConflict: true,
+          preferredRecord: distinctExactComplete[0] ?? sortedExact[0] ?? null,
+          conflictingRecords: distinctExactComplete,
+          warningMessage: `「${params.jobTitle}」(${cleanJobId}) 在校准台存在 ${distinctExactComplete.length} 份内容冲突的重名完整画像，请先合并保留唯一版本后再开跑。`,
+          shadowedLegacyAllPromptKey: null
+        }
+      }
+
+      if (distinctExactComplete.length === 1) {
+        const exactWinner = distinctExactComplete[0]!
+        const legacyAllRecords = sameTitleActive
+          .filter((item) => item.platform === 'all')
+          .sort(compareJobPromptCandidatesForRead)
+        const shadowedKeys = legacyAllRecords.map((r) => r.jobKey)
+        const primaryShadowedKey = shadowedKeys[0] ?? null
+        const hasOtherRecords = sameTitleActive.length > exactJobRecords.length
+        const warningMessage = primaryShadowedKey
+          ? `提示：「${params.jobTitle}」已优先采用精确岗位画像（${exactWinner.jobKey}），历史通用画像（${primaryShadowedKey}）已自动忽略不阻塞，建议抽空清理。`
+          : null
+        return {
+          hasDuplicates: hasOtherRecords || exactJobRecords.length > 1,
+          hasBlockingConflict: false,
+          preferredRecord: exactWinner,
+          conflictingRecords: [],
+          warningMessage,
+          shadowedLegacyAllPromptKey: primaryShadowedKey,
+          ...(shadowedKeys.length > 0 ? { shadowedLegacyAllPromptKeys: shadowedKeys } : {})
+        }
+      }
+
+      // Exact jobId record exists but is incomplete/draft: still isolate from distinct sibling jobIds
+      // so incomplete exact prompts trigger JOB_PROMPT_INCOMPLETE_BLOCKED instead of false duplicate conflict.
+      return {
+        hasDuplicates: exactJobRecords.length > 1,
+        hasBlockingConflict: false,
+        preferredRecord: sortedExact[0] ?? null,
+        conflictingRecords: [],
+        warningMessage: null,
+        shadowedLegacyAllPromptKey: null
+      }
+    }
+  }
+
   // If distinct recruitment tracks (e.g. social vs campus) exist and caller passed a specific jobId,
   // isolate matching jobId records so sibling tracks never falsely conflict.
   const scoped =
@@ -388,7 +469,9 @@ export async function evaluatePreSourcingCalibrationGate(params: {
       records: allForSlot,
       platform: params.platform,
       accountId: params.accountId,
-      jobId: cleanJobId ?? matched?.jobId ?? null,
+      // Strictly pass ONLY the caller's explicit `cleanJobId` (never fabricate from `matched?.jobId`),
+      // so title-only ambiguous queries (`jobId` omitted) still block when multiple candidate prompts exist!
+      jobId: cleanJobId,
       jobTitle: effectiveTitle,
       hasDistinctRecruitmentTracks: distinctTracks
     })
@@ -402,6 +485,11 @@ export async function evaluatePreSourcingCalibrationGate(params: {
           `「${r.jobTitle}」(${r.calibrationStatus ?? 'calibrating'} · v${r.version ?? 1} · ${countEffectivePromptChars(r.prompt)}字)`
       )
       .join(' / ')
+    const conflictRevSeed = duplicateCheck.conflictingRecords
+      .map((r) => `${r.jobKey}:v${r.version ?? 1}@${r.updatedAt}`)
+      .sort()
+      .join('|')
+    const promptRevision = `conflict:${createHash('sha256').update(conflictRevSeed).digest('hex').slice(0, 12)}`
     const actionCueZh = `「${displayTarget}」在校准台同时存在 ${duplicateCheck.conflictingRecords.length} 份内容冲突的重名画像（${conflictSummary}），已暂停主动寻源与打招呼以防口径打架。请先在校准台合并保留唯一标准（或把最终口径发给 @zp 一键整理入台）后再开跑；清收件箱与下载已有附件不受影响。`
     return {
       allowed: false,
@@ -414,12 +502,18 @@ export async function evaluatePreSourcingCalibrationGate(params: {
         platform: params.platform,
         jobId: cleanJobId,
         jobTitle: effectiveTitle,
+        promptRevision,
         conflictingJobKeys: duplicateCheck.conflictingRecords.map((r) => r.jobKey)
       }
     }
   }
 
-  const effectiveRecord = duplicateCheck.preferredRecord ?? matched
+  const effectiveRecord =
+    duplicateCheck.preferredRecord &&
+    matched &&
+    duplicateCheck.preferredRecord.jobKey === matched.jobKey
+      ? matched
+      : duplicateCheck.preferredRecord ?? matched
   if (!effectiveRecord || effectiveRecord.prompt.trim().length === 0) {
     const actionCueZh = `「${displayTarget}」在校准台还没有配置筛选画像与排除红线，为避免盲打放水，已暂停主动寻源与打招呼。可让 @zp 直接只读拉取该岗渠道在招 JD 自动起草校准台初稿供您确认（免手工重填），或打开左下角「校准台」点「AI 起草」自动带入在招 JD 后保存再开跑；收件箱查信与下载已有附件可正常使用。`
     return {
@@ -432,7 +526,8 @@ export async function evaluatePreSourcingCalibrationGate(params: {
         action: params.action,
         platform: params.platform,
         jobId: cleanJobId,
-        jobTitle: effectiveTitle
+        jobTitle: effectiveTitle,
+        promptRevision: 'missing'
       }
     }
   }
@@ -446,6 +541,7 @@ export async function evaluatePreSourcingCalibrationGate(params: {
           ? '草稿（残缺）'
           : '校准中（残缺）'
     const reasonsText = quality.missingReasons.join('；')
+    const promptRevision = `${effectiveRecord.jobKey}:v${effectiveRecord.version ?? 1}@${effectiveRecord.updatedAt}`
     const actionCueZh = `「${effectiveRecord.jobTitle}」当前的校准台画像为${statusLabel}（${reasonsText}），为防止漏掉核心门槛或放水凑数，已暂停主动寻源与打招呼。可让 @zp 自动拉取该岗在招 JD 补全为校准台草稿供您确认，或在「校准台」点「AI 润色」自动补齐后再开跑；收件箱查信与下载已有附件不受影响。`
     return {
       allowed: false,
@@ -461,6 +557,7 @@ export async function evaluatePreSourcingCalibrationGate(params: {
         jobId: effectiveRecord.jobId ?? cleanJobId,
         jobTitle: effectiveRecord.jobTitle,
         calibrationStatus: effectiveRecord.calibrationStatus ?? 'calibrating',
+        promptRevision,
         effectiveCharCount: quality.effectiveCharCount,
         missingReasons: quality.missingReasons
       }
@@ -471,7 +568,10 @@ export async function evaluatePreSourcingCalibrationGate(params: {
     allowed: true,
     matched: effectiveRecord,
     quality,
-    duplicateWarning: duplicateCheck.warningMessage
+    duplicateWarning: duplicateCheck.warningMessage,
+    ...(duplicateCheck.shadowedLegacyAllPromptKey
+      ? { shadowedLegacyAllPromptKey: duplicateCheck.shadowedLegacyAllPromptKey }
+      : {})
   }
 }
 

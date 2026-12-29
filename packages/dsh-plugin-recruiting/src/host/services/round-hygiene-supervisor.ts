@@ -21,6 +21,8 @@ export const DEFAULT_ZOMBIE_STANDBY_QUIET_MINUTES = 60
 export const DEFAULT_ZOMBIE_STANDBY_MIN_REPORTS = 3
 export const DEFAULT_ZOMBIE_MAX_AGE_HOURS = 24
 export const DEFAULT_ZOMBIE_CLI_IDLE_HOURS = 2
+export const DEFAULT_RESTART_ZOMBIE_GRACE_MS = 60_000
+export const RESTART_ZOMBIE_SETTLE_REASON_ZH = '宿主重启前中断，已自动清理挂起状态' as const
 
 const STANDBY_PROGRESS_REPORT_RE =
   /待命中|继续待命|保持待命|原地待命|等您放行|等您.*确认|等您.*指示|等待.*放行|等待.*确认|等待.*指示|未下载.*未打招呼|未打招呼.*未耗点|本轮.*无新增|无新增.*待命/
@@ -116,6 +118,7 @@ export interface HygieneAuditEntry {
   action:
     | 'topic_rotated'
     | 'zombie_ticket_stopped'
+    | 'restart_zombie_settled'
     | 'handover_takeover_human'
     | 'handover_release_to_ai'
     | 'schedule_paused'
@@ -168,6 +171,19 @@ export interface RoundHygieneSupervisorOptions {
   zombieStandbyMinReports?: number
   zombieMaxAgeHours?: number
   zombieCliIdleHours?: number
+  /** Item #845: Host process startup timestamp (epoch ms); defaults to `now()` at construction time. */
+  bootAtMs?: number
+  /** Item #845: Startup grace window (ms) before reaping pre-boot orphan tickets (default 60s). */
+  restartZombieGraceMs?: number
+  /** Item #845: Optional in-memory check returning true if a ticket currently has a live running turn. */
+  hasLiveTurnForTicket?: (ticket: {
+    ticketId: string
+    botId: string | null
+    sessionId: string | null
+    platform: PlatformId | null
+  }) => boolean
+  /** Optional callback invoked when a zombie ticket is settled so stale blocker badges can clear. */
+  onTicketSettled?: (ticketId: string) => void
   /** Optional callback returning last CLI execution epoch ms for a platform (for 24h idle check). */
   getLastCliActivityAt?: (platform: PlatformId | null) => number | null
   /** Optional callback returning active CLI execution count for a platform. */
@@ -278,10 +294,12 @@ export interface StoredTicket {
   id: string
   botId?: string
   agentId?: string
+  sessionId?: string | null
   status?: string
   createdAt?: number
   updatedAt?: number
   startedAt?: number
+  lastEventAt?: number
   lastHumanAt?: number
   lastRequesterAt?: number
   ended?: boolean | { at?: number; by?: string; outcome?: string } | null
@@ -382,6 +400,10 @@ export class RoundHygieneSupervisor {
   private readonly zombieStandbyMinReports: number
   private readonly zombieMaxAgeHours: number
   private readonly zombieCliIdleHours: number
+  private readonly bootAtMs: number
+  private readonly restartZombieGraceMs: number
+  private hasLiveTurnForTicket?: RoundHygieneSupervisorOptions['hasLiveTurnForTicket']
+  private onTicketSettled?: RoundHygieneSupervisorOptions['onTicketSettled']
   private readonly getLastCliActivityAt?: (platform: PlatformId | null) => number | null
   private readonly getActiveCliCount?: (platform: PlatformId) => number
   private resolveAccountBot?: (bot: { id: string; handle: string }) => {
@@ -400,6 +422,7 @@ export class RoundHygieneSupervisor {
 
   private rotationTimer: ReturnType<typeof setInterval> | null = null
   private zombieTimer: ReturnType<typeof setInterval> | null = null
+  private restartZombieTimer: ReturnType<typeof setTimeout> | null = null
   private disposed = false
   private readonly auditLog: HygieneAuditEntry[] = []
 
@@ -456,6 +479,16 @@ export class RoundHygieneSupervisor {
     )
     this.zombieMaxAgeHours = Math.max(2, options.zombieMaxAgeHours ?? DEFAULT_ZOMBIE_MAX_AGE_HOURS)
     this.zombieCliIdleHours = Math.max(1, options.zombieCliIdleHours ?? DEFAULT_ZOMBIE_CLI_IDLE_HOURS)
+    this.bootAtMs =
+      typeof options.bootAtMs === 'number' && Number.isFinite(options.bootAtMs) && options.bootAtMs > 0
+        ? Math.trunc(options.bootAtMs)
+        : this.now()
+    this.restartZombieGraceMs = Math.max(
+      0,
+      options.restartZombieGraceMs ?? DEFAULT_RESTART_ZOMBIE_GRACE_MS
+    )
+    this.hasLiveTurnForTicket = options.hasLiveTurnForTicket
+    this.onTicketSettled = options.onTicketSettled
     this.getLastCliActivityAt = options.getLastCliActivityAt
     this.getActiveCliCount = options.getActiveCliCount
     this.resolveAccountBot = options.resolveAccountBot
@@ -469,6 +502,19 @@ export class RoundHygieneSupervisor {
     } | null
   ): void {
     this.resolveAccountBot = resolver
+  }
+
+  /** Item #845: Wires in-memory active session turn check so live turns are NEVER mistaken for restart orphans. */
+  setLiveTurnChecker(checker?: RoundHygieneSupervisorOptions['hasLiveTurnForTicket']): void {
+    this.hasLiveTurnForTicket = checker
+  }
+
+  setOnTicketSettled(listener?: RoundHygieneSupervisorOptions['onTicketSettled']): void {
+    this.onTicketSettled = listener
+  }
+
+  getBootAtMs(): number {
+    return this.bootAtMs
   }
 
   /** Records a non-scheduled human message/turn on `sessionId` so automatic topic rotation will NEVER interrupt a live HR follow-up. */
@@ -610,6 +656,13 @@ export class RoundHygieneSupervisor {
       }, this.zombieSweepMs)
       this.zombieTimer.unref?.()
     }
+    if (!this.restartZombieTimer && this.restartZombieGraceMs < this.zombieSweepMs) {
+      this.restartZombieTimer = setTimeout(() => {
+        this.restartZombieTimer = null
+        void this.sweepZombieTickets().catch(() => undefined)
+      }, this.restartZombieGraceMs + 1_000)
+      this.restartZombieTimer.unref?.()
+    }
   }
 
   dispose(): void {
@@ -621,6 +674,10 @@ export class RoundHygieneSupervisor {
     if (this.zombieTimer) {
       clearInterval(this.zombieTimer)
       this.zombieTimer = null
+    }
+    if (this.restartZombieTimer) {
+      clearTimeout(this.restartZombieTimer)
+      this.restartZombieTimer = null
     }
   }
 
@@ -1079,6 +1136,32 @@ export class RoundHygieneSupervisor {
     const maxAgeMs = this.zombieMaxAgeHours * 3_600_000
     const cliIdleMs = this.zombieCliIdleHours * 3_600_000
 
+    // Item #845: Cross-restart orphan ticket reaper.
+    // After startup grace (`restartZombieGraceMs`), detect open recruiting tickets whose `startedAt < bootAtMs`
+    // and latest event `(lastEventAt ?? updatedAt ?? createdAt) < bootAtMs` with zero live running turns.
+    const bootGraceElapsed = nowMs - this.bootAtMs >= this.restartZombieGraceMs
+    let cachedActivityChecked = false
+    let cachedActivityReachable = false
+    let cachedActivityBots: Record<string, { status?: string }> = {}
+    let cachedTaskActivity: Record<string, unknown> = {}
+    const ensureLiveActivityChecked = async (): Promise<boolean> => {
+      if (cachedActivityChecked) return cachedActivityReachable
+      cachedActivityChecked = true
+      try {
+        const act = await this.callBotsApi<{
+          bots?: Record<string, { status?: string }>
+          taskActivity?: Record<string, unknown>
+        }>(creds, 'GET', 'activity')
+        cachedActivityBots = act?.bots ?? {}
+        cachedTaskActivity =
+          act?.taskActivity && typeof act.taskActivity === 'object' ? act.taskActivity : {}
+        cachedActivityReachable = true
+      } catch {
+        cachedActivityReachable = false
+      }
+      return cachedActivityReachable
+    }
+
     for (const ticket of ticketsDoc.tickets) {
       if (!ticket?.id || !isStoredTicketOpen(ticket)) continue
       const ownerBotId = resolveStoredTicketBotId(ticket)
@@ -1090,6 +1173,97 @@ export class RoundHygieneSupervisor {
 
       // Active-CLI safety guard: never kill a ticket while its platform is actively executing CLI work
       if (platform && this.getActiveCliCount && this.getActiveCliCount(platform) > 0) continue
+
+      const ticketSessionId =
+        typeof ticket.sessionId === 'string' && ticket.sessionId.trim()
+          ? ticket.sessionId.trim()
+          : `ticket-${ticket.id}`
+      const hasMemoryLiveTurn = Boolean(
+        this.hasLiveTurnForTicket?.({
+          ticketId: ticket.id,
+          botId: ownerBotId,
+          sessionId: ticketSessionId,
+          platform
+        })
+      )
+      if (hasMemoryLiveTurn) continue
+
+      if (bootGraceElapsed) {
+        const rawStartedAt =
+          typeof ticket.startedAt === 'number' &&
+          Number.isFinite(ticket.startedAt) &&
+          ticket.startedAt > 0
+            ? ticket.startedAt
+            : Number(ticket.createdAt ?? 0)
+        const primaryLastEvent = Number(
+          ticket.lastEventAt ?? ticket.updatedAt ?? ticket.createdAt ?? 0
+        )
+        const maxObservedActivity = Math.max(
+          primaryLastEvent,
+          Number(ticket.updatedAt ?? 0),
+          Number(ticket.createdAt ?? 0),
+          Number(ticket.lastHumanAt ?? 0),
+          Number(ticket.lastRequesterAt ?? 0)
+        )
+        const isPreBootOrphanCandidate =
+          Number.isFinite(rawStartedAt) &&
+          rawStartedAt > 0 &&
+          rawStartedAt < this.bootAtMs &&
+          Number.isFinite(primaryLastEvent) &&
+          primaryLastEvent > 0 &&
+          primaryLastEvent < this.bootAtMs &&
+          maxObservedActivity < this.bootAtMs
+
+        if (isPreBootOrphanCandidate) {
+          const activityOk = await ensureLiveActivityChecked()
+          const isBotActivelyRunning = Boolean(
+            ownerBotId && cachedActivityBots[ownerBotId]?.status === 'running'
+          )
+          const hasLiveTaskEntry = Boolean(
+            cachedTaskActivity[ticket.id] || cachedTaskActivity[ticketSessionId]
+          )
+          if (activityOk && !isBotActivelyRunning && !hasLiveTaskEntry) {
+            const settleReason = `${RESTART_ZOMBIE_SETTLE_REASON_ZH} (startedAt=${rawStartedAt},lastEventAt=${primaryLastEvent},bootAt=${this.bootAtMs})`
+            try {
+              await this.callBotsApi<{ ok?: boolean }>(
+                creds,
+                'POST',
+                `tickets/${encodeURIComponent(ticket.id)}/stop`,
+                { reason: RESTART_ZOMBIE_SETTLE_REASON_ZH }
+              )
+              this.onTicketSettled?.(ticket.id)
+              const entry: HygieneAuditEntry = {
+                at: new Date(nowMs).toISOString(),
+                action: 'restart_zombie_settled',
+                targetId: ticket.id,
+                botHandle: handle,
+                platform,
+                reason: settleReason,
+                ok: true
+              }
+              await this.recordAudit(entry)
+              actions.push(entry)
+            } catch (err) {
+              const entry: HygieneAuditEntry = {
+                at: new Date(nowMs).toISOString(),
+                action: 'restart_zombie_settled',
+                targetId: ticket.id,
+                botHandle: handle,
+                platform,
+                reason: settleReason,
+                ok: false,
+                error: (err as Error)?.message ?? String(err)
+              }
+              await this.recordAudit(entry)
+              actions.push(entry)
+            }
+            continue
+          }
+          if (isBotActivelyRunning || hasLiveTaskEntry) {
+            continue
+          }
+        }
+      }
 
       const lastExternalAt = Math.max(
         Number(ticket.lastHumanAt ?? 0),

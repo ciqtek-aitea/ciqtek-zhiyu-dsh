@@ -83,6 +83,7 @@ import {
 } from './lock-inspector.js'
 
 export type ChannelTarget = PlatformId | ChannelSlotKey
+import { assertSafePlatformStatePathInVitest } from './safe-temp-dir.js'
 import {
   filterAndNormalizeBossCookies,
   filterAndNormalizeZhilianCookies,
@@ -661,6 +662,7 @@ export function resolvePlatformStopPaths(
   const stateRoot = stateRootOverride
     ? path.resolve(expandHomeDir(stateRootOverride))
     : path.join(os.homedir(), '.local', 'state')
+  assertSafePlatformStatePathInVitest(stateRoot, 'PlatformStopPaths')
   const baseOpDir = path.join(stateRoot, PLATFORM_STOP_DIR_NAMES[platform])
   const opDir =
     slotId !== DEFAULT_ACCOUNT_SLOT_ID ? path.join(baseOpDir, 'slots', slotId) : baseOpDir
@@ -1301,6 +1303,7 @@ export async function archivePlatformStopFile(
   let conflictReason: string | null = null
 
   for (const candidate of candidates) {
+    assertSafePlatformStatePathInVitest(candidate.stopFile, 'PlatformStopWriter')
     const dir = path.dirname(candidate.stopFile)
     // Skip non-existent directories cheaply without creating stray empty dirs
     let dirExists = false
@@ -3208,6 +3211,10 @@ export class ChannelSessionCoordinator {
     this.platformStateRoot = options.platformStateRoot
       ? path.resolve(expandHomeDir(options.platformStateRoot))
       : null
+    assertSafePlatformStatePathInVitest(
+      this.platformStateRoot ?? path.join(os.homedir(), '.local', 'state'),
+      'ChannelSessionCoordinator'
+    )
     const defaultSessionOpts = this.platformStateRoot
       ? { stateBaseDir: this.platformStateRoot }
       : undefined
@@ -3230,6 +3237,11 @@ export class ChannelSessionCoordinator {
       options.platformSessionPaths?.['51job'] ??
         defaultPlatformSessionPath('51job', defaultSessionOpts)
     )
+    for (const sessionPath of this.platformSessionPaths.values()) {
+      if (sessionPath) {
+        assertSafePlatformStatePathInVitest(sessionPath, 'ChannelSessionCoordinator')
+      }
+    }
     this.hrWorkspace = options.hrWorkspace ? path.resolve(expandHomeDir(options.hrWorkspace)) : null
     this.recruitingSkillsPath = options.recruitingSkillsPath
       ? path.resolve(expandHomeDir(options.recruitingSkillsPath))
@@ -3386,6 +3398,12 @@ export class ChannelSessionCoordinator {
     slot: ResolvedChannelAccountSlot,
     protocolClient?: ChannelProtocolClient
   ): ChannelSessionStatus {
+    if (slot.stateRoot) {
+      assertSafePlatformStatePathInVitest(slot.stateRoot, 'ChannelSessionCoordinator')
+    }
+    if (slot.sessionPath) {
+      assertSafePlatformStatePathInVitest(slot.sessionPath, 'ChannelSessionCoordinator')
+    }
     this.slots.set(slot.slotKey, { ...slot })
     if (slot.sessionPath) {
       const resolvedPath = path.resolve(expandHomeDir(slot.sessionPath))

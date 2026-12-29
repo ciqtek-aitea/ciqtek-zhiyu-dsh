@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import fs from 'node:fs/promises'
 import path from 'node:path'
+import { assertSafePlatformStatePathInVitest } from './safe-temp-dir.js'
 import type {
   BossSessionFileData,
   BrowserCookieSnapshot,
@@ -395,6 +396,7 @@ export async function assertSafeSessionFilePath(
     gitCursor = parent
   }
 
+  assertSafePlatformStatePathInVitest(canonical, 'SessionFileWriter')
   return canonical
 }
 

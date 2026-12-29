@@ -2627,6 +2627,7 @@ export type BlockerSourceKind =
   | 'platform_stop'
   | 'write_lock_stuck'
   | 'auto_push_failed'
+  | 'calibration_gate_blocked'
 
 export type BlockerSeverity = 'urgent' | 'action_required'
 

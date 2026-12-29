@@ -167,8 +167,13 @@ import {
 } from './services/candidate-hard-redline.js'
 import {
   buildCalibrationGateBlockedCliResult,
-  evaluatePreSourcingCalibrationGate
+  evaluatePreSourcingCalibrationGate,
+  type PreSourcingCalibrationGateResult
 } from './services/calibration-truth-gate.js'
+import {
+  buildZpBlockedJobsSnapshotSync,
+  type PlatformSlotHaltInput
+} from './services/zp-gate-visibility.js'
 import {
   buildAuditedSaveReviewJobContext,
   collectSaveReviewHardRedlineWarnings,
@@ -2995,6 +3000,26 @@ export function createRecruitingToolRegistry(
         roundProgressTracker, captureBatchStore, talentPoolStore,
         isMultiAccountPlatform: (coordinator.getPlatformAccountSlots?.(platform)?.length ?? 0) > 1
       })
+  const notifyCalibrationGateBlocked = (
+    calGate: PreSourcingCalibrationGateResult,
+    ctx: { platform: PlatformId; accountId: string; jobId?: string | null; jobTitle?: string | null; action: 'recommend' | 'search' | 'greet' }
+  ): void => {
+    if (calGate.allowed || !calGate.code || !blockerWatcher) return
+    const det = calGate.details
+    blockerWatcher.observeCalibrationGateBlocker({
+      sessionId: getAmbientSessionKey(),
+      platform: ctx.platform,
+      accountSlotId: ctx.accountId,
+      jobId: (typeof det?.jobId === 'string' ? det.jobId : null) ?? ctx.jobId ?? calGate.matched?.jobId ?? null,
+      jobKey: (typeof det?.jobKey === 'string' ? det.jobKey : null) ?? calGate.matched?.jobKey ?? null,
+      jobTitle: (typeof det?.jobTitle === 'string' ? det.jobTitle : null) ?? calGate.matched?.jobTitle ?? ctx.jobTitle ?? null,
+      blockerCode: calGate.code,
+      promptRevision: typeof det?.promptRevision === 'string' ? det.promptRevision : null,
+      action: ctx.action,
+      actionCueZh: calGate.actionCueZh ?? calGate.message ?? null,
+      conflictingJobKeys: Array.isArray(det?.conflictingJobKeys) ? (det.conflictingJobKeys as string[]) : undefined
+    })
+  }
   const guardSyntheticJobId = (
     platform: PlatformId,
     toolName: string,
@@ -5982,12 +6007,16 @@ export function createRecruitingToolRegistry(
         return formatAccountCliToolResult(inboxGuard.blockedResult, resolved)
       }
       if (enforceCalibrationTruthGate) {
+        const recTitleHint = extractJobTitleHint(mergedRecommendInput)
         const calGate = await evaluatePreSourcingCalibrationGate({
           jobPromptStore, platform: input.platform, accountId: resolved.accountId,
-          jobId: input.jobId, jobTitle: extractJobTitleHint(mergedRecommendInput), action: 'recommend',
+          jobId: input.jobId, jobTitle: recTitleHint, action: 'recommend',
           resolveJobTitleForId: makeGateJobTitleResolver(input.platform, resolved.accountId)
         })
-        if (!calGate.allowed) return formatAccountCliToolResult(buildCalibrationGateBlockedCliResult(input.platform, calGate), resolved)
+        if (!calGate.allowed) {
+          notifyCalibrationGateBlocked(calGate, { platform: input.platform, accountId: resolved.accountId, jobId: input.jobId, jobTitle: recTitleHint, action: 'recommend' })
+          return formatAccountCliToolResult(buildCalibrationGateBlockedCliResult(input.platform, calGate), resolved)
+        }
       }
       const displayLabel = resolved.accountName || resolved.label
       const activity = captureBatchStore?.beginSourcingActivity({
@@ -6422,12 +6451,16 @@ export function createRecruitingToolRegistry(
         return formatAccountCliToolResult(inboxGuard.blockedResult, resolved)
       }
       if (enforceCalibrationTruthGate && input.schemaOnly !== true) {
+        const searchTitleHint = extractJobTitleHint(effectiveRawInput)
         const calGate = await evaluatePreSourcingCalibrationGate({
           jobPromptStore, platform: input.platform, accountId: resolved.accountId,
-          jobId: effectiveInputJobId, jobTitle: extractJobTitleHint(effectiveRawInput), action: 'search',
+          jobId: effectiveInputJobId, jobTitle: searchTitleHint, action: 'search',
           resolveJobTitleForId: makeGateJobTitleResolver(input.platform, resolved.accountId)
         })
-        if (!calGate.allowed) return formatAccountCliToolResult(buildCalibrationGateBlockedCliResult(input.platform, calGate), resolved)
+        if (!calGate.allowed) {
+          notifyCalibrationGateBlocked(calGate, { platform: input.platform, accountId: resolved.accountId, jobId: effectiveInputJobId, jobTitle: searchTitleHint, action: 'search' })
+          return formatAccountCliToolResult(buildCalibrationGateBlockedCliResult(input.platform, calGate), resolved)
+        }
       }
       if (input.platform === 'zhilian' && input.schemaOnly !== true && input.allowUnslicedWidePool !== true) {
         const prevSpin = widePoolSpinTracker.getState(activeSessionKey, 'zhilian', resolved.accountId, effectiveInputJobId ?? '', preSearchKeyword)
@@ -11462,7 +11495,10 @@ export function createRecruitingToolRegistry(
             jobId: preGreetJobId, jobTitle: preGreetJobTitle, action: 'greet',
             resolveJobTitleForId: greetTitleResolver
           })
-          if (!calGate.allowed) return formatAccountCliToolResult(buildCalibrationGateBlockedCliResult(input.platform, calGate), resolved)
+          if (!calGate.allowed) {
+            notifyCalibrationGateBlocked(calGate, { platform: input.platform, accountId: resolved.accountId, jobId: preGreetJobId, jobTitle: preGreetJobTitle, action: 'greet' })
+            return formatAccountCliToolResult(buildCalibrationGateBlockedCliResult(input.platform, calGate), resolved)
+          }
           matchedGreetPrompt = calGate.matched
         }
         if (!matchedGreetPrompt) {
@@ -13597,6 +13633,31 @@ export function createRecruitingToolRegistry(
             })
           }
         }
+        const platformSlotsForGate: PlatformSlotHaltInput[] = channelSummary.map((c) => {
+          const plat = c.platform as PlatformId
+          const accId = String(c.accountId ?? 'default')
+          const liveSt = coordinator.getStatus(plat, accId)
+          return {
+            platform: plat,
+            slotId: accId,
+            accountId: accId,
+            label: typeof c.label === 'string' ? c.label : null,
+            accountLabel: liveSt.accountLabel ?? null,
+            accountName: liveSt.accountName ?? null,
+            state: liveSt.state,
+            aiCanExecute: Boolean(c.aiCanExecute),
+            hasHold: Boolean(c.hasHold),
+            interventionReason: liveSt.interventionReason ?? null,
+            interventionCode: liveSt.interventionCode ?? null
+          }
+        })
+        const gateVisibility = buildZpBlockedJobsSnapshotSync({
+          jobPromptStore,
+          disabledPlatforms: configStore.getDisabledPlatformsSync(),
+          platformFilter: input.platform && input.platform !== 'beisen' ? input.platform : null,
+          platformSlots: platformSlotsForGate,
+          isPlatformMuted: (p, a) => deps.platformMuteStore?.isMutedSync(p, a) ?? false
+        })
         return {
           ok: true,
           action: 'overview',
@@ -13605,10 +13666,13 @@ export function createRecruitingToolRegistry(
           bossPaidSearchSummary,
           crossJobBacklogNotices,
           neverReconciledSlots,
+          blockedJobsSummary: gateVisibility.summaryLine,
+          blockedJobs: gateVisibility.blockedJobs,
           counts: {
             ...overview.counts,
             slotsWithHold,
-            slotsWithStaleLock
+            slotsWithStaleLock,
+            blockedActiveJobs: gateVisibility.counts.total
           }
         }
       }

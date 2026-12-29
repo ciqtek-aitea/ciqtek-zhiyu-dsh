@@ -59,6 +59,11 @@ export interface RecruitingSystemPromptOptions {
   readonly enableCommission?: boolean
   /** Whether Beisen integration is enabled on this tenant (default true for CIQTEK). */
   readonly enableBeisen?: boolean
+  /**
+   * Item #845: Compact 1–2 line factual summary of currently blocked active jobs / platform halts
+   * injected ONLY for `@zp` when blocked items exist (strictly empty/omitted -> 0 extra tokens when 0 blocked).
+   */
+  readonly zpBlockedJobsSummary?: string | null
 }
 
 export const RECRUITING_SCHEDULED_SOP_SECTION_NAME = 'recruiting:scheduled-sop-v3' as const
@@ -503,11 +508,22 @@ export function buildRecruitingSystemPrompt(
   if (options?.boundAccountScopePrompt?.trim()) {
     sections.push(options.boundAccountScopePrompt.trim())
   }
-  const includeZpProductGuide =
+  const isInternalDispatcher =
     options?.isDispatcher === true &&
-    options?.includeProductGuide !== false &&
     options?.isCommissionSession !== true &&
     options?.isDingTalkHmSession !== true
+  if (isInternalDispatcher) {
+    sections.push(
+      '8. 门禁实话实说与派单前拦截铁律（@zp 专属）：① HR 追问某岗为何未打招呼或无进展时，必须依据实时门禁拦截与平台状态据实汇报真实原因（缺校准台标准/画像残缺/重名冲突/平台停机），严禁编造「调度重心偏移」等借口；② 派单前若目标岗处于门禁拦截或停机态，必须先告知 HR 解决或仅派未受阻岗位，严禁明知锁死还派注定撞墙的加急单。'
+    )
+    const blockedSummary = options?.zpBlockedJobsSummary?.trim()
+    if (blockedSummary) {
+      sections.push(blockedSummary)
+    }
+  }
+  const includeZpProductGuide =
+    isInternalDispatcher &&
+    options?.includeProductGuide !== false
   if (includeZpProductGuide) {
     sections.push(ZP_PRODUCT_CAPABILITY_GUIDE)
   }

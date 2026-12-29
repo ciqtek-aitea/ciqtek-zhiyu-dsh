@@ -135,6 +135,7 @@ import {
 import { isResumeTitlePlaceholder } from './services/talent-pool-store.js'
 import { evaluatePausedSlotScheduleSkip } from './services/auto-relogin-guard.js'
 import { evaluateBotsMemorySaveGuard } from './services/memory-hygiene-guard.js'
+import { buildZpBlockedJobsSnapshotSync } from './services/zp-gate-visibility.js'
 import {
   CALIBRATION_TRUTH_MAX_CHARS,
   RECRUITING_CALIBRATION_TRUTH_SECTION_NAME,
@@ -1705,6 +1706,8 @@ export const OPS_CONTROL_OUTPUT_SCHEMA: DshValueSchemaSpec = {
     bossPaidSearchSummary: { type: 'json' },
     crossJobBacklogNotices: { type: 'json' },
     neverReconciledSlots: { type: 'json' },
+    blockedJobsSummary: { type: 'string' },
+    blockedJobs: { type: 'json' },
     schedules: { type: 'json' },
     schedule: { type: 'json' },
     openTickets: { type: 'json' },
@@ -13405,6 +13408,13 @@ export async function apply(
     }
   >()
   const activeSessionTurns = new Set<string>()
+  host.roundHygieneSupervisor.setLiveTurnChecker(({ ticketId, sessionId }) => {
+    const cleanSess = typeof sessionId === 'string' && sessionId.trim() ? sessionId.trim() : ''
+    return (
+      (cleanSess ? activeSessionTurns.has(cleanSess) : false) ||
+      activeSessionTurns.has(`ticket-${ticketId}`)
+    )
+  })
   let activeTurnSessionId: string | null = null
   let turnFallbackTimer: ReturnType<typeof setTimeout> | null = null
 
@@ -15731,6 +15741,15 @@ export async function apply(
         const includeProductGuide = isDispatcher
           ? !isTurnActive || (!isSchedTurnActive && isProductCapabilityInquiryText(activeUserText))
           : false
+        const zpBlockedJobsSummary =
+          isDispatcher && !isDingTalkHmSession
+            ? buildZpBlockedJobsSnapshotSync({
+                jobPromptStore: host.jobPromptStore,
+                disabledPlatforms,
+                platformSlots: host.coordinator.getAllSlotStatuses(),
+                isPlatformMuted: (p, a) => host.platformMuteStore.isMutedSync(p, a)
+              }).summaryLine
+            : ''
         const policyText = buildRecruitingSystemPrompt(currentMode, {
           isDispatcher,
           includeProductGuide,
@@ -15738,6 +15757,7 @@ export async function apply(
           isDingTalkHmSession,
           disabledPlatforms,
           boundAccountScopePrompt,
+          zpBlockedJobsSummary,
           includeScheduledRoundSop: false,
           isExternalTenant: host.configStore.isExternalTenantSync(),
           enableCommission: host.configStore.getEnableCommissionSync(),
@@ -16031,12 +16051,18 @@ export async function apply(
       const unsubJobPrompts = host.jobPromptStore.onChange(() => {
         refreshSection()
       })
+      const unsubCoordinatorForPrompt = domainResolver.isDispatcherSession(sessionId)
+        ? host.coordinator.subscribe(() => {
+            refreshSection()
+          })
+        : () => undefined
 
       scopedPromptRefreshers.set(sessionId, refreshSectionWithTools)
       perAgentDisposers.set(sessionId, () => {
         scopedPromptRefreshers.delete(sessionId)
         roleToolDiagnostics.delete(sessionId)
         disposeRoleToolRestrict?.()
+        unsubCoordinatorForPrompt()
         unsubJobPrompts()
         unsubConfig()
         disposeCalibrationTruthSection?.()
