@@ -36,13 +36,18 @@ import type { RecruitingApiClient } from '../src/client/types.js'
 import {
   ALL_RECRUITING_TOOL_NAMES,
   apply as applyRecruitingDshPlugin,
+  buildRecruitingScheduledRoundSopV3,
   buildRecruitingSystemPrompt,
   createFallbackDshToolsModule,
   createRecruitingHostPlugin,
   reconcileBotVisibilityFiles,
-  type DshCordisContext
+  RECRUITING_SCHEDULED_SOP_SECTION_NAME,
+  type DshCordisContext,
+  type DshSystemPromptServiceLike,
+  type DshToolExecution
 } from '../src/host/index.js'
 import { ConfigStore } from '../src/host/services/config-store.js'
+import { resolveRoleToolProfile } from '../src/host/services/role-tool-profile.js'
 import {
   isCiqtekZhiyuOrigin,
   isExternalTenantOrigin,
@@ -59,14 +64,33 @@ const SETUP_BOTS_SCRIPT = path.join(REPO_ROOT, 'scripts', 'setup-recruiting-bots
 
 const EXTERNAL_ZHIYU_ORIGIN = 'https://zhiyu.gamstek.com'
 const FORBIDDEN_EXTERNAL_TOKENS: readonly string[] = [
-  'ciqtek.com',
+  '国仪',
   '国仪量子',
+  'ciqtek',
+  'ciqtek.com',
+  'zhiyu.ciqtek',
+  'cas.ciqtek',
+  'commission.ciqtek',
+  'horizon.ciqtek',
   '量子科仪谷',
   '宋效明',
   'cas/glm-5.3',
-  '@xs',
+  '北森',
+  'beisen',
   '@beisen',
-  'zhiyu-commission'
+  '销售提成',
+  '提成中台',
+  '@xs',
+  'zhiyu-commission',
+  '121.40.171.92',
+  '猎聘冻结'
+]
+const FORBIDDEN_RESIDUAL_EXTERNAL_PHRASES: readonly RegExp[] = [
+  /AI\s*电话/i,
+  /Offer\s*提审/i,
+  /Entry\s*入职/i,
+  /HITL-2/i,
+  /及\/钉钉/
 ]
 
 const tempDirs: string[] = []
@@ -142,6 +166,9 @@ function assertZeroForbiddenLeak(label: string, text: string): void {
   const lower = text.toLowerCase()
   for (const token of FORBIDDEN_EXTERNAL_TOKENS) {
     expect(lower, `${label} must not contain "${token}"`).not.toContain(token.toLowerCase())
+  }
+  for (const phraseRe of FORBIDDEN_RESIDUAL_EXTERNAL_PHRASES) {
+    expect(text, `${label} must not match residual pattern ${phraseRe}`).not.toMatch(phraseRe)
   }
 }
 
@@ -962,5 +989,353 @@ describe('Item #671: External tenant zero-leakage isolation & CIQTEK backward co
     expect(neutralizeExternalTenantText('国仪量子（CIQTEK）招聘', { brandName: '引力波招聘' })).toBe(
       '引力波招聘招聘'
     )
+  })
+
+  it('8. Item #824 anti-regression: zero runtime/preset leakage across SOP V3, all 7 presets + 4 manuals, role-tool-profile, tools.guard, and Mobile Bridge', async () => {
+    const extOpts = {
+      brandName: '知遇 AI 招聘',
+      enableCommission: false,
+      enableBeisen: false
+    } as const
+
+    // 8a. buildRecruitingScheduledRoundSopV3: dynamic platform scope & 0 forbidden terms for external tenants
+    const extSopAllOpen = buildRecruitingScheduledRoundSopV3({
+      disabledPlatforms: [],
+      isExternalTenant: true,
+      enableCommission: false,
+      enableBeisen: false,
+      tenantBrandName: '知遇 AI 招聘'
+    })
+    assertZeroForbiddenLeak('external SOP V3 (disabledPlatforms=[])', extSopAllOpen)
+    expect(extSopAllOpen).toContain('猎聘 / BOSS直聘 / 智联招聘 / 前程无忧')
+    expect(extSopAllOpen).not.toContain('仅覆盖已开放的 BOSS直聘 / 智联招聘')
+
+    const extSopPartial = buildRecruitingScheduledRoundSopV3({
+      disabledPlatforms: ['liepin', '51job'],
+      isExternalTenant: true,
+      enableCommission: false,
+      enableBeisen: false,
+      tenantBrandName: '知遇 AI 招聘'
+    })
+    assertZeroForbiddenLeak('external SOP V3 (disabledPlatforms=[liepin,51job])', extSopPartial)
+    expect(extSopPartial).toContain('仅覆盖已开放的 BOSS直聘 / 智联招聘')
+
+    // 8b. buildRecruitingSystemPrompt (dispatcher + specialist, with & without SOP V3 / guide)
+    for (const [label, promptText] of [
+      [
+        'external @zp system prompt (with SOP V3 & guide)',
+        buildRecruitingSystemPrompt(true, {
+          isDispatcher: true,
+          includeProductGuide: true,
+          includeScheduledRoundSop: true,
+          disabledPlatforms: [],
+          isExternalTenant: true,
+          enableCommission: false,
+          enableBeisen: false,
+          tenantBrandName: '知遇 AI 招聘'
+        })
+      ],
+      [
+        'external @zp system prompt (policy only)',
+        buildRecruitingSystemPrompt(true, {
+          isDispatcher: true,
+          includeProductGuide: true,
+          includeScheduledRoundSop: false,
+          disabledPlatforms: [],
+          isExternalTenant: true,
+          enableCommission: false,
+          enableBeisen: false,
+          tenantBrandName: '知遇 AI 招聘'
+        })
+      ],
+      [
+        'external specialist system prompt',
+        buildRecruitingSystemPrompt(false, {
+          isDispatcher: false,
+          includeProductGuide: false,
+          includeScheduledRoundSop: true,
+          disabledPlatforms: [],
+          isExternalTenant: true,
+          enableCommission: false,
+          enableBeisen: false,
+          tenantBrandName: '知遇 AI 招聘'
+        })
+      ]
+    ] as const) {
+      assertZeroForbiddenLeak(label, promptText)
+    }
+
+    // 8c. All 7 target presets/personas + 4 channel CLI manuals pass 20+ forbidden term scan after neutralization
+    const agentsMdNeutral = neutralizeExternalTenantText(
+      await fs.readFile(path.join(REPO_ROOT, 'presets', 'zhiyu-recruiting', 'AGENTS.md'), 'utf8'),
+      extOpts
+    )
+    assertZeroForbiddenLeak('neutralized presets/zhiyu-recruiting/AGENTS.md', agentsMdNeutral)
+
+    const zpPlaybookNeutral = neutralizeExternalTenantText(
+      await fs.readFile(
+        path.join(REPO_ROOT, 'presets', 'skills', 'zp-dispatch-playbook', 'SKILL.md'),
+        'utf8'
+      ),
+      extOpts
+    )
+    assertZeroForbiddenLeak(
+      'neutralized presets/skills/zp-dispatch-playbook/SKILL.md',
+      zpPlaybookNeutral
+    )
+
+    const botsTeamRaw = JSON.parse(
+      await fs.readFile(path.join(REPO_ROOT, 'presets', 'bots-team.json'), 'utf8')
+    ) as {
+      team: { description: string }
+      primary: { bio: string; persona: string }
+      commonRules: string
+      specialists: Array<{
+        handle: string
+        bio: string
+        specificRules: string
+        skipCommonRules?: boolean
+        skillDirs?: string[]
+      }>
+    }
+    assertZeroForbiddenLeak(
+      'neutralized bots-team team.description',
+      neutralizeExternalTenantText(botsTeamRaw.team.description, extOpts)
+    )
+    assertZeroForbiddenLeak(
+      'neutralized bots-team @zp bio',
+      neutralizeExternalTenantText(botsTeamRaw.primary.bio, extOpts)
+    )
+    assertZeroForbiddenLeak(
+      'neutralized bots-team @zp persona',
+      neutralizeExternalTenantText(botsTeamRaw.primary.persona, extOpts)
+    )
+    const commonNeutral = neutralizeExternalTenantText(botsTeamRaw.commonRules, extOpts)
+    assertZeroForbiddenLeak('neutralized bots-team commonRules', commonNeutral)
+
+    for (const sp of botsTeamRaw.specialists) {
+      if (sp.handle === 'beisen') continue
+      const spPersona = sp.skipCommonRules
+        ? neutralizeExternalTenantText(sp.specificRules, extOpts)
+        : `${neutralizeExternalTenantText(sp.specificRules, extOpts)}\n\n${commonNeutral}`
+      assertZeroForbiddenLeak(`neutralized bots-team @${sp.handle} bio`, neutralizeExternalTenantText(sp.bio, extOpts))
+      assertZeroForbiddenLeak(`neutralized bots-team @${sp.handle} persona`, spPersona)
+      for (const sd of sp.skillDirs ?? []) {
+        const manualRaw = await fs.readFile(
+          path.join(REPO_ROOT, 'presets', 'skills', sd, 'SKILL.md'),
+          'utf8'
+        )
+        assertZeroForbiddenLeak(
+          `neutralized presets/skills/${sd}/SKILL.md`,
+          neutralizeExternalTenantText(manualRaw, extOpts)
+        )
+      }
+    }
+
+    // 8d. role-tool-profile: enableBeisen=false denies all 15 recruit_beisen_* tools for @zp while preserving 59/59 registry & @xs 59/59 deny
+    const allBeisenTools = ALL_RECRUITING_TOOL_NAMES.filter((n) => n.startsWith('recruit_beisen_'))
+    expect(ALL_RECRUITING_TOOL_NAMES).toHaveLength(59)
+    expect(allBeisenTools).toHaveLength(15)
+
+    const xsExt = resolveRoleToolProfile({ botHandle: 'xs', isCommission: true, enableBeisen: false })
+    expect(xsExt.deniedRecruitingTools).toHaveLength(59)
+    expect(xsExt.allowedRecruitingTools).toHaveLength(0)
+
+    const zpCiqtek = resolveRoleToolProfile({ botHandle: 'zp', isDispatcher: true })
+    for (const bt of allBeisenTools) {
+      expect(zpCiqtek.allowedRecruitingTools).toContain(bt)
+    }
+
+    const zpExternal = resolveRoleToolProfile({
+      botHandle: 'zp',
+      isDispatcher: true,
+      enableBeisen: false
+    })
+    for (const bt of allBeisenTools) {
+      expect(zpExternal.allowedRecruitingTools).not.toContain(bt)
+      expect(zpExternal.deniedRecruitingTools).toContain(bt)
+      expect(zpExternal.denyList).toContain(bt)
+    }
+    expect(zpExternal.allowedRecruitingTools).toContain('recruit_ops_control')
+    expect(zpExternal.allowedRecruitingTools).toContain('recruit_zhiyu_push')
+
+    // 8e. Cordis host plugin on external tenant: per-agent SOP V3 is neutralized, tools.restrict denies 15 Beisen tools, and ctx.tools.guard returns BEISEN_FEATURE_DISABLED
+    const extRoot = await makeTempDir('item824-cordis-ext-')
+    const extWs = path.join(extRoot, 'wb')
+    const extDshHome = path.join(extRoot, '.dsh')
+    await fs.mkdir(path.join(extWs, '.workbench'), { recursive: true })
+    await fs.mkdir(path.join(extDshHome, 'cache', 'bots'), { recursive: true })
+    await fs.writeFile(
+      path.join(extWs, '.workbench', 'config.json'),
+      JSON.stringify({ zhiyuOrigin: EXTERNAL_ZHIYU_ORIGIN, disabledPlatforms: [] }, null, 2),
+      'utf8'
+    )
+    await fs.writeFile(
+      path.join(extDshHome, 'cache', 'bots', 'bots.json'),
+      JSON.stringify({
+        bots: [
+          { id: 'bot-zp', handle: 'zp', name: '招聘总控', role: 'primary', sessionId: 'sess-zp-ext' },
+          { id: 'bot-boss', handle: 'boss', name: 'BOSS专员', role: 'bot', sessionId: 'sess-boss-ext' }
+        ]
+      }),
+      'utf8'
+    )
+
+    const capturedSections = new Map<string, Map<string, string>>()
+    const capturedDenyLists = new Map<string, readonly string[]>()
+    const makeMockAgent = (sid: string) => {
+      const secMap = new Map<string, string>()
+      capturedSections.set(sid, secMap)
+      const promptSvc: DshSystemPromptServiceLike = {
+        section: (sec) => {
+          secMap.set(sec.name, sec.text)
+          return () => {
+            secMap.delete(sec.name)
+          }
+        }
+      }
+      return {
+        id: sid,
+        session: { id: sid },
+        ctx: {
+          systemPrompt: promptSvc,
+          tools: {
+            restrict: (spec: { deny?: readonly string[] }) => {
+              capturedDenyLists.set(sid, spec.deny ?? [])
+              return () => undefined
+            }
+          }
+        }
+      }
+    }
+
+    const mockAgents = [makeMockAgent('sess-zp-ext'), makeMockAgent('sess-boss-ext')]
+    const guards: Array<(exec: DshToolExecution) => unknown> = []
+    const disposers: Array<() => void> = []
+    const extCtx: DshCordisContext = {
+      tools: {
+        register: () => () => undefined,
+        guard: (fn) => {
+          guards.push(fn)
+          return () => undefined
+        }
+      },
+      agents: {
+        list: () => mockAgents
+      } as unknown as DshCordisContext['agents'],
+      inject: (deps, cb) => {
+        if (deps.includes('agents')) {
+          void cb(extCtx)
+        }
+      },
+      on: () => () => undefined,
+      effect: (cb) => {
+        const d = cb()
+        if (typeof d === 'function') disposers.push(d)
+        return () => undefined
+      }
+    }
+
+    await applyRecruitingDshPlugin(extCtx, {
+      hrWorkspace: extWs,
+      secretStoreOptions: { mode: 'memory' },
+      skipStartupHydration: true,
+      skipMobileBridge: true,
+      dshToolsModule: createFallbackDshToolsModule(),
+      commissionOptions: { homeDir: extRoot, dshHome: extDshHome }
+    })
+
+    try {
+      for (const sid of ['sess-zp-ext', 'sess-boss-ext']) {
+        const sections = capturedSections.get(sid)!
+        const policyText = sections.get('recruiting:policy') ?? ''
+        const sopText = sections.get(RECRUITING_SCHEDULED_SOP_SECTION_NAME) ?? ''
+        expect(policyText.length).toBeGreaterThan(100)
+        expect(sopText.length).toBeGreaterThan(100)
+        assertZeroForbiddenLeak(`${sid} recruiting:policy`, policyText)
+        assertZeroForbiddenLeak(`${sid} recruiting:scheduled-sop-v3`, sopText)
+        expect(sopText).toContain('猎聘 / BOSS直聘 / 智联招聘 / 前程无忧')
+      }
+
+      const zpDenied = capturedDenyLists.get('sess-zp-ext') ?? []
+      for (const bt of allBeisenTools) {
+        expect(zpDenied, `@zp external tools.restrict must deny ${bt}`).toContain(bt)
+      }
+
+      for (const toolName of ['recruit_beisen_list_actions', 'recruit_beisen_call', 'recruit_beisen_phone_call']) {
+        const mockExec = {
+          callId: `call-ext-${toolName}`,
+          name: toolName,
+          arguments: {},
+          signal: new AbortController().signal,
+          sessionId: 'sess-zp-ext'
+        } as DshToolExecution
+        const blocked = guards
+          .map((g) => g(mockExec))
+          .find((res) => Boolean(res)) as { info?: { code?: string }; reason?: string } | undefined
+        expect(blocked, `guard must block ${toolName} on external tenant`).toBeDefined()
+        expect(blocked?.info?.code).toBe('BEISEN_FEATURE_DISABLED')
+        assertZeroForbiddenLeak(`guard error reason for ${toolName}`, blocked?.reason ?? '')
+      }
+    } finally {
+      for (const d of disposers) d()
+    }
+
+    // 8f. RecruitingMobileBridge on external tenant: health hides beisen_phone_readback & /recruiting-mobile/beisen/* returns 403 BEISEN_FEATURE_DISABLED
+    const bridgeWs = await makeTempDir('item824-bridge-ext-')
+    await fs.mkdir(path.join(bridgeWs, '.workbench'), { recursive: true })
+    await fs.writeFile(
+      path.join(bridgeWs, '.workbench', 'config.json'),
+      JSON.stringify({ zhiyuOrigin: EXTERNAL_ZHIYU_ORIGIN, disabledPlatforms: [] }, null, 2),
+      'utf8'
+    )
+    const bridgePlugin = createRecruitingHostPlugin({
+      hrWorkspace: bridgeWs,
+      secretStoreOptions: { mode: 'memory' }
+    })
+    try {
+      const desc = await bridgePlugin.mobileBridge.start()
+      const base = `http://127.0.0.1:${desc.port}`
+      const authHeaders = {
+        'x-recruiting-internal-token': desc.token,
+        'content-type': 'application/json'
+      }
+
+      const healthRes = await fetch(`${base}/recruiting-mobile/health`, { headers: authHeaders })
+      expect(healthRes.status).toBe(200)
+      const healthJson = (await healthRes.json()) as {
+        ok: boolean
+        features: string[]
+        disabledPlatforms: string[]
+        tenant: { isExternalTenant: boolean; brandName: string; enableBeisen: boolean }
+      }
+      expect(healthJson.ok).toBe(true)
+      expect(healthJson.features).toContain('job_prompts')
+      expect(healthJson.features).not.toContain('beisen_phone_readback')
+      expect(healthJson.disabledPlatforms).toEqual([])
+      expect(healthJson.tenant).toEqual({
+        isExternalTenant: true,
+        brandName: '知遇 AI 招聘',
+        enableBeisen: false
+      })
+
+      for (const reqSpec of [
+        { method: 'GET', path: '/recruiting-mobile/beisen/phone/calls' },
+        { method: 'GET', path: '/recruiting-mobile/beisen/phone/calls/call-1' },
+        { method: 'POST', path: '/recruiting-mobile/beisen/phone/calls/call-1/readback' }
+      ]) {
+        const res = await fetch(`${base}${reqSpec.path}`, {
+          method: reqSpec.method,
+          headers: authHeaders,
+          ...(reqSpec.method === 'POST' ? { body: '{}' } : {})
+        })
+        expect(res.status, `${reqSpec.method} ${reqSpec.path} must return 403`).toBe(403)
+        const body = (await res.json()) as { ok: boolean; error?: { code?: string } }
+        expect(body.ok).toBe(false)
+        expect(body.error?.code).toBe('BEISEN_FEATURE_DISABLED')
+      }
+    } finally {
+      await bridgePlugin.dispose()
+    }
   })
 })

@@ -283,11 +283,35 @@ export function buildRecruitingScheduledRoundSopV3(options?: {
   readonly disabledPlatforms?: readonly PlatformId[]
   readonly nowMs?: number
   readonly todayZhiyuPushDigest?: string | null
+  readonly isExternalTenant?: boolean
+  readonly tenantBrandName?: string
+  readonly enableCommission?: boolean
+  readonly enableBeisen?: boolean
 }): string {
   const disabledPlatforms = normalizeDisabledPlatforms(options?.disabledPlatforms)
   const effectiveNowMs = options?.nowMs ?? Date.now()
+  const needsNeutralize =
+    options?.isExternalTenant === true ||
+    options?.enableCommission === false ||
+    options?.enableBeisen === false
+  let sopBody: string = RECRUITING_SCHEDULED_ROUND_SOP_V3
+  if (needsNeutralize) {
+    const enabledPlatforms = getEnabledPlatforms(disabledPlatforms)
+    const enabledScopeDesc =
+      enabledPlatforms.length > 0
+        ? enabledPlatforms.map((p: PlatformId) => PLATFORM_DISPLAY_LABELS[p]).join(' / ')
+        : '无'
+    const dynamicPlatformClause =
+      disabledPlatforms.length === 0
+        ? `且覆盖本机已开放的全部招聘平台（${enabledScopeDesc}）`
+        : `且严格遵守本机 \`disabledPlatforms\` 策略（仅覆盖已开放的 ${enabledScopeDesc}）`
+    sopBody = sopBody.replace(
+      /且严格遵守猎聘冻结与本机 `disabledPlatforms` 策略（仅覆盖已开放的 BOSS直聘 \/ 智联招聘）/,
+      dynamicPlatformClause
+    )
+  }
   const timeAnchorLine = `- 当前时间基准：${formatBeijingTimeAnchor(effectiveNowMs)}（所有简报时间请统一换算为北京时间 UTC+8）。`
-  const parts = [RECRUITING_SCHEDULED_ROUND_SOP_V3, timeAnchorLine]
+  const parts = [sopBody, timeAnchorLine]
   if (options?.todayZhiyuPushDigest?.trim()) {
     parts.push(options.todayZhiyuPushDigest.trim())
   }
@@ -302,7 +326,15 @@ export function buildRecruitingScheduledRoundSopV3(options?: {
       `- 本机平台定时范围硬约束：${disabledDesc} 已在本机停用/隐藏，定时轮严格仅执行 ${enabledDesc}，严禁触碰或派单给 ${disabledDesc}。`
     )
   }
-  return parts.join('\n')
+  const combined = parts.join('\n')
+  if (needsNeutralize) {
+    return neutralizeExternalTenantText(combined, {
+      brandName: options?.tenantBrandName,
+      enableCommission: options?.enableCommission !== false,
+      enableBeisen: options?.enableBeisen !== false
+    })
+  }
+  return combined
 }
 
 /**
@@ -487,7 +519,11 @@ export function buildRecruitingSystemPrompt(
     sections.push(
       buildRecruitingScheduledRoundSopV3({
         disabledPlatforms,
-        ...(options?.nowMs !== undefined ? { nowMs: options.nowMs } : {})
+        ...(options?.nowMs !== undefined ? { nowMs: options.nowMs } : {}),
+        isExternalTenant: options?.isExternalTenant,
+        tenantBrandName: options?.tenantBrandName,
+        enableCommission: options?.enableCommission,
+        enableBeisen: options?.enableBeisen
       })
     )
   }

@@ -13081,6 +13081,22 @@ export async function apply(
           }
         }
 
+        // External tenant defense-in-depth: block all Beisen tools when enableBeisen=false
+        if (
+          !host.configStore.getEnableBeisenSync() &&
+          exec.name.trim().startsWith('recruit_beisen_')
+        ) {
+          const reason = '当前租户未启用该功能，已禁止调用对应工具。'
+          return {
+            reason,
+            info: {
+              name: 'RecruitingPolicyError',
+              code: 'BEISEN_FEATURE_DISABLED',
+              reason
+            }
+          }
+        }
+
         // Item #339 monotonic hard gate: `@zp` ONLY, HR direct turn ONLY (zero schedule/background), confirmedByUser + reason
         const deadLockGuardDecision = evaluateDeadLockGuardForExec(exec, argObj, execSessionId)
         if (!deadLockGuardDecision.allowed) {
@@ -15726,7 +15742,11 @@ export async function apply(
             ? buildRecruitingScheduledRoundSopV3({
                 disabledPlatforms,
                 nowMs: Date.now(),
-                todayZhiyuPushDigest: todayPushDigest
+                todayZhiyuPushDigest: todayPushDigest,
+                isExternalTenant: host.configStore.isExternalTenantSync(),
+                enableCommission: host.configStore.getEnableCommissionSync(),
+                enableBeisen: host.configStore.getEnableBeisenSync(),
+                tenantBrandName: host.configStore.getTenantBrandNameSync()
               })
             : null
 
@@ -15866,24 +15886,6 @@ export async function apply(
               : null
         }
       }
-      const unsubConfig = host.configStore.onConfigChange((nextCfg) => {
-        const nextDisabledKey = normalizeDisabledPlatforms(nextCfg.disabledPlatforms).join(',')
-        const nextTenantKey = buildTenantKey()
-        if (
-          nextCfg.dispatcherSummaryOnly === currentMode &&
-          nextDisabledKey === currentDisabledKey &&
-          nextTenantKey === currentTenantKey
-        ) {
-          return
-        }
-        currentMode = nextCfg.dispatcherSummaryOnly
-        currentDisabledKey = nextDisabledKey
-        currentTenantKey = nextTenantKey
-        refreshSection()
-      })
-      const unsubJobPrompts = host.jobPromptStore.onChange(() => {
-        refreshSection()
-      })
       // P1-04: Role-based session tool pruning with union-merge of existing `deny`, late-binding re-application,
       // clean dispose on agent teardown, and structured registration-layer diagnostics.
       // Strictly skips `@xs` (which returned early above; `commission-isolation.ts` stays 59/59 0-byte untouched).
@@ -15904,7 +15906,8 @@ export async function apply(
             isDispatcher: isDispForTools,
             isCommission: false,
             disabledPlatforms: host.configStore.getDisabledPlatformsSync(),
-            pruneNonRecruitingDevTools: !isHmForTools
+            pruneNonRecruitingDevTools: !isHmForTools,
+            enableBeisen: host.configStore.getEnableBeisenSync()
           })
           const actx = agent.ctx
           const toolsSvc = (
@@ -15990,6 +15993,25 @@ export async function apply(
         refreshSection()
         applyRoleToolRestrict()
       }
+
+      const unsubConfig = host.configStore.onConfigChange((nextCfg) => {
+        const nextDisabledKey = normalizeDisabledPlatforms(nextCfg.disabledPlatforms).join(',')
+        const nextTenantKey = buildTenantKey()
+        if (
+          nextCfg.dispatcherSummaryOnly === currentMode &&
+          nextDisabledKey === currentDisabledKey &&
+          nextTenantKey === currentTenantKey
+        ) {
+          return
+        }
+        currentMode = nextCfg.dispatcherSummaryOnly
+        currentDisabledKey = nextDisabledKey
+        currentTenantKey = nextTenantKey
+        refreshSectionWithTools()
+      })
+      const unsubJobPrompts = host.jobPromptStore.onChange(() => {
+        refreshSection()
+      })
 
       scopedPromptRefreshers.set(sessionId, refreshSectionWithTools)
       perAgentDisposers.set(sessionId, () => {

@@ -514,18 +514,23 @@ export class RecruitingMobileBridge {
         const redactedRoleTools = this.getRoleToolDiagnostics
           ? redactRoleToolDiagnostics(this.getRoleToolDiagnostics())
           : []
+        const enableBeisen = this.configStore.getEnableBeisenSync()
+        const features = [
+          ...BRIDGE_FEATURES.filter((f) => enableBeisen || f !== 'beisen_phone_readback'),
+          ...(this.roundHygieneSupervisor ? ['guarded_start'] : [])
+        ]
         writeHttpResponseLike(
           res,
           jsonOk({
             ok: true,
             bridgeVersion: BRIDGE_VERSION,
-            features: [...BRIDGE_FEATURES, ...(this.roundHygieneSupervisor ? ['guarded_start'] : [])],
+            features,
             disabledPlatforms: this.configStore.getDisabledPlatformsSync(),
             enabledPlatforms: this.configStore.getEnabledPlatformsSync(),
             tenant: {
               isExternalTenant: this.configStore.isExternalTenantSync(),
               brandName: this.configStore.getTenantBrandNameSync(),
-              enableBeisen: this.configStore.getEnableBeisenSync()
+              enableBeisen
             },
             ...(hasColdStartSignal && coldStartSummary ? { coldStartTurnGuard: coldStartSummary } : {}),
             ...(redactedRoleTools.length > 0 ? { roleToolDiagnostics: redactedRoleTools } : {})
@@ -949,6 +954,19 @@ export class RecruitingMobileBridge {
           })
           writeHttpResponseLike(res, mapped)
         }
+        return
+      }
+
+      // External tenant defense-in-depth: block all /recruiting-mobile/beisen/* routes when Beisen is disabled
+      if (
+        (cleanPath === '/recruiting-mobile/beisen' ||
+          cleanPath.startsWith('/recruiting-mobile/beisen/')) &&
+        !this.configStore.getEnableBeisenSync()
+      ) {
+        writeHttpResponseLike(
+          res,
+          jsonError(403, 'BEISEN_FEATURE_DISABLED', '当前租户未启用该功能')
+        )
         return
       }
 

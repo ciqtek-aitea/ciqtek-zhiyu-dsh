@@ -100,6 +100,10 @@ const ZP_DISPATCHER_PRUNED_LOW_LEVEL_TOOLS: ReadonlySet<string> = new Set([
 
 const ALL_SET = new Set<string>(ALL_RECRUITING_TOOL_NAMES)
 const LEGACY_LIEPIN_SET = new Set<string>(LEGACY_LIEPIN_COMPAT_TOOLS)
+const BEISEN_TOOL_NAME_PREFIX = 'recruit_beisen_' as const
+const ALL_BEISEN_TOOL_NAMES: readonly string[] = ALL_RECRUITING_TOOL_NAMES.filter((name) =>
+  name.startsWith(BEISEN_TOOL_NAME_PREFIX)
+)
 
 export function resolveRecruitingToolRole(params: {
   botHandle?: string | null
@@ -206,8 +210,10 @@ export function resolveRoleToolProfile(params: {
   isCommission?: boolean
   disabledPlatforms?: readonly PlatformId[]
   pruneNonRecruitingDevTools?: boolean
+  enableBeisen?: boolean
 }): RoleToolProfileResult {
   const role = resolveRecruitingToolRole(params)
+  const disableBeisenTools = params.enableBeisen === false
   if (role === 'commission') {
     return {
       role,
@@ -218,6 +224,19 @@ export function resolveRoleToolProfile(params: {
     }
   }
   if (role === 'unknown') {
+    if (disableBeisenTools) {
+      const deniedBeisen = [...ALL_BEISEN_TOOL_NAMES]
+      const allowedNonBeisen = ALL_RECRUITING_TOOL_NAMES.filter(
+        (n) => !n.startsWith(BEISEN_TOOL_NAME_PREFIX)
+      )
+      return {
+        role,
+        allowedRecruitingTools: allowedNonBeisen,
+        deniedRecruitingTools: deniedBeisen,
+        deniedNativeDevTools: [],
+        denyList: deniedBeisen
+      }
+    }
     return {
       role,
       allowedRecruitingTools: [...ALL_RECRUITING_TOOL_NAMES],
@@ -263,6 +282,12 @@ export function resolveRoleToolProfile(params: {
     )
     if (disabled.has('boss')) {
       allowedSet.delete('recruit_channel_accept_attachment')
+    }
+  }
+
+  if (disableBeisenTools) {
+    for (const toolName of ALL_BEISEN_TOOL_NAMES) {
+      allowedSet.delete(toolName)
     }
   }
 
