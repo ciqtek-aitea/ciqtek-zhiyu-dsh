@@ -418,7 +418,11 @@ function parseRawTickets(raw: unknown): RawTicketRecord[] {
     const origObj =
       rec.origin && typeof rec.origin === 'object' ? (rec.origin as Record<string, unknown>) : {}
     const endedObj =
-      rec.ended && typeof rec.ended === 'object' ? (rec.ended as Record<string, unknown>) : null
+      rec.ended && typeof rec.ended === 'object'
+        ? (rec.ended as Record<string, unknown>)
+        : rec.ended === true
+          ? { at: parseTimestampMs(rec.updatedAt ?? rec.createdAt), outcome: 'done' }
+          : null
     const reports: RawTicketReport[] = Array.isArray(rec.reports)
       ? rec.reports
           .filter((r): r is Record<string, unknown> => Boolean(r && typeof r === 'object'))

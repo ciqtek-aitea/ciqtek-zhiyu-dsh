@@ -1660,6 +1660,8 @@ export interface ArchivedJobSnapshot {
   jobKey: string
   platform: JobPromptPlatform
   jobId: string | null
+  encryptJobId?: string | null
+  aliasJobIds?: string[]
   jobTitle: string
   jobStatus: 'active' | 'offline'
   firstSeenAt: string
@@ -1712,6 +1714,7 @@ export type AutoPushSkippedReason =
   | 'HISTORICAL_ATTACHMENT_BEFORE_WATERMARK'
   | 'HUMAN_VETOED_UNSUITABLE'
   | 'AI_REJECTED'
+  | 'HARD_REDLINE_VIOLATION'
   | 'UNRATED_INBOUND_NEEDS_AI_SCREEN'
   | 'ALREADY_PUSHED'
   | 'CROSS_PLATFORM_ALREADY_PUSHED'
@@ -1967,6 +1970,8 @@ export interface JobPromptRecord {
   platformKeywords?: PlatformKeywordsMap
   /** Tenant-neutral generic list of excluded/restricted companies maintained by HR in Calibration Studio. */
   excludedCompanies?: string[]
+  /** Optional platform jobId links attached to unified or platform prompts (used for jobId -> jobTitle reverse lookup). */
+  linkedPlatformJobIds?: Partial<Record<PlatformId, string[]>> | string[]
   calibrationStatus?: JobCalibrationStatus
   version?: number
   revisions?: JobPromptRevision[]

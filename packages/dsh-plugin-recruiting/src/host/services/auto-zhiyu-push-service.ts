@@ -9,6 +9,12 @@ import type {
   CandidatePushState,
   PlatformId
 } from '../../shared/types.js'
+import { extractLocalAttachmentText } from './attachment-text-extractor.js'
+import {
+  CANDIDATE_HARD_REDLINE_VIOLATION_CODE,
+  evaluateCandidateGreetHardRedlines,
+  type CandidateRedlineResumeInput
+} from './candidate-hard-redline.js'
 import type { CaptureBatchStore } from './capture-batch-store.js'
 import type { JobPromptStore } from './job-prompt-store.js'
 import type { SpecialistBlockerWatcher } from './specialist-blocker-watcher.js'
@@ -261,6 +267,58 @@ export class AutoZhiyuPushService {
         nextAction:
           '该候选人为主动沟通/未评级冷投递附件原件，已完整入库校准台。请先调用 recruit_calibration_get 研读附件正文并对照定稿 JD 评分，然后调用 recruit_round_save_review 落盘（无论分高分低均须入校准台留痕；评定 recommend 后宿主机将自动发起知遇业务筛选，低分/reject 则留在校准台供 HR 审阅）。'
       })
+    }
+
+    // G5b: Deterministic hard-redline guard (age cap, excluded company, education floor, etc.)
+    // Applies whenever HR has NOT explicitly overridden via manual `suitable` verdict.
+    if (!isHumanSuitable) {
+      const attPath = profile.attachment.archivedPath ?? profile.attachment.localPath ?? null
+      const extractedAtt = attPath
+        ? await extractLocalAttachmentText({
+            filePath: attPath,
+            filename: profile.attachment.filename,
+            mimeType: profile.attachment.mimeType,
+            maxChars: 6_000
+          }).catch(() => null)
+        : null
+      const baseResume: CandidateRedlineResumeInput | null =
+        detail?.originalResume
+          ? extractedAtt?.text
+            ? {
+                ...detail.originalResume,
+                fullText: `${detail.originalResume.fullText}\n${extractedAtt.text}`,
+                charCount: detail.originalResume.fullText.length + extractedAtt.text.length + 1
+              }
+            : detail.originalResume
+          : extractedAtt?.text
+            ? {
+                fullText: extractedAtt.text,
+                charCount: extractedAtt.text.length
+              }
+            : null
+      if (baseResume) {
+        const redlineEval = evaluateCandidateGreetHardRedlines({
+          resume: baseResume,
+          jobPromptText: matchedJob.prompt,
+          jobTitle: matchedJob.jobTitle,
+          excludedCompanies: matchedJob.excludedCompanies ?? null,
+          hasVerifiedOriginalAttachment: true
+        })
+        if (!redlineEval.allowed) {
+          return buildSkippedResult(input, 'HARD_REDLINE_VIOLATION', {
+            uid: canonicalUid,
+            jobKey: matchedJob.jobKey,
+            jobTitle: matchedJob.jobTitle,
+            recommendedJobTitle: targetJobTitle,
+            reviewerIds,
+            reviewerNames,
+            errorCode: CANDIDATE_HARD_REDLINE_VIOLATION_CODE,
+            errorMessage: redlineEval.message ?? null,
+            nextAction: `${redlineEval.message ?? '命中校准台硬红线拦截。'} 宿主机已拦截自动推知遇，严禁再调用 recruit_zhiyu_push；如 HR 确需破格特批，请在校准台人工标记「合适」后手动推送。`,
+            doNotCallZhiyuPushAgain: true
+          })
+        }
+      }
     }
 
     // G6: Idempotency & single-flight lock check (account-scoped)

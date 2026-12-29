@@ -274,18 +274,66 @@ function extractTicketReportText(report?: StoredTicketReport | null): string {
   return ''
 }
 
-interface StoredTicket {
+export interface StoredTicket {
   id: string
   botId?: string
+  agentId?: string
   status?: string
   createdAt?: number
   updatedAt?: number
   startedAt?: number
   lastHumanAt?: number
   lastRequesterAt?: number
-  ended?: { at?: number; by?: string; outcome?: string }
-  archivedAt?: number
+  ended?: boolean | { at?: number; by?: string; outcome?: string } | null
+  archivedAt?: number | string | null
   reports?: StoredTicketReport[]
+}
+
+const TERMINAL_TICKET_STATUSES = new Set([
+  'closed',
+  'done',
+  'stopped',
+  'resolved',
+  'cancelled',
+  'canceled',
+  'failed',
+  'completed',
+  'archived'
+])
+
+/**
+ * Single source of truth for whether a `tickets.json` entry is still open/active.
+ * Real DSH `tickets.json` records omit `status` and mark completion via `ended: { at, by, outcome }`
+ * and/or `archivedAt` (and synthetic/newer schemas may also use boolean `ended: true` or terminal `status`).
+ * A ticket is considered open ONLY when it is neither ended nor archived nor in an explicit terminal status.
+ */
+export function isStoredTicketOpen(ticket: StoredTicket | null | undefined): boolean {
+  if (!ticket) return false
+  if (
+    (typeof ticket.archivedAt === 'number' && Number.isFinite(ticket.archivedAt) && ticket.archivedAt > 0) ||
+    (typeof ticket.archivedAt === 'string' && ticket.archivedAt.trim().length > 0)
+  ) {
+    return false
+  }
+  if (ticket.ended === true) return false
+  if (ticket.ended && typeof ticket.ended === 'object') {
+    return false
+  }
+  const st = String(ticket.status ?? '').trim().toLowerCase()
+  if (st && TERMINAL_TICKET_STATUSES.has(st)) {
+    return false
+  }
+  return true
+}
+
+function resolveStoredTicketBotId(ticket: StoredTicket | null | undefined): string | null {
+  if (!ticket) return null
+  const raw = typeof ticket.botId === 'string' && ticket.botId.trim()
+    ? ticket.botId.trim()
+    : typeof ticket.agentId === 'string' && ticket.agentId.trim()
+      ? ticket.agentId.trim()
+      : null
+  return raw
 }
 
 interface LocalMobileCreds {
@@ -779,16 +827,9 @@ export class RoundHygieneSupervisor {
 
     const botsWithOpenTickets = new Set<string>()
     for (const t of ticketsDoc?.tickets ?? []) {
-      const st = String(t.status ?? '').trim().toLowerCase()
-      if (
-        t.botId &&
-        st !== 'closed' &&
-        st !== 'done' &&
-        st !== 'stopped' &&
-        st !== 'resolved' &&
-        st !== 'cancelled'
-      ) {
-        botsWithOpenTickets.add(t.botId)
+      const ownerBotId = resolveStoredTicketBotId(t)
+      if (ownerBotId && isStoredTicketOpen(t)) {
+        botsWithOpenTickets.add(ownerBotId)
       }
     }
 
@@ -931,15 +972,8 @@ export class RoundHygieneSupervisor {
         ])
         if (liveAct.bots?.[bot.id]?.status !== 'idle') continue
         const hasLiveOpenTicket = (liveTickets?.tickets ?? []).some((t) => {
-          if (t.botId !== bot.id) return false
-          const st = String(t.status ?? '').trim().toLowerCase()
-          return (
-            st !== 'closed' &&
-            st !== 'done' &&
-            st !== 'stopped' &&
-            st !== 'resolved' &&
-            st !== 'cancelled'
-          )
+          if (resolveStoredTicketBotId(t) !== bot.id) return false
+          return isStoredTicketOpen(t)
         })
         if (hasLiveOpenTicket) continue
         const liveTopic = liveTopics?.bots?.[bot.id]?.current
@@ -1046,8 +1080,9 @@ export class RoundHygieneSupervisor {
     const cliIdleMs = this.zombieCliIdleHours * 3_600_000
 
     for (const ticket of ticketsDoc.tickets) {
-      if (!ticket?.id || ticket.ended || ticket.archivedAt) continue
-      const bot = ticket.botId ? botById.get(ticket.botId) : undefined
+      if (!ticket?.id || !isStoredTicketOpen(ticket)) continue
+      const ownerBotId = resolveStoredTicketBotId(ticket)
+      const bot = ownerBotId ? botById.get(ownerBotId) : undefined
       const resolved = this.resolveRecruitingBotTarget(bot)
       const handle = resolved.handle ?? ''
       if (!resolved.isTicketBot) continue
@@ -1258,8 +1293,9 @@ export class RoundHygieneSupervisor {
     const nowMs = this.now()
     const openTickets: OpsOpenTicketSummary[] = []
     for (const ticket of ticketsDoc?.tickets ?? []) {
-      if (!ticket?.id || ticket.ended || ticket.archivedAt) continue
-      const bot = ticket.botId ? botById.get(ticket.botId) : undefined
+      if (!ticket?.id || !isStoredTicketOpen(ticket)) continue
+      const ownerBotId = resolveStoredTicketBotId(ticket)
+      const bot = ownerBotId ? botById.get(ownerBotId) : undefined
       const resolved = this.resolveRecruitingBotTarget(bot)
       const handle = resolved.handle
       if (!handle || !resolved.isTicketBot) continue

@@ -1533,7 +1533,8 @@ export const SAVE_REVIEW_OUTPUT_SCHEMA: DshValueSchemaSpec = {
         }
       }
     },
-    autoPushResults: { type: 'json' }
+    autoPushResults: { type: 'json' },
+    hardRedlineWarnings: { type: 'json' }
   }
 }
 
@@ -2222,6 +2223,9 @@ function formatLosslessSaveReviewResult(res: SaveReviewToolResult): DshJsonValue
     },
     ...(res.autoPushResults && res.autoPushResults.length > 0
       ? { autoPushResults: toLosslessJson(res.autoPushResults) }
+      : {}),
+    ...(res.hardRedlineWarnings && res.hardRedlineWarnings.length > 0
+      ? { hardRedlineWarnings: toLosslessJson(res.hardRedlineWarnings) }
       : {})
   }
 }
@@ -6711,6 +6715,15 @@ export function buildRecruitingDshToolSpecs(
               )
             }
           }
+          const redlineWarnings = Array.isArray(obj.hardRedlineWarnings)
+            ? (obj.hardRedlineWarnings as Array<Record<string, unknown>>)
+            : []
+          if (redlineWarnings.length > 0) {
+            lines.push('硬红线告警：')
+            for (const w of redlineWarnings) {
+              lines.push(`- ${String(w.message ?? '')}`)
+            }
+          }
           return [{ type: 'text', text: lines.join('\n') }]
         }
       },
@@ -11007,14 +11020,20 @@ export function buildRecruitingDshToolSpecs(
         schema: ZHIYU_PUSH_OUTPUT_SCHEMA,
         render: renderJsonText
       },
-      execute: async (args) => {
+      execute: async (args, exec) => {
+        exec.signal.throwIfAborted()
         const parsed = zhiyuPushInputSchema.safeParse(args)
         if (!parsed.success) {
           throw new ToolArgsErrorCtor(parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`))
         }
+        const execSessionId = extractSessionIdFromExec(exec)
         const res = (await host.toolRegistry.invokeTool(
           'recruit_zhiyu_push',
-          parsed.data as Record<string, unknown>
+          parsed.data as Record<string, unknown>,
+          {
+            ...(execSessionId ? { sessionId: execSessionId } : {}),
+            signal: exec.signal
+          }
         )) as BotPushBatchResult
         return toLosslessJson(res)
       },

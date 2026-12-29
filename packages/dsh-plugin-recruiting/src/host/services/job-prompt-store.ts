@@ -1743,6 +1743,8 @@ export class JobPromptStore {
         accountName: string | null
         jobs: Array<{
           jobId: string | null
+          encryptJobId?: string | null
+          aliasJobIds?: string[]
           jobTitle: string
           normTitle: string
           accountLabel: string | null
@@ -1794,8 +1796,14 @@ export class JobPromptStore {
         const itemLabel = live.accountLabel ?? options.accountLabel ?? null
         const itemName = live.accountName ?? options.accountName ?? null
         const bucket = getOrCreateBucket(itemScope, itemLabel, itemName)
+        const cleanEncryptId = (live.encryptJobId ?? '').trim() || null
+        const cleanAliases = Array.isArray(live.aliasJobIds)
+          ? [...new Set(live.aliasJobIds.map((a) => a.trim()).filter((a) => a && a !== cleanId))]
+          : []
         bucket.jobs.push({
           jobId: cleanId,
+          ...(cleanEncryptId ? { encryptJobId: cleanEncryptId } : {}),
+          ...(cleanAliases.length > 0 ? { aliasJobIds: cleanAliases } : {}),
           jobTitle: cleanTitle,
           normTitle,
           accountLabel: itemLabel,
@@ -1805,6 +1813,8 @@ export class JobPromptStore {
           ...(live.roleKey !== undefined ? { roleKey: live.roleKey } : {})
         })
         if (cleanId) bucket.liveIds.add(cleanId)
+        if (cleanEncryptId) bucket.liveIds.add(cleanEncryptId)
+        for (const al of cleanAliases) bucket.liveIds.add(al)
         if (normTitle) bucket.liveNormTitles.add(normTitle)
       }
 
@@ -1817,22 +1827,42 @@ export class JobPromptStore {
         for (const live of bucket.jobs) {
           const liveKey = buildJobPromptKey(platform, live.jobId, live.jobTitle, accScope)
 
+          const liveAllIds = new Set<string>(
+            [live.jobId, live.encryptJobId, ...(live.aliasJobIds ?? [])].filter(
+              (x): x is string => Boolean(x && x.trim())
+            )
+          )
           const archIdx = nextArchived.findIndex(
             (a) =>
               a.platform === platform &&
               normalizeJobAccountScope(a.accountId) === accScope &&
               ((live.jobId && a.jobId === live.jobId) ||
+                (a.jobId && liveAllIds.has(a.jobId)) ||
+                (a.encryptJobId && liveAllIds.has(a.encryptJobId)) ||
+                Boolean(a.aliasJobIds?.some((al) => liveAllIds.has(al))) ||
                 (!a.jobId && normalizeJobTitleForMatch(a.jobTitle) === live.normTitle) ||
                 a.jobKey === liveKey)
           )
           if (archIdx >= 0) {
             const prev = nextArchived[archIdx]
+            const mergedJobId = live.jobId ?? prev.jobId
+            const mergedEncryptId = live.encryptJobId ?? prev.encryptJobId ?? null
+            const mergedAliasSet = new Set<string>([
+              ...(prev.aliasJobIds ?? []),
+              ...(live.aliasJobIds ?? []),
+              ...(prev.jobId && prev.jobId !== mergedJobId ? [prev.jobId] : []),
+              ...(mergedEncryptId && mergedEncryptId !== mergedJobId ? [mergedEncryptId] : [])
+            ])
+            if (mergedJobId) mergedAliasSet.delete(mergedJobId)
+            const mergedAliases = [...mergedAliasSet].slice(0, 20)
             nextArchived[archIdx] = {
               ...prev,
               jobKey: live.jobId
                 ? buildJobPromptKey(platform, live.jobId, live.jobTitle, accScope)
                 : prev.jobKey,
-              jobId: live.jobId ?? prev.jobId,
+              jobId: mergedJobId,
+              ...(mergedEncryptId ? { encryptJobId: mergedEncryptId } : {}),
+              ...(mergedAliases.length > 0 ? { aliasJobIds: mergedAliases } : {}),
               jobTitle: live.jobTitle,
               jobStatus: 'active',
               lastSeenOnlineAt: nowIso,
@@ -1858,10 +1888,18 @@ export class JobPromptStore {
                   : {})
             }
           } else {
+            const initialAliasSet = new Set<string>([
+              ...(live.aliasJobIds ?? []),
+              ...(live.encryptJobId && live.encryptJobId !== live.jobId ? [live.encryptJobId] : [])
+            ])
+            if (live.jobId) initialAliasSet.delete(live.jobId)
+            const initialAliases = [...initialAliasSet].slice(0, 20)
             nextArchived.push({
               jobKey: liveKey,
               platform,
               jobId: live.jobId,
+              ...(live.encryptJobId ? { encryptJobId: live.encryptJobId } : {}),
+              ...(initialAliases.length > 0 ? { aliasJobIds: initialAliases } : {}),
               jobTitle: live.jobTitle,
               jobStatus: 'active',
               firstSeenAt: nowIso,
@@ -2031,7 +2069,82 @@ export class JobPromptStore {
       }
       return false
     }
+    const matchesArchivedJobId = (
+      arch: ArchivedJobSnapshot,
+      idToMatch: string,
+      comparableId: string
+    ): boolean => {
+      if (!idToMatch) return false
+      if (arch.jobKey === idToMatch) return true
+      if (arch.jobId && (arch.jobId === idToMatch || arch.jobId === comparableId)) return true
+      if (
+        arch.encryptJobId &&
+        (arch.encryptJobId === idToMatch || arch.encryptJobId === comparableId)
+      ) {
+        return true
+      }
+      if (
+        Array.isArray(arch.aliasJobIds) &&
+        arch.aliasJobIds.some((a) => a === idToMatch || a === comparableId)
+      ) {
+        return true
+      }
+      return false
+    }
+    const extractLinkedPlatformIds = (
+      item: JobPromptRecord,
+      targetPlatform?: JobPromptPlatform
+    ): string[] => {
+      const raw = item.linkedPlatformJobIds
+      if (!raw) return []
+      if (Array.isArray(raw)) {
+        return raw.map((x) => x.trim()).filter(Boolean)
+      }
+      if (targetPlatform && targetPlatform !== 'all') {
+        const list = raw[targetPlatform]
+        return Array.isArray(list) ? list.map((x) => x.trim()).filter(Boolean) : []
+      }
+      const out: string[] = []
+      for (const list of Object.values(raw)) {
+        if (Array.isArray(list)) {
+          for (const x of list) {
+            if (typeof x === 'string' && x.trim()) out.push(x.trim())
+          }
+        }
+      }
+      return out
+    }
+    const matchesItemLinkedJobId = (
+      item: JobPromptRecord,
+      targetPlatform: JobPromptPlatform | undefined,
+      idToMatch: string,
+      comparableId: string
+    ): boolean => {
+      if (!idToMatch) return false
+      const linked = extractLinkedPlatformIds(item, targetPlatform)
+      return linked.some((id) => id === idToMatch || id === comparableId)
+    }
+    const isJobIdExclusivelyOwnedByOtherAccount = (
+      fileData: JobPromptFileData,
+      targetPlatform: JobPromptPlatform | undefined,
+      accScope: string,
+      idToMatch: string,
+      comparableId: string
+    ): boolean => {
+      if (!idToMatch || !targetPlatform || targetPlatform === 'all') return false
+      const samePlatMatches = fileData.archivedJobs.filter(
+        (a) => a.platform === targetPlatform && matchesArchivedJobId(a, idToMatch, comparableId)
+      )
+      if (samePlatMatches.length === 0) return false
+      return !samePlatMatches.some((a) => normalizeJobAccountScope(a.accountId) === accScope)
+    }
     const file = await this.readFile()
+    if (
+      cleanId &&
+      isJobIdExclusivelyOwnedByOtherAccount(file, platform, targetAccScope, cleanId, comparableCleanId)
+    ) {
+      return { hasPrompt: false, matched: null }
+    }
     // Step 1 Safe Read Priority: complete (>=200 chars + requirements + exclusions) records ALWAYS
     // beat short/incomplete stubs on pre-existing duplicate stores while preserving recency within same tier.
     const items = [...file.items].sort((a, b) => {
@@ -2097,11 +2210,14 @@ export class JobPromptStore {
       return legacyCandidate
     }
 
-    // Priority 1: jobId exact match (platform + accountId first, then shared 'all')
+    // Priority 1: jobId exact match (platform + accountId first, then shared 'all' & linkedPlatformJobIds)
     if (cleanId) {
       if (platform && platform !== 'all') {
         const exactPlatformId = items.find(
-          (i) => matchesPlatformAccount(i) && matchesQueryJobId(i.jobId, i.jobKey)
+          (i) =>
+            matchesPlatformAccount(i) &&
+            (matchesQueryJobId(i.jobId, i.jobKey) ||
+              matchesItemLinkedJobId(i, platform, cleanId, comparableCleanId))
         )
         if (exactPlatformId) {
           const effective = await preferNewerSingleAccountMaster(exactPlatformId)
@@ -2114,10 +2230,22 @@ export class JobPromptStore {
         )
         const pickedAll = pickValid(allPlatformId)
         if (pickedAll) return pickedAll
+
+        const allLinkedMatches = items.filter(
+          (i) =>
+            i.platform === 'all' &&
+            i.prompt.trim().length > 0 &&
+            matchesItemLinkedJobId(i, platform, cleanId, comparableCleanId)
+        )
+        if (allLinkedMatches.length === 1) {
+          const pickedLinked = pickValid(allLinkedMatches[0])
+          if (pickedLinked) return pickedLinked
+        }
       } else {
         const anyId = items.find(
           (i) =>
-            matchesQueryJobId(i.jobId, i.jobKey) &&
+            (matchesQueryJobId(i.jobId, i.jobKey) ||
+              matchesItemLinkedJobId(i, platform, cleanId, comparableCleanId)) &&
             (query.accountId ? normalizeJobAccountScope(i.accountId) === targetAccScope || i.platform === 'all' : true)
         )
         const picked = pickValid(anyId)
@@ -2125,37 +2253,38 @@ export class JobPromptStore {
       }
     }
 
-    // Bridge `jobId -> jobTitle` from archivedJobs when caller omitted `jobTitle`
-    // (critical after retiring legacy single-account `platform:jobId` into `all:title:*`,
-    // and supports both raw `jobId` and prefixed `platform[:@acc]:jobId` jobKeys).
-    let normTitle = explicitNormTitle
-    if (!normTitle && cleanId) {
+    const resolveArchivedTitleForCleanId = (): string => {
+      if (!cleanId) return ''
       const archivedMatches = file.archivedJobs.filter(
         (a) =>
-          matchesQueryJobId(a.jobId, a.jobKey) &&
+          matchesArchivedJobId(a, cleanId, comparableCleanId) &&
           (platform && platform !== 'all'
             ? a.platform === platform && normalizeJobAccountScope(a.accountId) === targetAccScope
             : query.accountId
               ? normalizeJobAccountScope(a.accountId) === targetAccScope
               : true)
       )
-      const archivedHit =
-        archivedMatches.find((a) => a.jobStatus === 'active') ?? archivedMatches[0]
-      if (archivedHit) {
-        normTitle = normalizeJobTitleForMatch(archivedHit.jobTitle)
+      const activeMatches = archivedMatches.filter((a) => a.jobStatus === 'active')
+      const pool = activeMatches.length > 0 ? activeMatches : archivedMatches
+      const distinctTitles = new Set(
+        pool.map((a) => normalizeJobTitleForMatch(a.jobTitle)).filter(Boolean)
+      )
+      if (distinctTitles.size === 1) {
+        return [...distinctTitles][0]!
       }
+      return ''
     }
 
-    // Priority 2: normalized jobTitle exact match (platform + accountId first, then shared 'all')
-    // When caller provided an explicit jobId, ONLY fall back to legacy title-only prompts (`!i.jobId`)
-    // so same-title social vs campus jobs with distinct jobIds NEVER cross-match each other's prompts!
-    if (normTitle) {
+    const resolveByNormalizedTitle = async (
+      candidateNormTitle: string
+    ): Promise<JobPromptResolveResult | null> => {
+      if (!candidateNormTitle) return null
       if (platform && platform !== 'all') {
         const exactPlatformTitleOnly = items.find(
           (i) =>
             matchesPlatformAccount(i) &&
             !i.jobId &&
-            normalizeJobTitleForMatch(i.jobTitle) === normTitle
+            normalizeJobTitleForMatch(i.jobTitle) === candidateNormTitle
         )
         if (exactPlatformTitleOnly) {
           const effective = await preferNewerSingleAccountMaster(exactPlatformTitleOnly)
@@ -2165,7 +2294,9 @@ export class JobPromptStore {
 
         if (!cleanId) {
           const exactPlatformTitle = items.find(
-            (i) => matchesPlatformAccount(i) && normalizeJobTitleForMatch(i.jobTitle) === normTitle
+            (i) =>
+              matchesPlatformAccount(i) &&
+              normalizeJobTitleForMatch(i.jobTitle) === candidateNormTitle
           )
           if (exactPlatformTitle) {
             const effective = await preferNewerSingleAccountMaster(exactPlatformTitle)
@@ -2178,14 +2309,16 @@ export class JobPromptStore {
           (i) =>
             i.platform === 'all' &&
             !i.jobId &&
-            normalizeJobTitleForMatch(i.jobTitle) === normTitle
+            normalizeJobTitleForMatch(i.jobTitle) === candidateNormTitle
         )
         const pickedAllTitleOnly = pickValid(allPlatformTitleOnly)
         if (pickedAllTitleOnly) return pickedAllTitleOnly
 
         if (!cleanId) {
           const allPlatformTitle = items.find(
-            (i) => i.platform === 'all' && normalizeJobTitleForMatch(i.jobTitle) === normTitle
+            (i) =>
+              i.platform === 'all' &&
+              normalizeJobTitleForMatch(i.jobTitle) === candidateNormTitle
           )
           const pickedAll = pickValid(allPlatformTitle)
           if (pickedAll) return pickedAll
@@ -2194,8 +2327,10 @@ export class JobPromptStore {
         const anyTitleOnly = items.find(
           (i) =>
             !i.jobId &&
-            normalizeJobTitleForMatch(i.jobTitle) === normTitle &&
-            (query.accountId ? normalizeJobAccountScope(i.accountId) === targetAccScope || i.platform === 'all' : true)
+            normalizeJobTitleForMatch(i.jobTitle) === candidateNormTitle &&
+            (query.accountId
+              ? normalizeJobAccountScope(i.accountId) === targetAccScope || i.platform === 'all'
+              : true)
         )
         const pickedTitleOnly = pickValid(anyTitleOnly)
         if (pickedTitleOnly) return pickedTitleOnly
@@ -2203,16 +2338,141 @@ export class JobPromptStore {
         if (!cleanId) {
           const anyTitle = items.find(
             (i) =>
-              normalizeJobTitleForMatch(i.jobTitle) === normTitle &&
-              (query.accountId ? normalizeJobAccountScope(i.accountId) === targetAccScope || i.platform === 'all' : true)
+              normalizeJobTitleForMatch(i.jobTitle) === candidateNormTitle &&
+              (query.accountId
+                ? normalizeJobAccountScope(i.accountId) === targetAccScope || i.platform === 'all'
+                : true)
           )
           const picked = pickValid(anyTitle)
           if (picked) return picked
         }
       }
+      return null
+    }
+
+    // Priority 2: normalized jobTitle exact match (platform + accountId first, then shared 'all')
+    // Bridge `jobId -> jobTitle` from archivedJobs when caller omitted `jobTitle` OR passed a non-matching alias.
+    // When caller provided an explicit jobId, ONLY fall back to title-only prompts (`!i.jobId`)
+    // so same-title social vs campus jobs with distinct jobIds NEVER cross-match each other's prompts!
+    if (explicitNormTitle) {
+      const byExplicitTitle = await resolveByNormalizedTitle(explicitNormTitle)
+      if (byExplicitTitle) return byExplicitTitle
+    }
+    const bridgedNormTitle = resolveArchivedTitleForCleanId()
+    if (bridgedNormTitle && bridgedNormTitle !== explicitNormTitle) {
+      const byBridgedTitle = await resolveByNormalizedTitle(bridgedNormTitle)
+      if (byBridgedTitle) return byBridgedTitle
     }
 
     return { hasPrompt: false, matched: null }
+  }
+
+  /**
+   * Zero-network, strictly `(platform, accountId)`-scoped reverse lookup from a platform `jobId`
+   * (including `encryptJobId`, `aliasJobIds`, and `linkedPlatformJobIds`) to its authoritative `jobTitle`.
+   */
+  async resolveAuthoritativeJobTitleForId(query: {
+    platform: PlatformId
+    accountId?: string | null
+    jobId: string
+  }): Promise<{
+    jobTitle: string | null
+    aliasJobIds: string[]
+    ambiguous: boolean
+    ownedByOtherAccount: boolean
+  }> {
+    const cleanId = query.jobId.trim()
+    if (!cleanId) {
+      return { jobTitle: null, aliasJobIds: [], ambiguous: false, ownedByOtherAccount: false }
+    }
+    const accScope = normalizeJobAccountScope(query.accountId)
+    const file = await this.readFile()
+
+    const archMatchesId = (a: ArchivedJobSnapshot): boolean =>
+      a.jobKey === cleanId ||
+      a.jobId === cleanId ||
+      a.encryptJobId === cleanId ||
+      Boolean(a.aliasJobIds?.includes(cleanId))
+
+    const samePlatformArchived = file.archivedJobs.filter(
+      (a) => a.platform === query.platform && archMatchesId(a)
+    )
+    const scopedArchived = samePlatformArchived.filter(
+      (a) => normalizeJobAccountScope(a.accountId) === accScope
+    )
+    if (samePlatformArchived.length > 0 && scopedArchived.length === 0) {
+      return { jobTitle: null, aliasJobIds: [], ambiguous: false, ownedByOtherAccount: true }
+    }
+
+    const collectAliases = (list: readonly ArchivedJobSnapshot[]): string[] => {
+      const set = new Set<string>()
+      for (const a of list) {
+        if (a.jobId) set.add(a.jobId)
+        if (a.encryptJobId) set.add(a.encryptJobId)
+        for (const al of a.aliasJobIds ?? []) {
+          if (al.trim()) set.add(al.trim())
+        }
+      }
+      return [...set]
+    }
+
+    if (scopedArchived.length > 0) {
+      const activePool = scopedArchived.filter((a) => a.jobStatus === 'active')
+      const pool = activePool.length > 0 ? activePool : scopedArchived
+      const titleMap = new Map<string, string>()
+      for (const a of pool) {
+        const norm = normalizeJobTitleForMatch(a.jobTitle)
+        if (norm && !titleMap.has(norm)) titleMap.set(norm, a.jobTitle.trim())
+      }
+      if (titleMap.size === 1) {
+        return {
+          jobTitle: [...titleMap.values()][0]!,
+          aliasJobIds: collectAliases(pool),
+          ambiguous: false,
+          ownedByOtherAccount: false
+        }
+      }
+      if (titleMap.size > 1) {
+        return { jobTitle: null, aliasJobIds: [], ambiguous: true, ownedByOtherAccount: false }
+      }
+    }
+
+    const itemLinksId = (item: JobPromptRecord): boolean => {
+      if (item.jobId === cleanId || item.jobKey === cleanId) return true
+      const raw = item.linkedPlatformJobIds
+      if (!raw) return false
+      if (Array.isArray(raw)) return raw.some((x) => x.trim() === cleanId)
+      const perPlat = raw[query.platform]
+      return Array.isArray(perPlat) && perPlat.some((x) => x.trim() === cleanId)
+    }
+
+    const matchingItems = file.items.filter((item) => {
+      if (!itemLinksId(item)) return false
+      if (item.platform === query.platform) {
+        return normalizeJobAccountScope(item.accountId) === accScope
+      }
+      return item.platform === 'all'
+    })
+    if (matchingItems.length > 0) {
+      const titleMap = new Map<string, string>()
+      for (const item of matchingItems) {
+        const norm = normalizeJobTitleForMatch(item.jobTitle)
+        if (norm && !titleMap.has(norm)) titleMap.set(norm, item.jobTitle.trim())
+      }
+      if (titleMap.size === 1) {
+        return {
+          jobTitle: [...titleMap.values()][0]!,
+          aliasJobIds: [cleanId],
+          ambiguous: false,
+          ownedByOtherAccount: false
+        }
+      }
+      if (titleMap.size > 1) {
+        return { jobTitle: null, aliasJobIds: [], ambiguous: true, ownedByOtherAccount: false }
+      }
+    }
+
+    return { jobTitle: null, aliasJobIds: [], ambiguous: false, ownedByOtherAccount: false }
   }
 
   /**

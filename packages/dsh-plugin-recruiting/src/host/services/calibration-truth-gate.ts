@@ -329,13 +329,14 @@ export async function evaluatePreSourcingCalibrationGate(params: {
   jobId?: string | null
   jobTitle?: string | null
   action: 'recommend' | 'search' | 'greet'
+  /** Optional strictly slot-scoped zero-network resolver mapping a real platform jobId -> authoritative jobTitle. */
+  resolveJobTitleForId?: (jobId: string) => Promise<string | null> | string | null
 }): Promise<PreSourcingCalibrationGateResult> {
   const cleanJobId = typeof params.jobId === 'string' && params.jobId.trim() ? params.jobId.trim() : null
   const cleanJobTitle =
     typeof params.jobTitle === 'string' && params.jobTitle.trim() ? params.jobTitle.trim() : null
-  const displayTarget = cleanJobTitle || cleanJobId || '当前目标岗位'
 
-  const resolved = await params.jobPromptStore
+  let resolved = await params.jobPromptStore
     .resolveForJob({
       platform: params.platform,
       accountId: params.accountId,
@@ -344,8 +345,27 @@ export async function evaluatePreSourcingCalibrationGate(params: {
     })
     .catch(() => ({ hasPrompt: false, matched: null as JobPromptRecord | null }))
 
+  // P0-2A: When caller passed only a real platform jobId (or a shortened title) and missed direct lookup,
+  // reverse-lookup the authoritative slot-scoped jobTitle so `all:title:*` unified prompts match cleanly.
+  let reverseLookedUpTitle: string | null = null
+  if (!resolved.matched && cleanJobId && params.resolveJobTitleForId) {
+    const candidateTitle = await Promise.resolve(params.resolveJobTitleForId(cleanJobId)).catch(() => null)
+    if (typeof candidateTitle === 'string' && candidateTitle.trim()) {
+      reverseLookedUpTitle = candidateTitle.trim()
+      resolved = await params.jobPromptStore
+        .resolveForJob({
+          platform: params.platform,
+          accountId: params.accountId,
+          jobId: cleanJobId,
+          jobTitle: reverseLookedUpTitle
+        })
+        .catch(() => ({ hasPrompt: false, matched: null as JobPromptRecord | null }))
+    }
+  }
+
   const matched = resolved.matched
-  const effectiveTitle = cleanJobTitle || matched?.jobTitle || null
+  const effectiveTitle = matched?.jobTitle || reverseLookedUpTitle || cleanJobTitle || null
+  const displayTarget = effectiveTitle || cleanJobId || '当前目标岗位'
 
   // Inspect duplicate conflicts for the resolved job title
   let duplicateCheck: DuplicateJobPromptInspection = {

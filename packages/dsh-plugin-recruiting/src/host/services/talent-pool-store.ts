@@ -224,14 +224,33 @@ export function toPoolEntryKey(
   return `${prefix}${cleanUid}`
 }
 
-function splitPlatformPrefixedKey(raw: string): { platform: PlatformId | null; uid: string } {
+function splitPlatformPrefixedKey(raw: string): {
+  platform: PlatformId | null
+  accountId: string | null
+  uid: string
+} {
   const trimmed = raw.trim()
   for (const p of KNOWN_PLATFORMS) {
     if (trimmed.startsWith(`${p}:`)) {
-      return { platform: p, uid: trimmed.slice(p.length + 1) }
+      const rest = trimmed.slice(p.length + 1)
+      // Support slot-scoped pool entry keys such as `zhilian:slot-2:12345` (never split `user:...`!)
+      const colonIdx = rest.indexOf(':')
+      if (colonIdx > 0) {
+        const maybeSlot = rest.slice(0, colonIdx).trim()
+        const afterSlot = rest.slice(colonIdx + 1).trim()
+        if (
+          maybeSlot &&
+          afterSlot &&
+          maybeSlot !== 'user' &&
+          /^(?:slot[-_]?\d+|acc[-_]?[a-z0-9_-]+|[a-z]+_acc_[a-z0-9_-]+|default)$/i.test(maybeSlot)
+        ) {
+          return { platform: p, accountId: maybeSlot, uid: afterSlot }
+        }
+      }
+      return { platform: p, accountId: null, uid: rest }
     }
   }
-  return { platform: null, uid: trimmed }
+  return { platform: null, accountId: null, uid: trimmed }
 }
 
 interface TalentPoolIndexFile {
@@ -3208,7 +3227,12 @@ export class TalentPoolStore {
     accountId?: string | null
   ): Promise<ArchivedOriginalResume | null> {
     const index = await this.readIndex()
-    const entry = this.resolveIndexEntry(index, uid, platform, accountId)
+    const cleanAccId =
+      typeof accountId === 'string' && accountId.trim() ? accountId.trim() : null
+    const entry = this.resolveIndexEntry(index, uid, platform, cleanAccId)
+    if (!entry && cleanAccId && cleanAccId !== 'default') {
+      return null
+    }
     const dirName = entry?.dirName ?? toSafeTalentDirName(uid)
     return this.readOriginalResumeByDir(dirName)
   }
@@ -3269,6 +3293,8 @@ export class TalentPoolStore {
     const rankMatchedEntries = (matches: Array<[string, TalentPoolIndexEntry]>): string | null => {
       if (matches.length === 0) return null
       matches.sort((a, b) => {
+        const attDiff = Number(b[1].attachmentVerified) - Number(a[1].attachmentVerified)
+        if (attDiff !== 0) return attDiff
         const origDiff = Number(b[1].hasOriginalResume) - Number(a[1].hasOriginalResume)
         if (origDiff !== 0) return origDiff
         return Number(isCanonicalUserUid(b[1].uid)) - Number(isCanonicalUserUid(a[1].uid))
@@ -5914,22 +5940,29 @@ export class TalentPoolStore {
     options: {
       includeGroundingFallback?: boolean
       platform?: PlatformId
+      accountId?: string | null
       canonicalizeUid?: boolean
     } = {}
   ): Promise<ReviewCandidate[]> {
     await this.ensureHydratedOnce()
     const index = await this.readIndex()
     const out: ReviewCandidate[] = []
+    const defaultAccountId = asNonEmptyString(options.accountId)
 
     for (const candidate of candidates) {
+      const targetAccountId = asNonEmptyString(candidate.accountId) ?? defaultAccountId ?? undefined
       const matchedKey = this.findMatchingEntryKeyInIndex(index, {
         platform: candidate.platform ?? options.platform,
+        accountId: targetAccountId,
         uid: candidate.uid,
         name: candidate.name
       })
       const entry = matchedKey ? index.entries[matchedKey] : undefined
       const resolvedUid =
         options.canonicalizeUid && entry?.uid ? entry.uid : candidate.uid
+      const resolvedAccountId = targetAccountId ?? asNonEmptyString(entry?.accountId) ?? undefined
+      const resolvedAccountLabel =
+        asNonEmptyString(candidate.accountLabel) ?? asNonEmptyString(entry?.accountLabel) ?? undefined
       const resolvedSourcingChannel =
         normalizeSourcingChannel(candidate.sourcingChannel) ??
         entry?.sourcingChannel ??
@@ -5975,6 +6008,8 @@ export class TalentPoolStore {
         out.push({
           ...candidate,
           uid: resolvedUid,
+          ...(resolvedAccountId ? { accountId: resolvedAccountId } : {}),
+          ...(resolvedAccountLabel ? { accountLabel: resolvedAccountLabel } : {}),
           attachment: hydratedAttachment,
           pushState: hydratedPushState,
           ...(resolvedSourcingChannel ? { sourcingChannel: resolvedSourcingChannel } : {}),
@@ -6011,6 +6046,8 @@ export class TalentPoolStore {
       out.push({
         ...candidate,
         uid: resolvedUid,
+        ...(resolvedAccountId ? { accountId: resolvedAccountId } : {}),
+        ...(resolvedAccountLabel ? { accountLabel: resolvedAccountLabel } : {}),
         attachment: hydratedAttachment,
         pushState: hydratedPushState,
         ...(resolvedSourcingChannel ? { sourcingChannel: resolvedSourcingChannel } : {}),
@@ -6723,13 +6760,16 @@ export class TalentPoolStore {
     if (!trimmed) return null
     const split = splitPlatformPrefixedKey(trimmed)
     const effectivePlatform = platform ?? split.platform
-    const cleanAccId =
+    const explicitAccId =
       typeof accountId === 'string' && accountId.trim() ? accountId.trim() : null
+    const cleanAccId = explicitAccId ?? split.accountId
 
     let directMatch: TalentPoolIndexEntry | null = null
     if (effectivePlatform && cleanAccId) {
       const accScoped = index.entries[toPoolEntryKey(effectivePlatform, split.uid, cleanAccId)]
-      if (accScoped) directMatch = accScoped
+      if (accScoped && (accScoped.accountId?.trim() || 'default') === cleanAccId) {
+        directMatch = accScoped
+      }
     }
     if (
       !directMatch &&
@@ -6740,22 +6780,39 @@ export class TalentPoolStore {
       directMatch = index.entries[trimmed]
     } else if (!directMatch && effectivePlatform && (!cleanAccId || cleanAccId === 'default')) {
       const scoped = index.entries[toPoolEntryKey(effectivePlatform, split.uid)]
-      if (scoped) directMatch = scoped
+      if (scoped && (!cleanAccId || (scoped.accountId?.trim() || 'default') === cleanAccId)) {
+        directMatch = scoped
+      }
     } else if (!directMatch && !cleanAccId) {
       const liepinScoped = index.entries[toPoolEntryKey('liepin', trimmed)]
       if (liepinScoped) directMatch = liepinScoped
     }
 
-    if (directMatch && (directMatch.hasOriginalResume || isCanonicalUserUid(directMatch.uid))) {
+    // Short-circuit ONLY when directMatch already satisfies the target account scope AND has a
+    // verified original attachment (or when accountId was explicitly scoped and directMatch has full resume).
+    // When `cleanAccId` is omitted (unscoped lookup), NEVER let a `default` shell lacking verified attachment
+    // shadow a secondary slot (e.g. `slot-2`) that holds a newly archived verified PDF!
+    if (
+      directMatch &&
+      directMatch.attachmentVerified &&
+      (directMatch.hasOriginalResume || isCanonicalUserUid(directMatch.uid))
+    ) {
       return directMatch
     }
 
     const rankAndPick = (list: TalentPoolIndexEntry[]): TalentPoolIndexEntry | null => {
       if (list.length === 0) return null
       list.sort((a, b) => {
+        const attDiff = Number(b.attachmentVerified) - Number(a.attachmentVerified)
+        if (attDiff !== 0) return attDiff
         const origDiff = Number(b.hasOriginalResume) - Number(a.hasOriginalResume)
         if (origDiff !== 0) return origDiff
-        return Number(isCanonicalUserUid(b.uid)) - Number(isCanonicalUserUid(a.uid))
+        const canonDiff = Number(isCanonicalUserUid(b.uid)) - Number(isCanonicalUserUid(a.uid))
+        if (canonDiff !== 0) return canonDiff
+        const aDefault = (a.accountId?.trim() || 'default') === 'default' ? 1 : 0
+        const bDefault = (b.accountId?.trim() || 'default') === 'default' ? 1 : 0
+        if (aDefault !== bDefault) return bDefault - aDefault
+        return (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0)
       })
       return list[0]!
     }
@@ -7257,10 +7314,20 @@ export class TalentPoolStore {
   ): Promise<ResolvedArchivedAttachment | null> {
     await this.ensureHydratedOnce()
     const index = await this.readIndex()
-    const entry = this.resolveIndexEntry(index, uid, platform, accountId)
+    const cleanAccId =
+      typeof accountId === 'string' && accountId.trim() ? accountId.trim() : null
+    const entry = this.resolveIndexEntry(index, uid, platform, cleanAccId)
+    if (!entry && cleanAccId && cleanAccId !== 'default') {
+      return null
+    }
     const dirName = entry?.dirName ?? toSafeTalentDirName(uid)
     const profile = await this.readProfileByDir(dirName)
     if (!profile) return null
+    if (platform && profile.platform !== platform) return null
+    if (cleanAccId) {
+      const profileAccId = profile.accountId?.trim() || 'default'
+      if (profileAccId !== cleanAccId) return null
+    }
     if (profile.attachment.kind !== 'original_attachment' || !profile.attachment.verified) {
       return null
     }
@@ -7558,11 +7625,22 @@ export class TalentPoolStore {
   ): Promise<ResolvedArchivedOnlineResumeExport | null> {
     await this.ensureHydratedOnce()
     const index = await this.readIndex()
-    const entry = this.resolveIndexEntry(index, uid, platform, accountId)
+    const cleanAccId =
+      typeof accountId === 'string' && accountId.trim() ? accountId.trim() : null
+    const entry = this.resolveIndexEntry(index, uid, platform, cleanAccId)
+    if (!entry && cleanAccId && cleanAccId !== 'default') {
+      return null
+    }
     const dirName = entry?.dirName ?? toSafeTalentDirName(uid)
     const profile = await this.readProfileByDir(dirName)
-    const exp = profile?.onlineResumeExport
-    if (!profile || !exp || exp.kind !== 'platform_online_export' || !exp.verified || !exp.archivedPath) {
+    if (!profile) return null
+    if (platform && profile.platform !== platform) return null
+    if (cleanAccId) {
+      const profileAccId = profile.accountId?.trim() || 'default'
+      if (profileAccId !== cleanAccId) return null
+    }
+    const exp = profile.onlineResumeExport
+    if (!exp || exp.kind !== 'platform_online_export' || !exp.verified || !exp.archivedPath) {
       return null
     }
 
@@ -7594,8 +7672,11 @@ export class TalentPoolStore {
    * `/URI` contact/action links from an archived Zhilian official PDF.
    * NEVER persisted in `index.json` or logs, and NEVER exposed to Bot / `[DINGTALK_HM_SESSION]` / `@xs` tools.
    */
-  async extractArchivedZhilianOnlineExportContactUrls(uid: string): Promise<string[]> {
-    const resolved = await this.resolveArchivedOnlineResumeExport(uid, 'zhilian')
+  async extractArchivedZhilianOnlineExportContactUrls(
+    uid: string,
+    accountId?: string | null
+  ): Promise<string[]> {
+    const resolved = await this.resolveArchivedOnlineResumeExport(uid, 'zhilian', accountId)
     if (!resolved || resolved.format !== 'pdf' || resolved.mimeType !== 'application/pdf') {
       return []
     }

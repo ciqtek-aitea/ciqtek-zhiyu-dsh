@@ -1233,7 +1233,13 @@ function extractTicketsFromJson(raw: unknown): NormalizedTicketRecord[] {
     const rec = item as Record<string, unknown>
     const id = String(rec.id ?? rec.ticketId ?? rec.key ?? '').trim()
     if (!id) continue
-    const status = String(rec.status ?? rec.state ?? '')
+    const endedObj =
+      rec.ended && typeof rec.ended === 'object' && !Array.isArray(rec.ended)
+        ? (rec.ended as Record<string, unknown>)
+        : null
+    const endedOutcome =
+      typeof endedObj?.outcome === 'string' ? endedObj.outcome.trim().toLowerCase() : ''
+    const status = String(rec.status ?? rec.state ?? endedOutcome ?? '')
       .trim()
       .toLowerCase()
     const errObj =
@@ -1253,7 +1259,12 @@ function extractTicketsFromJson(raw: unknown): NormalizedTicketRecord[] {
       ''
     const rawDetail = stringError || failureReason || objErrorMessage
     const hasNonEmptyError = Boolean(stringError || failureReason || objErrorCode || objErrorMessage)
-    const failed = status === 'failed' || status === 'error' || hasNonEmptyError
+    const failed =
+      status === 'failed' ||
+      status === 'error' ||
+      endedOutcome === 'failed' ||
+      endedOutcome === 'error' ||
+      hasNonEmptyError
     const rawErrCode = explicitCode || (rawDetail ? deriveTicketErrorCode(rawDetail) : null)
     const errorDetails = errObj?.details ?? rec.details ?? (errObj ?? undefined)
     const updatedAtMs = Math.max(

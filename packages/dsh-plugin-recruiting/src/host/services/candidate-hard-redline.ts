@@ -163,10 +163,78 @@ function parseExcludedCompaniesFromPrompt(
   return out.slice(0, 50)
 }
 
+const NEGATED_AGE_RULE_RE = /年龄不限|不限年龄/
+const AGE_REJECT_VERB_GROUP =
+  '(?:不打(?:招呼)?|禁打|不联系|排除|淘汰|不考虑|不予考虑|拒绝|不招|拦截|严禁|禁止|否决|一票否决|过滤|跳过|不可|不推|不推荐)'
+const AGE_EXCLUSIVE_AFTER_RE = new RegExp(
+  `年?满\\s*(\\d{2})\\s*周?岁(?:及以上|以上)?[^。\\n；;]{0,14}${AGE_REJECT_VERB_GROUP}|(\\d{2})\\s*周?岁及以上[^。\\n；;]{0,14}${AGE_REJECT_VERB_GROUP}|(?:>=|≥)\\s*(\\d{2})\\s*周?岁[^。\\n；;]{0,14}${AGE_REJECT_VERB_GROUP}`,
+  'g'
+)
+const AGE_EXCLUSIVE_BEFORE_RE = new RegExp(
+  `${AGE_REJECT_VERB_GROUP}[^。\\n；;]{0,10}(?:年?满\\s*(\\d{2})\\s*周?岁|(\\d{2})\\s*周?岁及以上|(?:>=|≥)\\s*(\\d{2})\\s*周?岁)`,
+  'g'
+)
+const AGE_INCLUSIVE_AFTER_RE = new RegExp(
+  `(?:超过|大于|高于)\\s*(\\d{2})\\s*周?岁[^。\\n；;]{0,14}${AGE_REJECT_VERB_GROUP}|(\\d{2})\\s*周?岁以上[^。\\n；;]{0,14}${AGE_REJECT_VERB_GROUP}`,
+  'g'
+)
+const AGE_INCLUSIVE_BEFORE_RE = new RegExp(
+  `${AGE_REJECT_VERB_GROUP}[^。\\n；;]{0,10}(?:(?:超过|大于|高于)\\s*(\\d{2})\\s*周?岁|(\\d{2})\\s*周?岁以上)`,
+  'g'
+)
+const AGE_UNSAFE_PREFIX_RE =
+  /(?:孩子|儿子|女儿|父亲|母亲|父母|家属|要求|限|不超过|不大于|小于|大于|超过|高于|年满|满|≤|<=|<|>|>=|≥)\s*$/
+const AGE_UNSAFE_SUFFIX_RE = /^(?:以下|以上|以内|及以下|及以上|封顶|左右|起|下|上)/
+
 function parseSafeAge(raw: string | undefined): number | null {
   if (!raw) return null
   const n = Number.parseInt(raw, 10)
   return Number.isInteger(n) && n >= 18 && n <= 75 ? n : null
+}
+
+function computeAgeFromBirthDate(
+  birthYear: number,
+  birthMonth: number | null,
+  birthDay: number | null,
+  nowMs: number
+): number | null {
+  const now = new Date(nowMs)
+  const currentYear = now.getUTCFullYear()
+  const currentMonth = now.getUTCMonth() + 1
+  const currentDay = now.getUTCDate()
+  if (!Number.isInteger(birthYear) || birthYear < 1945 || birthYear > currentYear - 16) {
+    return null
+  }
+  let computed = currentYear - birthYear
+  if (birthMonth !== null && Number.isInteger(birthMonth) && birthMonth >= 1 && birthMonth <= 12) {
+    if (
+      currentMonth < birthMonth ||
+      (currentMonth === birthMonth &&
+        birthDay !== null &&
+        Number.isInteger(birthDay) &&
+        birthDay >= 1 &&
+        birthDay <= 31 &&
+        currentDay < birthDay)
+    ) {
+      computed -= 1
+    }
+  }
+  return parseSafeAge(String(computed))
+}
+
+function parseAgeFromBirthString(raw: unknown, nowMs: number): number | null {
+  if (typeof raw === 'number' && Number.isInteger(raw) && raw >= 1945 && raw <= 2015) {
+    return computeAgeFromBirthDate(raw, null, null, nowMs)
+  }
+  if (typeof raw !== 'string') return null
+  const clean = raw.trim()
+  if (!clean) return null
+  const m = /(19[4-9]\d|200\d)(?:[年./-](\d{1,2})(?:[月./-](\d{1,2}))?)?/.exec(clean)
+  if (!m) return null
+  const y = Number.parseInt(m[1]!, 10)
+  const mo = m[2] ? Number.parseInt(m[2], 10) : null
+  const d = m[3] ? Number.parseInt(m[3], 10) : null
+  return computeAgeFromBirthDate(y, mo, d, nowMs)
 }
 
 /**
@@ -208,38 +276,42 @@ export function parseJobPromptHardRedlines(
     maxAgeInclusive = maxAgeInclusive === null ? val : Math.min(maxAgeInclusive, val)
   }
 
-  // Pattern 1: "满 39 岁一律不打" / "39岁及以上一律不打/排除/不考虑" -> age >= N blocked
-  for (const m of text.matchAll(
-    /满\s*(\d{2})\s*岁(?:及以上|以上)?[^。\n；;]{0,12}(?:不打|不联系|排除|淘汰|不考虑|拒绝|不招)|(\d{2})\s*岁及以上[^。\n；;]{0,12}(?:不打|不联系|排除|淘汰|不考虑|拒绝|不招)/g
-  )) {
-    updateExclusive(parseSafeAge(m[1] ?? m[2]))
-  }
+  if (!NEGATED_AGE_RULE_RE.test(text)) {
+    // Pattern 1: "年满 39 岁一律拦截" / "满 39 岁一律不打" / "39岁及以上一律拦截/排除/不考虑" -> age >= N blocked
+    for (const m of text.matchAll(AGE_EXCLUSIVE_AFTER_RE)) {
+      updateExclusive(parseSafeAge(m[1] ?? m[2] ?? m[3]))
+    }
+    for (const m of text.matchAll(AGE_EXCLUSIVE_BEFORE_RE)) {
+      updateExclusive(parseSafeAge(m[1] ?? m[2] ?? m[3]))
+    }
 
-  // Pattern 2: "超过 38 岁不打" / "38岁以上一律不打" -> age > N blocked
-  for (const m of text.matchAll(
-    /(?:超过|大于|高于)\s*(\d{2})\s*岁[^。\n；;]{0,12}(?:不打|不联系|排除|淘汰|不考虑|拒绝|不招)|(\d{2})\s*岁以上[^。\n；;]{0,12}(?:不打|不联系|排除|淘汰|不考虑|拒绝|不招)/g
-  )) {
-    updateInclusive(parseSafeAge(m[1] ?? m[2]))
-  }
+    // Pattern 2: "超过 38 岁不打/拦截" / "38岁以上一律拦截" -> age > N blocked
+    for (const m of text.matchAll(AGE_INCLUSIVE_AFTER_RE)) {
+      updateInclusive(parseSafeAge(m[1] ?? m[2]))
+    }
+    for (const m of text.matchAll(AGE_INCLUSIVE_BEFORE_RE)) {
+      updateInclusive(parseSafeAge(m[1] ?? m[2]))
+    }
 
-  // Pattern 3: "≤35岁" / "<=35岁" / "不超过35岁" / "不大于35岁" / "35岁以内" / "35岁及以下" -> age > N blocked
-  for (const m of text.matchAll(
-    /(?:≤|<=|不超过|不大于)\s*(\d{2})\s*岁|(\d{2})\s*岁(?:及以下|以内)/g
-  )) {
-    updateInclusive(parseSafeAge(m[1] ?? m[2]))
-  }
+    // Pattern 3: "≤35岁" / "<=35岁" / "不超过38岁" / "不大于38岁" / "35岁以内" / "35岁及以下" / "年龄上限38岁" -> age > N blocked
+    for (const m of text.matchAll(
+      /(?:≤|<=|不超过|不大于|年龄上限[：:\s]*|最大年龄[：:\s]*|最高年龄[：:\s]*)\s*(\d{2})\s*周?岁?|(\d{2})\s*周?岁(?:及以下|以内|封顶)/g
+    )) {
+      updateInclusive(parseSafeAge(m[1] ?? m[2]))
+    }
 
-  // Pattern 4: "38岁以下" / "<38岁" -> age >= N blocked (unless preceded by "不限")
-  for (const m of text.matchAll(/(?:<\s*(\d{2})\s*岁|(\d{2})\s*岁以下)/g)) {
-    const startIdx = m.index ?? 0
-    const prefix = text.slice(Math.max(0, startIdx - 6), startIdx)
-    if (/不限|以上|及/.test(prefix)) continue
-    updateExclusive(parseSafeAge(m[1] ?? m[2]))
-  }
+    // Pattern 4: "38岁以下" / "<38岁" / "小于38岁" / "未满39岁" -> age >= N blocked (unless preceded by "不限")
+    for (const m of text.matchAll(/(?:(?:<|小于|未满)\s*(\d{2})\s*周?岁|(\d{2})\s*周?岁以下)/g)) {
+      const startIdx = m.index ?? 0
+      const prefix = text.slice(Math.max(0, startIdx - 6), startIdx)
+      if (/不限|以上|及/.test(prefix)) continue
+      updateExclusive(parseSafeAge(m[1] ?? m[2]))
+    }
 
-  // Pattern 5: "年龄要求：25-35岁" / "年龄25~38岁" -> age > upper blocked
-  for (const m of text.matchAll(/年龄[^。\n；;]{0,8}\d{2}\s*[-~至—]\s*(\d{2})\s*岁/g)) {
-    updateInclusive(parseSafeAge(m[1]))
+    // Pattern 5: "年龄要求：25-35岁" / "年龄25~38岁" -> age > upper blocked
+    for (const m of text.matchAll(/年龄[^。\n；;]{0,10}\d{2}\s*[-~至—]\s*(\d{2})\s*周?岁/g)) {
+      updateInclusive(parseSafeAge(m[1]))
+    }
   }
 
   const requireResignedOnly =
@@ -316,13 +388,20 @@ function hasSubstantiveWorkOrProjectText(fullText: string): boolean {
   return false
 }
 
+export type CandidateRedlineResumeInput = Pick<ArchivedOriginalResume, 'fullText'> & {
+  charCount?: number
+  structured?: Partial<Omit<ArchivedOriginalResume['structured'], 'baseInfo'>> & {
+    baseInfo?: Partial<ArchivedOriginalResume['structured']['baseInfo']>
+  }
+}
+
 /**
  * Extracts deterministic candidate facts (effective char count, work/project presence, explicit age,
  * employment status, student/fresh-grad status) from an archived full online resume.
  * Ambiguous/missing attributes return `null`/`'unknown'` so callers never false-reject.
  */
 export function extractCandidateHardFactsFromResume(
-  resume: Pick<ArchivedOriginalResume, 'fullText' | 'structured' | 'charCount'> | null | undefined,
+  resume: CandidateRedlineResumeInput | null | undefined,
   nowMs: number = Date.now()
 ): ExtractedCandidateHardFacts {
   const fullText = (resume?.fullText ?? '').trim()
@@ -338,8 +417,9 @@ export function extractCandidateHardFactsFromResume(
     ) ||
     hasSubstantiveWorkOrProjectText(fullText)
 
-  // 1. Explicit age extraction (structured baseInfo.age first, then clear resume text markers)
+  // 1. Explicit age extraction (structured baseInfo.age/birthday first, then clear resume header markers)
   let age: number | null = null
+  const rawBaseRec = structured?.baseInfo as Record<string, unknown> | undefined
   const rawBaseAge = structured?.baseInfo?.age
   if (typeof rawBaseAge === 'number' && Number.isInteger(rawBaseAge) && rawBaseAge >= 18 && rawBaseAge <= 75) {
     age = rawBaseAge
@@ -347,12 +427,53 @@ export function extractCandidateHardFactsFromResume(
     const m = /(\d{2})/.exec(rawBaseAge)
     age = parseSafeAge(m?.[1])
   }
+  if (age === null && rawBaseRec) {
+    for (const k of ['birthday', 'birthDate', 'birth', 'birthYear']) {
+      const fromBirth = parseAgeFromBirthString(rawBaseRec[k], nowMs)
+      if (fromBirth !== null) {
+        age = fromBirth
+        break
+      }
+    }
+  }
   if (age === null && fullText) {
-    const ageLabelMatch =
-      /(?:年龄[：:]\s*|[\s|·、,/（(])(\d{2})\s*岁(?=$|[\s|·、,/）)（(，。；;男女性])/.exec(fullText) ??
-      /^(\d{2})\s*岁/.exec(fullText)
-    if (ageLabelMatch) {
-      age = parseSafeAge(ageLabelMatch[1])
+    const ageHeaderScope = fullText.slice(0, 1500)
+    const explicitAgeLabel = /年龄[：:\s]*(\d{2})(?:\s*周?岁)?(?=$|[\s|｜·•、,/，。；：:）)】\]男女])/.exec(
+      ageHeaderScope
+    )
+    if (explicitAgeLabel) {
+      age = parseSafeAge(explicitAgeLabel[1])
+    }
+    if (age === null) {
+      const headerAgeRe =
+        /(?:^|[\n\r\s|｜·•、,/，；：:（(【[男女])(\d{2})\s*周?岁(?=$|[\n\r\s|｜·•、,/，。；：:）)】\]男女本硕博大专中专高中0-9])/g
+      for (const m of ageHeaderScope.matchAll(headerAgeRe)) {
+        const matchIdx = m.index ?? 0
+        const prefix = ageHeaderScope.slice(Math.max(0, matchIdx - 10), matchIdx)
+        const suffix = ageHeaderScope.slice(matchIdx + m[0].length, matchIdx + m[0].length + 6)
+        if (AGE_UNSAFE_PREFIX_RE.test(prefix) || AGE_UNSAFE_SUFFIX_RE.test(suffix)) {
+          continue
+        }
+        const candidateAge = parseSafeAge(m[1])
+        if (candidateAge !== null) {
+          age = candidateAge
+          break
+        }
+      }
+    }
+    if (age === null) {
+      const birthMatch =
+        /(?:出生(?:日期|年月|年份)?|生日)[：:\s]*(19[4-9]\d|200\d)(?:[年./-](\d{1,2})(?:[月./-](\d{1,2}))?)?/.exec(
+          ageHeaderScope
+        ) ??
+        /(19[4-9]\d|200\d)\s*年(?:\s*(\d{1,2})\s*月)?\s*出生/.exec(ageHeaderScope) ??
+        /生于\s*(19[4-9]\d|200\d)\s*年(?:\s*(\d{1,2})\s*月)?/.exec(ageHeaderScope)
+      if (birthMatch) {
+        const y = Number.parseInt(birthMatch[1]!, 10)
+        const mo = birthMatch[2] ? Number.parseInt(birthMatch[2], 10) : null
+        const d = birthMatch[3] ? Number.parseInt(birthMatch[3], 10) : null
+        age = computeAgeFromBirthDate(y, mo, d, nowMs)
+      }
     }
   }
 
@@ -526,7 +647,7 @@ export function extractCandidateHardFactsFromResume(
 }
 
 export function evaluateCandidateGreetHardRedlines(params: {
-  resume: Pick<ArchivedOriginalResume, 'fullText' | 'structured' | 'charCount'> | null | undefined
+  resume: CandidateRedlineResumeInput | null | undefined
   jobPromptText?: string | null
   jobTitle?: string | null
   excludedCompanies?: readonly string[] | null

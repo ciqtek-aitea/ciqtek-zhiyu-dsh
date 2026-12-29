@@ -323,13 +323,30 @@ function platformDisplayLabel(platform: PlatformId): string {
   }
 }
 
-function stripPlatformPrefix(rawUid: string, platform: PlatformId): string {
+function stripPlatformPrefix(
+  rawUid: string,
+  platform: PlatformId
+): { bareUid: string; embeddedAccountId: string | null } {
   const trimmed = rawUid.trim()
   const prefix = `${platform}:`
   if (trimmed.startsWith(prefix)) {
-    return trimmed.slice(prefix.length).trim()
+    const rest = trimmed.slice(prefix.length).trim()
+    const colonIdx = rest.indexOf(':')
+    if (colonIdx > 0) {
+      const maybeSlot = rest.slice(0, colonIdx).trim()
+      const afterSlot = rest.slice(colonIdx + 1).trim()
+      if (
+        maybeSlot &&
+        afterSlot &&
+        maybeSlot !== 'user' &&
+        /^(?:slot[-_]?\d+|acc[-_]?[a-z0-9_-]+|[a-z]+_acc_[a-z0-9_-]+|default)$/i.test(maybeSlot)
+      ) {
+        return { bareUid: afterSlot, embeddedAccountId: maybeSlot }
+      }
+    }
+    return { bareUid: rest, embeddedAccountId: null }
   }
-  return trimmed
+  return { bareUid: trimmed, embeddedAccountId: null }
 }
 
 function pushStatusRank(status: CandidatePushStatus): number {
@@ -433,22 +450,54 @@ export class ZhiyuPushService {
     this.blockerWatcher = deps.blockerWatcher
   }
 
+  private resolveScopedSlotAccountId(
+    platform: PlatformId,
+    explicitAccountId?: string | null,
+    accountHint?: string | null
+  ): string | null {
+    const cleanExplicit = typeof explicitAccountId === 'string' && explicitAccountId.trim()
+      ? explicitAccountId.trim()
+      : null
+    if (cleanExplicit) return cleanExplicit
+    const cleanHint = typeof accountHint === 'string' && accountHint.trim() ? accountHint.trim() : null
+    if (!cleanHint) return null
+    const lowerHint = cleanHint.toLowerCase()
+    try {
+      const slots = this.configStore.listAllAccountSlotsSync()[platform] ?? []
+      for (const slot of slots) {
+        if (slot.accountId.toLowerCase() === lowerHint) return slot.accountId
+        if (slot.label && slot.label.trim().toLowerCase() === lowerHint) return slot.accountId
+        const status = this.coordinator?.getStatus(platform, slot.accountId)
+        if (status?.accountName && status.accountName.trim().toLowerCase() === lowerHint) {
+          return slot.accountId
+        }
+      }
+    } catch {
+      // Non-fatal slot lookup
+    }
+    if (/^(?:slot[-_]?\d+|default)$/i.test(cleanHint)) {
+      return cleanHint
+    }
+    return null
+  }
+
   private async resolveLockKeys(
     platform: PlatformId,
     rawUids: readonly string[],
     accountId?: string | null
   ): Promise<string[]> {
-    const cleanAccountId = typeof accountId === 'string' && accountId.trim() ? accountId.trim() : null
+    const cleanAccountId = this.resolveScopedSlotAccountId(platform, accountId)
     const keys = new Set<string>()
     for (const rawUid of rawUids) {
       const trimmed = rawUid.trim()
       if (!trimmed) continue
-      const bareUid = stripPlatformPrefix(trimmed, platform)
+      const { bareUid, embeddedAccountId } = stripPlatformPrefix(trimmed, platform)
+      const targetAcc = cleanAccountId ?? embeddedAccountId
       const detail = await this.talentPoolStore
-        .getTalentPoolCandidate(bareUid, platform, cleanAccountId)
+        .getTalentPoolCandidate(bareUid, platform, targetAcc)
         .catch(() => null)
       const canonicalUid = detail?.profile.uid?.trim() || bareUid
-      const scopedAccount = cleanAccountId || detail?.profile.accountId?.trim() || 'default'
+      const scopedAccount = targetAcc || detail?.profile.accountId?.trim() || 'default'
       keys.add(`${platform}:${scopedAccount}:${canonicalUid}`)
     }
     return [...keys].sort()
@@ -662,10 +711,11 @@ export class ZhiyuPushService {
     for (const rawUid of rawCandidateUids) {
       const trimmed = rawUid.trim()
       if (!trimmed) continue
-      const bareUid = stripPlatformPrefix(trimmed, platform)
+      const { bareUid, embeddedAccountId } = stripPlatformPrefix(trimmed, platform)
+      const effectiveTargetAccountId = targetAccountId ?? embeddedAccountId ?? undefined
 
       const detail = await this.talentPoolStore
-        .getTalentPoolCandidate(bareUid, platform, targetAccountId)
+        .getTalentPoolCandidate(bareUid, platform, effectiveTargetAccountId)
         .catch(() => null)
 
       const aliasSet = new Set<string>([trimmed, bareUid])
@@ -680,7 +730,14 @@ export class ZhiyuPushService {
       }
 
       const existingRoundCandidate =
-        existingRound?.candidates.find((c) => aliasSet.has(c.uid)) ?? null
+        existingRound?.candidates.find((c) => {
+          if (!aliasSet.has(c.uid)) return false
+          if (effectiveTargetAccountId) {
+            const cAcc = c.accountId?.trim() || 'default'
+            if (cAcc !== effectiveTargetAccountId) return false
+          }
+          return true
+        }) ?? null
 
       const canonicalUid =
         existingRoundCandidate?.uid ??
@@ -693,23 +750,26 @@ export class ZhiyuPushService {
       }
       seenCanonical.add(canonicalUid)
 
+      const resolvedAccountForFiles =
+        effectiveTargetAccountId ?? detail?.profile.accountId?.trim() ?? undefined
+
       const resolvedAttachment =
         (await this.talentPoolStore
-          .resolveArchivedAttachment(canonicalUid, platform, targetAccountId)
+          .resolveArchivedAttachment(canonicalUid, platform, resolvedAccountForFiles)
           .catch(() => null)) ??
         (bareUid !== canonicalUid
           ? await this.talentPoolStore
-              .resolveArchivedAttachment(bareUid, platform, targetAccountId)
+              .resolveArchivedAttachment(bareUid, platform, resolvedAccountForFiles)
               .catch(() => null)
           : null)
 
       const resolvedOnlineExport =
         (await this.talentPoolStore
-          .resolveArchivedOnlineResumeExport(canonicalUid, platform, targetAccountId)
+          .resolveArchivedOnlineResumeExport(canonicalUid, platform, resolvedAccountForFiles)
           .catch(() => null)) ??
         (bareUid !== canonicalUid
           ? await this.talentPoolStore
-              .resolveArchivedOnlineResumeExport(bareUid, platform, targetAccountId)
+              .resolveArchivedOnlineResumeExport(bareUid, platform, resolvedAccountForFiles)
               .catch(() => null)
           : null)
 
@@ -1157,6 +1217,8 @@ export class ZhiyuPushService {
         uid: item.canonicalUid,
         name: profile.name || item.canonicalUid,
         platform,
+        ...(profile.accountId ? { accountId: profile.accountId } : {}),
+        ...(profile.accountLabel ? { accountLabel: profile.accountLabel } : {}),
         decision: profile.latestDecision ?? 'recommend',
         score: profile.latestScore ?? 0,
         summary:
@@ -1443,7 +1505,7 @@ export class ZhiyuPushService {
         group.platform,
         group.candidateUids,
         existingExplicitRound,
-        { allowZhilianOfficialExport: group.platform === 'zhilian' }
+        { allowZhilianOfficialExport: group.platform === 'zhilian', accountId: group.accountId }
       )
       inspectedGroups.push({ group, inspections })
       for (const insp of inspections) {
@@ -1836,10 +1898,15 @@ export class ZhiyuPushService {
    */
   async previewOrExecuteBotPush(input: BotPushBatchInput): Promise<BotPushBatchResult> {
     if (input.execute === true) {
+      const scopedAcc = this.resolveScopedSlotAccountId(
+        input.platform,
+        input.accountId,
+        input.account
+      )
       const lockKeys = await this.resolveLockKeys(
         input.platform,
         input.candidateUids,
-        input.accountId ?? input.account
+        scopedAcc
       )
       return this.withUidLocks(lockKeys, () => this.previewOrExecuteBotPushUnlocked(input))
     }
@@ -1858,7 +1925,8 @@ export class ZhiyuPushService {
       : null
 
     const allowZhilianOfficialExport = input.platform === 'zhilian'
-    const scopedBotAccountId = input.accountId?.trim() || undefined
+    const scopedBotAccountId =
+      this.resolveScopedSlotAccountId(input.platform, input.accountId, input.account) ?? undefined
     const initialInspections = await this.inspectCandidates(
       input.platform,
       input.candidateUids,

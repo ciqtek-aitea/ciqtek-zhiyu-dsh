@@ -565,6 +565,8 @@ export const archivedJobSnapshotSchema = z.object({
   jobKey: z.string().min(1).max(200),
   platform: jobPromptPlatformSchema,
   jobId: z.string().min(1).nullable().default(null),
+  encryptJobId: z.string().min(1).max(160).nullable().optional(),
+  aliasJobIds: z.array(z.string().min(1).max(160)).max(20).optional(),
   jobTitle: z.string().min(1).max(200),
   jobStatus: z.enum(['active', 'offline']),
   firstSeenAt: z.string().min(1),
@@ -643,6 +645,17 @@ export const jobPromptRecordSchema = z.object({
   lastSeenOnlineAt: z.string().nullable().optional().default(null),
   platformKeywords: platformKeywordsMapSchema,
   excludedCompanies: z.array(z.string().trim().min(2).max(60)).max(50).optional(),
+  linkedPlatformJobIds: z
+    .union([
+      z.array(z.string().trim().min(1).max(160)).max(50),
+      z.object({
+        liepin: z.array(z.string().trim().min(1).max(160)).max(50).optional(),
+        boss: z.array(z.string().trim().min(1).max(160)).max(50).optional(),
+        zhilian: z.array(z.string().trim().min(1).max(160)).max(50).optional(),
+        '51job': z.array(z.string().trim().min(1).max(160)).max(50).optional()
+      })
+    ])
+    .optional(),
   calibrationStatus: jobCalibrationStatusSchema.optional(),
   version: z.number().int().min(1).optional(),
   revisions: z.array(jobPromptRevisionSchema).max(25).optional(),

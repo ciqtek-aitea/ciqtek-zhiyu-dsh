@@ -170,6 +170,15 @@ import {
   evaluatePreSourcingCalibrationGate
 } from './services/calibration-truth-gate.js'
 import {
+  buildAuditedSaveReviewJobContext,
+  collectSaveReviewHardRedlineWarnings,
+  rejectIfSyntheticChannelJobId,
+  resolveAuthoritativeJobTitleForGate,
+  resolveUniqueSaveReviewAuditPrompt,
+  resolveZhiyuPushAccountId,
+  type SaveReviewHardRedlineWarning
+} from './services/channel-job-id-guard.js'
+import {
   executeStaleInboxBacklogSettlement,
   maybeSettleUnrecoverableGhostOnError
 } from './services/inbox-stale-settler.js'
@@ -1092,6 +1101,7 @@ export const zhiyuPushInputSchema = z.object({
     .optional(),
   title: z.string().trim().min(1).max(200).optional(),
   account: z.string().trim().min(1).max(120).optional(),
+  accountId: z.string().trim().min(1).max(64).optional(),
   reportMarkdown: z.string().optional(),
   requestId: z.string().trim().min(1).max(160).optional(),
   appendTo: z.string().trim().min(1).max(200).optional(),
@@ -1185,6 +1195,7 @@ export interface SaveReviewToolResult {
     downgradedUids: string[]
   }
   autoPushResults?: AutoPushAttemptResult[]
+  hardRedlineWarnings?: SaveReviewHardRedlineWarning[]
   roundProgress?: RoundProgressSnapshot
   progressBanner?: string
 }
@@ -2977,6 +2988,22 @@ export function createRecruitingToolRegistry(
         : undefined
     )
   }
+  const makeGateJobTitleResolver =
+    (platform: PlatformId, accountId: string) => (jobId: string) =>
+      resolveAuthoritativeJobTitleForGate({
+        platform, accountId, jobId, jobPromptStore, jobRotationStore,
+        roundProgressTracker, captureBatchStore, talentPoolStore,
+        isMultiAccountPlatform: (coordinator.getPlatformAccountSlots?.(platform)?.length ?? 0) > 1
+      })
+  const guardSyntheticJobId = (
+    platform: PlatformId,
+    toolName: string,
+    args: Parameters<typeof rejectIfSyntheticChannelJobId>[2]
+  ) => {
+    const bad = rejectIfSyntheticChannelJobId(platform, toolName, args)
+    return bad ? formatCliToolResult(bad) : null
+  }
+
   const resolveKnownJobContextForSlot = async (
     platform: PlatformId,
     accountId: string,
@@ -4767,6 +4794,8 @@ export function createRecruitingToolRegistry(
     readOnly: true,
     inputSchema: recommendInputSchema,
     execute: async (input) => {
+      const badJobId = guardSyntheticJobId('liepin', 'recruit_liepin_recommend', { jobId: input.jobId, extraInput: input.extraInput })
+      if (badJobId) return badJobId
       const resolved = await resolveToolAccount({
         platform: 'liepin',
         account: input.account,
@@ -4838,6 +4867,8 @@ export function createRecruitingToolRegistry(
     readOnly: true,
     inputSchema: searchInputSchema,
     execute: async (input) => {
+      const badJobId = guardSyntheticJobId('liepin', 'recruit_liepin_search', { jobId: input.jobId, input: input.input })
+      if (badJobId) return badJobId
       const resolved = await resolveToolAccount({
         platform: 'liepin',
         account: input.account,
@@ -4904,6 +4935,8 @@ export function createRecruitingToolRegistry(
     inputSchema: resumeInputSchema,
     execute: async (input) => {
       const rawInp = input.input
+      const badJobId = guardSyntheticJobId('liepin', 'recruit_liepin_resume', { input: rawInp })
+      if (badJobId) return badJobId
       const resolved = await resolveToolAccount({
         platform: 'liepin',
         account: input.account,
@@ -5058,10 +5091,28 @@ export function createRecruitingToolRegistry(
       try {
         const mergeMode = input.mergeMode ?? 'merge'
         const existingRound = await configStore.readRoundIfExists(input.roundId)
+        let resolvedReviewAccountId: string | undefined
+        if (input.account) {
+          const resolvedAcc = await resolveToolAccount({
+            platform: input.platform,
+            account: input.account,
+            jobId: input.jobContext.key,
+            jobTitle: input.jobContext.title,
+            isWriteAction: false
+          }).catch(() => null)
+          resolvedReviewAccountId = resolvedAcc?.accountId
+        } else {
+          const activeBinding = resolveAmbientAccountBinding()
+          if (activeBinding && activeBinding.platform === input.platform) {
+            resolvedReviewAccountId = activeBinding.accountId
+          }
+        }
+
         const incomingCandidates = talentPoolStore
           ? await talentPoolStore.enrichRoundCandidates(input.candidates, {
               includeGroundingFallback: true,
               platform: input.platform,
+              accountId: resolvedReviewAccountId,
               canonicalizeUid: true
             })
           : input.candidates
@@ -5090,23 +5141,6 @@ export function createRecruitingToolRegistry(
           batchByUid.set(cand.uid, cand)
         }
         const dedupedBatch = batchUidOrder.map((uid) => batchByUid.get(uid)!)
-
-        let resolvedReviewAccountId: string | undefined
-        if (input.account) {
-          const resolvedAcc = await resolveToolAccount({
-            platform: input.platform,
-            account: input.account,
-            jobId: input.jobContext.key,
-            jobTitle: input.jobContext.title,
-            isWriteAction: false
-          }).catch(() => null)
-          resolvedReviewAccountId = resolvedAcc?.accountId
-        } else {
-          const activeBinding = resolveAmbientAccountBinding()
-          if (activeBinding && activeBinding.platform === input.platform) {
-            resolvedReviewAccountId = activeBinding.accountId
-          }
-        }
 
         // Item #764 P0-3 #3: Forbid contradictory review saves (`greeted=true` or `score>=75` marked `decision="reject"`)
         const existingByUid = new Map<string, ReviewCandidate>()
@@ -5154,15 +5188,6 @@ export function createRecruitingToolRegistry(
           })
         }
 
-        const resolvedAuditPrompt = await jobPromptStore
-          .resolveForJob({
-            platform: input.platform,
-            accountId: resolvedReviewAccountId,
-            jobId: input.jobContext.key,
-            jobTitle: input.jobContext.title
-          })
-          .catch(() => ({ hasPrompt: false, matched: null }))
-
         const {
           jobPromptKey: _ignoredKey,
           jobPromptVersion: _ignoredVer,
@@ -5174,37 +5199,7 @@ export function createRecruitingToolRegistry(
         void _ignoredVer
         void _ignoredAt
         void _ignoredStatus
-
-        const auditedJobContext =
-          resolvedAuditPrompt.hasPrompt && resolvedAuditPrompt.matched
-            ? {
-                ...baseJobContext,
-                jobPromptKey: resolvedAuditPrompt.matched.jobKey,
-                jobPromptVersion: Math.max(1, resolvedAuditPrompt.matched.version ?? 1),
-                jobPromptUpdatedAt: resolvedAuditPrompt.matched.updatedAt,
-                jobPromptCalibrationStatus:
-                  resolvedAuditPrompt.matched.calibrationStatus ?? ('calibrating' as const)
-              }
-            : mergeMode !== 'replace' && existingRound?.jobContext
-              ? {
-                  ...baseJobContext,
-                  ...(existingRound.jobContext.jobPromptKey
-                    ? { jobPromptKey: existingRound.jobContext.jobPromptKey }
-                    : {}),
-                  ...(typeof existingRound.jobContext.jobPromptVersion === 'number'
-                    ? { jobPromptVersion: existingRound.jobContext.jobPromptVersion }
-                    : {}),
-                  ...(existingRound.jobContext.jobPromptUpdatedAt
-                    ? { jobPromptUpdatedAt: existingRound.jobContext.jobPromptUpdatedAt }
-                    : {}),
-                  ...(existingRound.jobContext.jobPromptCalibrationStatus
-                    ? {
-                        jobPromptCalibrationStatus:
-                          existingRound.jobContext.jobPromptCalibrationStatus
-                      }
-                    : {})
-                }
-              : baseJobContext
+        const auditedJobContext = baseJobContext
 
         // Item #573 R4 P0-3: Strict distinction between:
         // (1) Pure legacy whole-round single-job call (ALL candidates omit jobTitle, jobKey, and jobTitleSource), vs
@@ -5335,6 +5330,15 @@ export function createRecruitingToolRegistry(
           })
         )
 
+        const uniqueAuditPrompt = await resolveUniqueSaveReviewAuditPrompt({
+          platform: input.platform, accountId: resolvedReviewAccountId,
+          jobKey: baseJobContext.key, jobTitle: baseJobContext.title, candidates: attributedBatch,
+          jobPromptStore, resolveJobTitleForId: makeGateJobTitleResolver(input.platform, resolvedReviewAccountId ?? 'default')
+        })
+        const finalAuditedJobContext = buildAuditedSaveReviewJobContext({
+          baseJobContext, uniqueAuditPrompt, mergeMode, existingRound
+        })
+
         let finalMergedCandidates: ReviewCandidate[]
         if (existingRound && mergeMode !== 'replace') {
           const incomingUidSet = new Set(batchUidOrder)
@@ -5350,7 +5354,7 @@ export function createRecruitingToolRegistry(
           schemaVersion: 1,
           platform: input.platform,
           roundId: input.roundId,
-          jobContext: auditedJobContext,
+          jobContext: finalAuditedJobContext,
           updatedAt: new Date().toISOString(),
           candidates: finalMergedCandidates
         })
@@ -5392,7 +5396,7 @@ export function createRecruitingToolRegistry(
               .maybeAutoPushCandidate({
                 platform: saved.platform,
                 uid: effectiveCand.uid,
-                accountId: effectiveCand.accountId ?? null,
+                accountId: effectiveCand.accountId ?? resolvedReviewAccountId ?? null,
                 accountLabel: effectiveCand.accountLabel ?? null,
                 jobKey: effectiveCand.jobKey ?? saved.jobContext.key ?? null,
                 jobTitle: effectiveCand.jobTitle ?? saved.jobContext.title ?? null,
@@ -5407,6 +5411,13 @@ export function createRecruitingToolRegistry(
             }
           }
         }
+        const hardRedlineWarnings = await collectSaveReviewHardRedlineWarnings({
+          platform: saved.platform,
+          accountId: resolvedReviewAccountId ?? null,
+          candidates: dedupedBatch,
+          matchedPrompt: uniqueAuditPrompt,
+          talentPoolStore
+        })
         return {
           ok: true,
           roundId: saved.roundId,
@@ -5434,6 +5445,7 @@ export function createRecruitingToolRegistry(
             downgradedUids: grounding.downgradedUids
           },
           ...(autoPushResults.length > 0 ? { autoPushResults } : {}),
+          ...(hardRedlineWarnings.length > 0 ? { hardRedlineWarnings } : {}),
           ...(() => {
             const prog = recordRoundEvent(
               input.platform,
@@ -5644,6 +5656,8 @@ export function createRecruitingToolRegistry(
     readOnly: true,
     inputSchema: channelJobsInputSchema,
     execute: async (input) => {
+      const badJobId = guardSyntheticJobId(input.platform, 'recruit_channel_jobs', { jobId: input.jobId })
+      if (badJobId) return badJobId
       if (input.includeDescription === true) {
         const cleanJobId = input.jobId?.trim() || ''
         if (!cleanJobId) {
@@ -5914,6 +5928,8 @@ export function createRecruitingToolRegistry(
     readOnly: true,
     inputSchema: channelRecommendInputSchema,
     execute: async (input) => {
+      const badJobId = guardSyntheticJobId(input.platform, 'recruit_channel_recommend', { jobId: input.jobId, input: input.input, extraInput: input.extraInput })
+      if (badJobId) return badJobId
       const resolved = await resolveToolAccount({
         platform: input.platform,
         account: input.account,
@@ -5968,7 +5984,8 @@ export function createRecruitingToolRegistry(
       if (enforceCalibrationTruthGate) {
         const calGate = await evaluatePreSourcingCalibrationGate({
           jobPromptStore, platform: input.platform, accountId: resolved.accountId,
-          jobId: input.jobId, jobTitle: extractJobTitleHint(mergedRecommendInput), action: 'recommend'
+          jobId: input.jobId, jobTitle: extractJobTitleHint(mergedRecommendInput), action: 'recommend',
+          resolveJobTitleForId: makeGateJobTitleResolver(input.platform, resolved.accountId)
         })
         if (!calGate.allowed) return formatAccountCliToolResult(buildCalibrationGateBlockedCliResult(input.platform, calGate), resolved)
       }
@@ -6144,6 +6161,8 @@ export function createRecruitingToolRegistry(
     readOnly: true,
     inputSchema: channelSearchInputSchema,
     execute: async (input) => {
+      const badJobId = input.schemaOnly !== true ? guardSyntheticJobId(input.platform, 'recruit_channel_search', { jobId: input.jobId, input: input.input }) : null
+      if (badJobId) return badJobId
       let effectiveJobIdParam = input.jobId
       let effectiveResumeParam = input.resume
       let effectiveLocalOffsetParam = input.localOffset
@@ -6405,7 +6424,8 @@ export function createRecruitingToolRegistry(
       if (enforceCalibrationTruthGate && input.schemaOnly !== true) {
         const calGate = await evaluatePreSourcingCalibrationGate({
           jobPromptStore, platform: input.platform, accountId: resolved.accountId,
-          jobId: effectiveInputJobId, jobTitle: extractJobTitleHint(effectiveRawInput), action: 'search'
+          jobId: effectiveInputJobId, jobTitle: extractJobTitleHint(effectiveRawInput), action: 'search',
+          resolveJobTitleForId: makeGateJobTitleResolver(input.platform, resolved.accountId)
         })
         if (!calGate.allowed) return formatAccountCliToolResult(buildCalibrationGateBlockedCliResult(input.platform, calGate), resolved)
       }
@@ -6888,6 +6908,8 @@ export function createRecruitingToolRegistry(
     readOnly: true,
     inputSchema: channelResumeInputSchema,
     execute: async (input) => {
+      const badJobId = guardSyntheticJobId(input.platform, 'recruit_channel_resume', { jobId: input.jobId, input: input.input })
+      if (badJobId) return badJobId
       const rawInp = input.input ?? {}
       const preCandidateRef =
         input.candidateRef ??
@@ -8465,6 +8487,8 @@ export function createRecruitingToolRegistry(
     readOnly: true,
     inputSchema: channelAttachmentsInputSchema,
     execute: async (input) => {
+      const badJobId = guardSyntheticJobId(input.platform, 'recruit_channel_attachments', { jobId: input.jobId, input: input.input })
+      if (badJobId) return badJobId
       const resolved = await resolveToolAccount({
         platform: input.platform,
         account: input.account,
@@ -8721,6 +8745,8 @@ export function createRecruitingToolRegistry(
     readOnly: true,
     inputSchema: channelCursorsInputSchema,
     execute: async (input) => {
+      const badJobId = guardSyntheticJobId(input.platform, 'recruit_channel_cursors', { jobId: input.jobId })
+      if (badJobId) return badJobId
       const resolved = await resolveToolAccount({
         platform: input.platform,
         account: input.account,
@@ -8749,6 +8775,8 @@ export function createRecruitingToolRegistry(
     readOnly: true,
     inputSchema: channelInboxInputSchema,
     execute: async (input) => {
+      const badJobId = guardSyntheticJobId(input.platform, 'recruit_channel_inbox', { jobId: input.jobId, targetJobIds: input.targetJobIds, input: input.input })
+      if (badJobId) return badJobId
       const resolved = await resolveToolAccount({
         platform: input.platform,
         account: input.account,
@@ -9002,6 +9030,8 @@ export function createRecruitingToolRegistry(
     inputSchema: channelConversationsInputSchema,
     execute: async (input) => {
       const action = input.action ?? 'list'
+      const badJobId = action !== 'schema' ? guardSyntheticJobId(input.platform, 'recruit_channel_conversations', { jobId: input.jobId, input: input.input }) : null
+      if (badJobId) return badJobId
       const resolved = await resolveToolAccount({
         platform: input.platform,
         account: input.account,
@@ -11089,6 +11119,8 @@ export function createRecruitingToolRegistry(
     inputSchema: channelControlledChatWriteInputSchema,
     execute: async (input) => {
       const effectiveInput = mergeControlledChatWriteInput(input)
+      const badJobId = guardSyntheticJobId(input.platform, 'recruit_channel_request_attachment', { jobId: input.jobId, encryptJobId: input.encryptJobId, input: effectiveInput })
+      if (badJobId) return badJobId
       const resolved = await resolveToolAccount({
         platform: input.platform,
         account: input.account,
@@ -11144,6 +11176,8 @@ export function createRecruitingToolRegistry(
       const effectiveInput = mergeControlledChatWriteInput(
         input as unknown as z.infer<typeof channelControlledChatWriteInputSchema>
       )
+      const badAcceptJobId = guardSyntheticJobId(input.platform, 'recruit_channel_accept_attachment', { input: effectiveInput })
+      if (badAcceptJobId) return badAcceptJobId
       if (input.platform !== 'boss') {
         const rejected = await cliRunner.channelAcceptAttachment(input.platform, {
           input: effectiveInput,
@@ -11221,6 +11255,8 @@ export function createRecruitingToolRegistry(
         )
       }
       const effectiveInput = mergeControlledChatWriteInput(input)
+      const badSendJobId = guardSyntheticJobId(input.platform, 'recruit_channel_send', { jobId: input.jobId, encryptJobId: input.encryptJobId, input: effectiveInput })
+      if (badSendJobId) return badSendJobId
       const resolved = await resolveToolAccount({
         platform: input.platform,
         account: input.account,
@@ -11311,6 +11347,8 @@ export function createRecruitingToolRegistry(
       }
 
       const effectiveInput = mergeControlledChatWriteInput(input)
+      const badGreetJobId = guardSyntheticJobId(input.platform, 'recruit_channel_greet', { jobId: input.jobId, encryptJobId: input.encryptJobId, input: effectiveInput })
+      if (badGreetJobId) return badGreetJobId
       const effectiveArgs = {
         ...(input as unknown as Record<string, unknown>),
         input: effectiveInput
@@ -11384,7 +11422,11 @@ export function createRecruitingToolRegistry(
         for (const group of candidateGroups) {
           let matchedRef: string | null = null
           for (const ref of group) {
-            const check = await effectivePool.hasVerifiedFullOnlineResume(input.platform, ref)
+            const check = await effectivePool.hasVerifiedFullOnlineResume(
+              input.platform,
+              ref,
+              resolved.accountId
+            )
             if (check.hasFullResume) {
               matchedRef = ref
               break
@@ -11412,21 +11454,30 @@ export function createRecruitingToolRegistry(
           readFirstNonEmptyString(preGreetCandObj, ['encryptJobId', 'jobId', 'jobNumber']) ??
           null
         const preGreetJobTitle = extractJobTitleHint(effectiveInput) ?? null
+        const greetTitleResolver = makeGateJobTitleResolver(input.platform, resolved.accountId)
+        let matchedGreetPrompt: JobPromptRecord | null = null
         if (enforceCalibrationTruthGate) {
           const calGate = await evaluatePreSourcingCalibrationGate({
             jobPromptStore, platform: input.platform, accountId: resolved.accountId,
-            jobId: preGreetJobId, jobTitle: preGreetJobTitle, action: 'greet'
+            jobId: preGreetJobId, jobTitle: preGreetJobTitle, action: 'greet',
+            resolveJobTitleForId: greetTitleResolver
           })
           if (!calGate.allowed) return formatAccountCliToolResult(buildCalibrationGateBlockedCliResult(input.platform, calGate), resolved)
+          matchedGreetPrompt = calGate.matched
         }
-        const resolvedGreetPrompt = await jobPromptStore
-          .resolveForJob({
-            platform: input.platform,
-            accountId: resolved.accountId,
-            jobId: preGreetJobId,
-            jobTitle: preGreetJobTitle
-          })
-          .catch(() => ({ hasPrompt: false, matched: null }))
+        if (!matchedGreetPrompt) {
+          const reversedTitle =
+            !preGreetJobTitle && preGreetJobId ? await greetTitleResolver(preGreetJobId) : null
+          const resolvedGreetPrompt = await jobPromptStore
+            .resolveForJob({
+              platform: input.platform,
+              accountId: resolved.accountId,
+              jobId: preGreetJobId,
+              jobTitle: preGreetJobTitle ?? reversedTitle
+            })
+            .catch(() => ({ hasPrompt: false, matched: null }))
+          matchedGreetPrompt = resolvedGreetPrompt.matched
+        }
 
         for (const ref of matchedCandidateRefsForRedline) {
           const detail = await effectivePool
@@ -11444,9 +11495,9 @@ export function createRecruitingToolRegistry(
           )
           const redlineEval = evaluateCandidateGreetHardRedlines({
             resume: archivedResume,
-            jobPromptText: resolvedGreetPrompt.matched?.prompt ?? null,
-            jobTitle: resolvedGreetPrompt.matched?.jobTitle ?? preGreetJobTitle,
-            excludedCompanies: resolvedGreetPrompt.matched?.excludedCompanies ?? null,
+            jobPromptText: matchedGreetPrompt?.prompt ?? null,
+            jobTitle: matchedGreetPrompt?.jobTitle ?? preGreetJobTitle,
+            excludedCompanies: matchedGreetPrompt?.excludedCompanies ?? null,
             hasVerifiedOriginalAttachment: hasVerifiedOrigAtt
           })
           if (!redlineEval.allowed) {
@@ -12135,8 +12186,15 @@ export function createRecruitingToolRegistry(
           nextStep: '请检查知遇插件初始化配置。'
         }
       }
+      const resolvedPushAccountId = resolveZhiyuPushAccountId({
+        platform: input.platform, explicitAccountId: input.accountId, explicitAccount: input.account,
+        slots: coordinator.getPlatformAccountSlots?.(input.platform) ?? configStore.listAllAccountSlotsSync()[input.platform] ?? [],
+        getAccountName: (accId) => coordinator.getStatus?.(input.platform, accId)?.accountName,
+        ambientBinding: resolveAmbientAccountBinding()
+      })
       return zhiyuPushService.previewOrExecuteBotPush({
         platform: input.platform,
+        accountId: resolvedPushAccountId,
         candidateUids: input.candidateUids,
         reviewerIds: input.reviewerIds,
         roundId: input.roundId,
